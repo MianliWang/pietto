@@ -748,7 +748,7 @@ fn render_cut(
             }
         }
     }
-    let whole = LazyCell::new(|| stored_whole(&dependencies, sources));
+    let whole = LazyCell::new(|| stored_whole(dependencies.iter(), sources));
     // The SQL of an operand stands in that of its set, and is no CTE.
     let ctes: Vec<usize> = (dependencies.iter().enumerate())
         .filter(|(_, item)| !is_operand(&item.symbol))
@@ -778,9 +778,12 @@ fn render_cut(
 /// `dependencies`, where a relation follows those that it reads. It does not store the DECIMAL that
 /// its own `/` makes with all the digits that it computes, and a stored Text of literals alone no
 /// longer yields to the collation of a column beside it. Other types than these stay as they are.
-fn stored_whole(dependencies: &[Arc<RelationIR>], sources: &Sources) -> Vec<bool> {
+pub(super) fn stored_whole<'a>(
+    dependencies: impl Iterator<Item = &'a Arc<RelationIR>>,
+    sources: &Sources,
+) -> Vec<bool> {
     let mut whole: HashSet<OutputKey> = HashSet::new();
-    let each = dependencies.iter().map(|relation| {
+    let each = dependencies.map(|relation| {
         let mut all = true;
         for item in &relation.projections {
             let Some(name) = item.name.as_deref() else {

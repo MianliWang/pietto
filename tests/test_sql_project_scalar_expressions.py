@@ -36,6 +36,137 @@ def emit(tmp_path, target, body, policy="preserve_literals", *, imported=None):
     return probe.compile_case(tmp_path, source, item["contract"], policy)
 
 
+@pytest.mark.parametrize(
+    ("keys", "extra", "protected"),
+    [
+        ("zone, 100 / id", "", True),
+        ("100 / id", "", False),
+        ("zone, 100 / id", ", n = count() window(partition by 100 / id)", False),
+    ],
+)
+def test_mysql_only_filters_whole_partitions_before_dividing(
+    tmp_path, keys, extra, protected
+):
+    body = f"""query named:
+    from rows
+    select id, area = id, zone = id
+
+query ranked:
+    from named
+    select id, area, rate = 100 / id, size = count() window(partition by {keys}){extra}
+
+query result:
+    from ranked
+    where area > 0 and rate > 1
+    select id, size{", n" if extra else ""}
+"""
+    _, data = emit(tmp_path, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    before, after = document["sql"].split("COUNT(*) OVER", 1)
+    assert (" WHERE " in before) == protected
+    assert " WHERE " in after
+    assert (
+        _verify_execution_replay(tmp_path, "mysql", "query", "preserve_literals").slots
+        == ()
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "test", "before"),
+    [
+        ("id", "300 / id > 4", " = 0 THEN TRUE ELSE "),
+        ("id", "300 / (id + 1) > 4", " > 9223372036854775806 OR "),
+        (
+            "id",
+            "id * 2 < 100",
+            " NOT BETWEEN -4611686018427387904 AND 4611686018427387903 ",
+        ),
+        ("id", "not (id > 50 or rate < 0)", "NOT ("),
+        ("id", "(rate if id < 50 else 0) > 1", " < CAST(50 AS SIGNED)"),
+        ("id", "(rate if id < 50 else 2) > 1", None),
+        ("id == 1", "fine and rate > 1", " IN ("),
+        ("id == 2", "fine and rate > 1", None),
+    ],
+)
+def test_mysql_reader_can_leave_out_only_complete_partitions(
+    tmp_path, key, test, before
+):
+    body = f"""query ranked:
+    from rows
+    select:
+        id
+        rate = 100 / id
+        fine = id in (1)
+        size = count() window(partition by {key}, 100 / id)
+
+query result:
+    from ranked
+    where {test}
+    select id, size
+"""
+    for policy in ("preserve_literals", "bind_safe_literals"):
+        _, data = emit(tmp_path, "mysql", body, policy)
+        document = json.loads(data)
+        assert document["status"] == "VERIFIED", document
+        first, last = document["sql"].split("COUNT(*) OVER", 1)
+        if before is None or policy == "bind_safe_literals":
+            assert " WHERE " not in first
+        else:
+            assert before in first.split(" WHERE ", 1)[1]
+        assert " WHERE " in last
+        replayed = _verify_execution_replay(tmp_path, "mysql", "query", policy)
+        assert len(replayed.slots) == document["sql"].count("?")
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_mysql_only_the_inner_partition_test_moves_out_of_any(tmp_path, local):
+    bound = "r.id < 50" if local else "rows.id < 50"
+    body = f"""query ranked:
+    from rows
+    select id, rate = 100 / id, size = count() window(partition by id, 100 / id)
+
+query result:
+    from rows
+    where any(r.id == rows.id and {bound} and r.size > 0 for r in ranked)
+    select id
+"""
+    _, data = emit(tmp_path, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    first, last = document["sql"].split("COUNT(*) OVER", 1)
+    assert (" WHERE " in first) == local
+    assert "EXISTS" in last
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
+@pytest.mark.parametrize(
+    ("value", "width", "wide"),
+    [
+        ("id * 2", 64, True),
+        ("2 * id", 64, True),
+        ("id * 3", 64, False),
+        ("id * 2", 32, False),
+        ("id * 4294967296", 32, True),
+    ],
+)
+def test_mysql_keeps_the_minimum_int_product(tmp_path, value, width, wide):
+    """Only opposite signed powers of two can multiply to the least Int."""
+    item = probe.parameterized_fixture(
+        "mysql", f"query result:\n    from rows\n    select v = {value}\n"
+    )
+    contract = json.loads(item["contract"])
+    key = contract["sources"][0]["fields"][0]["representation"]
+    key["storage"]["kind"] = "my_bigint" if width == 64 else "my_int"
+    key["domain"].update(min=str(-(1 << (width - 1))), max=str((1 << (width - 1)) - 1))
+    _, data = probe.compile_case(tmp_path, item["source"], probe.encoded(contract))
+    doc = emission_public.decode_public(data)
+    assert doc["status"] == "VERIFIED"
+    assert (" AS DECIMAL(65, 0)) * " in doc["sql"]) == wide
+    assert (" DIV 1)" in doc["sql"]) == wide
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
 def test_signed_minimum_survives_predicate_and_replay(tmp_path, target, policy):
@@ -3253,7 +3384,10 @@ def _value_sql(tmp_path, body, world="rows"):
     [
         ("count() + 1", "(`t1`.`c2` + CAST(1 AS SIGNED))"),
         ("-max(id)", "(CAST(0 AS SIGNED) - `t1`.`c2`)"),
-        ("max(id) * 2", "(`t1`.`c2` * CAST(2 AS SIGNED))"),
+        (
+            "max(id) * 2",
+            "(CAST(`t1`.`c2` AS DECIMAL(65, 0)) * CAST(2 AS SIGNED) DIV 1)",
+        ),
         (
             "max(id) % count()",
             "CASE WHEN `t1`.`c3` = 0 AND `t1`.`c2` IS NOT NULL"

@@ -419,6 +419,7 @@ class _FixedDecoder(
         # Those over a let that reads the tested row and that MySQL does not merge.
         self.stored_tests: list[dict[str, Any]] = []
         self.equality_coalesces = 0
+        self.outer_keys: list[int] = []
         # In the relation of an `in` on MySQL: the equalities whose second column stands first,
         # those that stand twice, and the columns of each `same_value` that is written as the
         # equality beside it.
@@ -670,9 +671,10 @@ class _FixedDecoder(
                 "a column of one value beside a Decimal stands in a COALESCE",
             )
         _need(
-            len(misread) == self.equality_coalesces
-            and all(needed == held for needed, held in misread),
-            "a COALESCE stands exactly in an equality that MySQL would misread",
+            len(misread) == self.equality_coalesces + len(self.outer_keys)
+            and Counter(pair for pair in misread if pair[0] != pair[1])
+            == Counter((None, side) for side in self.outer_keys),
+            "each one-sided COALESCE protects an equality or a correlated outer key",
         )
         _need(
             not (self.turned or self.twice or self.restated) or "IN (SELECT " in sql,

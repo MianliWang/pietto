@@ -199,7 +199,7 @@ PROGRAMS = {
     "a bound of a list": (BESIDE.format("any", "e.id > bounds.low"), 0, 0),
     "an earlier row above a bound of a list": (
         BESIDE.format("any", "e.id > bounds.low and e.id < events.id"),
-        0,
+        6,
         0,
     ),
     "a bound of a list outside": (
@@ -846,14 +846,21 @@ def test_mysql_list_distance_keeps_the_join_key_in_both_places(tmp_path, in_on):
 
 
 @pytest.mark.parametrize(
-    "extra",
+    "extra, hidden",
     [
-        "e.amount > 0 and e.id > 5 and e.id != events.id",
-        "e.id > bounds.low and e.id < events.id",
-        "not e.paid and e.id != events.id",
+        ("e.amount > 0 and e.id > 5 and e.id != events.id", 6),
+        ("events.id != e.id and 5 < e.id", 5),
+        ("e.id > 5 and e.id < 10 and e.id != events.id", 0),
+        ("e.amount == 1 and e.id > 5 and e.id != events.id", 0),
+        ("e.id > 5 and e.id != events.amount", 0),
+        ("e.amount > 0 and e.id != events.id", 0),
+        ("e.id > bounds.low and e.id < events.id", 6),
+        ("events.id > e.id and bounds.low < e.id", 6),
+        ("e.amount > bounds.low and e.id < events.id", 0),
+        ("not e.paid and e.id != events.id", 0),
     ],
 )
-def test_mysql_keeps_the_lookup_for_a_filtered_any(tmp_path, extra):
+def test_mysql_looks_for_a_different_row_above_a_bound(tmp_path, extra, hidden):
     listing = "bounds" in extra
     body = (
         f"{BOUNDS * listing}query result:\n    from events\n"
@@ -861,7 +868,40 @@ def test_mysql_keeps_the_lookup_for_a_filtered_any(tmp_path, extra):
         + f"    where any(e.user_id == events.user_id and {extra} for e in events)\n"
         "    group by kind\n    select kind, n = count()\n"
     )
-    assert counts(tmp_path, body) == (0, 0)
+    assert counts(tmp_path, body) == (hidden, hidden)
+
+
+@pytest.mark.parametrize(
+    "test, hidden",
+    [
+        ("u.id == lines.order_id", 1),
+        ("lines.order_id == u.id", 1),
+        ("u.id == lines.line_no", 0),
+        ("u.id == lines.qty", 0),
+        ("u.id == lines.order_id or u.id == 1", 0),
+    ],
+)
+def test_mysql_preserves_both_group_lookup_keys_in_nested_any(tmp_path, test, hidden):
+    body = f"""query counts:
+    from events
+    group by user_id, kind
+    select user_id, kind, n = count()
+
+query eligible:
+    from lines
+    inner join counts on lines.order_id == counts.user_id and lines.line_no == counts.kind
+    where any(({test}) and u.country >= 1 for u in users) and lines.qty * 2 > counts.n
+    select line_no = lines.line_no
+
+query result:
+    from users
+    where any(e.line_no == users.id for e in eligible)
+    select id
+"""
+    doc = project(tmp_path, body)
+    assert roles(doc, "lookup_key_open") == hidden
+    if hidden:
+        assert re.search(r"COALESCE\(`t\d+`\.`c\d+`\)", doc["sql"])
 
 
 @pytest.mark.parametrize("merged", [True, False])

@@ -949,6 +949,7 @@ impl<'a> Rewrite<'a> {
                 original: p.original.clone(),
                 expression: p.expression.clone(),
                 value,
+                guard_copy: p.guard_copy,
             })
         });
         let new = if changed {

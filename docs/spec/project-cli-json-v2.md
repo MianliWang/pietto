@@ -609,8 +609,19 @@ A MySQL sign, `+`, `-`, `*` or `abs` over `BIGINT` fields (kind `arithmetic` or
 `[{"overflow": "target_checked_signed64_narrowing"}]`.
 Their storage is `my_signed_int`, and an operation's `int_range` is the part
 of its exact range inside signed 64 bits; MySQL's `BIGINT` operators raise
-error 1690 (SQLSTATE 22003) outside it. The operation is written uncast, as
-`(x + y)` or `ABS(x)`, with no additive role. The sum is a non-null
+error 1690 (SQLSTATE 22003) outside it. The operation is usually written
+uncast, as `(x + y)` or `ABS(x)`. MySQL 8.4.13 also reports 1690 for
+`-4611686018427387904 * 2`, whose value is the least signed integer.
+Where the operand ranges allow factors of opposite signs with magnitudes
+`2^k` and `2^(63-k)` for 1 ≤ k ≤ 62, the SQL is
+`(CAST(x AS DECIMAL(65, 0)) * y DIV 1)`. Both operands occur once.
+An operand that depends on a parameter or slot uses the full signed range
+for this choice so every binding keeps the same SQL template.
+Its `binary` range uses `int_product_open` (`(CAST(`),
+`arithmetic_operator` (` AS DECIMAL(65, 0)) * `) and
+`int_product_close` (` DIV 1)`) with the product as subject.
+
+The sum is a non-null
 `Int` over the signed 64-bit range. MySQL writes `SUM(x) DIV 1` when a
 value is guaranteed and `COALESCE(SUM(x) DIV 1, 0)` otherwise.
 Dividing the `DECIMAL` gives a `BIGINT` or raises that error.
@@ -911,6 +922,17 @@ columns of a row left out, `kept_key` (`, `) before that key, and `kept_qualifie
 `kept_missing_column` of a read. The tests have the roles that they have in the
 filter, their quotients without guards. A statement without a value that Pietto's SQL
 can fail for behind a filter has none of these roles.
+
+On MySQL a [test of whole partitions or groups](../language.md#mysql-tests-of-a-reader)
+can stand in a projection before a calculation and again in its original
+filter. An early comparison that can itself fail keeps the exceptional
+keys. Its additional `syntax` roles have the comparison as subject.
+`partition_guard_open` starts `CASE WHEN `. An optional
+`partition_guard_high` tests an offset key for overflow before a second
+read of the key. `partition_guard_then` finishes the zero or range test
+with ` THEN TRUE ELSE `. The comparison follows and
+`partition_guard_close` ends the CASE with ` END`. These copies add no
+binding positions.
 
 A MySQL `lpad` whose width has no proven bound of at most 256 ends the
 `evidence` of its `scalar_call` requirement with
@@ -1420,11 +1442,20 @@ beside a `Decimal` that is no literal, is wrapped the same way under the
 Where a MySQL statement [reads a whole table](../language.md#mysql-reads-of-a-whole-table),
 a column hidden from an index stands in the additive `syntax` roles
 `lookup_key_open` (`COALESCE(`) and `lookup_key_close` (`)`), with the subject
-of the comparison. An equality hides both columns together. An order comparison
+of the comparison. An equality hides both columns together except in a
+nested `any` over two group keys. A correlated equality of two `Int`
+columns can hide just its outer `join_port` column and keep its inner
+`source_port` available to the index. An order comparison
 between two dimensions of a star can hide just the left column. One key of a
 `GROUP BY` can have these roles with the subject of that key. The
 SELECT then shows the key between the `syntax` roles `hidden_key_open` (`ANY_VALUE(`)
 and `hidden_key_close` (`)`).
+
+For an inner JOIN with a repeated equality in a MySQL membership
+relation, an implied `Int` equality can follow the original condition.
+It uses `condition_separator`, `comparison_open`, `comparison_operator`
+(` <=> `) and `comparison_close` with the condition as subject and
+repeats the two existing column reads. No new column or literal is bound.
 
 On MySQL a `row_number`, `rank`, `dense_rank` or `ntile` window is written
 `CAST(ROW_NUMBER() OVER (...) AS SIGNED)` (`RANK`, `DENSE_RANK`,

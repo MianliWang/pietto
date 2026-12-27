@@ -23,8 +23,8 @@ NOT_IN = "rhs.key not in r0"
 ON = "    inner join r on "
 
 
-def emit(tmp_path, target, body, link=False):
-    item = probe.join_witness(target, body, link=link)
+def emit(tmp_path, target, body, link=False, policy="preserve_literals"):
+    item = probe.join_witness(target, body, link=link, policy=policy)
     _, outcome = probe.compile_case(
         tmp_path, item["source"], item["contract"], item["policy"]
     )
@@ -103,11 +103,62 @@ def test_mysql_finds_no_equality_of_two_columns_that_no_order_repairs(
     doc = emit(tmp_path, "mysql", body)
     assert held in plain(doc), doc["sql"]
     assert plain(doc).count("COALESCE(") == (4 if "inner join s" in joins else 2)
+    if "inner join s" in joins:
+        assert "(m3.order.id <=> m2.c0)" in plain(doc)
+        assert "(m3.key <=> m3.order.id)" in plain(doc)
+    else:
+        assert " <=> " not in plain(doc)
     assert "HAVING" not in doc["sql"]
     with pytest.raises(ValueError):
         emission_public.decode_public(
             probe.encoded({**doc, "sql": doc["sql"].replace("COALESCE", "coalesce")})
         )
+
+
+@pytest.mark.parametrize(
+    ("offset", "policy", "local"),
+    [
+        (0, "preserve_literals", True),
+        (1, "preserve_literals", False),
+        (0, "bind_safe_literals", False),
+    ],
+)
+def test_mysql_tests_the_two_columns_of_each_scan_only_for_a_written_zero(
+    tmp_path, offset, policy, local
+):
+    """The extra equality holds only when the added Int is known to be zero."""
+    joins = (
+        f"{ON}r.key == lhs.key and r.id == lhs.key + {offset} "
+        f"and lhs.id == r.key + {offset}\n"
+    )
+    body = READ.format(joins=joins, column="r.id", test=NOT_IN)
+    sql = plain(emit(tmp_path, "mysql", body, policy=policy))
+    assert TWICE.format("r.key", "lhs.key") in sql
+    assert ("(lhs.order.id <=> lhs.key)" in sql) == local
+    assert ("(r.order.id <=> r.key)" in sql) == local
+    assert sql.count("?") == (2 if policy == "bind_safe_literals" else 0)
+
+
+@pytest.mark.parametrize("operator", ["==", ">"])
+def test_mysql_uses_a_local_equality_only_when_the_earlier_join_proves_it(
+    tmp_path, operator
+):
+    joins = (
+        f"{ON}r.id {operator} lhs.id\n    let s = rhs\n"
+        "    inner join s on s.id == r.id and same_value(s.key, lhs.id)\n"
+    )
+    body = READ.format(joins=joins, column="r.id", test="rhs.id in r0")
+    doc = emit(tmp_path, "mysql", body)
+    sql = plain(doc)
+    assert "(m3.key <=> m2.c0)" in sql
+    assert (TWICE.format("m3.key", "m3.order.id") in sql) == (operator == "==")
+    if operator == "==":
+        changed = doc["sql"].replace(
+            "= COALESCE(`m3`.`order.id`)", "= COALESCE(`m3`.`order.ix`)"
+        )
+        assert changed != doc["sql"]
+        with pytest.raises(ValueError):
+            emission_public.decode_public(probe.encoded({**doc, "sql": changed}))
 
 
 def test_mysql_writes_same_value_beside_the_equality_of_its_columns_as_that(tmp_path):

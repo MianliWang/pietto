@@ -49,6 +49,19 @@ Between dimensions joined by their declared unique keys to the same fact, only
 the left field of the range gets a `COALESCE`. A computed dimension key such as
 `day.id + 1` leaves the range hidden on both sides.
 
+This also helps two positive `any` tests over the same table. One compares
+different values of a second field and bounds that field on the inner row.
+The other compares it strictly both with the outer row and with a bound
+from a list. For a nested `any` over a join to groups by two keys,
+the SQL can instead put `COALESCE` on just the joined column of the
+inner comparison. Both keys remain available for looking up the groups.
+In a project's inner JOIN inside a membership test, a repeated equality
+can also imply a test of two integer columns of one table. The SQL keeps
+the original comparisons and writes the implied test with `<=>` or,
+for a `same_value` across an earlier inner equality, two comparisons
+with `COALESCE`.
+These changes add no refusal and require no new declaration.
+
 The rows are the same in both ways. A false declaration can cost time alone.
 An extra test of the other row in a `not any` keeps the lookup even in a merged
 input. A `where` that tests only a list of values does too. A positive `any` with

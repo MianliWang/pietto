@@ -2497,6 +2497,49 @@ def _read(directory: Path, relations: str) -> str:
     return sql
 
 
+@pytest.mark.parametrize(
+    ("test", "expected"),
+    [
+        ("p.id == links.a", "`_pietto_value_1`.`id` = COALESCE(`links`.`a`)"),
+        ("links.a == p.id", "COALESCE(`links`.`a`) = `_pietto_value_1`.`id`"),
+        ("p.id == links.id", "`_pietto_value_1`.`id` = `links`.`id`"),
+        ("p.id == links.b", "`_pietto_value_1`.`id` = `links`.`b`"),
+        ("p.id == links.a or p.id == 1", "`_pietto_value_1`.`id` = `links`.`a`"),
+    ],
+)
+def test_mysql_keeps_the_two_lookups_of_a_group_separate(
+    tmp_path: Path, test: str, expected: str
+) -> None:
+    """The inner ANY can use the part index without supplying the group lookup."""
+    sources = "".join(
+        f'source {name}: Row = mysql.table("app.{name}")\n'
+        for name in ("parts", "data", "links")
+    )
+    groups = (
+        "table counts:\n    from data\n    group by a, b\n"
+        "    select a, b, n = count()\n"
+    )
+    eligible = (
+        "table eligible:\n    from links\n    let c = counts\n"
+        "    inner join c on links.a == c.a and links.b == c.b\n"
+        f"    where any(({test}) and p.b >= 1 for p in parts) and links.id * 2 > c.n\n"
+        "    select b = links.b\n"
+    )
+    reader = (
+        "query q:\n    from rows\n    where any(e.b == rows.id for e in eligible)\n"
+        "    select id\n"
+    )
+    sql = _read(tmp_path, sources + groups + eligible + reader)
+    assert expected in sql
+    assert "(`links`.`a` = `c`.`a`) AND (`links`.`b` = `c`.`b`)" in sql
+    if "COALESCE" in expected:
+        assert "materialization=off" in sql
+        alone = eligible.replace("table eligible:", "query q:")
+        ungrouped = "table counts:\n    from data\n    select a, b, n = id\n"
+        for body in (groups + alone, ungrouped + eligible + reader):
+            assert "COALESCE(`links`.`a`)" not in _read(tmp_path, sources + body)
+
+
 def test_mysql_checks_a_wide_integer_product_before_sorting(tmp_path: Path) -> None:
     totals = (
         "table g:\n    from rows\n    group by b\n"
@@ -4453,11 +4496,13 @@ KEYS = (
             "where not (id > 50 or v + u < 2) and v > 1",
             "(NOT (`id` > 50)) AND ([a / b] > 1)",
         ),
-        # The first test computes each value that can fail, but it protects the second one.
+        # The first test protects the second at zero. On the other rows,
+        # the copy of the second can protect even that first computation.
         (
             WINDOW.format("v = o", "o, a, a % b"),
             "where v + u > 0 and 300 / a > 1",
-            "(([a / b] + [a % b]) > 0) AND ([300 / a] > 1)",
+            "((CASE WHEN (`a` = 0) THEN TRUE ELSE ([300 / a] > 1) END) AND "
+            "(([a / b] + [a % b]) > 0)) AND ([300 / a] > 1)",
         ),
         (
             WINDOW.format("v = o", "o, a, a % b"),
@@ -4490,14 +4535,16 @@ KEYS = (
             WINDOW.format("v = o", "o, id, a"),
             "group by id, a, v\n    select id, v, m = count()\n"
             "    having 300 / id > 4 and v > 1 and 300 / a > 1",
-            "(([300 / id] > 4) AND ([a / b] > 1)) AND ([300 / a] > 1)",
+            "(((CASE WHEN (`a` = 0) THEN TRUE ELSE ([300 / a] > 1) END) AND "
+            "([300 / id] > 4)) AND ([a / b] > 1)) AND ([300 / a] > 1)",
         ),
         # That query tests `v` first, which computes nothing there but a quotient here.
         (
             WINDOW.format("v = o", "o, id, a"),
             "group by id, a, v\n    select id, v, m = count()\n"
             "    having 300 / id > 4 and not (v < 0) and 300 / a > 1",
-            "(([300 / id] > 4) AND (NOT ([a / b] < 0))) AND ([300 / a] > 1)",
+            "(((CASE WHEN (`a` = 0) THEN TRUE ELSE ([300 / a] > 1) END) AND "
+            "([300 / id] > 4)) AND (NOT ([a / b] < 0))) AND ([300 / a] > 1)",
         ),
     ],
 )
@@ -4598,6 +4645,189 @@ def test_mysql_copies_a_test_that_can_fail_behind_the_one_of_an_earlier_query(
         f"{SECOND.format('rows')}{OVER.format('i', 'b, id')}{HALF}table q:\n    {LATER}",
     )
     assert _clause(sql, "w", "WHERE").startswith("(`id` < 50) AND ((CASE WHEN `i` = 0")
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "let r = rows\n    inner join r on rows.b == r.id",
+        "let r = rows\n    left join r on rows.b == r.id\n    where r.id > 0",
+        "where any(r.id == rows.b for r in rows)",
+        "where not any(r.id == rows.b for r in rows)",
+    ],
+)
+def test_mysql_tests_a_partition_key_after_the_join_below_the_window(
+    tmp_path: Path, condition: str
+) -> None:
+    """The merged WHERE can divide by zero before the JOIN removes the row."""
+    lines = (
+        f"table f:\n    from rows\n    {condition}\n"
+        "    select id = rows.id, a = rows.a, b = rows.b, other = rows.a\n"
+        "table g:\n    from f\n    select id, a, b, other\n"
+    )
+    window = (
+        "table w:\n    from g\n    select:\n        id\n        a\n"
+        "        v = a / b\n        rest = a % b\n"
+        "        n = count() window(partition by other / b, a)\n"
+    )
+    reader = "table q:\n    from w\n    where v > 1\n    select id, n\n"
+    sql = _read(tmp_path, lines + window + reader)
+    assert _clause(sql, "f", "LIMIT") == "18446744073709551615"
+    assert " DIV " in _clause(sql, "w", "WHERE")
+    assert " DIV " in sql and " % " in sql
+    safe = _read(tmp_path, lines + window + reader.replace("v > 1", "a > 1"))
+    assert _clause(safe, "f", "LIMIT") == ""
+    # The input must keep both the values and the faults of its original projections.
+    for extra in ('"literal"', "rows.a / rows.b", "1 / 0 if rows.id > 9 else 0"):
+        unsafe = lines.replace("other = rows.a", f"other = rows.a, spare = {extra}")
+        assert _clause(_read(tmp_path, unsafe + window + reader), "f", "LIMIT") == ""
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1 / 0 if id > 9 else 0", "id + 1", "id"],
+)
+def test_mysql_stores_no_failing_output_before_the_filter_above_a_join(
+    tmp_path: Path, value: str
+) -> None:
+    """Storing f would compute spare even for the largest Int, which g discards."""
+    sql = _read(
+        tmp_path,
+        f"table z:\n    from rows\n    select id, a, b, spare = {value}\n"
+        "table f:\n    from z\n    let r = rows\n    inner join r on z.b == r.id\n"
+        "    select id = z.id, a = z.a, b = z.b, other = z.a, spare = z.spare\n"
+        "table g:\n    from f\n    where id < 10\n    select id, a, b, other, spare\n"
+        "table w:\n    from g\n    select:\n        id\n        spare\n"
+        "        v = a / b\n        rest = a % b\n"
+        "        n = count() window(partition by other / b, a)\n"
+        "table q:\n    from w\n    where v > 1\n    select id, n, spare\n",
+    )
+    assert _clause(sql, "f", "LIMIT") == (
+        "18446744073709551615" if value == "id" else ""
+    )
+    assert "`id` < 10" in _clause(sql, "g", "WHERE")
+
+
+def test_mysql_tests_a_partition_column_before_a_division_in_the_window_key(
+    tmp_path: Path,
+) -> None:
+    """QUALIFY can protect the key even with derived_condition_pushdown off."""
+    window = (
+        "table g:\n    from rows\n    select id, a, b, i = id, j = id\n"
+        "table q:\n    from g\n    select:\n        id\n        i\n"
+        "        v = a / b\n        rest = a % b\n"
+        "        n = count() window(partition by j, a / b)\n"
+        "    qualify i < 10 and v > 1\n"
+    )
+    sql = _read(tmp_path, window)
+    assert "\nWHERE `i` < 10\n" in sql
+    assert "(`__pietto_qualify_0` < 10) AND (`v` > 1)" in sql
+    # The test must exclude whole partitions of every window and cannot
+    # bypass an earlier failure or bring a failing projection forward.
+    for other in (
+        window.replace("j, a / b", "a / b"),
+        window.replace("i < 10 and v > 1", "v > 1 and i < 10"),
+        window.replace("v > 1", "rank() window(order by id) < 4"),
+        window.replace(
+            "    qualify", "        m = count() window(partition by b)\n    qualify"
+        ),
+        window.replace("i = id", "i = id + 1").replace("by j,", "by i,"),
+    ):
+        assert _read(tmp_path, other).count("\nWHERE") == 1
+
+
+def test_mysql_tests_a_plain_group_key_before_computing_another_key(
+    tmp_path: Path,
+) -> None:
+    groups = (
+        "table q:\n    from rows\n    let v = a / b\n    group by id, v\n"
+        "    select id, v, n = count()\n    having {}\n"
+    )
+    sql = _read(tmp_path, groups.format("id < 50"))
+    assert "\nWHERE `id` < 50\n" in sql
+    assert "HAVING\n    `id` < 50" in sql
+    for test in ("max(b) > 0", "id < 50 or count() > 2"):
+        assert (
+            "\nWHERE "
+            not in _read(tmp_path, groups.format(test)).split("GROUP BY", 1)[0]
+        )
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+def test_mysql_preserves_zero_in_a_test_before_another_key(
+    tmp_path: Path, grouped: bool
+) -> None:
+    key = (
+        "    group by id, v\n    select id, v, n = count()\n"
+        if grouped
+        else "    select id, v, n = count() window(partition by id, v)\n"
+    )
+    groups = "table g:\n    from rows\n    let v = a / b\n" + key
+    reader = (
+        "table q:\n    from g\n    where v > 1 and 300 / id > 4\n    select id, n\n"
+    )
+    sql = _read(tmp_path, groups + reader)
+    where = _clause(sql, "g", "WHERE")
+    assert "CASE WHEN (`id` = 0) THEN TRUE ELSE " in where
+    assert where.index("300 DIV ") < where.index("`a` DIV ")
+    # A numerator read from the row could itself overflow on division.
+    other = _read(tmp_path, groups + reader.replace("300 / id", "id / id"))
+    assert "THEN TRUE ELSE " not in _clause(other, "g", "WHERE")
+
+
+def test_mysql_keeps_zero_for_the_reader_of_a_correlated_window(
+    tmp_path: Path,
+) -> None:
+    """A copy can exclude a partition, but the original decides on a zero divisor."""
+    window = (
+        "table g:\n    from rows\n    select id, i = a, a, b, j = b\n"
+        "table w:\n    from g\n    select:\n        id\n        i\n        j\n"
+        "        v = a / b\n        n = count() window(partition by b, a)\n"
+    )
+    reader = (
+        "table q:\n    from rows\n    where any(e.id == rows.id and 300 / e.i > 4"
+        " and 100 / e.j > 5{} for e in w)\n    select id\n"
+    )
+    for test in ("", " and e.v > 2"):
+        sql = _read(tmp_path, window + reader.format(test))
+        copied = _clause(sql, "w", "WHERE")
+        assert copied.startswith("CASE WHEN (`i` = 0) THEN TRUE ELSE ")
+        assert "300 DIV " in copied and "100 DIV " not in copied
+        assert "100 DIV " in sql and " AS `v`" in sql
+        assert (".`v` > 2" in sql) == bool(test)
+    other = reader.format("").replace("300 / e.i", "e.id / e.i")
+    assert _clause(_read(tmp_path, window + other), "w", "WHERE") == ""
+    earlier = reader.format("").replace("e.id == rows.id", "e.id / e.j == rows.id")
+    assert _clause(_read(tmp_path, window + earlier), "w", "WHERE") == ""
+
+
+@pytest.mark.parametrize("function", ["min", "max"])
+def test_mysql_tests_a_whole_partition_by_its_integer_key(
+    tmp_path: Path, function: str
+) -> None:
+    window = (
+        "table g:\n    from rows\n    select id, a, b, i = b\n"
+        "table w:\n    from g\n    select:\n        id\n        b\n"
+        "        v = a / b\n"
+        f"        x = {function}(b) window(partition by {{}})\n"
+        "table q:\n    from w\n    where x > 0 and 100 / b > 5\n    select id, v\n"
+    )
+    sql = _read(tmp_path, window.format("i"))
+    assert _clause(sql, "w", "WHERE").startswith("(`b` > 0) AND ")
+    assert f"{function.upper()}(`b`) OVER" in sql
+    for keys in ("a", "i, a / i", "i order by id"):
+        assert "`b` > 0" not in _clause(
+            _read(tmp_path, window.format(keys)), "w", "WHERE"
+        )
+    # The constant division in the conditional only runs for a discarded row.
+    guarded = (
+        window.format("i")
+        .replace("a / b", "a / id")
+        .replace("x > 0 and 100 / b > 5", "id < 10 and x > (1 / 0 if x == 0 else 0)")
+    )
+    sql = _read(tmp_path, guarded)
+    assert _clause(sql, "w", "WHERE") == ""
+    assert "1 DIV " in sql
 
 
 def test_mysql_leaves_the_tests_of_a_reader_where_no_output_can_fail(

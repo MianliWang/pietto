@@ -98,6 +98,7 @@ class _State:
     equality_side: Any
     equated: Any
     equality_coalesces: Any
+    outer_keys: list[int]
     turned: Any
     twice: Any
     restated: Any

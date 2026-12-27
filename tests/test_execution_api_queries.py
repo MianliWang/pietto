@@ -671,9 +671,15 @@ WORDS = COUNTED.replace("money <= 5", 'text <= "a"')
         # `place == 1` and the letters of "ab" have shorter MySQL texts than others.
         (FIRST, ("Text", "Int"), (("ab", 2), ("\u0250\u023a", 1))),
         (COUNTED, ("Int",), ((6,), (2**40,), (-(2**63),))),
+        # The product can reach the least signed Int for a later binding.
+        (
+            "query result:\n    from rows\n    select id, product = id * 3\n",
+            ("Int",),
+            ((0,), (2,), (-(2**62),)),
+        ),
         (WORDS, ("Text",), (("b",), ("x" * 300,), (" ",))),
     ),
-    ids=("decimal", "shorter_text", "counted", "words"),
+    ids=("decimal", "shorter_text", "counted", "product", "words"),
 )
 def test_every_binding_sends_the_same_statement(
     tmp_path, target, source, tags, bindings

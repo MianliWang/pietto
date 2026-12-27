@@ -310,7 +310,7 @@ _PLACES = {
         "    select:\n        id\n"
         "        t = row_number() window(partition by id * n order by id)\n",
         '("s0"."id" * CAST($1 AS pg_catalog.int8)) AS "c6"',
-        "(`s0`.`id` * CAST(? AS SIGNED)) AS `c6`",
+        "(CAST(`s0`.`id` AS DECIMAL(65, 0)) * CAST(? AS SIGNED) DIV 1) AS `c6`",
     ),
     "same_value": (
         "day: Date | None",

@@ -404,6 +404,28 @@ impl RowBytes<'_> {
                 && *self.hides.entry(value.clone()).or_insert(hidden) != hidden
                 && !(range && position == 1 && !hidden)
             {
+                // A correlated equality can protect the outer Int from
+                // substitution while the inner column still uses its index.
+                // Read the scopes and operands independently of lookup selection.
+                if position == 1
+                    && value.kind == "comparison"
+                    && value.original.operator(self.ast) == Some("==")
+                    && let [a, b] = value.operands.as_slice()
+                    && [a, b].iter().all(|side| {
+                        let kind = if self.crosses(side) {
+                            "join_port"
+                        } else {
+                            "source_port"
+                        };
+                        matches!(side,
+                        RowValue::SQLStageReference(read) if read.realization.tag == "Int"
+                            && read.column.terminal.kind() == kind)
+                    })
+                    && self.crosses(a) != hidden
+                    && self.crosses(b) == hidden
+                {
+                    return Ok(());
+                }
                 return Err("ValueError: a comparison hides one of its columns");
             }
         }
@@ -477,7 +499,35 @@ impl RowBytes<'_> {
             },
             _ => Kept::Any,
         };
-        self.tested_scalar(value, alias, test)?;
+        if let RowValue::SQLOperation(op) = value
+            && let Some((field, fault)) = self.guards.partitions.get(op).cloned()
+        {
+            let subject = sub(op.original.original_ref());
+            self.syn("partition_guard_open", &subject, "CASE WHEN ")?;
+            self.scalar(&field, alias)?;
+            use crate::_project::project_sql_emission_first::PartitionFault;
+            let then = match fault {
+                PartitionFault::Divisor { offset } => {
+                    if offset > 0 {
+                        self.syn(
+                            "partition_guard_high",
+                            &subject,
+                            &format!(" > {} OR ", i64::MAX - offset),
+                        )?;
+                        self.scalar(&field, alias)?;
+                    }
+                    format!(" = {} THEN TRUE ELSE ", -offset)
+                }
+                PartitionFault::Product { low, high } => {
+                    format!(" NOT BETWEEN {low} AND {high} THEN TRUE ELSE ")
+                }
+            };
+            self.syn("partition_guard_then", &subject, &then)?;
+            self.tested_scalar(value, alias, test)?;
+            self.syn("partition_guard_close", &subject, " END")?;
+        } else {
+            self.tested_scalar(value, alias, test)?;
+        }
         self.answer = answer;
         Ok(())
     }
@@ -1343,6 +1393,15 @@ impl RowBytes<'_> {
             self.syn("arithmetic_operator", &reference, " * 0 + ")?;
             self.operand(value, 1, alias)?;
             self.syn("binary_close", &reference, " * 0)")?;
+            self.span("binary", &reference, start);
+            return Ok(());
+        }
+        if rows::mysql_min_product(ast, self.family, value) {
+            self.syn("int_product_open", &reference, "(CAST(")?;
+            self.operand(value, 0, alias)?;
+            self.syn("arithmetic_operator", &reference, " AS DECIMAL(65, 0)) * ")?;
+            self.operand(value, 1, alias)?;
+            self.syn("int_product_close", &reference, " DIV 1)")?;
             self.span("binary", &reference, start);
             return Ok(());
         }

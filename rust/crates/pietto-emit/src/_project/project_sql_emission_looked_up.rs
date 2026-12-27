@@ -27,10 +27,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
+use pietto_plan::_project::project_sql_emission_parameters::PyValue;
 use pietto_sql::sql::mysql_pushed::Place;
 
-use crate::_project::project_sql_emission_joins::JoinEquality;
-use crate::_project::project_sql_emission_rows::SQLOperation;
+use super::project_sql_emission_ast::{Producer, Unit};
+use super::project_sql_emission_first::parts;
+use super::project_sql_emission_joins::{
+    JoinBody, JoinEquality, JoinInput, JoinOutput, same_value,
+};
+use super::project_sql_emission_rows::{
+    RowValue, SQLOperation, SQLStageReference, written_literal_value,
+};
 
 /// What such a statement writes in another way than its author.
 #[derive(Default)]
@@ -128,6 +136,97 @@ impl LookedUp {
         self.tests.get(test).copied().unwrap_or_default()
     }
 
+    /// A doubled equality prevents MySQL from deducing tests of a single table.
+    /// On a matching row of `b.k == a.k and b.v == a.k + 0`, both keys
+    /// are present and b.v equals b.k. The same holds for same_value(b.v, a.k).
+    /// Keep the authored tests. Each pair comes with whether its ordinary
+    /// equality needs both orders of COALESCE instead of a single <=>.
+    /// Neither form puts the columns back in MySQL's equality class.
+    pub(super) fn implied_keys<'a>(
+        &self,
+        ast: &Ast,
+        join: &'a JoinBody,
+    ) -> Vec<([&'a RowValue; 2], bool)> {
+        let Some(predicate) = &join.predicate else {
+            return Vec::new();
+        };
+        if self.tests.is_empty()
+            || join.authored_kind() != AuthoredJoinKind::Inner
+            || join.membership.is_some()
+            || join.latest.is_some()
+        {
+            return Vec::new();
+        }
+        let tests = parts(ast, predicate, "and");
+        let mut keys = tests.iter().filter_map(|test| {
+            let RowValue::SQLOperation(op) = test else {
+                return None;
+            };
+            let [a, b] = op.operands.as_slice() else {
+                return None;
+            };
+            (ordinary(ast, op) && self.test(op) == Form::Twice).then_some([a, b])
+        });
+        let Some(pair) = keys.next() else {
+            return Vec::new();
+        };
+        if keys.next().is_some() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        for (input, other) in [
+            (&join.inputs.0, &join.inputs.1),
+            (&join.inputs.1, &join.inputs.0),
+        ] {
+            if !matches!(input.producer, Producer::Source(_)) {
+                continue;
+            }
+            let Some([(key, key_read), (_, opposite)]) = across(input, other, pair) else {
+                continue;
+            };
+            let mut linked = false;
+            for test in &tests {
+                let RowValue::SQLOperation(op) = test else {
+                    continue;
+                };
+                let [a, b] = op.operands.as_slice() else {
+                    continue;
+                };
+                let candidates = if same_value(op) {
+                    [a, b]
+                } else if ordinary(ast, op)
+                    && let Some(field) = plus_zero(ast, b)
+                {
+                    [a, field]
+                } else if ordinary(ast, op)
+                    && let Some(field) = plus_zero(ast, a)
+                {
+                    [field, b]
+                } else {
+                    continue;
+                };
+                if let Some([(local, local_read), (field, remote)]) =
+                    across(input, other, candidates)
+                    && local_read.column.name != key_read.column.name
+                    && same_key(ast, other, opposite, remote)
+                {
+                    // The other input can supply two equal keys. MySQL can
+                    // then start from either table of that earlier JOIN.
+                    let earlier = opposite.column.name != remote.column.name;
+                    if !linked && !same_value(op) && earlier {
+                        found.push(([key, field], false));
+                        linked = true;
+                    }
+                    // For same_value across an earlier JOIN, another <=> can
+                    // cause a fresh range scan for every row of that JOIN.
+                    // Its ordinary equality proves that neither key is NULL.
+                    found.push(([local, key], earlier && same_value(op)));
+                }
+            }
+        }
+        found
+    }
+
     pub(super) fn pair(&self, pair: &JoinEquality) -> Form {
         self.pairs.get(pair).copied().unwrap_or_default()
     }
@@ -142,6 +241,79 @@ impl LookedUp {
         let twice = self.tests.iter().filter(|(_, form)| **form == Form::Twice);
         twice.map(|(test, _)| (test.clone(), 0))
     }
+}
+
+fn ordinary(ast: &Ast, op: &SQLOperation) -> bool {
+    op.kind == "comparison" && op.original.operator(ast) == Some("==")
+}
+
+fn integer(value: &RowValue) -> Option<&SQLStageReference> {
+    match value {
+        RowValue::SQLStageReference(read) if read.realization.tag == "Int" => Some(read),
+        _ => None,
+    }
+}
+
+fn plus_zero<'a>(ast: &Ast, value: &'a RowValue) -> Option<&'a RowValue> {
+    let RowValue::SQLOperation(op) = value else {
+        return None;
+    };
+    let [field, zero] = op.operands.as_slice() else {
+        return None;
+    };
+    (op.original.operator(ast) == Some("+")
+        && op.realization.tag == "Int"
+        && matches!(zero, RowValue::SQLAnchor(_))
+        && matches!(written_literal_value(ast, zero), Some((tag, PyValue::Int(n)))
+            if tag == "Int" && n == 0_i64.into()))
+    .then_some(field)
+}
+
+fn across<'a>(
+    input: &JoinInput,
+    other: &JoinInput,
+    [a, b]: [&'a RowValue; 2],
+) -> Option<[(&'a RowValue, &'a SQLStageReference); 2]> {
+    let (x, y) = (integer(a)?, integer(b)?);
+    let (left, right) = (x.scope.as_ref()?, y.scope.as_ref()?);
+    if Arc::ptr_eq(left, &input.symbol) && Arc::ptr_eq(right, &other.symbol) {
+        Some([(a, x), (b, y)])
+    } else if Arc::ptr_eq(right, &input.symbol) && Arc::ptr_eq(left, &other.symbol) {
+        Some([(b, y), (a, x)])
+    } else {
+        None
+    }
+}
+
+/// An earlier inner JOIN can publish both sides of its own equality. Follow
+/// both output ports to the original input scopes before comparing the keys.
+fn same_key(ast: &Ast, input: &JoinInput, a: &SQLStageReference, b: &SQLStageReference) -> bool {
+    if a.column.name == b.column.name {
+        return true;
+    }
+    let Producer::Unit(Unit::Join(join)) = &input.producer else {
+        return false;
+    };
+    let Some(RowValue::SQLOperation(op)) = &join.predicate else {
+        return false;
+    };
+    if join.authored_kind() != AuthoredJoinKind::Inner || !ordinary(ast, op) {
+        return false;
+    }
+    let [x, y] = op.operands.as_slice() else {
+        return false;
+    };
+    let (Some(x), Some(y)) = (integer(x), integer(y)) else {
+        return false;
+    };
+    let carries = |output: &SQLStageReference, from: &SQLStageReference| {
+        join.columns.iter().any(|column| {
+            matches!(column, JoinOutput::Column(column)
+            if column.column.name == output.column.name && column.scope == from.scope
+                && column.read.name == from.column.name)
+        })
+    };
+    carries(a, x) && carries(b, y) || carries(a, y) && carries(b, x)
 }
 
 impl Looked {

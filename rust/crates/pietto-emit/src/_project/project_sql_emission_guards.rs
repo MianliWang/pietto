@@ -53,7 +53,7 @@ use crate::_project::project_sql_emission_ast::{
     unit_column,
 };
 use crate::_project::project_sql_emission_durations as durations;
-use crate::_project::project_sql_emission_first::same_words;
+use crate::_project::project_sql_emission_first::{PartitionFault, partition_guard, same_words};
 use crate::_project::project_sql_emission_joins::{
     JoinBody, JoinColumn, JoinInput, JoinOutput, null_rejected_ports, same_value, value_id,
 };
@@ -243,6 +243,9 @@ pub struct Guards {
     pub nulls: HashSet<usize>,
     /// A MySQL BETWEEN reads an unneeded upper and skips the lower for a NULL middle.
     pub ranges: HashSet<Arc<SQLOperation>>,
+    /// A copied comparison keeps a partition on which a key test can
+    /// fail. A kept test that repeats this comparison needs the same guard.
+    pub(super) partitions: HashMap<Arc<SQLOperation>, (RowValue, PartitionFault)>,
 }
 
 impl Guards {
@@ -257,6 +260,7 @@ impl Guards {
             && self.values.is_empty()
             && self.columns.is_empty()
             && self.fences.is_empty()
+            && self.partitions.is_empty()
     }
 
     /// The units whose conditions on another relation a guard of these asks.
@@ -289,6 +293,10 @@ impl Guards {
         stand(&self.outputs, &other.outputs)
             && stand(&self.values, &other.values)
             && stand(&self.checked, &other.checked)
+            && self
+                .partitions
+                .keys()
+                .all(|k| other.partitions.contains_key(k))
     }
 }
 
@@ -782,7 +790,7 @@ fn told_values(ast: &Ast, value: &RowValue) -> Vec<RowValue> {
 
 /// The parts of a condition that MySQL tests as conjuncts, each with itself as a condition: it reads
 /// `NOT (a OR b)` as `NOT a AND NOT b`. `not` is the operation that negates the value here.
-fn steps<'v>(
+pub(super) fn steps<'v>(
     ast: &Ast,
     value: &'v RowValue,
     not: Option<&Arc<SQLOperation>>,
@@ -2446,6 +2454,21 @@ pub fn guards(
         found.told.entry(unit).or_default().push(Told::Row);
     }
     found.untold = asked.untold;
+    if mysql {
+        for unit in units {
+            let Unit::Row(body) = unit else { continue };
+            let Some(predicate) = body.predicate.as_ref().filter(|p| p.guard_copy) else {
+                continue;
+            };
+            for test in conjuncts(ast, &predicate.value) {
+                if let RowValue::SQLOperation(op) = test
+                    && let Some(guard) = partition_guard(ast, test)
+                {
+                    found.partitions.insert(op.clone(), guard);
+                }
+            }
+        }
+    }
     found
 }
 

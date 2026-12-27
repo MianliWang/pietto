@@ -554,7 +554,35 @@ impl<'a> _Writer<'a> {
             RowValue::SQLOperation(operation) if operation.kind == "not" => kept.negated(),
             _ => Kept::Any,
         };
-        self.kept_value(value, alias, kept)?;
+        if let RowValue::SQLOperation(op) = value
+            && let Some((field, fault)) = self.guards.partitions.get(op).cloned()
+        {
+            let subject = Subject::from(op.original.original_ref());
+            self.syntax("CASE WHEN ", "partition_guard_open", &subject)?;
+            self.scalar(&field, alias)?;
+            use crate::_project::project_sql_emission_first::PartitionFault;
+            let then = match fault {
+                PartitionFault::Divisor { offset } => {
+                    if offset > 0 {
+                        self.syntax(
+                            &format!(" > {} OR ", i64::MAX - offset),
+                            "partition_guard_high",
+                            &subject,
+                        )?;
+                        self.scalar(&field, alias)?;
+                    }
+                    format!(" = {} THEN TRUE ELSE ", -offset)
+                }
+                PartitionFault::Product { low, high } => {
+                    format!(" NOT BETWEEN {low} AND {high} THEN TRUE ELSE ")
+                }
+            };
+            self.syntax(&then, "partition_guard_then", &subject)?;
+            self.kept_value(value, alias, kept)?;
+            self.syntax(" END", "partition_guard_close", &subject)?;
+        } else {
+            self.kept_value(value, alias, kept)?;
+        }
         self.kept = kept;
         Ok(())
     }
@@ -1170,6 +1198,15 @@ impl<'a> _Writer<'a> {
             self.syntax(" * 0 + ", "arithmetic_operator", &reference)?;
             self.operand(value, 1, alias)?;
             self.syntax(" * 0)", "binary_close", &reference)?;
+            self.enclose("binary", &reference, start);
+            return Ok(());
+        }
+        if rows::mysql_min_product(ast, family, value) {
+            self.syntax("(CAST(", "int_product_open", &reference)?;
+            self.operand(value, 0, alias)?;
+            self.syntax(" AS DECIMAL(65, 0)) * ", "arithmetic_operator", &reference)?;
+            self.operand(value, 1, alias)?;
+            self.syntax(" DIV 1)", "int_product_close", &reference)?;
             self.enclose("binary", &reference, start);
             return Ok(());
         }

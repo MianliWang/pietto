@@ -2037,7 +2037,7 @@ fn by_partner<P: Program>(
             } else {
                 values.iter().any(|value| picks(ast, value, &bool))
             };
-            if !known || !few || server.looks_up && !by_index(ast, program, x, field) {
+            if !known || !few || server.looks_up && !worth_lookup(ast, program, x, field) {
                 continue;
             }
             let Some(table) = block
@@ -2053,11 +2053,22 @@ fn by_partner<P: Program>(
     None
 }
 
-/// Whether the program declares an index of the table below `x` that begins with `field` of its input.
-/// A server that would look each row up can begin with the few keys then. Without one it looks up
-/// each row of the table in the partner, which takes up to four times as long as the rows alone.
-fn by_index<P: Program>(ast: &Ast, program: &mut P, x: &Narrowed<P::Id>, field: &str) -> bool {
+/// MySQL needs a declared leading index to start with the few keys. Reading the
+/// partner again can cost a whole scan to save very little grouping where the
+/// group key already picks the rows, or each key names at most one row. As for
+/// the index, these are estimates only. No row depends on a declaration.
+fn worth_lookup<P: Program>(ast: &Ast, program: &mut P, x: &Narrowed<P::Id>, field: &str) -> bool {
     let Some(base) = &x.base else { return false };
+    if !x.windowed
+        && let Some(group) = x.chain.last().and_then(|r| Block::of(ast, program, r))
+        && group.filters().into_iter().any(|(test, scope)| {
+            group.over(test, scope, 0).is_some_and(|value| {
+                picks(ast, &value, &|name| name != field || group.is_bool(0, name))
+            })
+        })
+    {
+        return false;
+    }
     let mut relation = x.input.clone();
     let mut field = field.to_owned();
     // By way of the plain filters between the two.
@@ -2072,9 +2083,15 @@ fn by_index<P: Program>(ast: &Ast, program: &mut P, x: &Narrowed<P::Id>, field: 
         (relation, field) = (input.clone(), name);
     }
     let keys = program.fields(base);
-    let mut keys = keys.iter().flat_map(|rows| &rows.rules);
+    let mut keys = keys
+        .iter()
+        .flat_map(|rows| &rows.rules)
+        .filter(|key| key.is_key());
+    if !x.windowed && keys.clone().any(|key| key.given == [field.as_str()]) {
+        return false;
+    }
     let shape = table(ast, program, base).and_then(|source| program.shape(source));
-    keys.any(|key| key.is_key() && key.given.first() == Some(&field))
+    keys.any(|key| key.given.first() == Some(&field))
         || shape.is_some_and(|shape| index_leads(ast, shape).any(|name| *name == field))
 }
 

@@ -6,7 +6,8 @@
 //! each direct `prepare_live_refinement` of a compiled query, with the 0.2.3 outcome
 //! (`tests/fixtures/forge_l5fp_qbir1_r2.jsonl`; the five emission digests of a MySQL `lower` or
 //! `upper` are those of the SQL that returns the whole text, and the one of an `Int` division is
-//! that of a document that lists PIE-S2106). A replay rebuilds each project,
+//! that of a document that lists PIE-S2106). P02's digest includes the widened signed product
+//! for a bound multiplier and the resulting UTF-8 ranges. A replay rebuilds each project,
 //! compiles it through this crate and makes the same calls; each port asserts its test's own
 //! expectations on them and that every call's outcome is the recorded one.
 //! The fixtures' MySQL facts hold the statement's optimizer hint and the one name of equal windows,

@@ -56,10 +56,31 @@ its reader has such a test, or its own `limit` cuts such groups, where a relatio
 with a `having` has a reader or a `qualify` with a test that can fail, and where a tested Decimal quotient
 has a filter below. See [which tests count](../language.md#mysql-tests-of-a-reader).
 
-**Check divisors before a window.** In a single file MySQL can now report
-error 1690 where `0.2.8` returned rows. For example, a window partitions by
-`amount / quantity`, its query also selects `amount % quantity`, and a
-later query keeps quotients above 1. MySQL can evaluate the copied test
-before a JOIN or `any` excludes rows with zero quantity. If those rows
-should be absent, write `where quantity != 0` in the query that computes
-the window, before its `select`. See [filtered values](../language.md#filtered-values).
+**A division before a window.** In a single file MySQL could test a window
+partition such as `amount / quantity` before a JOIN or `any` in its input had
+removed zero quantities. Where the input can be stored unchanged, the SQL
+now keeps those rows out before the test. A leading `qualify` test of a
+column common to all window partitions can also protect a division in
+a partition key, even with MySQL's condition pushdown off.
+A test of an integer partition
+column through a minimum, maximum or correlated `any` can also keep a
+division from failing on a discarded row. The check for expressions that
+could fail early includes conditional branches and values passed through
+other queries. A zero divisor that reaches the division still gives error
+1690. See [which tests count](../language.md#mysql-tests-of-a-reader).
+
+In projects a reader can now exclude a whole partition or group before
+computing a value such as `amount / quantity`. Two names for the same
+column count. With two windows, the test must exclude entire partitions
+of both. A copied test of a key can keep a possible zero or overflow for
+the original test to decide. A single file can also test a plain
+`having` key before evaluating a second key. The reader stays in place.
+The project document describes these copies with the additional
+[`partition_guard` roles](../spec/project-cli-json-v2.md).
+
+For a MySQL project, `-4611686018427387904 * 2` on a column can now give
+the least signed integer. MySQL 8.4.13 raised 1690 for that valid product.
+When the operands can reach this boundary, the SQL computes the exact
+product and uses `DIV 1` to check its range. The `binary` range has the
+new roles `int_product_open` and `int_product_close`. A result outside
+the signed range still fails. There are no new refusals.

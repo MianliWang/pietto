@@ -5242,8 +5242,13 @@ statement. Without the stored rows MySQL reads a relation again for each row in 
 - a `not in` whose value or whose relation's column can be None, wherever it stands;
 - an `in` that a row need not meet: under an `or`, or as a selected value;
 - an `any` or an `in` over a query that itself holds a test, where no index picks its rows.
-  TPC-H's query 20 took over 40 s in place of 0.55 s over tables without a key or an index, and with their
-  primary keys as long as before.
+  One case in a single file has a different plan. An `any` reads a query that joins a table
+  to groups by two columns, returns one key and tests the other against an `Int` column
+  in its own `any`. MySQL can use that last column to look up the group and scan the two
+  tables for every row outside. The inner test then compares the column with
+  `COALESCE(key)`, the same key including NULL, keeping an index on the column available.
+  On MySQL 8.4.13, TPC-H query 20 at scale 0.1 took 0.27 s without indexes where the
+  previous plan exceeded 40 s, and 0.19 s with primary keys.
 
 With 5,000 rows on each side and no index on the relation's column, such statements took 5 to 11 s in
 place of 0.02 to 0.04 s. With 20,000 rows they took 19 s, or longer than our limit of 30 s, in place of
@@ -5595,7 +5600,13 @@ Renaming a field keeps its identity. Computing a value from the field does not.
 
 - In the test for an earlier or later row the equality and the strict comparison
   must stand alone. A filter of the other row, even a conditional in its input,
-  keeps both comparisons plain. A positive `any` keeps its keys plain too.
+  keeps both comparisons plain.
+- A positive `any` over the same table can also benefit from reading it once.
+  One case compares different values of the same field by `!=` beside a
+  shared key, with a single lower or upper bound on that inner field.
+  Another compares an inner field strictly with both the outer field
+  and a bound from `values`. A two-sided range on the inner row alone
+  keeps its lookup.
 - The LEFT JOIN can have no other test, a `not like` of a child field against a
   known pattern, or the boolean conditions that a shared aggregate test puts in
   `on` as `True if condition else False`. A list of `values` can supply a value
@@ -5606,9 +5617,26 @@ Renaming a field keeps its identity. Computing a value from the field does not.
   its index.
 
 MySQL can use a plain index to start with the few rows that pass a condition.
-When the condition keeps most rows, the same plan can take minutes. This includes
-a positive `any` with a lower bound and an INNER JOIN that bounds the distance
-between two rows by a value from a list, in either `on` or `where`.
+When the condition keeps most rows, the same plan can take minutes. An
+INNER JOIN that bounds the distance between two rows by a value from a
+list, in either `on` or `where`, can still do so.
+
+An `any` can read a table joined to groups by two keys and test a
+second `any` on one of them. Where the outer test asks for the other
+key, the SQL can wrap just the joined column of the inner equality in
+`COALESCE`. This keeps both keys available to look up the groups.
+
+In a project, an inner JOIN inside an `in` can need an equality twice
+to keep MySQL from reading a column before its table. For
+`b.k == a.k and b.v == a.k + 0` over integers, the SQL can also test
+`b.v <=> b.k` on the scan of b. Both original tests stay. The extra
+test follows from them for every matching pair, including when the
+second test is `same_value(b.v, a.k)`. If the two tests instead read
+different columns equated by an earlier inner JOIN, that equality also
+excludes NULL. For `same_value` the local test can then use
+`COALESCE(b.v) = b.k AND b.v = COALESCE(b.k)` to avoid a new range scan
+for each row. A parameter in place of the literal zero gives no such
+guarantee.
 
 The declarations choose between two right texts and nothing else. A check or a key
 that the data does not keep, or an index that the shape does not name, can make a
@@ -9542,6 +9570,59 @@ has no such value, is copied only with all the tests before it: not after the co
 the two tables. Without it, a later test that can fail is not copied
 either. Where the tests of one relation together have more than
 200 names and operations, or more than 2,000 literals, none is copied.
+
+In a single file, a test of a window partition can itself divide, for example
+`where rate > 1` over `rate = amount / quantity` with a window partitioned by
+`amount / quantity`. If a JOIN or an `any` in an earlier relation removes the
+zero divisors, MySQL can test the quotient before it removes them. Pietto then
+stores that input first, through plain projections too, where it can
+[store its outputs unchanged](#stored-tests) without computing another value
+that can fail. For example, storing an input that passes on `id + 1` could
+overflow for a row that the next query drops. Pietto also checks for such
+failures inside conditional branches and through renamed columns.
+A zero that reaches the division still fails the statement.
+
+In a project, suppose `area` and `zone` both name the same input
+column, `rate = amount / quantity` and a window has
+`partition by zone, amount / quantity`. For a reader with
+`where area < 50 and rate > 1`, Pietto can also test `area < 50`
+before computing the quotient. It keeps the reader's test. This drops
+whole partitions of **every** window. Dropping individual rows could
+change a count. A zero quantity in a retained partition can still fail.
+
+This copy requires one reader, no intervening `limit` and a test over
+common `Int`, `Bool` or `Decimal` keys. A Boolean key can be the entire
+test, as for `id in (1)` and `id == 1`. A condition on the rows of an
+`any` must hold independently of the outer row. A copied test binds
+no value. It may also exclude a whole group before grouping without
+grouping sets, or test an aggregate after grouping and before a
+projection. In single files a plain `having` on one key can protect
+the calculation of another.
+
+A test such as `300 / region > 4` could itself fail on an earlier row.
+The copy keeps region zero so the original test decides. In a project,
+the same applies to a nonnegative literal offset in the divisor and to
+overflow in an integer key multiplied by a positive integer literal.
+If a test cannot exclude a whole partition, put the condition in the
+value itself to control when it runs.
+
+For a window over ungrouped rows, a simple test at the start of `qualify`
+can also protect a partition key that divides. For example, with
+`partition by region, amount / quantity`, `qualify region < 50 and rate > 1`
+can exclude all rows of higher regions before computing the quotient. This
+works even with MySQL's `derived_condition_pushdown` off. The test must
+read safe columns common to every partition, and the windows must be in
+the projection. A window written inside `qualify` prevents this copy.
+
+For plain partition columns, a test of the minimum or maximum of an `Int` key
+over the whole partition can test the key itself, even when it is None.
+This needs the key in every partition, no ordering or frame on that minimum
+or maximum, and a test that is safe to evaluate early.
+In an `any`, after a correlation on two columns, a comparison like
+`300 / e.zone > 4` can also exclude a partition early. Where the reader tests
+the key by another name, the copy keeps a zero divisor for the original test
+to decide. This applies to a nonnegative `Int` literal divided by the key or
+taken modulo the key, compared to an integer literal.
 
 MySQL computes a test of the group keys before the `having`. Where such a test of the reader can
 fail, as `100 / quantity > 5` can over groups with `having quantity != 0`, the relation
@@ -15957,6 +16038,14 @@ groups, twice as slow on PostgreSQL and three times on MySQL. MySQL looks the ro
 each key of a joined table up through an index of the grouped one: where such a test
 keeps every key of large groups, a statement took 1.8 seconds in place of 0.3.
 
+On MySQL, compare the two forms if a large table has no usable index and
+the query groups very few rows on the other side of the JOIN. The added
+condition can scan the large table twice. In the [speed gate](../tools/speed-gate/README.md)
+on MySQL 8.4.13, with synthetic data at scale 0.1 and no indexes, turning
+the rules off reduced the time for `XSMALL` from about 60 to 30 ms and for
+`XRECENT` from about 160 to 130 ms. Both forms returned the same rows in
+files and projects. Compare on the indexes and data of the actual query.
+
 **A statement in which something can fail mostly stays as authored.** Beside fewer
 groups a server may plan the whole statement in another way. It can then read rows of
 another table that the authored plan leaves out, and `10 / quotas.parts > 1` fails for
@@ -16001,7 +16090,9 @@ the second read is small, without any statistics:
   `when` or a `unique` key that the shape of X's table declares, and X reads that table alone. Without such an index
   MySQL looks each row of X's table up in the partner, also where few keys stay: over 600,000 rows four
   such statements took 1.4 to 3.7 times as long as authored, the slowest 1.8 seconds in place of 0.5. With it they
-  took a fortieth to a fifth of the time. The own rows of X need no index, for they are read twice at most;
+  took a fortieth to a fifth of the time. The own rows of X need no index, for they are read twice at most.
+  For groups without windows, MySQL skips the extra read when u alone
+  is unique or X already selects a value of the grouping field.
 - a window counts only if something reads what it gives, for a server computes no other;
 - the partner's key is a declared `unique` field of its table, or the partner is
   X's own table. A false declaration costs time and no row;

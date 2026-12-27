@@ -50,6 +50,12 @@ Nones: with 5,000 of them among 100,000 rows two such statements took over 40 s 
 `a.n is not None and not any(i.n == a.n for i in ids)` in a `where`
 ([what MySQL does, what it costs and the ways out](../language.md#mysql-tests-stored-together)).
 
+In a single file an `any` that reads a JOIN to groups by two keys can keep the
+group lookup separate from an inner `any` on one of those keys. Without indexes
+MySQL 8.4.13 answered [the speed gate's synthetic T20 query](../../tools/speed-gate/README.md)
+at scale 0.1 in 0.17 s where the plan with the switch alone ran past 40 s.
+The index on the inner table can still serve the comparison when present.
+
 **A division behind an `any(...)` fails more often than in `0.2.8`.** A filter that reads another relation was never
 enough to keep MySQL from dividing for a row that it removes ([which filters are](../language.md#filtered-values)).
 Without the stored rows MySQL now does so in statements like this one too, and fails with error 1690:

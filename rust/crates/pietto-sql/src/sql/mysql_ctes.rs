@@ -361,7 +361,7 @@ impl Ctes {
         hold_again(run_again(statement, &stored));
         let mut written = Vec::new();
         let mut kept = self.kept.clone();
-        let filtered = filter_stored(statement, &self.kept);
+        let filtered = filter_stored(statement, &mut kept, sources);
         let statement: Vec<_> = filtered.iter().collect();
         let plain: Vec<_> = (statement.iter().copied())
             .map(|item| without_pluses(item))

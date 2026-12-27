@@ -286,6 +286,22 @@ query main:
     assert (emit(root, dialect)["sql"] != authored) == needs
 
 
+@pytest.mark.parametrize(
+    "groups",
+    [
+        GROUPS.replace("group by k\n    select k", "group by id\n    select k = id"),
+        GROUPS.replace("group by k", "where k <= 1000\n    group by k"),
+    ],
+    ids=["unique", "bounded"],
+)
+def test_mysql_avoids_a_second_read_of_the_partner_for_small_groups(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], groups: str
+) -> None:
+    body = PARTNER.replace(GROUPS, groups)
+    for authored, changed in both(tmp_path, capsys, body, "mysql").values():
+        assert changed == authored
+
+
 def test_what_the_reader_asks_of_a_key_stands_beside_the_condition(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

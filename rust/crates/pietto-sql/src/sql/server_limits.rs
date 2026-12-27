@@ -44,7 +44,7 @@ const FEW_TESTED: usize = 3;
 
 /// The outputs of a relation that MySQL stores at most. A row of a temporary table on disk has
 /// 8,126 bytes at most (error 1118), which 270 DECIMAL(65,30) pass, and 1,017 columns.
-const MAX_STORED: usize = 256;
+pub(super) const MAX_STORED: usize = 256;
 
 /// What starts the body of a CTE that PostgreSQL keeps apart from its readers and does not store: it
 /// merges no query that has a WITH of its own, plans no CTE that nothing reads, and moves the

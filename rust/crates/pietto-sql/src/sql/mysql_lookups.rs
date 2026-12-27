@@ -27,6 +27,9 @@
 //!
 //! The test for an earlier row uses the same two fields on both reads. An extra condition,
 //! even in a merged input, can turn it into a lookup of a few rows instead.
+//! For the test for a different row, a one-sided bound on its id can keep nearly every
+//! row. With a million events MySQL then enumerated pairs and removed duplicates for
+//! over 40 s. Hiding the bounds with the pair gave a hash semijoin in 0.4 s.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -43,7 +46,7 @@ use crate::sql::expressions::_builtin_type_name;
 use crate::sql::filter_guards::Valued;
 use crate::sql::joins::{ConditionOf, joined_tests, rowless};
 use crate::sql::latest_rows::conjuncts;
-use crate::sql::mysql_ctes::{Ctes, coalesced, input_ordinal};
+use crate::sql::mysql_ctes::{Ctes, coalesce, coalesced, input_ordinal};
 use crate::sql::mysql_expressions::pair;
 use crate::sql::mysql_pairs::PairTest;
 use crate::sql::relations::{
@@ -136,6 +139,8 @@ pub enum Form {
     Beside,
     /// Strict order of two bare columns.
     Strict,
+    /// Inequality by `!=` of two bare columns.
+    Different,
     /// A field tested by NOT LIKE.
     NotLike,
     /// One or both bounds on a field, by known values.
@@ -159,6 +164,7 @@ impl Form {
             return match operator {
                 "==" => Self::Equal(columns.collect()),
                 "<" | ">" if both => Self::Strict,
+                "!=" if both => Self::Different,
                 "!=" | "<" | "<=" | ">" | ">=" => Self::Beside,
                 _ => Self::Other,
             };
@@ -312,8 +318,13 @@ where
                 let why = facts.join(at, position, declared);
                 let sites = input.pairs.iter().map(|pair| pair.site.clone());
                 let beside = input.beside.iter().map(|test| test.site.clone());
+                let bounds = input
+                    .on
+                    .iter()
+                    .filter(|_| input.kind == Kind::Any)
+                    .filter_map(|test| test.site.clone());
                 found.push((
-                    sites.chain(beside).collect(),
+                    sites.chain(beside).chain(bounds).collect(),
                     why.map_or(Choice::Hidden, Choice::Plain),
                 ));
             }
@@ -673,6 +684,34 @@ impl<'a, T: Eq + Hash, S> Facts<'a, T, S> {
             return Some(Why::Condition);
         }
         if same {
+            // A strict comparison against the other row and a bound from
+            // VALUES on that very column. The range alone can make MySQL
+            // enumerate every pair before removing duplicate matches.
+            if input.kind == Kind::Any
+                && tests.is_empty()
+                && let [one, two] = input.beside.as_slice()
+                && [one, two]
+                    .iter()
+                    .all(|part| part.hides && part.form == Form::Strict)
+            {
+                let split = |part: &'a Beside<S>| match part.read.as_slice() {
+                    [a, b] if a.input == position => Some((a, b)),
+                    [a, b] if b.input == position => Some((b, a)),
+                    _ => None,
+                };
+                if let (Some((a, b)), Some((c, d))) = (split(one), split(two))
+                    && a == c
+                    && let Some(column) = field(relation, a)
+                    && column != key
+                    && [(b, d), (d, b)].iter().any(|(row, bound)| {
+                        row.input == outside
+                            && field(relation, row) == Some(column)
+                            && self.lists(relation, bound)
+                    })
+                {
+                    return None;
+                }
+            }
             let [order] = input.beside.as_slice() else {
                 return Some(Why::Condition);
             };
@@ -680,20 +719,32 @@ impl<'a, T: Eq + Hash, S> Facts<'a, T, S> {
                 return Some(Why::Condition);
             };
             let first = field(relation, a);
-            let earlier = input.kind == Kind::NotAny
-                && tests.is_empty()
-                && relation.inputs.len() == 2
+            let same_field = relation.inputs.len() == 2
                 && self
                     .below(&outer.reads)
                     .iter()
                     .all(|row| row.inputs.len() == 1)
                 && order.hides
-                && order.form == Form::Strict
                 && a.input != b.input
                 && first.is_some()
                 && first != Some(key)
                 && first == field(relation, b);
-            return (!earlier).then_some(Why::Condition);
+            let earlier =
+                input.kind == Kind::NotAny && tests.is_empty() && order.form == Form::Strict;
+            // Every bound must be local to this test, so it can be hidden here.
+            // Leave an equality or a two-sided range available to the index.
+            let mut bounded = HashSet::new();
+            let different = input.kind == Kind::Any
+                && order.form == Form::Different
+                && tests.len() == input.on.len()
+                && input.on.iter().all(|test| {
+                    matches!(test.form, Form::Lower | Form::Upper)
+                        && test.site.is_some()
+                        && matches!(test.read.as_slice(), [column] if column.input == position
+                            && field(relation, column).is_some_and(|key| bounded.insert(key)))
+                })
+                && first.is_some_and(|key| bounded.contains(&key));
+            return (!(same_field && (earlier || different))).then_some(Why::Condition);
         }
         let allowed = match tests.as_slice() {
             [] => true,
@@ -969,12 +1020,14 @@ type File = Relation<Arc<SymbolId>, usize>;
 impl Ctes {
     /// Hide the keys that [`choose`] hides.
     pub(super) fn keys_apart(&self, statement: &mut [Arc<RelationIR>], sources: &Sources) {
-        let chosen = choose(&self.lookups(statement, sources), &self.declared);
+        let files = self.lookups(statement, sources);
+        let chosen = choose(&files, &self.declared);
         let sites: HashSet<usize> = (chosen.into_iter())
             .filter(|(_, choice)| *choice == Choice::Hidden)
             .flat_map(|(sites, _)| sites)
             .collect();
-        if sites.is_empty() {
+        let nested: HashSet<_> = nested_tests(&files).map(|(site, _)| *site).collect();
+        if sites.is_empty() && nested.is_empty() {
             return;
         }
         for item in statement {
@@ -982,12 +1035,12 @@ impl Ctes {
             let mut apart = (**item).clone();
             for join in &mut apart.joins {
                 if let Some(condition) = &mut Arc::make_mut(join).condition {
-                    *condition = hide(condition, &sites);
+                    *condition = hide(condition, &sites, &nested);
                 }
             }
             if let Some(filter) = &mut apart.filter {
                 let filter = &mut Arc::make_mut(filter).expression;
-                *filter = hide(filter, &sites);
+                *filter = hide(filter, &sites, &nested);
             }
             if grouped && let Some(key) = apart.group_keys.iter_mut().find(|key| is_exact(key)) {
                 *key = coalesced(key);
@@ -1339,13 +1392,141 @@ fn holds(value: &ExpressionIR, wanted: impl Fn(&ExpressionIR) -> bool) -> bool {
     source_order(vec![value.clone()]).any(|part| wanted(&part))
 }
 
-/// A condition with each column that a comparison of `sites` reads in a COALESCE.
-fn hide(condition: &ExpressionIR, sites: &HashSet<usize>) -> ExpressionIR {
+/// A column as it stands in the first JOIN, grouping or unmerged relation
+/// below a sequence of projections. A project can give each step a SELECT.
+fn projected<'a, T, S>(
+    mut rows: &'a [Relation<T, S>],
+    mut read: &'a Reads<T>,
+    mut name: &'a str,
+) -> Option<(&'a Relation<T, S>, &'a Column)> {
+    while let Reads::Relation(at) = read {
+        let row = rows.get(*at)?;
+        let Output::Field(field) = row.output(name)? else {
+            return None;
+        };
+        let [input] = row.inputs.as_slice() else {
+            return Some((row, field));
+        };
+        if !row.merges || row.grouping.is_some() {
+            return Some((row, field));
+        }
+        if row.other || field.input != 0 || input.kind != Kind::Inner {
+            return None;
+        }
+        // Inputs must precede their reader, also in a chain of aliases.
+        rows = &rows[..*at];
+        (read, name) = (&input.reads, &field.name);
+    }
+    None
+}
+
+/// An ANY over a two-column JOIN to groups, with its own ANY on one of the keys.
+/// MySQL can substitute that inner table's column for the key in the lookup of the
+/// groups. Without indexes this scans both tables for each outer row (TPC-H 20).
+/// Separate just that correlation, leaving the inner table's column available
+/// for an index and both columns of the lookup of the groups intact.
+pub fn nested_tests<T, S>(rows: &[Relation<T, S>]) -> impl Iterator<Item = (&S, usize)> {
+    rows.iter()
+        .flat_map(|row| row.inputs.iter().enumerate())
+        .filter_map(|(at, read)| {
+            let [outer] = read.pairs.as_slice() else {
+                return None;
+            };
+            if read.kind != Kind::Any || !outer.exact {
+                return None;
+            }
+            let result = outer.sides.iter().find(|side| side.input == at)?;
+            let (row, returned) = projected(rows, &read.reads, &result.name)?;
+            let (test, inputs) = row.inputs.split_last()?;
+            let [pair] = test.pairs.as_slice() else {
+                return None;
+            };
+            if row.other
+                || !row.merges
+                || test.kind != Kind::Any
+                || !matches!(test.reads, Reads::Table(_))
+                || !pair.exact
+                || !test.beside.is_empty()
+            {
+                return None;
+            }
+            let side = pair.sides.iter().position(|side| side.input == 0)?;
+            let tested = &pair.sides[side];
+            if pair.sides[1 - side].input != inputs.len() || returned.input != 0 {
+                return None;
+            }
+            // A file joins and tests the result in one SELECT. A project
+            // normally filters a separate SELECT that holds the JOIN.
+            let (join, tested, returned) = match inputs {
+                [table, join] if matches!(table.reads, Reads::Table(_)) => (join, tested, returned),
+                [input] => {
+                    let (joined, a) = projected(rows, &input.reads, &tested.name)?;
+                    let (other, b) = projected(rows, &input.reads, &returned.name)?;
+                    let [table, join] = joined.inputs.as_slice() else {
+                        return None;
+                    };
+                    if !std::ptr::eq(joined, other)
+                        || !joined.merges
+                        || joined.other
+                        || !matches!(table.reads, Reads::Table(_))
+                    {
+                        return None;
+                    }
+                    (join, a, b)
+                }
+                _ => return None,
+            };
+            if join.kind != Kind::Inner
+                || join.pairs.len() != 2
+                || !join.beside.is_empty()
+                || tested.input != 0
+                || returned.input != 0
+                || returned == tested
+            {
+                return None;
+            }
+            let mut used = HashSet::new();
+            for equality in &join.pairs {
+                let value = equality.sides.iter().find(|side| side.input == 1)?;
+                let (groups, key) = projected(rows, &join.reads, &value.name)?;
+                let keys = &groups.grouping.as_ref()?.keys;
+                if !equality.exact
+                    || keys.len() != 2
+                    || !keys.iter().flatten().any(|column| column == key)
+                {
+                    return None;
+                }
+                used.insert(key);
+            }
+            let joined = |column| join.pairs.iter().any(|p| p.sides.contains(column));
+            (used.len() == 2 && joined(tested) && joined(returned)).then_some((&pair.site, side))
+        })
+}
+
+/// Hide both columns at `sites`, only the outer one at `nested`.
+fn hide(condition: &ExpressionIR, sites: &HashSet<usize>, nested: &HashSet<usize>) -> ExpressionIR {
     match condition {
         ExpressionIR::ComparisonIR(node) if sites.contains(&Arc::as_ptr(node).addr()) => {
             ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
                 left: hidden(&node.left),
                 right: hidden(&node.right),
+                ..(**node).clone()
+            }))
+        }
+        ExpressionIR::ComparisonIR(node)
+            if nested.contains(&Arc::as_ptr(node).addr())
+                && _builtin_type_name(&node.left) == Some("Int")
+                && _builtin_type_name(&node.right) == Some("Int")
+                && (matches!(node.left, ExpressionIR::AnyFieldIR(_))
+                    || matches!(node.right, ExpressionIR::AnyFieldIR(_))) =>
+        {
+            let outer = |side: &ExpressionIR| match side {
+                ExpressionIR::FieldRefIR(_) => coalesce(vec![side.clone()]),
+                _ => side.clone(),
+            };
+            ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
+                left: outer(&node.left),
+                right: outer(&node.right),
                 ..(**node).clone()
             }))
         }
@@ -1364,7 +1545,7 @@ fn hide(condition: &ExpressionIR, sites: &HashSet<usize>) -> ExpressionIR {
                 ..(**node).clone()
             }))
         }
-        _ => condition.map_expression_fields(|part| hide(part, sites)),
+        _ => condition.map_expression_fields(|part| hide(part, sites, nested)),
     }
 }
 
@@ -1878,7 +2059,7 @@ mod tests {
             ("==", [column(&day), computed(&outer)], alone.clone()),
             ("==", [computed(&outer), column(&day)], alone),
             ("<", [column(&day), column(&outer)], Form::Strict),
-            ("!=", [column(&day), column(&outer)], Form::Beside),
+            ("!=", [column(&day), column(&outer)], Form::Different),
             ("like", [column(&day), column(&outer)], Form::Other),
         ] {
             assert_eq!(Form::of(operator, sides), wanted, "{operator}");
@@ -1976,7 +2157,7 @@ mod tests {
             let own = ["2.customer=0.customer", "2.id,0.id", "2.day"];
             read.with(ORDERS, kind, &own)
         };
-        let cases: [(&[Read], Choice); 36] = [
+        let cases: [(&[Read], Choice); 38] = [
             // A cross join is outside the two-read test for an earlier row.
             (
                 &[first_orders().with(LIST, Kind::Inner, &[])],
@@ -2010,6 +2191,10 @@ mod tests {
             (&equals(Kind::Left), plain(Why::Beside)),
             (&below(Kind::NotAny, &[]), plain(Why::Condition)),
             (&below(Kind::Left, &[]), plain(Why::Condition)),
+            // A strict bound from the list on the same id as the other
+            // comparison is hidden with that comparison in an ANY.
+            (&beside(Kind::Any, "1.id,0.low"), Choice::Hidden),
+            (&beside(Kind::Any, "0.low,1.id"), Choice::Hidden),
             // Nor does a computed value beside a list qualify.
             (&beside(Kind::NotAny, "1.id,0.low"), plain(Why::Condition)),
             (&beside(Kind::Any, "1.region~0.low"), plain(Why::Condition)),
@@ -2079,7 +2264,7 @@ mod tests {
             &below(Kind::NotAny, &["0.day"]),
             &[named(Kind::Left).tests("2.wanted")],
             &[first_orders().with(LIST, Kind::Inner, &["2.low,0.amount"])],
-            &beside(Kind::Any, "1.id,0.low"),
+            &beside(Kind::Any, "1.region,0.low"),
             &beside(Kind::Inner, "1.id,0.low"),
             &beside(Kind::Left, "1.id,0.low"),
             &above(false, Kind::Left, &["1.wanted=0.customer"]),

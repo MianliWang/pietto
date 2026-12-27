@@ -10,7 +10,7 @@ use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_semantic::semantic::data_rules::{references, relationship};
 use pietto_sql::sql::mysql_lookups::{
     Choice, Column, Declared, Form, Grouping, Input, Kind, Limit, Output, PAIRED, Part, Reads,
-    Relation, TESTED, Test, choose,
+    Relation, TESTED, Test, choose, nested_tests,
 };
 use pyvalue::PyStr;
 
@@ -87,6 +87,22 @@ pub(super) fn hidden_keys(
     }
     let ranges = model.ranges(units, kept, &statement, &times, &declared);
     found.tests.extend(ranges);
+    for (site, side) in nested_tests(&statement) {
+        if let Site::Test(test) = site
+            && test.operands.iter().enumerate().all(|(i, value)| {
+                let kind = if i == side {
+                    "join_port"
+                } else {
+                    "source_port"
+                };
+                matches!(value,
+                RowValue::SQLStageReference(read) if read.realization.tag == "Int"
+                    && read.column.terminal.kind() == kind)
+            })
+        {
+            found.tests.entry(test.clone()).or_default()[side] = true;
+        }
+    }
     found
 }
 

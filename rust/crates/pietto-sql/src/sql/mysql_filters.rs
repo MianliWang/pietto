@@ -20,10 +20,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    ExistsIR, ExpressionIR, FieldRefIR, FilterIR, JoinIR, JoinKindIR, RelationIR,
-    ResultPredicateIR, SourceSpan, SymbolId,
+    ComparisonIR, ConditionalIR, ExistsIR, ExpressionIR, FieldRefIR, FilterIR, JoinIR, JoinKindIR,
+    LiteralIR, RelationIR, ResultPredicateIR, SourceSpan, StaticValue, SymbolId,
 };
 
+use crate::sql::early_tests::plain;
 use crate::sql::filter_guards::{
     GUARD_SIZE, Input, Name, Origin, columns, computes, fails_early, inputs, is_column, is_grouped,
     is_one, leaves_out, logical, named, pushing_keys, same, source, tests_of, truth,
@@ -32,9 +33,11 @@ use crate::sql::joins::{ConditionOf, joined_tests};
 use crate::sql::mysql_ctes::{Nulls, input_ordinal, is_null, merges};
 use crate::sql::mysql_durations::read_through;
 use crate::sql::mysql_expressions::{
-    fails_itself, raises_itself, render_mysql_expression, without_plus,
+    fails_itself, int_literal, is_builtin, raises_itself, render_mysql_expression, without_plus,
 };
-use crate::sql::relations::{_exists_reads, is_window, source_order};
+use crate::sql::mysql_relations::stored_whole;
+use crate::sql::relations::{_exists_reads, Sources, is_window, source_order};
+use crate::sql::server_limits::MAX_STORED;
 
 /// A test that a row of a relation must pass for the one reader of the relation to show it.
 #[derive(Clone, Copy)]
@@ -244,8 +247,71 @@ struct Moved {
     behind: bool,
 }
 
-/// The tests that a relation can have for its reader, after those of its own QUALIFY behind a
-/// HAVING, which MySQL moves as it does a reader's. None where they are too large for a copy.
+/// A whole partition has the minimum and maximum of an integer partition column equal to
+/// that column, also in the all-NULL partition. The caller checks the column against every
+/// partition. A frame might not contain the current row.
+fn partition_column(value: &ExpressionIR) -> Option<&ExpressionIR> {
+    let ExpressionIR::AggregateWindowCallIR(window) = value else {
+        return None;
+    };
+    let [column @ ExpressionIR::FieldRefIR(_)] = &window.arguments[..] else {
+        return None;
+    };
+    (matches!(window.function.as_str(), "min" | "max")
+        && is_builtin(column, "Int")
+        && window.spec.frame.is_none()
+        && window.spec.order_by.is_empty())
+    .then_some(column)
+}
+
+/// A copy of a test before a correlation or another key must not divide
+/// by zero on a row that the original test never sees. For a nonnegative
+/// Int literal divided by an Int field, zero is the only possible fault.
+/// Keep that partition for the original test to decide.
+fn keeping_zero(
+    test: &ExpressionIR,
+    relation: &RelationIR,
+    merged: &MergedInputs,
+) -> Option<ExpressionIR> {
+    let ExpressionIR::ComparisonIR(comparison) = test else {
+        return None;
+    };
+    let ExpressionIR::BinaryIR(ratio) = &comparison.left else {
+        return None;
+    };
+    if !matches!(ratio.operator.as_str(), "/" | "%")
+        || !matches!(ratio.right, ExpressionIR::FieldRefIR(_))
+        || !is_builtin(&ratio.right, "Int")
+        || merged.can_fail(relation, &ratio.right)
+        || !(0..=i128::from(i64::MAX)).contains(&int_literal(&ratio.left)?)
+        || int_literal(&comparison.right).is_none()
+    {
+        return None;
+    }
+    let literal = |value, value_type| {
+        ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+            span: test.span().clone(),
+            value_type,
+            value,
+        }))
+    };
+    let zero = ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
+        left: ratio.right.clone(),
+        operator: "==".to_owned(),
+        right: literal(StaticValue::Int(0), ratio.left.value_type().clone()),
+        ..(**comparison).clone()
+    }));
+    Some(ExpressionIR::ConditionalIR(Arc::new(ConditionalIR {
+        span: test.span().clone(),
+        value_type: test.value_type().clone(),
+        condition: zero,
+        when_true: literal(StaticValue::Bool(true), test.value_type().clone()),
+        when_false: test.clone(),
+    })))
+}
+
+/// The tests that a relation can have for its reader, after those of its own QUALIFY.
+/// None where they are too large for a copy.
 /// `raising` is None where the relation takes none, and only those that it reads can.
 ///
 /// MySQL leaves a test in the reader where the guard around a value in it holds one before it that
@@ -257,13 +323,45 @@ fn moved(
     shown: &Shown,
     raising: Option<&HashSet<Name>>,
     names: &Names,
+    merged: &MergedInputs,
+    correlated: bool,
 ) -> Option<Vec<Option<Moved>>> {
+    if shown.is_empty() && relation.qualify.is_none() {
+        return Some(Vec::new());
+    }
+    let (keys, grouped) = (pushing_keys(relation), is_grouped(relation));
     let has_having = relation.result_predicate.is_some();
-    let qualify = relation.qualify.iter().filter(|_| has_having);
+    // MySQL moves a QUALIFY behind a HAVING as it does a reader's test. For a window
+    // over rows, protect a failing partition key even when condition pushdown is off.
+    // `pushing_keys` covers the projected windows only.
+    let failing_key = raising.is_some()
+        && keys
+            .iter()
+            .flatten()
+            .any(|key| merged.can_fail(relation, named(relation, key)));
+    let qualify = relation.qualify.iter().filter(|qualify| {
+        has_having
+            || failing_key
+                && !grouped
+                && !source_order(vec![qualify.expression.clone()]).any(|part| is_window(&part))
+    });
     let qualify: Vec<_> = qualify
         .flat_map(|qualify| tests_of(&qualify.expression))
         .collect();
-    let qualify = qualify.iter();
+    // Copy only leading, safe tests of columns. `place` still requires each column
+    // to be a key of every partition, including where it has a second name.
+    let qualify = qualify.iter().take_while(|test| {
+        if has_having {
+            return true;
+        }
+        let read = columns(test);
+        plain(test)
+            && !read.is_empty()
+            && read.into_iter().all(|column| {
+                let value = named(relation, column);
+                matches!(value, ExpressionIR::FieldRefIR(_)) && !merged.can_fail(relation, value)
+            })
+    });
     let qualify = qualify.map(|test| Some((own_test(test, true, 0)?, own_value as ValueOf)));
     let takes = relation.limit.is_none() && (has_having || relation.qualify.is_none());
     let shown = shown.iter().map(|asked| {
@@ -280,10 +378,14 @@ fn moved(
         Some((asked, output_of as ValueOf))
     });
     let asked: Vec<_> = qualify.chain(shown).collect();
-    if asked.is_empty() {
-        return Some(Vec::new());
-    }
-    let (keys, grouped) = (pushing_keys(relation), is_grouped(relation));
+    // A test of the result of a window cannot guard the computation of a partition key.
+    let plain_partitions = !grouped
+        && !keys.is_empty()
+        && raising.is_some()
+        && keys.iter().flatten().all(|key| {
+            let value = named(relation, key);
+            matches!(value, ExpressionIR::FieldRefIR(_)) && !merged.can_fail(relation, value)
+        });
     let outputs = relation.projections.iter().map(|item| &item.expression);
     let outputs = outputs.chain(&relation.group_keys);
     let outputs = outputs.filter(|_| raising.is_some());
@@ -291,6 +393,7 @@ fn moved(
     let is_output = |part: &ExpressionIR| outputs.iter().any(|output| same(output, part));
     let mut room = [GUARD_SIZE, LITERALS];
     let mut found = Vec::new();
+    let mut before_keys = Vec::new();
     let mut behind = has_having;
     // Whether one so far has no copy here, the lowest level of those of them that read this relation
     // alone, whether MySQL takes a column of one for no key, and whether it leaves one in the reader.
@@ -301,21 +404,41 @@ fn moved(
             found.push(None);
             continue;
         };
-        let read = columns(asked.test).into_iter();
-        let read: Option<Vec<_>> = read.map(|column| value_of(relation, column)).collect();
-        let placed = |renamed| {
-            let origin = |column: &ExpressionIR| origin(relation, column, renamed);
-            place(relation, &keys, grouped, read.as_ref()?, &origin)
+        let columns = columns(asked.test);
+        let read: Option<Vec<_>> = columns
+            .iter()
+            .map(|column| value_of(relation, column))
+            .collect();
+        let placed = |renamed, values: &[&ExpressionIR]| {
+            place(relation, &keys, grouped, values, &|column| {
+                origin(relation, column, renamed)
+            })
         };
-        let Some(place) = placed(&names.all) else {
+        let original = read.as_ref().and_then(|values| placed(&names.all, values));
+        let copied = original.map(|place| (place, computed(asked.test, relation, value_of)));
+        let by_partition = || {
+            let values = read.as_ref().filter(|_| plain_partitions)?;
+            if !values.iter().any(|value| partition_column(value).is_some()) {
+                return None;
+            }
+            let values: Vec<_> = values
+                .iter()
+                .map(|value| partition_column(value).unwrap_or(value))
+                .collect();
+            let place = placed(&names.all, &values)?;
+            let test = computed(asked.test, relation, value_of)
+                .rewrite(&mut |value| partition_column(value).cloned());
+            (!merged.can_fail(relation, &test)).then_some((place, test))
+        };
+        let Some((place, test)) = copied.or_else(by_partition) else {
             misses = true;
             stays = stays.min(asked.level);
             found.push(None);
             continue;
         };
-        unseen |= asked.unseen || placed(&names.seen) != Some(place);
+        unseen |= asked.unseen
+            || read.as_ref().and_then(|values| placed(&names.seen, values)) != Some(place);
         let chooses = chooses(asked.test);
-        let test = computed(asked.test, relation, value_of);
         take(&mut room, &test)?;
         let faults = raising.map(|raising| faults(relation, &test, raising, raises_itself));
         let faults: Vec<_> = faults.into_iter().flatten().collect();
@@ -323,6 +446,41 @@ fn moved(
         let adds = raising.is_some_and(|raising| adds(relation, &test, raising, &is_output));
         let is_guarded = stays <= asked.level && computes(asked.test, raises_itself);
         let left = asked.left || is_guarded || misses && unseen;
+        let before_correlation = correlated
+            && plain_partitions
+            && matches!(found.as_slice(), [None])
+            && stays == usize::MAX
+            && asked.moves
+            && left;
+        // A leading WHERE test already runs before the key. A later
+        // test can stand behind a computation of it, or in HAVING.
+        let before_key = failing_key && place == Place::Rows && (behind || !found.is_empty());
+        if adds
+            && (before_correlation || before_key)
+            && let Some(safe) = keeping_zero(&test, relation, merged)
+        {
+            take(&mut room, &safe)?;
+            // Only a test of every partition may precede computation of
+            // another key. Keep the original and its position as well.
+            let copies = if before_correlation {
+                &mut found
+            } else {
+                &mut before_keys
+            };
+            copies.push(Some(Moved {
+                test: safe,
+                place,
+                moves: false,
+                left,
+                unseen,
+                level: asked.level,
+                faults: Vec::new(),
+                fails: false,
+                adds: false,
+                chooses: true,
+                behind,
+            }));
+        }
         skipped |= asked.moves && adds && left;
         let moves = asked.moves && !(skipped && fails);
         if adds && !moves {
@@ -344,7 +502,11 @@ fn moved(
         }));
         behind |= place == Place::Groups;
     }
-    Some(found)
+    if before_keys.is_empty() {
+        return Some(found);
+    }
+    before_keys.extend(found);
+    Some(before_keys)
 }
 
 /// Whether a test is not true where the columns that `missing` finds are None.
@@ -420,6 +582,7 @@ fn keys_first(
     relation: &RelationIR,
     own: &[Option<Moved>],
     raising: &HashSet<Name>,
+    merged: &MergedInputs,
 ) -> Vec<ExpressionIR> {
     let moved = own.iter().flatten();
     let moved: Vec<_> = moved
@@ -432,10 +595,17 @@ fn keys_first(
         .collect();
     let is_known =
         |part: &ExpressionIR| render_mysql_expression(part).is_ok_and(|part| known.contains(&part));
+    // HAVING can discard a whole group before a second key is
+    // evaluated, even with no reader and no condition pushdown.
+    let failing_key = relation.grouping_sets.is_empty()
+        && relation
+            .group_keys
+            .iter()
+            .any(|key| merged.can_fail(relation, named(relation, key)));
     let having = relation
         .result_predicate
         .iter()
-        .filter(|_| !known.is_empty());
+        .filter(|_| failing_key || !known.is_empty());
     let mut found = Vec::new();
     let mut complete = true;
     for test in having.flat_map(|having| tests_of(&having.expression)) {
@@ -443,7 +613,19 @@ fn keys_first(
         let read = columns(&test);
         let is_key = |column: &&ExpressionIR| !matches!(column, ExpressionIR::AggregateCallIR(_));
         let of_keys = !read.is_empty() && read.iter().all(is_key) && !reads_relation(&test);
-        if precedes && of_keys && (complete || !adds(relation, &test, raising, &is_known)) {
+        let plain_keys = failing_key
+            && !read.is_empty()
+            && plain(&test)
+            && !merged.can_fail(relation, &test)
+            && read.iter().all(|column| {
+                relation
+                    .group_keys
+                    .iter()
+                    .any(|key| same(named(relation, key), column))
+            });
+        if plain_keys
+            || precedes && of_keys && (complete || !adds(relation, &test, raising, &is_known))
+        {
             found.push(test);
         } else {
             complete = false;
@@ -627,11 +809,65 @@ fn adds(
     !known(value) && (first == *value || parts.any(|part| adds(relation, part, raising, known)))
 }
 
+#[derive(Default)]
+struct MergedInputs {
+    failing: HashSet<Name>,
+    joined: HashMap<Arc<SymbolId>, Arc<SymbolId>>,
+}
+
+impl MergedInputs {
+    /// Storing an input or copying a window test can evaluate an expression on a new row.
+    /// Even a constant in a previously unchosen branch can fail there. Include arithmetic
+    /// overflow and follow columns through merged projections, stopping at stored inputs.
+    fn can_fail(&self, relation: &RelationIR, value: &ExpressionIR) -> bool {
+        source_order(vec![value.clone()]).any(|part| {
+            fails_itself(&part)
+                || source(relation, &part).is_some_and(|(_, name)| self.failing.contains(&name))
+        })
+    }
+}
+
+/// A test of a partition key can fail before a JOIN or an EXISTS in a merged input has removed
+/// the row. Keep that input, also through intervening projections. A LIMIT on the window itself
+/// would not protect a test in its WHERE. Never make the server compute a new failing output.
+fn merged_inputs(
+    statement: &[&Arc<RelationIR>],
+    merged: &dyn Fn(&SymbolId) -> bool,
+) -> MergedInputs {
+    let mut found = MergedInputs::default();
+    for item in statement.iter().filter(|item| merged(&item.symbol)) {
+        let mut safe = true;
+        for output in &item.projections {
+            if found.can_fail(item, &output.expression) {
+                safe = false;
+                if let Some(name) = &output.name {
+                    found.failing.insert((item.symbol.clone(), name.clone()));
+                }
+            }
+        }
+        let tests = item
+            .filter
+            .as_ref()
+            .is_some_and(|filter| reads_relation(&filter.expression));
+        if tests || !item.joins.is_empty() {
+            if safe && item.projections.len() <= MAX_STORED {
+                found
+                    .joined
+                    .insert(item.symbol.clone(), item.symbol.clone());
+            }
+        } else if let Some(input) = found.joined.get(&item.source.target).cloned() {
+            found.joined.insert(item.symbol.clone(), input);
+        }
+    }
+    found
+}
+
 /// The relations of a statement, each after those that it reads, where each that MySQL stores, or
 /// that is one of `kept`, tests its rows as its one reader does.
 pub fn filter_stored(
     statement: &[&Arc<RelationIR>],
-    kept: &HashSet<Arc<SymbolId>>,
+    kept: &mut HashSet<Arc<SymbolId>>,
+    sources: &Sources,
 ) -> Vec<Arc<RelationIR>> {
     // The columns that MySQL computes where it reads them.
     let mut raising = HashSet::new();
@@ -668,6 +904,9 @@ pub fn filter_stored(
         all: renamed(statement, &|_| true),
         seen: renamed(statement, &is_merged),
     };
+    let merged = merged_inputs(statement, &is_merged);
+    let mut apart = HashSet::new();
+    let mut correlations = HashMap::new();
     let mut reads: HashMap<Arc<SymbolId>, Read> = HashMap::new();
     for relation in written.iter_mut().rev() {
         // A total reads the rows that a test of its key would leave out.
@@ -682,11 +921,25 @@ pub fn filter_stored(
         let shown = if several { Some(Vec::new()) } else { shown };
         let stored = is_stored(relation) || kept.contains(&relation.symbol);
         let moves = once && (moves || stored);
-        let own =
-            shown.and_then(|shown| moved(relation, &shown, takes.then_some(&raising), &names));
+        let correlated = correlations
+            .get(&relation.symbol)
+            .and_then(|column| output_of(relation, column))
+            .is_some_and(|value| {
+                matches!(value, ExpressionIR::FieldRefIR(_)) && !merged.can_fail(relation, value)
+            });
+        let own = shown.and_then(|shown| {
+            moved(
+                relation,
+                &shown,
+                takes.then_some(&raising),
+                &names,
+                &merged,
+                correlated,
+            )
+        });
         let first = own
             .as_ref()
-            .map_or_else(Vec::new, |own| keys_first(relation, own, &raising));
+            .map_or_else(Vec::new, |own| keys_first(relation, own, &raising, &merged));
         let rows: Vec<_> = match &own {
             Some(own) => (asked_of(relation, own, &first, moves).into_iter())
                 .map(|(target, tests, moves)| (target, Some(tests), moves))
@@ -701,6 +954,20 @@ pub fn filter_stored(
             let input = Input::Any(read.binding.clone());
             let moves = once && !left_behind.contains(&Arc::as_ptr(&read));
             let tests = tests_of(&read.predicate);
+            // Passing a copy over the correlation must not hide a fault in that first test.
+            if let Some(ExpressionIR::ComparisonIR(first)) = tests.first()
+                && first.operator == "=="
+                && !merged.can_fail(relation, &first.left)
+                && !merged.can_fail(relation, &first.right)
+            {
+                let pair = (&first.left, &first.right);
+                if let (column @ ExpressionIR::AnyFieldIR(field), ExpressionIR::FieldRefIR(_))
+                | (ExpressionIR::FieldRefIR(_), column @ ExpressionIR::AnyFieldIR(field)) = pair
+                    && field.binding == read.binding
+                {
+                    correlations.insert(read.target.clone(), column.clone());
+                }
+            }
             let tests = tests.iter().map(|test| own_test(test, moves, 0));
             let tests = of_input(relation, &input, tests);
             (read.target.clone(), Some(tests), moves)
@@ -719,7 +986,29 @@ pub fn filter_stored(
         let Some(own) = own.filter(|_| takes) else {
             continue;
         };
+        if !merged.joined.is_empty()
+            && !is_grouped(relation)
+            && is_stored(relation)
+            && own
+                .iter()
+                .flatten()
+                .any(|test| test.fails && test.place == Place::Rows)
+        {
+            apart.extend(
+                inputs(relation)
+                    .iter()
+                    .filter_map(|(_, target)| merged.joined.get(target).cloned()),
+            );
+        }
         filter(relation, own, first, &raising, faulty);
+    }
+    if !apart.is_empty() {
+        let whole = stored_whole(statement.iter().copied(), sources);
+        for (item, whole) in statement.iter().zip(whole) {
+            if whole && apart.contains(&item.symbol) {
+                kept.insert(item.symbol.clone());
+            }
+        }
     }
     written
 }

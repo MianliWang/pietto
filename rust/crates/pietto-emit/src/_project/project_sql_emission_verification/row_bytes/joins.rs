@@ -166,6 +166,32 @@ impl RowBytes<'_> {
                 None => Of::Statement,
             };
             self.condition(predicate, "", of)?;
+            for ([column, key], twice) in self.looked.implied_keys(self.ast, unit) {
+                let on = unit.join.on.as_ref().ok_or("ValueError: ON")?;
+                let subject = sub(on);
+                self.syn("condition_separator", &subject, " AND ")?;
+                self.syn("comparison_open", &subject, "(")?;
+                if twice {
+                    self.syn("lookup_key_open", &subject, "COALESCE(")?;
+                    self.scalar(column, "")?;
+                    self.syn("lookup_key_close", &subject, ")")?;
+                    self.syn("comparison_operator", &subject, " = ")?;
+                    self.scalar(key, "")?;
+                    self.syn("condition_separator", &subject, " AND ")?;
+                }
+                self.scalar(column, "")?;
+                if twice {
+                    self.syn("comparison_operator", &subject, " = ")?;
+                    self.syn("lookup_key_open", &subject, "COALESCE(")?;
+                } else {
+                    self.syn("comparison_operator", &subject, " <=> ")?;
+                }
+                self.scalar(key, "")?;
+                if twice {
+                    self.syn("lookup_key_close", &subject, ")")?;
+                }
+                self.syn("comparison_close", &subject, ")")?;
+            }
             written += 1;
         }
         if written == 0 {

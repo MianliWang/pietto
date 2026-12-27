@@ -148,6 +148,22 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             Place::Once
         };
         w.condition(predicate, "", place)?;
+        for ([column, key], twice) in w.looked.implied_keys(w.ast, unit) {
+            let on = unit.on().ok_or_else(|| unrenderable("JOIN predicate"))?;
+            let subject = Subject::from(&on);
+            w.syntax(" AND ", "condition_separator", &subject)?;
+            w.syntax("(", "comparison_open", &subject)?;
+            let operator = if twice { " = " } else { " <=> " };
+            for half in 0..=usize::from(twice) {
+                if half == 1 {
+                    w.syntax(" AND ", "condition_separator", &subject)?;
+                }
+                w.lookup_key(twice && half == 0, &subject, |w| w.scalar(column, ""))?;
+                w.syntax(operator, "comparison_operator", &subject)?;
+                w.lookup_key(half == 1, &subject, |w| w.scalar(key, ""))?;
+            }
+            w.syntax(")", "comparison_close", &subject)?;
+        }
         written += 1;
     }
     if written == 0 {

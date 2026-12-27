@@ -30,6 +30,8 @@ that the shape of its table declares, here `by_part = index(part_id)` in the sha
 then begins with the few keys. Where the table has no such index it would look each of its rows up in the
 joined table, 1.8 seconds in place of 0.5 for the last statement below, so without the declaration the
 statement stays as it was. The first row or the latest row of each key needs no index.
+For groups without windows, MySQL skips the second read where the
+grouped field alone is unique or a filter already selects its value.
 
 Times in ms with `--rewrite-rules off` and without it (TPC-H at scale 0.4 on PostgreSQL and
 0.1 on MySQL with the index declared, 1,000,000 events; the same rows):

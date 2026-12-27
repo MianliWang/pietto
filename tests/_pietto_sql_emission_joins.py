@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from _pietto_sql_emission import HIDDEN_KEYS, _need, encoded
-from _pietto_sql_emission_scalars import RELATION_READS, _holds, null_result
+from _pietto_sql_emission_scalars import RELATION_READS, _holds, _whole, null_result
 from _pietto_sql_emission_state import _State
 
 
@@ -388,11 +388,94 @@ class _Joins(_State):
                 predicate = self.condition_parse(owner, "join_port", place)
         else:
             predicate = self.condition_parse(owner, "join_port", place)
+        if self.peek() == "condition_separator":
+            _need(self.family == "mysql" and predicate is not None and place == "once")
+            self.implied_keys(owner, predicate, scopes)
         _need(
             bool(equalities) or predicate is not None,
             "an emitted JOIN condition needs one component",
         )
         return equalities, predicate, scopes
+
+    def implied_keys(self, owner, predicate, scopes):
+        """Each extra ON test repeats two Int reads, connected
+        by equalities in the conjunction or a preceding inner JOIN."""
+        seen, links, present = {}, [], set()
+
+        def column(node):
+            if node["kind"] == "arithmetic" and node["operator"] == " + ":
+                field, zero = node["operands"]
+                if zero["kind"] == "constant" and _whole(zero["value"]) == 0:
+                    node = field
+            if node["kind"] != "reference":
+                return None
+            side = scopes[node["alias"]]
+            if not any(
+                c["name"] == node["name"] and c["realization"]["tag"] == "Int"
+                for c in side["columns"]
+            ):
+                return None
+            seen[node["expression"]["position"]] = node
+            return node["alias"], node["name"]
+
+        for alias, side in scopes.items():
+            if side["kind"] == "join" and side["body"].get("equal_keys"):
+                earlier = {(alias, name) for name in side["body"]["equal_keys"]}
+                links.append(earlier)
+                present.update(earlier)
+        pending = [predicate]
+        for test in pending:
+            if test.get("operator") == " AND ":
+                pending.extend(test["operands"])
+            elif test.get("operator") == " = " or (
+                test["kind"] == "scalar_call" and test["name"] == "same_value"
+            ):
+                pair = set(map(column, test["operands"]))
+                if None not in pair:
+                    links.append(pair)
+
+        def read():
+            node = self.row_parse(owner, "join_port", repeated=True)
+            _need(node["kind"] == "reference" and node["duplicate"])
+            original = seen.get(node["expression"]["position"])
+            _need(original and node == {**original, "duplicate": True})
+            return node["alias"], node["name"]
+
+        on = predicate["expression"]
+        while self.peek() == "condition_separator":
+            self.take("syntax", "condition_separator", " AND ", on)
+            self.take("syntax", "comparison_open", "(", on)
+            twice = self.peek() == "lookup_key_open"
+            if twice:
+                self.take("syntax", "lookup_key_open", "COALESCE(", on)
+                left = read()
+                self.take("syntax", "lookup_key_close", ")", on)
+                self.take("syntax", "comparison_operator", " = ", on)
+                right = read()
+                self.take("syntax", "condition_separator", " AND ", on)
+                _need(read() == left)
+                self.take("syntax", "comparison_operator", " = ", on)
+                self.take("syntax", "lookup_key_open", "COALESCE(", on)
+                _need(read() == right)
+                self.take("syntax", "lookup_key_close", ")", on)
+                self.twice.append(on)
+            else:
+                left = read()
+                self.take("syntax", "comparison_operator", " <=> ", on)
+                right = read()
+            self.take("syntax", "comparison_close", ")", on)
+            reached = {left}
+            # At most two tests of this JOIN and one earlier equality.
+            for _ in range(3):
+                for pair in links:
+                    if pair & reached:
+                        reached.update(pair)
+            _need(
+                left != right
+                and right in reached
+                and (not twice or bool(reached & present)),
+                "an extra test follows from the JOIN keys",
+            )
 
     def null_safe_keys(self, predicate):
         """PostgreSQL writes a conjunct `same_value` between the two inputs by `=`, and no
@@ -992,6 +1075,18 @@ class _Joins(_State):
                 if item["kind"] == "group"
             },
         }
+        if authored == "inner" and predicate and predicate.get("operator") == " = ":
+            fields = [
+                (n["alias"], n["name"])
+                for n in predicate["operands"]
+                if n["kind"] == "reference"
+            ]
+            if len(fields) == 2:
+                body["equal_keys"] = {
+                    c["label"]
+                    for c in parsed
+                    if c["kind"] == "flat" and (c["alias"], c["name"]) in fields
+                }
         if authored != kind:
             _need(
                 self.guarded and set(missing) < set(nulls),

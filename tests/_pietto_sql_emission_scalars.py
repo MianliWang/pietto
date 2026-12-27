@@ -915,7 +915,7 @@ class _Scalars(_State):
         return {**key, "hidden": True}
 
     def hidden_alike(self, values, operator=None):
-        """Only a range can hide its left column alone."""
+        """A range can hide its left column, a correlated equality its outer Int."""
         columns = [
             value
             for value in values
@@ -926,10 +926,26 @@ class _Scalars(_State):
                 len({column.get("hidden", False) for column in columns}) < 2
                 or operator in {" < ", " <= ", " > ", " >= "}
                 and columns[0].get("hidden")
+                or operator == " = "
+                and self.any_frames
+                and all(
+                    column["kind"] == "reference"
+                    and column.get("hidden", False)
+                    == (column["frame"] is not self.any_frames[-1])
+                    and column["terminal"]["kind"]
+                    == ("join_port" if column.get("hidden") else "source_port")
+                    for column in columns
+                )
             )
             and not any(v.get("hidden") for v in values if v not in columns),
-            "a comparison hides each of its columns or none",
+            "a comparison hides each of its columns or none except a range or outer JOIN key",
         )
+        if (
+            operator == " = "
+            and len(columns) == 2
+            and len({column.get("hidden", False) for column in columns}) == 2
+        ):
+            self.outer_keys.append(int(columns[1].get("hidden", False)))
 
     def single_side(self, node, operands):
         """Keep the two sides of a test of Decimals for `single_columns`: MySQL cuts the digits of a
@@ -1647,6 +1663,24 @@ class _Scalars(_State):
             return self.decimal_parse(block, port_kind, original)
         self.seen_expressions.add(original["position"])
         self.expression_starts[original["position"]] = start
+        if role == "int_product_open":
+            _need(self.family == "mysql", "minimum signed product family")
+            self.take("syntax", role, "(CAST(", original)
+            lhs = self.row_parse(block, port_kind, repeated)
+            self.take(
+                "syntax", "arithmetic_operator", " AS DECIMAL(65, 0)) * ", original
+            )
+            rhs = self.row_parse(block, port_kind, repeated)
+            closed, _ = self.take("syntax", "int_product_close", " DIV 1)", original)
+            self.expected_ranges.append(("binary", original, start, closed["end"]))
+            return {
+                "kind": "arithmetic",
+                "expression": original,
+                "operator": " * ",
+                "operands": [lhs, rhs],
+                "int_product": True,
+                "null_casts": [False, False],
+            }
         if role in MYSQL_FLOAT_GUARDS:
             # MC.05: a MySQL Float `*` under its underflow guard, or a `/` under
             # its zero-divisor and underflow guard, which reads its operands x
@@ -4099,6 +4133,21 @@ class _Scalars(_State):
                     operation=True,
                 )
         elif node["kind"] == "arithmetic":
+            if node.get("int_product"):
+                (lo, hi), (first, last) = (
+                    (I64_MIN, I64_MAX)
+                    if item["tag"] == "Int" and item.get("varies")
+                    else self.row_interval(item)
+                    for item in operands
+                )
+                _need(
+                    any(
+                        lo <= factor <= hi and first <= I64_MIN // factor <= last
+                        for exponent in range(1, 63)
+                        for factor in (1 << exponent, -(1 << exponent))
+                    ),
+                    "minimum signed product operands",
+                )
             if any(item["tag"] == "Decimal" for item in operands) and all(
                 item["tag"] in {"Decimal", "Int"} for item in operands
             ):
@@ -4474,6 +4523,15 @@ class _Scalars(_State):
             result = scalar_result(node["name"])
         else:
             comparison_pair(operands[0], operands[1], node["operator"])
+            if (
+                node["operator"] == " = "
+                and sum(side.get("hidden", False) for side in node["operands"]) == 1
+                and all(side["kind"] == "reference" for side in node["operands"])
+            ):
+                _need(
+                    all(operand["tag"] == "Int" for operand in operands),
+                    "only the outer Int of a correlated equality is hidden",
+                )
             self.text_equality(
                 [
                     None if side["kind"] in {"constant", "parameter"} else operand

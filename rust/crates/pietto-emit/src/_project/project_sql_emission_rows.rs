@@ -1334,6 +1334,41 @@ pub fn mysql_guarded_product(ast: &Ast, family: &str, operation: &SQLOperation) 
             .any(|o| _float_literal_value(ast, o).is_none())
 }
 
+/// MySQL 8.4.13 rejects -2^62 * 2, even though -2^63 is an Int.
+/// Its two non-unit factors must be opposite signed powers of two.
+/// A DECIMAL product followed by DIV 1 accepts the minimum and still
+/// reports 1690 outside the signed range. A cast to SIGNED would clamp.
+pub(super) fn mysql_min_product(ast: &Ast, family: &str, op: &SQLOperation) -> bool {
+    if family != "mysql"
+        || op.realization.tag != "Int"
+        || op.kind != "arithmetic"
+        || op.original.operator(ast) != Some("*")
+    {
+        return false;
+    }
+    let [a, b] = op.operands.as_slice() else {
+        return false;
+    };
+    // The SQL template also covers other bindings of this slot, including
+    // a slot carried through a stage or used by another operation.
+    let range = |v| {
+        let value = realization_of(ast, v, family);
+        if value.tag == "Int" && value.varies {
+            Some((i64::MIN, i64::MAX))
+        } else {
+            proven_int_bounds(&value)
+        }
+    };
+    let (Some((lo, hi)), Some((min, max))) = (range(a), range(b)) else {
+        return false;
+    };
+    (1..63).any(|k| {
+        let (x, y) = (1_i64 << k, 1_i64 << (63 - k));
+        (lo..=hi).contains(&-x) && (min..=max).contains(&y)
+            || (lo..=hi).contains(&x) && (min..=max).contains(&-y)
+    })
+}
+
 /// MySQL's own `/` gives NULL for a zero divisor and 0.0 for a non-zero quotient that rounds to
 /// zero, where PostgreSQL's fails; it fails a quotient outside binary64 itself (1690). Only this
 /// guard writes the addend 4, by which a route names the zero divisor.
@@ -3329,6 +3364,13 @@ impl std::hash::Hash for PlanRef {
     }
 }
 impl PlanRef {
+    /// Port and expression kinds have the same public spelling on both paths.
+    pub(super) fn kind(&self) -> &str {
+        match self {
+            Self::Project(r) => r.kind.value(),
+            Self::Compiled(r) => &r.kind,
+        }
+    }
     /// `self is other` for a project plan ref.
     pub fn is(
         &self,

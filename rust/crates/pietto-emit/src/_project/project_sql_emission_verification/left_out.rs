@@ -20,7 +20,8 @@ use super::super::project_sql_emission_ast::{
     Producer, RowBody, RowColumn, SQLSelect, SQLSymbol, Scan, Unit,
 };
 use super::super::project_sql_emission_first::{
-    cannot_fail, has_copy, same_words, settled, test_ref,
+    cannot_fail, group_key, has_copy, holds, necessary, partition_column, partition_test,
+    same_words, settled, test_ref,
 };
 use super::super::project_sql_emission_inputs::{input_alias, key_named_as_output};
 use super::super::project_sql_emission_joins::{JoinBody, JoinInput, JoinOutput};
@@ -430,6 +431,7 @@ impl Pairs<'_> {
             return true;
         };
         let gone = match test {
+            Some(test) if test.guard_copy => return false,
             Some(test) => self.conjuncts(&own.value, &test.value),
             None => Some(operands(self.ast, &own.value, "and")),
         };
@@ -542,7 +544,15 @@ impl Pairs<'_> {
                 continue;
             };
             // A Boolean column can itself hold a conjunction with a constant operand.
-            if !has_copy(self.ast, self.family, unit, &predicate.value) {
+            if predicate.guard_copy == holds(self.ast, self.family, &predicate.value)
+                || !has_copy(
+                    self.ast,
+                    self.family,
+                    unit,
+                    &predicate.value,
+                    predicate.guard_copy,
+                )
+            {
                 return false;
             }
             copies.push((body, operands(self.ast, &predicate.value, "and")));
@@ -561,28 +571,40 @@ impl Pairs<'_> {
             let (Unit::Row(body), Some(Unit::Row(here))) = (unit, written.get(unit)) else {
                 continue;
             };
-            let (Some(_), Some(whole), Producer::Unit(relation)) =
-                (&body.predicate, &here.predicate, scanned(&body.scan))
-            else {
+            let (Some(own), Some(whole)) = (&body.predicate, &here.predicate) else {
                 continue;
             };
+            // A block read names the written producer in the SQL. Derive the
+            // copied test from its original producer, whose readers we count.
+            if self.family == "mysql" {
+                for test in operands(self.ast, &own.value, "and") {
+                    if matches!(test, RowValue::SQLBlockRead(_)) {
+                        for (relation, alias, part) in necessary(self.ast, body, &test) {
+                            self.lands(&relation, &alias, &part, &mut copies, Landing::Stored);
+                        }
+                    }
+                }
+            }
             // Includes the conditions proved by `shared` on MySQL.
             for test in operands(self.ast, &whole.value, "and") {
-                if !self.lands(
-                    &relation,
-                    body.scan.symbol(),
-                    &test,
-                    &mut copies,
-                    Landing::Stored,
-                ) && matches!(test, RowValue::SQLStageReference(_))
+                if self.family == "mysql"
+                    && !matches!(test, RowValue::SQLBlockRead(_))
+                    && necessary(self.ast, body, &test)
+                        .iter()
+                        .any(|(relation, alias, part)| {
+                            self.lands(relation, alias, part, &mut copies, Landing::Stored)
+                        })
                 {
-                    self.lands(
-                        &relation,
-                        body.scan.symbol(),
-                        &test,
-                        &mut copies,
-                        Landing::Required,
-                    );
+                    continue;
+                }
+                let Producer::Unit(relation) = scanned(&body.scan) else {
+                    continue;
+                };
+                let alias = body.scan.symbol();
+                if !self.lands(&relation, alias, &test, &mut copies, Landing::Stored)
+                    && matches!(test, RowValue::SQLStageReference(_))
+                {
+                    self.lands(&relation, alias, &test, &mut copies, Landing::Required);
                 }
             }
         }
@@ -604,6 +626,7 @@ impl Pairs<'_> {
             return false;
         }
         let copy = !matches!(landing, Landing::Asof);
+        let partitions = copy && self.family == "mysql";
         let mut names = own_names(test, alias);
         let most = nodes(&names).max(GROWN);
         let mut relation = relation.clone();
@@ -614,12 +637,36 @@ impl Pairs<'_> {
             // What each output of the relation is among the columns that it reads from the one below.
             let shown: HashMap<&str, Shown> = match &relation {
                 Unit::Row(body)
-                    if body.aggregation.is_none()
-                        && body.window.is_none()
+                    if body.aggregation.as_ref().is_none_or(|group| {
+                        partitions && !group.keys.is_empty() && group.sets.is_empty()
+                    }) && (body.window.is_none() || partitions)
                         && body.laterals.is_empty()
-                        && !(copy && body.predicate.is_some()) =>
+                        && (!copy
+                            || body.predicate.as_ref().is_none_or(|own| {
+                                partitions && holds(self.ast, self.family, &own.value)
+                            })) =>
                 {
+                    let whole = body.window.is_some() && {
+                        let (key, fields) = match test {
+                            RowValue::SQLStageReference(read) => match names.get(&read.column.name)
+                            {
+                                Some(Shown::Value(value, fields)) => (value, fields),
+                                _ => (test, &names),
+                            },
+                            _ => (test, &names),
+                        };
+                        fields
+                            .iter()
+                            .all(|(name, shown)| matches!(shown, Shown::Column(n) if n == name))
+                            && partition_test(self.ast, body, key)
+                    };
                     let shown = (body.columns.iter()).filter_map(|c| {
+                        if body.aggregation.is_some() && !group_key(c) {
+                            return None;
+                        }
+                        if body.window.is_some() && !whole && !partition_column(body, c.copied()?) {
+                            return None;
+                        }
                         let shown = match (c.copied(), c) {
                             (Some(read), _) => Shown::Column(read.name.clone()),
                             (_, RowColumn::Value(c)) => Shown::Value(

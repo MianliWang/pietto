@@ -223,6 +223,17 @@ query q:
     for (index, from, more) in [
         ("index(user_id, at)", own, 1),
         ("unique(user_id, at)", own, 1),
+        ("unique(user_id)", own, 0),
+        (
+            "index(user_id)",
+            "events\n    where user_id <= 1000\n    group by user_id",
+            0,
+        ),
+        (
+            "index(user_id)",
+            "events\n    where at <= 1000\n    group by user_id",
+            1,
+        ),
         ("index(at, user_id)", own, 0),
         ("unique(at, user_id)", own, 0),
         ("index(user_id) when at > 3", own, 0),

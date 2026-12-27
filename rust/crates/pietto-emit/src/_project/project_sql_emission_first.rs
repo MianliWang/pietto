@@ -34,7 +34,7 @@ use super::project_sql_emission_rendering::now;
 use super::project_sql_emission_results::PortObject;
 use super::project_sql_emission_rows::{
     PlanRef, RowValue, SQLBlockRead, SQLOperation, SQLStageReference, StageColumn,
-    checked_evidence, checks_digits, holds_placeholder, value_nodes,
+    checked_evidence, checks_digits, holds_placeholder, value_nodes, written_literal_value,
 };
 use super::project_sql_emission_unread::{Changes, changed, fails, relations, scanned};
 use crate::py::{ResultColumnOrResultGroupColumn, StageColumnOrNestedRead};
@@ -84,9 +84,14 @@ pub(super) fn tests_first(ast: &Ast, family: &str, units: &[Unit]) -> Vec<Unit> 
 /// `units` where the lowest stage that computes a value that can fail has a copy of the tests of the
 /// next WHERE above it, as far as it reads their columns: for a statement whose server stores a
 /// relation for its size. PostgreSQL estimates a repeated test twice, so keeps it only below.
-pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit]) -> Vec<Unit> {
+pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit], partitions: bool) -> Vec<Unit> {
+    let route = if partitions {
+        Route::Partitions(ast, false)
+    } else {
+        Route::Copy
+    };
     let can_fail = |unit: &&Unit| {
-        matches!(unit, Unit::Row(body) if body.predicate.is_none())
+        matches!(unit, Unit::Row(body) if body.predicate.is_none() && body.window.is_none() && body.aggregation.is_none())
             && values(unit).iter().any(|value| !holds(ast, family, value))
     };
     let failing: HashSet<&Unit> = units.iter().filter(can_fail).collect();
@@ -95,24 +100,53 @@ pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit]) -> Vec<Unit>
     }
     let reads = readers(units);
     let place = |unit: &Unit, test: &Test| {
-        failing.contains(unit) && has_copy(ast, family, unit, &test.value)
+        if !failing.contains(unit) || !has_copy(ast, family, unit, &test.value, partitions) {
+            return false;
+        }
+        // A comparison of the projection itself cannot protect its
+        // computation. Its guarded copy would just repeat that computation.
+        if partitions
+            && let RowValue::SQLOperation(op) = &test.value
+            && op.kind == "comparison"
+            && let Some(lhs) = op.operands.first()
+            && !holds(ast, family, lhs)
+        {
+            return values(unit)
+                .iter()
+                .any(|v| !holds(ast, family, v) && !same_words(ast, lhs, v));
+        }
+        true
     };
     let mut changes = Changes::default();
     for unit in units {
         let Unit::Row(stage) = unit else { continue };
-        let (Some(predicate), Producer::Unit(below)) = (&stage.predicate, scanned(&stage.scan))
-        else {
+        let Some(predicate) = &stage.predicate else {
             continue;
         };
+        let scan = scanned(&stage.scan);
         let mut found: HashMap<Unit, Vec<RowValue>> = HashMap::new();
         let mut stay = Vec::new();
         let mut moved = false;
         for value in parts(ast, &predicate.value, "and") {
+            if partitions {
+                let candidates = necessary(ast, stage, value);
+                if let Some((place, copy)) =
+                    candidates.into_iter().find_map(|(below, scope, value)| {
+                        landed(&reads, &below, &Test { value, scope }, route, &place)
+                    })
+                {
+                    found.entry(place).or_default().push(copy.value);
+                }
+                continue;
+            }
+            let Producer::Unit(ref below) = scan else {
+                break;
+            };
             let test = Test {
                 value: value.clone(),
                 scope: stage.scan.symbol().clone(),
             };
-            if let Some((place, copy)) = landed(&reads, &below, &test, Route::Copy, &place) {
+            if let Some((place, copy)) = landed(&reads, below, &test, route, &place) {
                 found.entry(place).or_default().push(copy.value);
                 if family == "postgres" {
                     moved = true;
@@ -120,7 +154,7 @@ pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit]) -> Vec<Unit>
                 }
             } else if matches!(value, RowValue::SQLStageReference(_))
                 && let Some((place, copy)) =
-                    landed(&reads, &below, &test, Route::Required(ast), &place)
+                    landed(&reads, below, &test, Route::Required(ast), &place)
             {
                 found.entry(place).or_default().push(copy.value);
             }
@@ -130,7 +164,16 @@ pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit]) -> Vec<Unit>
             continue;
         }
         let ands = operations(ast, &predicate.value, "and");
-        for (place, tests) in found {
+        for (place, mut tests) in found {
+            if let Some(earlier) = changes.copies.get(&place) {
+                // A second reader condition may pass an earlier WHERE. Keep
+                // that first copy and combine them only with an available
+                // authored AND. A later copy must never displace it.
+                if ands.len() < tests.len() {
+                    continue;
+                }
+                tests.insert(0, earlier.value.clone());
+            }
             let Some(expression) = tests.first().and_then(test_ref) else {
                 return units.to_vec();
             };
@@ -141,6 +184,7 @@ pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit]) -> Vec<Unit>
                 place,
                 Arc::new(RowPredicate {
                     expression,
+                    guard_copy: partitions && !holds(ast, family, &value),
                     value,
                     ..(**predicate).clone()
                 }),
@@ -155,9 +199,172 @@ pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit]) -> Vec<Unit>
     changed(units, changes)
 }
 
+fn written_int(ast: &Ast, value: &RowValue) -> Option<i64> {
+    use pietto_plan::_project::project_sql_emission_parameters::PyValue;
+    if !matches!(value, RowValue::SQLAnchor(_)) {
+        return None;
+    }
+    match written_literal_value(ast, value)? {
+        (tag, PyValue::Int(n)) if tag == "Int" => n.decimal_unlimited().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Which values cannot be tested safely before the author's conditions.
+#[derive(Clone, Copy)]
+pub(super) enum PartitionFault {
+    Divisor { offset: i64 },
+    Product { low: i64, high: i64 },
+}
+
+/// A nonnegative Int literal divided by an Int column can fail only at
+/// zero. For a nonnegative offset, guard overflow in the addition too.
+/// For multiplication by a positive Int literal, guard both ends of
+/// the signed range. The copy keeps such rows for the original conditions
+/// to decide. Neither a binding nor a computed numerator qualifies.
+pub(super) fn partition_guard(ast: &Ast, test: &RowValue) -> Option<(RowValue, PartitionFault)> {
+    let RowValue::SQLOperation(test) = test else {
+        return None;
+    };
+    let [RowValue::SQLOperation(ratio), bound] = test.operands.as_slice() else {
+        return None;
+    };
+    let [number, divisor] = ratio.operands.as_slice() else {
+        return None;
+    };
+    if test.kind != "comparison"
+        || written_int(ast, bound).is_none()
+        || ratio.kind != "arithmetic"
+        || ratio.realization.tag != "Int"
+    {
+        return None;
+    }
+    match ratio.original.operator(ast)? {
+        "*" if matches!(number, RowValue::SQLStageReference(r) if r.realization.tag == "Int") => {
+            let factor = written_int(ast, divisor)?;
+            return (factor > 1).then(|| {
+                // Signed division truncates toward zero at each end.
+                let low = i64::MIN / factor;
+                let high = i64::MAX / factor;
+                (number.clone(), PartitionFault::Product { low, high })
+            });
+        }
+        "/" | "%" if written_int(ast, number)? >= 0 => {}
+        _ => return None,
+    }
+    let (field, offset) = match divisor {
+        RowValue::SQLOperation(sum)
+            if sum.kind == "arithmetic"
+                && sum.original.operator(ast) == Some("+")
+                && sum.realization.tag == "Int" =>
+        {
+            let [field, offset] = sum.operands.as_slice() else {
+                return None;
+            };
+            (field, written_int(ast, offset)?)
+        }
+        field => (field, 0),
+    };
+    (offset >= 0
+        && matches!(field, RowValue::SQLStageReference(read)
+        if read.realization.tag == "Int"))
+    .then(|| (field.clone(), PartitionFault::Divisor { offset }))
+}
+
+/// A true comparison of a conditional whose ELSE cannot satisfy it implies
+/// that the condition is true. A placeholder has no fixed value here.
+fn when_required(ast: &Ast, test: &SQLOperation) -> Option<RowValue> {
+    let [RowValue::SQLOperation(choice), bound] = test.operands.as_slice() else {
+        return None;
+    };
+    let [_, when, otherwise] = choice.operands.as_slice() else {
+        return None;
+    };
+    if test.kind != "comparison" || choice.kind != "conditional" || choice.realization.tag != "Int"
+    {
+        return None;
+    }
+    let (a, b) = (written_int(ast, otherwise)?, written_int(ast, bound)?);
+    let impossible = match test.original.operator(ast)? {
+        ">" => a <= b,
+        ">=" => a < b,
+        "<" => a >= b,
+        "<=" => a > b,
+        "==" => a != b,
+        "!=" => a == b,
+        _ => false,
+    };
+    impossible.then(|| when.clone())
+}
+
+/// A necessary test of one relation. Keep the original occurrence in place.
+/// For an ANY, every column must belong to its own row. No correlation can
+/// become a condition of the CTE shared by all its readers.
+pub(super) fn necessary(
+    ast: &Ast,
+    stage: &RowBody,
+    value: &RowValue,
+) -> Vec<(Unit, Arc<SQLSymbol>, RowValue)> {
+    let mut tests = Vec::new();
+    let (relation, scope) = match value {
+        RowValue::SQLBlockRead(read) if read.kind == "exists" => {
+            let Some(test) = &read.predicate else {
+                return Vec::new();
+            };
+            let scope = &read.target.symbol;
+            let local = |value: &&RowValue| {
+                value_nodes(value).iter().all(|node| match node {
+                    RowValue::SQLStageReference(r) => {
+                        r.scope.as_ref().is_some_and(|s| Arc::ptr_eq(s, scope))
+                    }
+                    RowValue::SQLBlockRead(_) | RowValue::SQLCapturedReference(_) => false,
+                    _ => true,
+                })
+            };
+            tests.extend(parts(ast, test, "and").into_iter().filter(local).cloned());
+            (read.target.producer.clone(), scope)
+        }
+        _ => {
+            tests.push(value.clone());
+            if let RowValue::SQLOperation(op) = value {
+                if op.kind == "not" {
+                    tests.extend(
+                        super::project_sql_emission_guards::steps(ast, value, None)
+                            .into_iter()
+                            .map(|(_, v)| v),
+                    );
+                } else if let Some(when) = when_required(ast, op) {
+                    tests.push(when);
+                } else if op.kind == "logical"
+                    && op.original.operator(ast) == Some("or")
+                    && let [one, other] = op.operands.as_slice()
+                    && let RowValue::SQLOperation(first) = one
+                    && first.kind == "logical"
+                    && first.original.operator(ast) == Some("and")
+                    && let Some(part) = first.operands.first()
+                {
+                    // (a AND b) OR c implies a OR c, also for nullable a.
+                    tests.push(RowValue::SQLOperation(Arc::new(SQLOperation {
+                        operands: vec![part.clone(), other.clone()],
+                        ..(**op).clone()
+                    })));
+                }
+            }
+            (scanned(&stage.scan), stage.scan.symbol())
+        }
+    };
+    let Producer::Unit(below) = relation else {
+        return Vec::new();
+    };
+    tests
+        .into_iter()
+        .map(|test| (below.clone(), scope.clone(), test))
+        .collect()
+}
+
 /// Whether the stage `unit` can have a copy of a later test, here over the columns that the stage
 /// reads: one that reads a column, and that neither fails nor binds a value, whatever row it is.
-pub(super) fn has_copy(ast: &Ast, family: &str, unit: &Unit, test: &RowValue) -> bool {
+pub(super) fn has_copy(ast: &Ast, family: &str, unit: &Unit, test: &RowValue, guard: bool) -> bool {
     let column = |node: &RowValue| matches!(node, RowValue::SQLStageReference(_));
     let mut certain = Certain {
         known: HashSet::new(),
@@ -168,12 +375,17 @@ pub(super) fn has_copy(ast: &Ast, family: &str, unit: &Unit, test: &RowValue) ->
     value_nodes(test).iter().any(column)
         && !value_nodes(test).iter().any(now)
         && !holds_placeholder(test)
-        && holds(ast, family, test)
+        && (holds(ast, family, test)
+            || guard
+                && family == "mysql"
+                && parts(ast, test, "and")
+                    .iter()
+                    .all(|part| holds(ast, family, part) || partition_guard(ast, part).is_some()))
         && certain.columns(reads(test, &scopes(unit)))
 }
 
 /// Whether a server can compute `value` for every row.
-fn holds(ast: &Ast, family: &str, value: &RowValue) -> bool {
+pub(super) fn holds(ast: &Ast, family: &str, value: &RowValue) -> bool {
     value_nodes(value).iter().all(|node| match node {
         RowValue::SQLOperation(operation) => !fails(ast, family, operation),
         RowValue::SQLBlockRead(_)
@@ -596,8 +808,194 @@ fn required(ast: &Ast, value: &RowValue) -> Option<RowValue> {
 #[derive(Clone, Copy)]
 enum Route<'a> {
     Asof,
+    // A MySQL reader may exclude an entire partition before a failing
+    // expression in the input. Only a stage below the window can take it.
+    Partitions(&'a Ast, bool),
     Copy,
     Required(&'a Ast),
+}
+
+/// Plain grouping keys for which equality preserves the value read by a test.
+pub(super) fn group_key(column: &RowColumn) -> bool {
+    matches!(column, RowColumn::AggregateKey(key) if key.read.realization.as_ref()
+        .is_some_and(|r| matches!(r.tag.as_str(), "Int" | "Bool" | "Decimal")))
+}
+
+/// A partition column must be constant in every window. Follow two names
+/// together through plain projections, so aliases of one input still match.
+/// Never infer equality from a common physical name across a join.
+pub(super) fn partition_column(body: &RowBody, column: &StageColumn) -> bool {
+    let exact = |column: &StageColumn| {
+        column
+            .realization
+            .as_ref()
+            .is_some_and(|r| matches!(r.tag.as_str(), "Int" | "Bool" | "Decimal"))
+    };
+    if !exact(column) {
+        return false;
+    }
+    let same = |key: &StageColumn| {
+        let (mut left, mut right) = (&column.name, &key.name);
+        let mut at = body;
+        while left != right {
+            let next = match &at.scan {
+                Scan::Stage(scan) => &scan.body,
+                Scan::Named(scan) => match &scan.body {
+                    Unit::Row(row) => row,
+                    Unit::Result(result) => {
+                        // A LIMIT changes which rows reach the window. It
+                        // preserves two aliases of a field on each such row.
+                        let input = |name: &str| {
+                            result.columns.iter().find_map(|column| match column {
+                                ResultColumnOrResultGroupColumn::ResultColumn(c)
+                                    if c.label == name =>
+                                {
+                                    Some(&c.read.name)
+                                }
+                                _ => None,
+                            })
+                        };
+                        let (Some(a), Some(b)) = (input(left), input(right)) else {
+                            return false;
+                        };
+                        (left, right) = (a, b);
+                        &result.scan.body
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            let passed = |name: &str| {
+                next.columns
+                    .iter()
+                    .find(|c| c.column().name == name)?
+                    .copied()
+                    .filter(|c| exact(c))
+            };
+            let (Some(a), Some(b)) = (passed(left), passed(right)) else {
+                return false;
+            };
+            (left, right, at) = (&a.name, &b.name, next);
+        }
+        true
+    };
+    let mut seen = false;
+    for output in &body.columns {
+        if let RowColumn::Window(window) = output {
+            seen = true;
+            if !window
+                .specification
+                .partitions
+                .iter()
+                .any(|(_, key)| same(key))
+            {
+                return false;
+            }
+        }
+    }
+    seen
+}
+
+/// Conjuncts of a Boolean key, with NOT pushed through OR and through
+/// comparisons. Restrict this proof to Int columns and written Int bounds.
+fn key_tests(ast: &Ast, value: &RowValue) -> Option<Vec<(String, &'static str, i64)>> {
+    let part = |(_, value): (&RowValue, RowValue)| {
+        let RowValue::SQLOperation(op) = &value else {
+            return None;
+        };
+        let (test, mut negated) = match (op.kind.as_str(), &op.operands[..]) {
+            ("not", [RowValue::SQLOperation(inner)]) => (inner, true),
+            _ => (op, false),
+        };
+        let [RowValue::SQLStageReference(read), bound] = &test.operands[..] else {
+            return None;
+        };
+        if read.scope.is_some() || read.realization.tag != "Int" {
+            return None;
+        }
+        let operator = match test.kind.as_str() {
+            "membership" => {
+                negated ^= test.original.negated(ast);
+                "=="
+            }
+            "comparison" => test.original.operator(ast)?,
+            _ => return None,
+        };
+        let comparison = match (operator, negated) {
+            ("<", false) | (">=", true) => "<",
+            ("<=", false) | (">", true) => "<=",
+            (">", false) | ("<=", true) => ">",
+            (">=", false) | ("<", true) => ">=",
+            ("==", false) | ("!=", true) => "==",
+            ("!=", false) | ("==", true) => "!=",
+            _ => return None,
+        };
+        Some((
+            read.column.name.clone(),
+            comparison,
+            written_int(ast, bound)?,
+        ))
+    };
+    super::project_sql_emission_guards::steps(ast, value, None)
+        .into_iter()
+        .map(part)
+        .collect()
+}
+
+/// A whole condition can be the partition key even though its individual
+/// fields are not. Compare both in the same stage, through carried names only.
+pub(super) fn partition_test(ast: &Ast, body: &RowBody, test: &RowValue) -> bool {
+    let Some(terms) = key_tests(ast, test) else {
+        return false;
+    };
+    let same = |column: &StageColumn| {
+        let mut terms = terms.clone();
+        let (mut at, mut key) = (body, &column.name);
+        loop {
+            for (name, _, _) in &mut terms {
+                let Some(read) = at
+                    .columns
+                    .iter()
+                    .find(|c| c.column().name == *name)
+                    .and_then(RowColumn::copied)
+                else {
+                    return false;
+                };
+                name.clone_from(&read.name);
+            }
+            // The defining expression names its inputs, one stage below
+            // the label of the Boolean key. Resolve the fields that far too.
+            if !std::ptr::eq(at, body) {
+                let Some(column) = at.columns.iter().find(|c| c.column().name == *key) else {
+                    return false;
+                };
+                if let Some(read) = column.copied() {
+                    key = &read.name;
+                } else {
+                    return matches!(column, RowColumn::Value(c) if key_tests(ast, &c.value).as_ref() == Some(&terms));
+                }
+            }
+            let Scan::Stage(scan) = &at.scan else {
+                return false;
+            };
+            at = &scan.body;
+        }
+    };
+    let mut seen = false;
+    for output in &body.columns {
+        if let RowColumn::Window(window) = output {
+            seen = true;
+            if !window
+                .specification
+                .partitions
+                .iter()
+                .any(|(_, key)| same(key))
+            {
+                return false;
+            }
+        }
+    }
+    seen
 }
 
 /// The lowest unit at or below `unit` whose rows `test`, one of its columns, can leave out before, of
@@ -618,17 +1016,37 @@ fn landed(
     let copy = !matches!(route, Route::Asof);
     let (test, below) = match unit {
         Unit::Row(body) => {
-            if body.aggregation.is_some()
-                || body.window.is_some()
+            let partitions = matches!(route, Route::Partitions(..));
+            if body.aggregation.as_ref().is_some_and(|group| !partitions || group.keys.is_empty() || !group.sets.is_empty())
+                || body.window.is_some() && !partitions
                 || !body.laterals.is_empty()
-                || copy && body.predicate.is_some()
+                || copy && body.predicate.as_ref().is_some_and(|own|
+                    !matches!(route, Route::Partitions(ast, _) if holds(ast, "mysql", &own.value)))
             {
                 return None;
             }
+            let whole = body.window.is_some()
+                && matches!(route, Route::Partitions(ast, _)
+                if partition_test(ast, body, &test.value));
             let test = test.below(body.scan.symbol(), &|name| {
                 let column = body.columns.iter().find(|c| c.column().name == name)?;
+                if body.aggregation.is_some() && !group_key(column) {
+                    return None;
+                }
+                if body.window.is_some() && !whole && !partition_column(body, column.copied()?) {
+                    return None;
+                }
                 match column {
                     RowColumn::Carry(column) => Some(Shown::Column(column.read.clone())),
+                    RowColumn::AggregateKey(key) if partitions => {
+                        Some(Shown::Column(key.read.clone()))
+                    }
+                    RowColumn::AggregateProjection(p) if partitions => {
+                        Some(Shown::Column(p.read.clone()))
+                    }
+                    RowColumn::WindowProjection(p) if partitions => {
+                        Some(Shown::Column(p.read.clone()))
+                    }
                     RowColumn::Value(column) => match &column.value {
                         RowValue::SQLStageReference(read) if read.scope.is_none() => {
                             Some(Shown::Column(read.column.clone()))
@@ -680,11 +1098,25 @@ fn landed(
         }
         Unit::Set(_) | Unit::Values(_) => return None,
     };
+    let next = match (route, unit) {
+        (Route::Partitions(ast, _), Unit::Row(body))
+            if body.window.is_some() || body.aggregation.is_some() =>
+        {
+            Route::Partitions(ast, true)
+        }
+        _ => route,
+    };
     let deeper = match &below {
-        Producer::Unit(below) => landed(reads, below, &test, route, place),
+        Producer::Unit(below) => landed(reads, below, &test, next, place),
         _ => None,
     };
-    deeper.or_else(|| place(unit, &test).then(|| (unit.clone(), test)))
+    deeper.or_else(|| {
+        // A test of an aggregate can stand immediately after GROUP BY,
+        // before a projection that divides by another aggregate.
+        let grouped = matches!(&below, Producer::Unit(Unit::Row(r)) if r.aggregation.is_some());
+        ((!matches!(route, Route::Partitions(_, false)) || grouped) && place(unit, &test))
+            .then(|| (unit.clone(), test))
+    })
 }
 
 /// The statement in which the first tests of the stage at `at` that one asof JOIN can have before

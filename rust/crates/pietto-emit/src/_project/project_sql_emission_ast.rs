@@ -3141,6 +3141,8 @@ pub struct RowPredicate {
     pub original: OrCompiled<ProjectSQLFilter>,
     pub expression: PlanRef,
     pub value: RowValue,
+    /// A copy that keeps exceptional inputs for the original conditions to decide.
+    pub guard_copy: bool,
 }
 impl PartialEq for RowPredicate {
     /// Python identity (`eq=False` or a plain class).
@@ -5913,6 +5915,7 @@ impl Realizer<'_> {
                     expression: item.predicate.clone().into(),
                     original: item.into(),
                     value,
+                    guard_copy: false,
                 }));
             }
             if kind == "projection" && !result_boundaries.is_empty() {
@@ -7328,9 +7331,21 @@ fn written_units(
     if moved && (columns(&written) > STAGED_COLUMNS || bound(&first) != bound(units)) {
         written = read(units);
     }
-    let copied = super::project_sql_emission_first::tests_copied(ast, family, &written);
-    let copies = copied != written;
-    if copies && super::project_sql_emission_rendering::stores_for_size(ast, request, &written) {
+    use super::project_sql_emission_first::tests_copied;
+    let mut copies = false;
+    if family == "mysql"
+        && written
+            .iter()
+            .any(|u| matches!(u, Unit::Row(r) if r.window.is_some() || r.aggregation.is_some()))
+    {
+        let protected = tests_copied(ast, family, &written, true);
+        copies = protected != written;
+        written = protected;
+    }
+    let copied = tests_copied(ast, family, &written, false);
+    let stored = copied != written;
+    copies |= stored;
+    if stored && super::project_sql_emission_rendering::stores_for_size(ast, request, &written) {
         written = copied;
     }
     let written = apart(written);

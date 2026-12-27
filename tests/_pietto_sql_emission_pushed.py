@@ -42,6 +42,7 @@ STRICT |= {
     "DATE",
     "DAY",
     "DECIMAL",
+    "DIV",
     "DOUBLE",
     "FALSE",
     "INSTR",

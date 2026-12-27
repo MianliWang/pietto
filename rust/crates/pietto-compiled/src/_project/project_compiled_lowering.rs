@@ -2454,6 +2454,7 @@ impl<'a> Lowering<'a> {
                         original: OrCompiled::Compiled(subject(&reference)),
                         expression: reference.into(),
                         value,
+                        guard_copy: false,
                     }))
                 }
             },
