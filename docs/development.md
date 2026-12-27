@@ -26,6 +26,17 @@ UV_PROJECT_ENVIRONMENT="$arrow_env" uv sync --locked --no-editable --extra arrow
 "$arrow_env/bin/pietto" --version
 ```
 
+The checkout's `interop-matplotlib` and `analytics` extras build Pillow from
+the [upstream fix](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08)
+for [GHSA-rr9w-vmjp-9cg9](https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9).
+Install the development headers for JPEG and zlib first (on Ubuntu,
+`libjpeg-dev` and `zlib1g-dev`). The uv constraint and Matplotlib smoke
+test pin the archive by SHA-256. Only the plot test builds this dependency.
+The published wheel's extras still use the user's package index. They do
+not carry the checkout constraint. When the fixed release reaches PyPI,
+restore the registry lock and wheel hashes and remove the temporary source
+and build constraints together.
+
 ## Working rules
 
 Use the smallest change that preserves current compiler behavior. Reuse an

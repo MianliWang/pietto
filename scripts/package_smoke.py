@@ -1413,6 +1413,16 @@ def _installed_check(wheel: Path, extra: str) -> None:
                 "version": target.version,
                 "path": str(_installed_path(Path(target.locate_file(metadata[0])))),
             }
+        if extra == "interop-matplotlib":
+            pillow = importlib.metadata.distribution("pillow")
+            direct = json.loads(pillow.read_text("direct_url.json") or "{}")
+            approved, _ = _allowlist_blocks()["pillow"]
+            if (
+                pillow.version != "13.1.0.dev0"
+                or not isinstance(direct, dict)
+                or direct.get("url") != approved
+            ):
+                raise SmokeFailure("installed Pillow does not match the fixed archive")
         if extra == "execute-duckdb":
             execution = importlib.import_module("pietto.execution")
             with tempfile.TemporaryDirectory(prefix="pietto-duckdb-") as temporary:
@@ -1539,12 +1549,18 @@ def _check_installed_cell(
 
 
 def _pins(text: str, source: str) -> dict[str, str]:
-    """Name -> version of each `name==version` requirement line."""
+    """Each locked version, or the exact upstream archive of the Pillow fix."""
     pins: dict[str, str] = {}
     for line in text.splitlines():
         if not line[:1].isalnum():
             continue
         found = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)", line)
+        if found is None:
+            found = re.fullmatch(
+                r"(pillow) @ (https://github\.com/python-pillow/Pillow/archive/"
+                r"[0-9a-f]{40}\.tar\.gz)(?: \\)?",
+                line,
+            )
         if found is None:
             raise SmokeFailure(f"unsupported requirement line in {source}")
         name = re.sub(r"[-_.]+", "-", found[1]).lower()
@@ -1552,6 +1568,20 @@ def _pins(text: str, source: str) -> dict[str, str]:
             raise SmokeFailure(f"duplicate requirement {name} in {source}")
         pins[name] = found[2]
     return pins
+
+
+def _pillow_constraint() -> str:
+    """Match the single checkout constraint used by the dependency inventory."""
+    try:
+        project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text("utf-8"))
+        pins = project["tool"]["uv"]["constraint-dependencies"]
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
+        raise SmokeFailure("unapproved Pillow constraint") from error
+    if isinstance(pins, list) and all(isinstance(pin, str) for pin in pins):
+        pillow = [pin for pin in pins if re.match(r"\s*pillow(?![\w.-])", pin, re.I)]
+        if len(pillow) == 1:
+            return pillow[0]
+    raise SmokeFailure("unapproved Pillow constraint")
 
 
 def _allowlist_blocks() -> dict[str, tuple[str, str]]:
@@ -1580,6 +1610,13 @@ def _allowlist_blocks() -> dict[str, tuple[str, str]]:
             ):
                 raise SmokeFailure(f"malformed hash allowlist {source}")
             ((name, version),) = pins.items()
+            if name == "pillow":
+                digest = lines[1].strip().removeprefix("--hash=sha256:")
+                if (
+                    len(lines) != 2
+                    or _pillow_constraint() != f"pillow @ {version}#sha256={digest}"
+                ):
+                    raise SmokeFailure("unapproved Pillow archive or hash")
             blocks[name] = (version, "\n".join(lines))
     return blocks
 
@@ -1633,9 +1670,17 @@ def _install_extra(
         env=_clean_environment(),
     )
     selected = _cell_requirements(scratch_dir, cell, core)
-    # Hash verification pre-seeds dependencies; the wheel extra resolves them below.
+    # Keep binary-only installation except for the hash-checked Pillow fix.
+    build: tuple[str, ...] = ()
+    if cell == "interop-matplotlib":
+        build = (
+            "--no-binary",
+            "pillow",
+            "--build-constraints",
+            str(REPO_ROOT / "ci/pillow-build-constraints.txt"),
+        )
     _run_command(
-        "verify tested dependency wheels",
+        "verify tested dependencies",
         (
             "uv",
             "pip",
@@ -1645,6 +1690,7 @@ def _install_extra(
             "--require-hashes",
             "--only-binary",
             ":all:",
+            *build,
             "--no-deps",
             "-r",
             str(core),

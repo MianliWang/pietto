@@ -131,6 +131,13 @@ Releases = "https://github.com/MianliWang/pietto/releases"
 requires = ["maturin==1.17.0"]
 build-backend = "maturin"
 
+[tool.uv]
+# Temporary checkout-only fix for GHSA-rr9w-vmjp-9cg9 until Pillow 13.1.0 ships.
+constraint-dependencies = [
+    "pillow @ https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05",
+]
+build-constraint-dependencies = ["pybind11==3.1.0", "setuptools==84.2.1"]
+
 [dependency-groups]
 # The duckdb package that the engine oracle compares the duckdb_arrow route
 # with (tests/test_harness_generated_forms_engines.py); the route's engine is

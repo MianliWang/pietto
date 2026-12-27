@@ -83,7 +83,11 @@ Lock inventories include manifest and lock digests. The tool checks cached
 crates.io archive hashes against Cargo locks. It records the patched DuckDB
 source tree digest, patch digest and upstream archive pin separately. For
 Python it checks the optional pins against `pyproject.toml` and records the
-PyPI URLs and hashes from the lock. These describe available distributions
+PyPI URLs and hashes from the lock. In a checkout with the
+[temporary Pillow constraint](development.md#install-from-a-checkout), the
+inventory records the GitHub archive instead. The constraint and locked
+package must agree on its URL and SHA-256. Checkouts without the constraint
+still require PyPI for Pillow. These records describe available distributions
 across platforms. They do not verify downloaded Python packages or installed
 files.
 

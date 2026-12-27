@@ -315,14 +315,57 @@ def test_each_cell_locked_closure_agrees_with_the_allowlists(
     packages = {p["name"]: p for p in lock["package"]}
     allowed = smoke._allowlist_blocks()
     for name, version in smoke._pins(path.read_text(), "cell").items():
+        hashes = set(re.findall(r"sha256:([0-9a-f]{64})", allowed[name][1]))
+        if name == "pillow":
+            assert cell == "interop-matplotlib"
+            assert packages[name]["source"] == {"url": version}
+            assert {packages[name]["sdist"]["hash"]} == {f"sha256:{h}" for h in hashes}
+            continue
         assert packages[name]["version"] == version
         wheels = {
             wheel["hash"].removeprefix("sha256:")
             for wheel in packages[name]["wheels"]
             if _qualified_wheel(wheel["url"])
         }
-        hashes = set(re.findall(r"sha256:([0-9a-f]{64})", allowed[name][1]))
         assert wheels and wheels <= hashes, name
+
+
+def test_plot_cell_requires_the_approved_archive(tmp_path, monkeypatch):
+    url, block = smoke._allowlist_blocks()["pillow"]
+    cell = "interop-matplotlib"
+    for wrong in (url.replace("/Pillow/", "/other/"), url.replace(".tar.gz", ".zip")):
+        with pytest.raises(smoke.SmokeFailure, match="unsupported requirement"):
+            _cell_closure(tmp_path, monkeypatch, cell, f"pillow @ {wrong}\n")
+    with pytest.raises(smoke.SmokeFailure, match="differs from the lock"):
+        _cell_closure(tmp_path, monkeypatch, cell, "pillow==13.0.0\n")
+    damaged = tmp_path / "allowlist"
+    monkeypatch.setattr(smoke, "ALLOWLISTS", (damaged,))
+    for bad in (
+        re.sub(r"[0-9a-f]{40}\.tar", "0" * 40 + ".tar", block),
+        re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "0" * 64, block),
+        block + " \\\n    --hash=sha256:" + "0" * 64,
+    ):
+        damaged.write_text(bad)
+        with pytest.raises(smoke.SmokeFailure, match="unapproved Pillow"):
+            smoke._allowlist_blocks()
+
+
+def test_plot_cell_requires_one_pillow_constraint(tmp_path, monkeypatch):
+    url, block = smoke._allowlist_blocks()["pillow"]
+    digest = block.split("--hash=sha256:")[1]
+    pin = f"pillow @ {url}#sha256={digest}"
+    allowlist = tmp_path / "allowlist"
+    allowlist.write_text(block)
+    monkeypatch.setattr(smoke, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(smoke, "ALLOWLISTS", (allowlist,))
+    manifest = tmp_path / "pyproject.toml"
+    for pins in (f"['{pin}', 'Pillow==13.0.0']", f"'{pin}'", "[]"):
+        manifest.write_text(f"[tool.uv]\nconstraint-dependencies = {pins}\n")
+        with pytest.raises(smoke.SmokeFailure, match="unapproved Pillow"):
+            smoke._allowlist_blocks()
+    manifest.write_text("[project]\n")
+    with pytest.raises(smoke.SmokeFailure, match="unapproved Pillow"):
+        smoke._allowlist_blocks()
 
 
 @pytest.mark.parametrize(

@@ -220,11 +220,47 @@ def cargo_inventory(
     return document(root, items, edges, starts), items
 
 
+def pillow_archive(config: Json, lock: Json) -> tuple[str, str] | None:
+    """A checkout without the temporary constraint must use the usual PyPI path."""
+    error = "unapproved Pillow constraint"
+    tool = config.get("tool", {})
+    manifest = lock.get("manifest", {})
+    require(isinstance(tool, dict) and isinstance(manifest, dict), error)
+    uv = tool.get("uv", {})
+    require(isinstance(uv, dict), error)
+    pins = uv.get("constraint-dependencies", [])
+    locked = manifest.get("constraints", [])
+    require(
+        isinstance(pins, list)
+        and all(isinstance(pin, str) for pin in pins)
+        and isinstance(locked, list)
+        and all(isinstance(entry, dict) for entry in locked),
+        error,
+    )
+    pins = [pin for pin in pins if re.match(r"\s*pillow(?![\w.-])", pin, re.I)]
+    locked = [entry for entry in locked if entry.get("name") == "pillow"]
+    if not pins and not locked:
+        return None
+    require(len(pins) == 1, error)
+    match = re.fullmatch(
+        r"pillow @ (https://github\.com/python-pillow/Pillow/archive/[0-9a-f]{40}\.tar\.gz)"
+        r"#sha256=([0-9a-f]{64})",
+        pins[0],
+    )
+    if match is None or locked != [{"name": "pillow", "url": match[1]}]:
+        raise Refused(error)
+    return match[1], match[2]
+
+
 def python_inventory(project: Json, lock: Path) -> bytes:
     data = lock.read_bytes()
-    packages = tomllib.loads(data.decode())["package"]
+    resolved = tomllib.loads(data.decode())
+    packages = resolved["package"]
     by_name = {p["name"]: p for p in packages}
     require(len(packages) == len(by_name), "ambiguous uv package resolution")
+    manifest = lock.with_name("pyproject.toml").read_bytes()
+    archive = pillow_archive(tomllib.loads(manifest.decode()), resolved)
+    require(archive is None or "pillow" in by_name, "missing Pillow source")
     root = by_name[project["name"]]
     require(
         root["source"] == {"editable": "."} and root["version"] == project["version"],
@@ -282,21 +318,38 @@ def python_inventory(project: Json, lock: Path) -> bytes:
                 name, package["version"], "workspace", usage="project"
             )
             continue
+        require(bool(uses[name]), "unreachable uv package")
+        usage = ",".join(sorted(uses[name]))
+        if name == "pillow" and archive is not None:
+            url, digest = archive
+            require(
+                package.get("version") == "13.1.0.dev0"
+                and package.get("source") == {"url": url}
+                and package.get("sdist") == {"hash": f"sha256:{digest}"}
+                and "wheels" not in package,
+                "unapproved Pillow source",
+            )
+            item = component(name, package["version"], "github", usage=usage)
+            item["externalReferences"] = [
+                {"type": "distribution", "url": url, "hashes": hashes(digest)}
+            ]
+            items[name] = item
+            continue
         require(
             package["source"] == {"registry": "https://pypi.org/simple"},
             "unexpected Python registry",
         )
-        require(bool(uses[name]), "unreachable uv package")
-        item = component(
-            name, package["version"], "pypi", usage=",".join(sorted(uses[name]))
-        )
+        item = component(name, package["version"], "pypi", usage=usage)
         files = [*package.get("wheels", ())]
         if "sdist" in package:
             files.append(package["sdist"])
         refs = []
         for file in files:
             require(
-                bool(
+                isinstance(file, dict)
+                and isinstance(file.get("url"), str)
+                and isinstance(file.get("hash"), str)
+                and bool(
                     re.fullmatch(
                         r"https://files\.pythonhosted\.org/packages/[a-zA-Z0-9_+%./-]+",
                         file["url"],
@@ -323,7 +376,7 @@ def python_inventory(project: Json, lock: Path) -> bytes:
             lock,
             data,
             basis="uv-lock-marker-union",
-            manifest_sha256=sha(lock.with_name("pyproject.toml").read_bytes()),
+            manifest_sha256=sha(manifest),
         ),
         items,
         edges,

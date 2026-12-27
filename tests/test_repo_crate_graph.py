@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import tomllib
 from typing import Any
 import zipfile
 
@@ -536,7 +537,8 @@ read = [{name = "a"}]
 [package.dev-dependencies]
 dev = [{name = "a", extra = ["binary"]}]
 """
-    for name in ("a", "b"):
+    # A checkout with no source constraint resolves Pillow from PyPI.
+    for name in ("a", "pillow"):
         text += f"""
 [[package]]
 name = "{name}"
@@ -545,7 +547,7 @@ source = {{ registry = "https://pypi.org/simple" }}
 wheels = [{{ url = "https://files.pythonhosted.org/packages/{name}.whl", hash = "sha256:{"0" * 64}" }}]
 """
         if name == "a":
-            text += '[package.optional-dependencies]\nbinary = [{name = "b"}]\n'
+            text += '[package.optional-dependencies]\nbinary = [{name = "pillow"}]\n'
     lock.write_text(text, "utf-8")
     data = supply.python_inventory(project, lock)
     doc = json.loads(data)
@@ -556,7 +558,12 @@ wheels = [{{ url = "https://files.pythonhosted.org/packages/{name}.whl", hash = 
         if p["name"] == "pietto:usage"
     }
     assert uses["a"] == "extra:read,tool:dev"
-    assert uses["b"] == "tool:dev"
+    assert uses["pillow"] == "tool:dev"
+    (image,) = (c for c in doc["components"] if c["name"] == "pillow")
+    assert image["bom-ref"] == "pypi:pillow@1"
+    (ref,) = image["externalReferences"]
+    assert ref["url"] == "https://files.pythonhosted.org/packages/pillow.whl"
+    assert ref["hashes"] == [{"alg": "SHA-256", "content": "0" * 64}]
     out = tmp_path / "inventory"
     docs = {"python.cdx.json": data}
     supply.write_or_check(out, docs, False)
@@ -581,9 +588,52 @@ wheels = [{{ url = "https://files.pythonhosted.org/packages/{name}.whl", hash = 
         )
         with pytest.raises(supply.Refused, match="optional"):
             supply.python_inventory(project, lock)
-    lock.write_text(text.replace("https://pypi.org/simple", "file:///private"), "utf-8")
-    with pytest.raises(supply.Refused, match="registry"):
+    base, header, image_text = text.rpartition("[[package]]")
+    for bad, message in (
+        (image_text.replace("https://pypi.org/simple", "file:///private"), "registry"),
+        (image_text.replace("files.pythonhosted.org", "example.org"), "artifact"),
+        (image_text.replace("0" * 64, "bad"), "SHA-256"),
+        (image_text.replace('"sha256:' + "0" * 64 + '"', "42"), "artifact"),
+    ):
+        lock.write_text(base + header + bad, "utf-8")
+        with pytest.raises(supply.Refused, match=message):
+            supply.python_inventory(project, lock)
+    lock.write_text(text, "utf-8")
+    (tmp_path / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
+    with pytest.raises(supply.Refused, match="Pillow"):
         supply.python_inventory(project, lock)
+
+
+def test_plot_dependency_inventory_checks_the_source_and_hash(
+    supply: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(supply, "ROOT", tmp_path)
+    manifest = (ROOT / "pyproject.toml").read_text("utf-8")
+    (tmp_path / "pyproject.toml").write_text(manifest, "utf-8")
+    project = tomllib.loads(manifest)["project"]
+    text = (ROOT / "uv.lock").read_text("utf-8")
+    lock = tmp_path / "uv.lock"
+    lock.write_text(text, "utf-8")
+    doc = json.loads(supply.python_inventory(project, lock))
+    (image,) = (c for c in doc["components"] if c["name"] == "pillow")
+    (ref,) = image["externalReferences"]
+    assert ref["url"].startswith("https://github.com/python-pillow/Pillow/archive/")
+    digest = ref["hashes"][0]["content"]
+    assert f"{ref['url']}#sha256={digest}" in manifest
+    source = 'source = { url = "' + ref["url"] + '" }'
+    archive_hash = f'"sha256:{digest}"'
+    for wrong in (
+        text.replace(ref["url"], "https://example.org/unapproved.tar.gz", 1),
+        text.replace(ref["url"], "https://example.org/unapproved.tar.gz"),
+        text.replace(digest, "0" * 64),
+        text.replace(source, 'source = { registry = "https://pypi.org/simple" }'),
+        text.replace(source, "source = []"),
+        text.replace(f"sdist = {{ hash = {archive_hash} }}", "sdist = []"),
+        text.replace(archive_hash, "42"),
+    ):
+        lock.write_text(wrong, "utf-8")
+        with pytest.raises(supply.Refused, match="Pillow"):
+            supply.python_inventory(project, lock)
 
 
 def test_inventory_binds_the_wheels_even_if_the_sums_are_recomputed(
