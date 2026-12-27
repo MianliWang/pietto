@@ -42,7 +42,7 @@ pub const MAX_CHAIN_EXPRESSIONS: usize = 200_000;
 /// `nodes` is the arena `ast` names (blueprint 3.6). `source` is the text
 /// `parse_file` read; like Python's `compare=False` field it is not part of
 /// the result's identity.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ParseResult {
     pub changes: Vec<crate::change::Change>,
     pub ast: Option<Id<Script>>,

@@ -15,7 +15,7 @@ import pytest
 from _pietto_project_package import _TreePackage, _write_package_tree
 from _pietto_sql_measures import MODELS, TARGETS, contract, schema, write_project
 from pietto.cli import main
-from pietto.compiler import SqlEmission, compile_request, compile_sql
+from pietto.compiler import ProjectSession, SqlEmission, compile_request, compile_sql
 
 EXPORTS = "export (model orders, model lineitem)\n"
 M09: dict[str, Any] = {
@@ -150,7 +150,9 @@ def _project(root: Path, target: str = "postgres", **files: str) -> Path:
     return write_project(root, target, {"main.pietto": models, **files})
 
 
-def _request(root: Path, document: Any, target: str = "postgres", **options: Any):
+def _request(
+    root: Path | ProjectSession, document: Any, target: str = "postgres", **options: Any
+):
     data = document if isinstance(document, bytes) else json.dumps(document).encode()
     return compile_request(
         root,
@@ -574,6 +576,11 @@ def test_errors_of_the_project_keep_their_place(tmp_path: Path) -> None:
     assert {error["location"]["path"] for error in found["diagnostics"]} == {
         "other.pietto"
     }
+    session = ProjectSession(root)
+    assert _decoded(_request(session, M09)) == found
+    (root / "other.pietto").unlink()
+    for request in [M09, {**M09, "model": "absent"}, {**M09, "limit": 3}]:
+        assert _request(session, request) == _request(root, request)
 
 
 def test_no_file_takes_the_place_of_the_query(tmp_path: Path) -> None:

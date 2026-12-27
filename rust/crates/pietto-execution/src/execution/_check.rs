@@ -17,7 +17,7 @@ use pietto_emit::_project::project_duckdb_emission::{
     self as duckdb, DuckDBExecutionFacts, DuckDBSource, DuckDBSourceField,
     prepare_duckdb_live_template,
 };
-use pietto_emit::_project::project_sql_emission_cli::compile_project_checks;
+use pietto_emit::_project::project_sql_emission_cli::{ModuleParses, compile_project_checks};
 use pietto_emit::_project::project_sqlite_decimals as decimals;
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_check_execution::{
@@ -103,6 +103,7 @@ pub fn compile_checks(
     emission_contract: &Value,
     constants: &[(PyStr, PyStr)],
     supported: &[CompiledValue],
+    parses: Option<&mut ModuleParses>,
 ) -> Result<Arc<CompiledChecks>, CompileQueryError> {
     let selectors = [("module", module), ("name", name)];
     let mut arguments: Vec<_> = (selectors.into_iter())
@@ -138,6 +139,7 @@ pub fn compile_checks(
                     &family,
                     &text(emission_contract).unwrap_or_default(),
                     constants,
+                    parses,
                     take,
                 )
                 .map_err(|(rule, found)| rejected(&rule, &Outcome::EmissionOutcome(found), &family))

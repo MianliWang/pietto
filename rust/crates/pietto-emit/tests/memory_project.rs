@@ -113,6 +113,7 @@ pub(crate) fn emissions(
         &[],
         policy,
         "v2",
+        None,
     );
     let inputs = canonical(&inputs?);
     let (memory, memory_main_emits, read) = emit_inputs_as_main(&inputs);
@@ -602,6 +603,7 @@ fn a_package_root_gives_no_inputs() {
         &[],
         POLICIES[0].1,
         "v2",
+        None,
     );
     let Outcome::EmissionOutcome(outcome) = outcome else {
         panic!("a PostgreSQL outcome")

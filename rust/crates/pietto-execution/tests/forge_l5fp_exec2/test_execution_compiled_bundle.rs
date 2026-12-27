@@ -114,6 +114,7 @@ pub fn emitted(key: &str, main: impl Fn(&str) -> String) -> Option<Arc<dyn Emiss
         &[],
         policy,
         "v2",
+        None,
     )
     .unwrap_or_else(|e| panic!("emit_live {key}: {e:?}"));
     let Outcome::EmissionOutcome(outcome) = outcome else {

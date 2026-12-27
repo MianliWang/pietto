@@ -165,6 +165,13 @@ notifications cause a new analysis. The
 [editor facts contract](spec/lsp-editor-facts-v1.md) defines the exact
 availability and client-capability rules.
 
+For schema-2 projects the server can reuse a module's parsed syntax
+while you edit another file. Each root has its own in-memory cache.
+The server chooses the current open buffer or disk text for each path
+before checking for a match. Closing a buffer restores the disk version.
+Each pass still checks the project together and computes fresh diagnostics
+and editor facts, including for unchanged files that import an edited one.
+
 Formatting a document formats the text in the editor, not the file on disk:
 the server answers with one edit of the whole buffer that gives what
 `pietto fmt` prints for that text, with no edit when the buffer is already

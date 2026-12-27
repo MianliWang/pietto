@@ -422,6 +422,7 @@ pub fn compiled_template_of(source: &str, contract: &str, refined: bool) -> Buil
         &[],
         "bind-safe",
         "v2",
+        None,
     )
     .expect("emit_live");
     let Outcome::EmissionOutcome(emitted) = &outcome else {

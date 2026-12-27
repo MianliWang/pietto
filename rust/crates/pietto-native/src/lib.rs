@@ -31,6 +31,7 @@ pyo3::create_exception!(
 #[pyo3::pymodule]
 mod _native {
     use pietto_cli_core::cli::on_command_stack;
+    use pietto_emit::_project::project_sql_emission_cli::ModuleParses;
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyInt, PyMapping, PyString};
 
@@ -116,6 +117,29 @@ mod _native {
         Ok(())
     }
 
+    /// Only an explicit Python project session owns a syntax cache. No Python
+    /// object, open file or project-wide result is kept here.
+    #[pyclass(frozen, module = "pietto._native")]
+    struct _ModuleParses {
+        state: std::sync::Mutex<ModuleParses>,
+    }
+
+    // Concurrent calls can compile independently. An unavailable cache
+    // costs a fresh parse and cannot affect the document.
+    fn session(parses: Option<&_ModuleParses>) -> Option<std::sync::MutexGuard<'_, ModuleParses>> {
+        parses.and_then(|p| p.state.try_lock().ok())
+    }
+
+    #[pymethods]
+    impl _ModuleParses {
+        #[new]
+        fn new() -> Self {
+            Self {
+                state: std::sync::Mutex::default(),
+            }
+        }
+    }
+
     /// Seam S-C2 (`project.emit.<dialect>`, `api.compiler`): `run_project_emit_sql` of
     /// `_project/project_sql_emission_cli.py` as `(exit_code, stdout, stderr, written)`, with
     /// the shell's `shutil.get_terminal_size().columns`; argparse text follows this interpreter's
@@ -124,12 +148,13 @@ mod _native {
     /// raises `UnicodeEncodeError`, as Python's `canonical` does. `request` is what `--request -`
     /// reads.
     #[pyfunction]
-    #[pyo3(signature = (arguments, columns, request=None))]
+    #[pyo3(signature = (arguments, columns, request=None, parses=None))]
     fn run_project_emit_sql<'py>(
         py: Python<'py>,
         arguments: Vec<Bound<'py, PyString>>,
         #[pyo3(from_py_with = terminal_width)] columns: i64,
         request: Option<Vec<u8>>,
+        parses: Option<&_ModuleParses>,
     ) -> PyResult<(i64, Bound<'py, PyBytes>, Bound<'py, PyAny>, bool)> {
         let info = py.version_info();
         let python = pietto_argparse::Version(info.major, info.minor, info.patch);
@@ -140,6 +165,7 @@ mod _native {
                     &arguments,
                     columns,
                     python,
+                    session(parses).as_deref_mut(),
                     &mut || request.clone(),
                 )
             })
@@ -940,6 +966,7 @@ mod _native {
     /// `("compile", status, emission, text)`. A `str` with a lone surrogate keeps it, as the
     /// CLI's argv does.
     #[pyfunction]
+    #[pyo3(signature = (project, module, kind, name, dialect, emission_contract, literal_policy, rewrite_rules, constants, parses=None))]
     #[allow(clippy::too_many_arguments)] // compile_query's arguments, in its order
     fn compile_query<'py>(
         py: Python<'py>,
@@ -952,6 +979,7 @@ mod _native {
         literal_policy: &Bound<'py, PyAny>,
         rewrite_rules: &Bound<'py, PyAny>,
         constants: &Bound<'py, PyAny>,
+        parses: Option<&_ModuleParses>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let checked = project_value(project)?;
         let named = [
@@ -1008,6 +1036,7 @@ mod _native {
                     rewrite_rules,
                     &constants,
                     &compatibility,
+                    session(parses).as_deref_mut(),
                 )
             })
         });
@@ -1042,6 +1071,8 @@ mod _native {
 
     /// `pietto.execution.compile_checks`: `("ok", checks)` or a refusal as [`compile_query`]'s.
     #[pyfunction]
+    #[pyo3(signature = (project, module, name, dialect, emission_contract, constants, parses=None))]
+    #[allow(clippy::too_many_arguments)] // compile_checks' arguments, in its order
     fn compile_checks<'py>(
         py: Python<'py>,
         project: &Bound<'py, PyAny>,
@@ -1050,6 +1081,7 @@ mod _native {
         dialect: &Bound<'py, PyAny>,
         emission_contract: &Bound<'py, PyAny>,
         constants: &Bound<'py, PyAny>,
+        parses: Option<&_ModuleParses>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let checked = project_value(project)?;
         let (module, name) = (value(module)?, value(name)?);
@@ -1083,6 +1115,7 @@ mod _native {
                     &contract,
                     &constants,
                     &compatibility,
+                    session(parses).as_deref_mut(),
                 )
             })
         });

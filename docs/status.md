@@ -31,8 +31,18 @@ the conditions for further work.
 | Phase95 | [Change blocks](language.md#change-blocks) and `emit-change` for SQL review. [Legacy script inspection](phases/phase-95/completion-audit.md) in the separate tool workspace. No database writes. |
 | Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities and SQL compilation. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
-| Phase104 | [Contract comparison](../tools/pietto-review/IMPORT.md#compare-two-contracts) in the current checkout. Compares supplied snapshots and optional key dependencies offline. Live drift and reader compatibility remain unverified. |
-| Phase105 | [Offline migration trial](../tools/pietto-review/IMPORT.md) in a separate Linux workspace. All four targets support selected projections and filters. PostgreSQL adds joins, aggregates and closed CTEs, with a separate path for compiled dbt models. MySQL adds integer joins, grouped counts and single decimal totals with an explicit key assumption. DuckDB adds integer joins, grouped counts and [sums with an explicit result width](../tools/pietto-review/IMPORT.md#duckdb-sums). The importer stays outside the wheel. |
+
+## In the checkout since `0.2.8`
+
+These alpha features are available in a wheel built from the current source.
+The published `0.2.8` wheels predate them.
+
+| Work | Scope and limits |
+| --- | --- |
+| Incremental parsing | [Python project sessions](spec/python-compile-api-v1.md#incremental-parsing), the language server and the standalone [batch tool](../tools/pietto-review/CACHE.md) reuse unchanged local modules. Each call checks the whole project. |
+| Models and measures | [Model orders and their lines](models.md) at different grains. Inspect the [catalog](spec/semantic-catalog-v1.md) with `pietto describe` or [request measures](spec/request-v1.md) with `emit-sql --request`. |
+| Offline comparison | [Compare contracts](import.md#compare-two-contracts) from supplied snapshots or [compare result files](import.md#compare-two-results) with duplicate counts. Check live schema changes, ordering and downstream readers separately. |
+| SQL migration | [`pietto import`](import.md) scans SQL files and converts [supported statements](import.md#see-what-converts) or [built dbt projects](import.md#convert-a-dbt-project). Conversion runs no SQL. The separate [Linux review tool](../tools/pietto-review/IMPORT.md) checks a converted directory for edits. |
 
 ## Publication history
 

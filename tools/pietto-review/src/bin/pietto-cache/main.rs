@@ -10,7 +10,7 @@ mod disk;
 
 use pietto_cli_core::cli::on_command_stack;
 use pietto_emit::_project::project_sql_emission_cli::{
-    _EmissionContext, DEFAULT_RULES, POLICIES, PreparedBatch, REWRITE_RULES,
+    _EmissionContext, DEFAULT_RULES, ModuleParses, POLICIES, PreparedBatch, REWRITE_RULES,
 };
 use pietto_project_core::_project::trusted_source::require_trusted_sources;
 use sha2::{Digest, Sha256};
@@ -132,6 +132,7 @@ fn key(args: &Args, c: &_EmissionContext) -> Option<(Key, std::path::PathBuf)> {
 
 #[derive(Default)]
 struct Session {
+    parses: ModuleParses,
     last: Option<(Key, Arc<Vec<u8>>)>,
 }
 
@@ -143,6 +144,7 @@ impl Session {
             // `parse` takes no `--set`: the constants keep the values of the hashed sources.
             &[],
             &args["--dialect"],
+            args.contains_key("--session").then_some(&mut self.parses),
         );
         let mut status = "bypass";
         let mut slot = None;

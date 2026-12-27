@@ -57,6 +57,7 @@ fn test_complete_admitted_family_correspondence() {
                 &[],
                 "preserve",
                 "v2",
+                None,
             )
             .expect("live emission");
             let template = live_template(&outcome, &crate::forge::supported())

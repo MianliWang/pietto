@@ -20,7 +20,7 @@ use pietto_emit::_project::project_duckdb_emission::{
     execution_facts, prepare_duckdb_live_template,
 };
 use pietto_emit::_project::project_sql_emission_cli::{
-    _render_failure, DEFAULT_RULES, serialize_emission,
+    _render_failure, DEFAULT_RULES, ModuleParses, serialize_emission,
 };
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution_template::ExecutionTemplate;
@@ -320,6 +320,7 @@ pub fn compile_query_at(
     rewrite_rules: &Value,
     constants: &[(pyvalue::PyStr, pyvalue::PyStr)],
     supported: &[CompiledValue],
+    parses: Option<&mut ModuleParses>,
 ) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
     pietto_semantic::semantic::type_aliases::with_caller_frames(frames, || {
         compile_query_with(
@@ -333,6 +334,7 @@ pub fn compile_query_at(
             rewrite_rules,
             constants,
             supported,
+            parses,
         )
     })
 }
@@ -363,6 +365,7 @@ pub fn compile_query(
         &Value::Str(DEFAULT_RULES.into()),
         &[],
         supported,
+        None,
     )
 }
 
@@ -379,6 +382,7 @@ fn compile_query_with(
     rewrite_rules: &Value,
     constants: &[(pyvalue::PyStr, pyvalue::PyStr)],
     supported: &[CompiledValue],
+    parses: Option<&mut ModuleParses>,
 ) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
     _checked_arguments(
         project,
@@ -414,6 +418,7 @@ fn compile_query_with(
             constants,
             &choice(literal_policy),
             &choice(rewrite_rules),
+            parses,
         );
         let refused = |error: &PlanRaised, preparing| {
             CompileQueryError::RequestRejected(RequestRejected::new(request_failure(

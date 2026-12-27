@@ -8,6 +8,7 @@ import os
 
 from pietto import _native as _extension
 from pietto._native import CompiledChecks
+from pietto.compiler import _module_parses
 from pietto.execution._access import (
     DuckDBArrowInput,
     DuckDBArrowResources,
@@ -95,7 +96,13 @@ def compile_checks(
     """
     (checks,) = _native_result(
         _extension.compile_checks(
-            project, module, name, dialect, emission_contract, constants
+            project,
+            module,
+            name,
+            dialect,
+            emission_contract,
+            constants,
+            _module_parses(project),
         )
     )
     return checks

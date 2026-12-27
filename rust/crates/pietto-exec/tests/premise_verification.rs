@@ -225,6 +225,7 @@ fn template_on(family: &str, dir: &Path) -> Arc<ExecutionTemplate> {
         &[],
         "preserve",
         "v2",
+        None,
     )
     .expect("emitted");
     (live_template(&outcome, &supported()).expect("a template"))
@@ -448,6 +449,7 @@ fn an_attempt_compares_the_columns_that_its_sql_names() {
             &[],
             "preserve",
             "v2",
+            None,
         ) else {
             continue;
         };
@@ -2213,6 +2215,7 @@ fn holds_the_authored_statement(name: &str, query: &str, written: &str) {
             &[],
             "preserve",
             rules,
+            None,
         )
         .expect("emitted");
         let template = live_template(&outcome, &supported()).expect("a template");

@@ -67,8 +67,14 @@ def run_file(
 def run_path(
     seam: str, path: str, output_format: str, check: bool, write: bool
 ) -> tuple[int, bytes, bytes]: ...
+
+class _ModuleParses: ...
+
 def run_project_emit_sql(
-    arguments: Sequence[str], columns: int, request: bytes | None = None
+    arguments: Sequence[str],
+    columns: int,
+    request: bytes | None = None,
+    parses: _ModuleParses | None = None,
 ) -> tuple[int, bytes, str, bool]: ...
 def parse_source(source: str, path: str | None) -> list[_Diagnostic]: ...
 def serve_lsp(
@@ -145,6 +151,7 @@ def compile_query(
     literal_policy: str,
     rewrite_rules: str,
     constants: Mapping[str, str] | None,
+    parses: _ModuleParses | None = None,
 ) -> _Query | _Compile: ...
 def export_bundle(
     template: CompiledTemplate,
@@ -194,6 +201,7 @@ def compile_checks(
     dialect: str,
     emission_contract: str,
     constants: Mapping[str, str] | None,
+    parses: _ModuleParses | None = None,
 ) -> tuple[Literal["ok"], CompiledChecks] | _Request | _Compile: ...
 def check(
     rules: CompiledChecks,

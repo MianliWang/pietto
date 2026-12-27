@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use pietto_emit::_project::project_duckdb_emission::TemplateFacts;
 use pietto_emit::_project::project_sql_emission_cli::{
-    POLICIES, emit_inputs_as_main, emit_project_with_inputs,
+    ModuleParses, POLICIES, emit_inputs_as_main, emit_project_with_inputs,
 };
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
@@ -124,6 +124,7 @@ pub fn emit_live(
     settings: &[(PyStr, PyStr)],
     policy: &str,
     rewrite_rules: &str,
+    parses: Option<&mut ModuleParses>,
 ) -> Result<(Outcome, Option<bool>, bool, Option<CompileInputs>), Raised> {
     let policy = (POLICIES.iter().find(|(key, _)| *key == policy))
         .ok_or_else(|| Raised::new("KeyError", &format!("'{policy}'")))?
@@ -138,6 +139,7 @@ pub fn emit_live(
         settings,
         policy,
         rewrite_rules,
+        parses,
     ))
 }
 

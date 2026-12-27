@@ -73,6 +73,12 @@ To get only the SQL emission document of a project's tables and queries,
 without preparing an execution, use `pietto.compiler.compile_sql()` or
 `compile_all_sql()` ([Python compile API](spec/python-compile-api-v1.md)).
 
+For repeated compilation, `compile_query()` and `compile_checks()` accept
+the same [ProjectSession](spec/python-compile-api-v1.md#incremental-parsing)
+as the SQL compiler. Only unchanged local modules can reuse parsed syntax.
+Every call checks current inputs. An existing compiled query or bundle
+keeps its own inputs and gains no dependency on the session.
+
 From the freeze release `0.2.3` these names of `pietto.execution` are
 frozen: `compile_query`, `execute`, `load_bundle`, `export_bundle`,
 `CompiledQuery`, `QueryBundle`, `ResultBatch`, `ResultHandle`, `Outcome`,

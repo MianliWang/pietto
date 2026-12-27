@@ -17,7 +17,7 @@ use pietto_project::_editor_facts::{
     EditorDeclaration, EditorFacts, EditorLink, EditorUse, lower_file_relations, single_file_editor_facts,
 };
 use pietto_project::_project::check::{
-    ProjectDiagnosticsReport, ProjectEditorDiagnostics, check_project_editor_diagnostics, selected_project_paths,
+    ModuleParses, ProjectDiagnosticsReport, ProjectEditorDiagnostics, editor_diagnostics, selected_project_paths,
 };
 use pietto_project::_project_explain::lineage::Leaf;
 use pietto_project::py::StrOrPath as ProjectStrOrPath;
@@ -1061,6 +1061,7 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     exit_code: Option<i64>,
     roots: Vec<PurePath>,
     real_roots: Vec<PurePath>,
+    parses: HashMap<usize, ModuleParses>,
     related: bool,
     hover_plaintext: bool,
     hierarchical_symbols: bool,
@@ -1216,6 +1217,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             exit_code: None,
             roots: Vec::new(),
             real_roots: Vec::new(),
+            parses: HashMap::new(),
             related: false,
             hover_plaintext: false,
             hierarchical_symbols: false,
@@ -1738,7 +1740,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// URIs has no one buffer: it is checked from the disk, and each URI gets only the alias
     /// error. A path that two entries name is checked from the disk too, and gets only the
     /// names error.
-    fn _check_root(&self, index: usize) -> (Option<Arc<ProjectEditorDiagnostics>>, Vec<HashSet<PurePath>>) {
+    fn _check_root(&mut self, index: usize) -> (Option<Arc<ProjectEditorDiagnostics>>, Vec<HashSet<PurePath>>) {
         let root = &self.roots[index];
         let overlays = self._overlays(index);
         // shortcut: Python's `except OSError` (no result) waits for lane pbase's signature of
@@ -1746,7 +1748,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let checked = os_path(root).ok().map(|root| {
             #[cfg(test)]
             let _step = seam::Step::enter("check_project_editor_diagnostics", &seam::overlays(&overlays));
-            check_project_editor_diagnostics(&ProjectStrOrPath::Path(root), &overlays)
+            editor_diagnostics(&ProjectStrOrPath::Path(root), &overlays, self.parses.entry(index).or_default())
         });
         let selections = self
             .roots

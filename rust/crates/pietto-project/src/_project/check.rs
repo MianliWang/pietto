@@ -11,6 +11,9 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+mod parses;
+pub use parses::ModuleParses;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -206,7 +209,17 @@ pub fn check_project_editor_diagnostics(
     root: &crate::py::StrOrPath,
     overlays: &IndexMap<PyStr, String>,
 ) -> Arc<ProjectEditorDiagnostics> {
-    let mut passes = vec![_check_pass(root, &BTreeSet::new(), overlays)];
+    editor_diagnostics(root, overlays, &mut ModuleParses::default())
+}
+
+/// Share only file-local syntax across editor epochs and partial passes.
+/// The project check still resolves every overlay and rebuilds all editor facts.
+pub fn editor_diagnostics(
+    root: &crate::py::StrOrPath,
+    overlays: &IndexMap<PyStr, String>,
+    parses: &mut ModuleParses,
+) -> Arc<ProjectEditorDiagnostics> {
+    let mut passes = vec![_check_pass(root, &BTreeSet::new(), overlays, parses)];
     let paths: Vec<PyStr> = passes[0]
         .parse
         .inputs
@@ -238,7 +251,7 @@ pub fn check_project_editor_diagnostics(
         if paths.iter().all(|path| left_out.contains(path)) {
             break;
         }
-        passes.push(_check_pass(root, &left_out, overlays));
+        passes.push(_check_pass(root, &left_out, overlays, parses));
     }
     let left_out: BTreeSet<PyStr> = failed.union(&blocked).cloned().collect();
     let checked: HashMap<&PyStr, usize> = passes
@@ -381,6 +394,7 @@ pub fn _check_pass(
     root: &crate::py::StrOrPath,
     excluded: &BTreeSet<PyStr>,
     overlays: &IndexMap<PyStr, String>,
+    parses: &mut ModuleParses,
 ) -> _Pass {
     let mut ast = Ast::new();
     #[cfg(feature = "forge-counters")]
@@ -400,6 +414,7 @@ pub fn _check_pass(
         None,
         Some(&mut checks),
         None,
+        Some(parses),
     );
     let parse = with_import_hints(&ast, parse);
     let mut related = module_related_locations(
@@ -1075,6 +1090,7 @@ pub fn _check_project_parse_only(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1120,6 +1136,7 @@ pub fn parse_with_checks(
         None,
         Some(&mut checks),
         None,
+        None,
     );
     (with_import_hints(ast, result), checks)
 }
@@ -1139,6 +1156,7 @@ pub fn parse_for_sql(
     admission: ProjectAdmission,
     settings: &[ConstantSetting],
     anchor_ints: bool,
+    parses: Option<&mut ModuleParses>,
 ) -> (
     Arc<ProjectParseCheckResult>,
     Option<SignedInputs>,
@@ -1159,6 +1177,7 @@ pub fn parse_for_sql(
         anchor_ints.then_some(&mut signed),
         Some(&mut checks),
         Some(&mut rules),
+        parses,
     );
     (with_import_hints(ast, parsed), signed, checks, rules)
 }
@@ -1217,6 +1236,7 @@ pub fn read_memory_project(
         anchor_ints.then_some(&mut signed),
         Some(&mut checks),
         Some(&mut rules),
+        None,
     );
     Ok((with_import_hints(ast, parsed), signed, checks, rules))
 }
@@ -1587,6 +1607,7 @@ pub fn describe_project(
         None,
         Some(&mut checks),
         None,
+        None,
     );
     let parse = with_import_hints(ast, parse);
     let mut found = DescribedProject {
@@ -1846,6 +1867,7 @@ fn read_project(
     signed: Option<&mut Option<SignedInputs>>,
     checks: Option<&mut Option<CheckInputs>>,
     rules: Option<&mut Option<RuleInputs>>,
+    parses: Option<&mut ModuleParses>,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
@@ -1901,6 +1923,7 @@ fn read_project(
         signed,
         checks,
         rules,
+        parses,
     )
 }
 
@@ -1919,6 +1942,7 @@ fn read_selection(
     signed: Option<&mut Option<SignedInputs>>,
     checks: Option<&mut Option<CheckInputs>>,
     rules: Option<&mut Option<RuleInputs>>,
+    parses: Option<&mut ModuleParses>,
 ) -> Arc<ProjectParseCheckResult> {
     let (Some(pinned_root), Some(index)) =
         (&selection.pinned_root, &selection.selected_input_index)
@@ -1926,6 +1950,13 @@ fn read_selection(
         return _selection_resource_error(selection);
     };
     let explicit_modules = selection.compilation_mode == ProjectCompilationMode::ExplicitModules;
+    // Keep package compilation and in-memory project snapshots on their ordinary
+    // paths. An editor overlay still passes through _overlay_source on every read.
+    let mut parses =
+        parses.filter(|_| explicit_modules && package.is_none() && snapshots.is_none());
+    if let Some(parses) = &mut parses {
+        parses.select(pinned_root, index);
+    }
     // Every input is read and admitted first, so imports bind each def to its declaring module
     // before any def call is inlined; each input still reports in selected order.
     let mut read: Vec<_Read> = Vec::new();
@@ -1955,6 +1986,7 @@ fn read_selection(
             explicit_modules,
             editor.as_deref_mut(),
             &mut chain_expressions_left,
+            parses.as_deref_mut().filter(|_| verified.is_none()),
         );
         let stop = matches!(&outcome, _Read::Outcome(found) if found.3.first().is_some_and(|error| error.path.is_none()));
         read.push(outcome);
@@ -3408,6 +3440,7 @@ pub fn _read_selected_input(
         explicit_modules,
         None,
         &mut { MAX_CHAIN_EXPRESSIONS },
+        None,
     )
 }
 
@@ -3420,6 +3453,7 @@ fn read_input(
     explicit_modules: bool,
     editor: Option<&mut Vec<EditorModule>>,
     chain_expressions_left: &mut usize,
+    parses: Option<&mut ModuleParses>,
 ) -> _Read {
     let path = &selected_input.identity.path;
     let failed = || {
@@ -3450,11 +3484,11 @@ fn read_input(
             }
         },
     };
-    let parse_result = parse_project_source(
-        source_text(&trusted_source),
-        Some(DiagStrOrPath::Str(path)),
-        chain_expressions_left,
-    );
+    let text = source_text(&trusted_source);
+    let parse_result = match parses {
+        Some(parses) => parses.parse(path, text, chain_expressions_left),
+        None => parse_project_source(text, Some(DiagStrOrPath::Str(path)), chain_expressions_left),
+    };
     let diagnostics: Vec<Arc<Diagnostic>> = parse_result
         .diagnostics
         .iter()

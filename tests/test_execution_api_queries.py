@@ -21,6 +21,7 @@ import pytest
 import _pietto_execution_api as api
 import _pietto_sql_emission as emission_cases
 import _pietto_sql_enums as enums
+from pietto.compiler import ProjectSession
 import pietto.execution as execution
 
 PASSWORD = "pw-8c41d2-never-shown"
@@ -1457,6 +1458,33 @@ def test_a_bundle_names_the_constants_that_were_set(tmp_path):
     assert query.emission != build().emission
     with pytest.raises(execution.CompileRejected, match="no top-level constant nope"):
         build(nope="1")
+
+
+def test_a_project_session_tracks_the_live_inputs_of_a_bundle(tmp_path):
+    root = constants_example(tmp_path)
+    session = ProjectSession(root)
+    limits = root / "limits.pietto"
+    original = limits.read_bytes()
+
+    def build(project):
+        return execution.export_bundle(compiled(project, kind="query"))
+
+    first = build(session)
+    assert first == build(root)
+    limits.write_bytes(original.replace(b"Int = 1", b"Int = 9"))
+    updated = build(session)
+    assert updated == build(root)
+    assert updated.producer != first.producer and updated.pin != first.pin
+    assert execution.export_bundle(load(first)) == first
+
+    limits.unlink()
+    with pytest.raises(execution.CompileRejected) as cached:
+        build(session)
+    with pytest.raises(execution.CompileRejected) as fresh:
+        build(root)
+    assert cached.value.emission == fresh.value.emission
+    limits.write_bytes(original)
+    assert build(session) == first
 
 
 def test_a_load_refuses_constants_that_an_export_does_not_write(tmp_path):

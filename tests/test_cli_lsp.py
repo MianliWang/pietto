@@ -910,11 +910,10 @@ def test_project_constants_and_models_are_outlined_and_read_across_modules(
         assert client.receive() is not None
     client.send(
         notify("textDocument/documentSymbol", textDocument={"uri": uri}) | {"id": 1},
-        changed(uri, text.replace("id < most", "note == low"), 2),
+        changed(uri, text.replace("id > low", "note == low"), 2),
     )
     while publishes(client.received, uri)[-1]["version"] != 2:
         assert client.receive() is not None
-    assert client.finish() == 0
     first, *_, last = publishes(client.received, uri)
     assert first["diagnostics"] == []
     symbols = response(client.received, 1)["result"]
@@ -927,6 +926,22 @@ def test_project_constants_and_models_are_outlined_and_read_across_modules(
     ]
     # The read is an Int, as the constant of the other module is.
     assert [item["code"] for item in last["diagnostics"]] == ["PIE-S2105"]
+    # The open importer stays at version 2. Changing just the dependency
+    # and closing its overlay must both refresh the importer's facts.
+    limits = (tmp_path / "limits.pietto").as_uri()
+    overlay = 'export constant least\nleast: Text = "a"\n'
+    for event, errors in [
+        (opened(limits, overlay), []),
+        (closed(limits), last["diagnostics"]),
+    ]:
+        count = len(publishes(client.received, uri))
+        client.send(event)
+        while len(publishes(client.received, uri)) == count:
+            assert client.receive() is not None
+        current = publishes(client.received, uri)[-1]
+        assert current["version"] == 2
+        assert current["diagnostics"] == errors
+    assert client.finish() == 0
 
 
 def _published(tmp_path: Path, text: str, schema: int | None) -> list[dict[str, Any]]:

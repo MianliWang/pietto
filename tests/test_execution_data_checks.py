@@ -26,6 +26,7 @@ import _pietto_sql_check_project as checked
 import _pietto_sql_instants as instants
 import _pietto_sql_time as time_forms
 from pietto import execution
+from pietto.compiler import ProjectSession
 
 # The rules whose count relies on a field without NULL or on a key.
 RELYING = {
@@ -47,7 +48,9 @@ def _pyarrow() -> Any:
     return pytest.importorskip("pyarrow", reason="the capture needs PyArrow")
 
 
-def _checks(root: Path, target: str, **selectors: Any) -> execution.CompiledChecks:
+def _checks(
+    root: Path | ProjectSession, target: str, **selectors: Any
+) -> execution.CompiledChecks:
     return execution.compile_checks(
         root, dialect=target, emission_contract="contract.json", **selectors
     )
@@ -657,9 +660,22 @@ def test_a_statement_past_its_limits_fails_and_names_its_rule(
 def test_every_rule_of_the_project_compiles_for_a_server(
     tmp_path: Path, target: str
 ) -> None:
-    checks = _checks(checked.project(tmp_path / "p", target), target)
+    root = checked.project(tmp_path / "p", target)
+    checks = _checks(root, target)
     expected = checked.violations(target, oracle.tables(1))
     assert [name for _, name, _ in checks.rules] == list(expected)
+    session = ProjectSession(root)
+    assert _checks(session, target).rules == checks.rules
+    parents = root / "a_parents.pietto"
+    text = parents.read_bytes()
+    parents.write_bytes(text.replace(b"source people,", b"source missing,"))
+    with pytest.raises(execution.CompileRejected) as cached:
+        _checks(session, target)
+    with pytest.raises(execution.CompileRejected) as fresh:
+        _checks(root, target)
+    assert cached.value.emission == fresh.value.emission
+    parents.write_bytes(text)
+    assert _checks(session, target).rules == checks.rules
 
 
 @pytest.mark.parametrize(

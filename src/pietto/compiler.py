@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pietto import _native
 
 __all__ = (
+    "ProjectSession",
     "SqlEmission",
     "compile_all_sql",
     "compile_request",
@@ -47,6 +48,37 @@ class SqlEmission:
 
     status: str
     document: bytes
+
+
+def _root(project: str | os.PathLike[str]) -> str:
+    root = os.fspath(project)
+    if not isinstance(root, str):
+        raise TypeError("project must be a str or os.PathLike[str] path")
+    return str.__str__(root)
+
+
+class ProjectSession(os.PathLike[str]):
+    """A project path with optional incremental parsing (alpha).
+
+    Pass the same instance as the project to compile_sql(), compile_all_sql(),
+    compile_request() and pietto.execution's compile_query() and compile_checks().
+    Each call reads the current inputs and checks the entire project.
+    Only unchanged local modules can reuse parsed syntax.
+    Discard the session to release its in-memory state.
+    """
+
+    __slots__ = ("_parses", "_path")
+
+    def __init__(self, project: str | os.PathLike[str]) -> None:
+        self._path = _root(project)
+        self._parses = _native._ModuleParses()
+
+    def __fspath__(self) -> str:
+        return self._path
+
+
+def _module_parses(project: object) -> _native._ModuleParses | None:
+    return project._parses if type(project) is ProjectSession else None
 
 
 def compile_sql(
@@ -166,19 +198,17 @@ def _emit(
     *flags: str,
     **options: str,
 ) -> SqlEmission:
-    root = os.fspath(project)
-    if not isinstance(root, str):
-        raise TypeError("project must be a str or os.PathLike[str] path")
+    root = _root(project)
     # The --option=value form keeps a value such as "-h", "--" or "--all" a value;
     # str.__str__ passes a str subclass as its string value, not its __format__.
-    arguments = ["--project=" + str.__str__(root), *flags]
+    arguments = ["--project=" + root, *flags]
     for key, value in options.items():
         if not isinstance(value, str):
             raise TypeError(f"{key} must be a str")
         arguments.append(f"--{key.replace('_', '-')}=" + str.__str__(value))
     arguments.append("--format=json")
     exit_code, stdout, _, _ = _native.run_project_emit_sql(
-        arguments, shutil.get_terminal_size().columns, stdin
+        arguments, shutil.get_terminal_size().columns, stdin, _module_parses(project)
     )
     return SqlEmission(_STATUSES[exit_code], stdout)
 

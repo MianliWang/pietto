@@ -198,6 +198,8 @@ def test_a_package_root_is_compiled_as_the_command_compiles_it(
     batch: dict[str, Any] = {"dialect": dialect, "emission_contract": "contract.json"}
     expected = compile_sql(root, **values), compile_all_sql(root, **batch)
     assert [emission.status for emission in expected] == ["VERIFIED", "VERIFIED"]
+    session = compiler.ProjectSession(root)
+    assert compile_sql(session, **values) == expected[0]
     package_tree._write_package_tree(
         root,
         dependency,
@@ -213,6 +215,15 @@ def test_a_package_root_is_compiled_as_the_command_compiles_it(
     everything = compile_all_sql(root, **batch)
     same(everything, space_argv(root, batch, batch=True))
     assert (emission, everything) == expected
+    assert compile_all_sql(session, **batch) == everything
+    asset, content = dependency.assets[0]
+    path = root / dependency.path / asset
+    path.write_bytes(content + b"\n")
+    rejected = compile_sql(session, **values)
+    assert rejected.status != "VERIFIED"
+    assert rejected == compile_sql(root, **values)
+    path.write_bytes(content)
+    assert compile_sql(session, **values) == emission
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -593,15 +604,70 @@ def test_constants_are_the_set_values_of_the_command(tmp_path: Path) -> None:
     assert refused.status == "INPUT_REJECTED"
     (error,) = json.loads(refused.document)["cli_errors"]
     assert error["message"] == "--set most: no top-level constant most is declared"
+    session = compiler.ProjectSession(root)
+    assert compile_sql(session, **values, constants=given) == emission
+    assert compile_sql(session, **values, constants={"most": "1"}) == refused
+    assert compile_sql(session, **values) == compile_sql(root, **values)
     for name in ("", "least=1"):
         with pytest.raises(ValueError, match="is not the name of a constant"):
             compile_sql(root, **values, constants={name: "1"})
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_project_session_rechecks_sources_selection_and_contract(
+    tmp_path: Path, target: str
+) -> None:
+    root, _ = project(tmp_path, target, extra="\nexport table result\n")
+    contract = root / "contract.json"
+    inputs = json.loads(contract.read_bytes())
+    case = "quoted_exact" if target == "postgres" else "lower_case_table_names=0"
+    inputs["environment"].append(
+        {"key": "identifier_case", "scope": "statement", "value": case}
+    )
+    contract.write_bytes(json.dumps(inputs).encode())
+    imported = root / "main.pietto"
+    reader = root / "report.pietto"
+    source = imported.read_bytes()
+    reader.write_text(
+        'from "main.pietto" import table result\n\n'
+        "query ids:\n    from result\n    select record_id\n",
+        encoding="utf-8",
+    )
+    session = compiler.ProjectSession(root)
+    options = single(target, module=reader.name, kind="query", name="ids")
+
+    def compare() -> SqlEmission:
+        current = compile_sql(session, **options)
+        assert current == compile_sql(root, **options)
+        assert compile_all_sql(
+            session, dialect=target, emission_contract="contract.json"
+        ) == compile_all_sql(root, dialect=target, emission_contract="contract.json")
+        return current
+
+    original = compare()
+    assert original.status == "VERIFIED"
+    imported.write_bytes(source.replace(b"record_id", b"record_no"))
+    assert compare().status == "BLOCKED"
+    imported.write_bytes(b"\n" + source)
+    shifted = compare()
+    assert shifted.status == "VERIFIED" and shifted != original
+    imported.write_bytes(source)
+    extra = root / "a.pietto"
+    extra.write_bytes(b"query broken:\n    from missing\n    select id\n")
+    assert compare().status == "BLOCKED"
+    extra.unlink()
+    data = contract.read_bytes()
+    contract.write_bytes(b"{}")
+    assert compare().status == "INPUT_REJECTED"
+    contract.write_bytes(data)
+    assert compare() == original
 
 
 def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
     # The freeze inventory of 0.2.3, the alpha lineage() and compile_request() and
     # `constants` of the calls: a later compatible addition updates it.
     assert compiler.__all__ == (
+        "ProjectSession",
         "SqlEmission",
         "compile_all_sql",
         "compile_request",

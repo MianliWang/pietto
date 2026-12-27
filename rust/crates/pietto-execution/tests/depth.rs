@@ -214,6 +214,7 @@ fn outcome(frames: usize, shape_name: &str, policy: &str, n: usize) -> (String, 
         &Value::Str(pyvalue::PyStr::from("v2")),
         &[],
         &supported,
+        None,
     );
     let _ = std::fs::remove_dir_all(&root);
     let query = match compiled {

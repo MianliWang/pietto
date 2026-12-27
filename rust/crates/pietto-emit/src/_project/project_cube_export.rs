@@ -756,6 +756,7 @@ pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<Pro
         request.settings,
         1000 - 9,
         "postgres",
+        None,
     ) {
         Ok(context) => context,
         Err(common) => {

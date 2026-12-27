@@ -11,7 +11,8 @@ these change only as the compatibility policy allows: its names
 `UnicodeEncodeError`. By the equality law each document is a
 [project CLI JSON v2](project-cli-json-v2.md#emit-sql-result) emission
 document, whose own contract is unchanged. `compile_request`, whose
-document is about a [request](request-v1.md#the-result), and `lineage` are kept alpha. An executable batch,
+document is about a [request](request-v1.md#the-result), `lineage` and
+[`ProjectSession`](#incremental-parsing) are kept alpha. An executable batch,
 `compile_queries(...)`, is not part of it; it may come later as a
 compatible addition.
 
@@ -19,6 +20,7 @@ compatible addition.
 
 ```python
 from pietto.compiler import (
+    ProjectSession,
     SqlEmission,
     compile_all_sql,
     compile_request,
@@ -116,17 +118,52 @@ documents, and a batch over 64 MiB (`batch_output_limit`).
 - Any other exception is an internal error. It propagates unchanged and is
   never reported as a status.
 
+## Incremental parsing
+
+`ProjectSession(project)` is an optional, in-memory project path. Pass the
+same instance to `compile_sql`, `compile_all_sql` and `compile_request`
+across edits. The [execution API](../execution.md) can share that session
+when compiling a query or data checks with `compile_query` and
+`compile_checks`. The ordinary path arguments and return types still
+work as before.
+
+```python
+from pietto.compiler import ProjectSession, compile_all_sql, compile_sql
+
+project = ProjectSession("examples/projects/postgres")
+options = dict(dialect="postgres", emission_contract="contract.json")
+before = compile_all_sql(project, **options)
+# Edit a module, then compile against the current project.
+after = compile_sql(project, module="main.pietto", kind="query",
+                    name="order_totals", **options)
+```
+
+The session holds at most one successful parse per selected local module
+of a schema-2 project. It matches the pinned root, relative path and exact
+text read on this call. Moving a file or changing only whitespace requires
+a new parse. Each call rebuilds the project tree in selection order, charges
+the full parser budget and checks all imports, declarations and contracts.
+A change to an unselected query can still block the requested one. Packages
+go through all their usual checks without reuse. A relative path resolves
+from the current directory each time.
+
+Discard the session to release the retained source text and syntax trees.
+It stores no SQL, plan or project-wide analysis. A concurrent call can fall
+back to fresh parsing. Reuse is optional and must preserve the complete
+document and status of a fresh call. The session interface is alpha and
+may change within `0.2.x` with release notes.
+
 ## Resources And Scope
 
 Each call reads `pietto.toml`, the sources and the emission contract afresh,
-with the same pinned reads and identity checks as the command. It keeps
-nothing between calls, writes no file (there is no `--output`), produces no
+with the same pinned reads and identity checks as the command. A plain
+path keeps no state between calls. The compiler writes no file, produces no
 text format, and opens no database or network connection. The 64 MiB batch
 limit bounds the returned bytes, not peak memory. This interface makes no
 thread-safety claim.
 
 As currently built, and not as a promise of this interface, each call
-prepares the whole project before it emits: it reads, parses and checks
+prepares the whole project before it emits. It reads and checks
 every selected module and builds the inputs of its plans, whichever owner
 it then emits. So N `compile_sql` calls prepare the project N times, and one
 `compile_all_sql` call prepares it once for every owner that its selectors

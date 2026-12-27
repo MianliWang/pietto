@@ -294,7 +294,9 @@ stream format and the manifest's `source` key,
 [column lineage](lineage-v1.md#status) with `pietto.compiler.lineage`,
 [`model` blocks](../language.md#models-paths-and-measures), the
 [semantic catalog](semantic-catalog-v1.md#status) of `pietto describe`, or
-[requests](request-v1.md#status) with `pietto.compiler.compile_request`. A change outside its
+[requests](request-v1.md#status) with `pietto.compiler.compile_request`, or
+[incremental parsing](python-compile-api-v1.md#incremental-parsing) with
+`pietto.compiler.ProjectSession`. A change outside its
 clause is breaking.
 
 ## Breaking changes and versions

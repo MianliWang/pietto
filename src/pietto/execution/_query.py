@@ -11,6 +11,7 @@ import os
 import re
 from typing import Any
 
+from pietto.compiler import _module_parses
 from pietto.execution._errors import CompileRejected, RequestRejected, failure
 
 __all__ = [
@@ -203,6 +204,7 @@ def compile_query(
             literal_policy,
             rewrite_rules,
             constants,
+            _module_parses(project),
         )
     )
 

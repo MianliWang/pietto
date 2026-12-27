@@ -48,7 +48,7 @@ done
 
 | Status | Meaning |
 | --- | --- |
-| `cold` | Full compilation with no disk store selected. |
+| `cold` | A new document was compiled with no disk store selected. |
 | `miss` | No matching entry. A successful compile refreshes the slot. |
 | `memory` | The session returned its last matching successful document. |
 | `disk` | The matching document passed the local record checks. |
@@ -73,10 +73,17 @@ key or unexpected file type may require choosing a fresh directory.
 
 ## What is reused
 
+With `--session`, edits invalidate the changed modules' parses. An unchanged
+module of a schema-2 project can reuse its syntax after the current pinned
+root, relative path and entire source text match. A hit still counts against
+the project's parsing limits. Syntax stays in this process and never enters
+the disk store. The status on stderr describes the **batch document** only.
+In particular, `cold` and `miss` can reuse individual modules.
+
 Each request reopens the project and contract through the compiler,
 checks configuration and selection, and repeats semantic analysis and IR
 construction. Package projects and incomplete input identities go through
-ordinary emission. Only a complete successful batch can be reused. No
+ordinary emission. Only a complete successful batch can supply a previous document. No
 individual error, plan, IR or database result is retained.
 
 The key covers the invocation, pinned root, ordered source identities and

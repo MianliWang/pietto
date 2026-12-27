@@ -3132,6 +3132,7 @@ fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
                 arguments,
                 columns,
                 python,
+                None,
                 &mut || {
                     let input = SHELL.with_borrow(|shell| shell.as_ref()?.input.clone());
                     waits = input.is_none();

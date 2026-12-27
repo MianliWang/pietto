@@ -191,6 +191,7 @@ fn stages(line: &Value) -> Vec<(&'static str, Value, Value)> {
         &[],
         &field("policy"),
         "v2",
+        None,
     )
     .expect("a POLICIES name");
     let status = match &outcome {

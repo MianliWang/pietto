@@ -218,8 +218,31 @@ fn session_rereads_files_and_keeps_failures_out_of_memory() {
     fs::write(&main, "query broken:\n    from absent\n    select id\n").unwrap();
     step("error");
     step("error");
-    fs::write(main, source.replace("order_totals", "fixed")).unwrap();
+    fs::write(&main, source.replace("order_totals", "fixed")).unwrap();
     step("miss");
+    // The untouched importer must see every edit in its dependency. Adding
+    // another module before both changes their offsets in the project arena.
+    let exported = format!("{source}\nexport query order_totals\n");
+    fs::write(&main, &exported).unwrap();
+    fs::write(
+        p.dir.join("report.pietto"),
+        "from \"main.pietto\" import query order_totals\n\nquery report:\n    from order_totals\n    select order_id, total_cents\n",
+    )
+    .unwrap();
+    step("miss");
+    let before = p.dir.join("a.pietto");
+    fs::write(&before, "shape Other:\n    id: Int\n").unwrap();
+    step("miss");
+    fs::write(&main, exported.replace("qty *", "qty +")).unwrap();
+    step("miss");
+    fs::write(&main, exported.replace("total_cents", "price_cents")).unwrap();
+    step("error");
+    fs::write(&main, exported.replace("group by", "group !!")).unwrap();
+    step("error");
+    fs::remove_file(&before).unwrap();
+    fs::write(&main, &exported).unwrap();
+    step("miss");
+    step("memory");
     let contract = p.dir.join("contract.json");
     let original = fs::read_to_string(&contract).unwrap();
     fs::write(&contract, "{}").unwrap();

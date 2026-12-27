@@ -37,6 +37,7 @@ use pietto_plan::_project::project_sql_plan::{_closure, build_project_sql_plan};
 use pietto_plan::_project::project_sql_plan_verification::{
     ProjectSQLPlanVerification, verify_project_sql_plan,
 };
+pub use pietto_project::_project::check::ModuleParses;
 use pietto_project::_project::check::{
     CheckInputs, ProjectAdmission, RuleInputs, SignedInputs, last_completed, parse_for_sql,
     read_memory_project,
@@ -386,7 +387,7 @@ pub fn run_project_emit_sql_at(
     columns: i64,
     python: Version,
 ) -> Result<Arc<ProjectEmitResult>, PyError> {
-    run_project_emit_sql_reading(arguments, columns, python, &mut || {
+    run_project_emit_sql_reading(arguments, columns, python, None, &mut || {
         read_request(std::io::stdin())
     })
 }
@@ -404,6 +405,7 @@ pub fn run_project_emit_sql_reading(
     arguments: &[PyStr],
     columns: i64,
     python: Version,
+    parses: Option<&mut ModuleParses>,
     input: &mut dyn FnMut() -> Option<Vec<u8>>,
 ) -> Result<Arc<ProjectEmitResult>, PyError> {
     let text = text_presentation_requested(arguments);
@@ -500,6 +502,7 @@ pub fn run_project_emit_sql_reading(
             text,
             output.as_deref(),
             python,
+            parses,
         )
         .or_else(|stop| finish_batch_error(stop, text, &dialect));
     }
@@ -511,6 +514,7 @@ pub fn run_project_emit_sql_reading(
         &set,
         output.as_deref(),
         input,
+        parses,
     ))
 }
 
@@ -524,6 +528,7 @@ pub fn _run_project_emit_sql_single(
     settings: &[ConstantSetting],
     output: Option<&Path>,
     input: &mut dyn FnMut() -> Option<Vec<u8>>,
+    parses: Option<&mut ModuleParses>,
 ) -> Arc<ProjectEmitResult> {
     entry(|| {
         let dialect = choice(namespace, "dialect");
@@ -563,6 +568,7 @@ pub fn _run_project_emit_sql_single(
                 settings,
                 policy,
                 rewrite_rules,
+                parses,
             );
             return finish_document(
                 data,
@@ -600,6 +606,7 @@ pub fn _run_project_emit_sql_single(
             false,
             false,
             request.as_ref(),
+            parses,
         );
         _finish(
             &outcome,
@@ -879,6 +886,7 @@ pub fn emit_project(
         read_sources_only,
         false,
         None,
+        None,
     );
     (outcome, protected)
 }
@@ -909,6 +917,7 @@ pub fn emit_project_as_main(
         true,
         true,
         None,
+        None,
     );
     (outcome, main_emits, package_root)
 }
@@ -925,11 +934,13 @@ pub fn emit_project_with_inputs(
     settings: &[(PyStr, PyStr)],
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
+    parses: Option<&mut ModuleParses>,
 ) -> (Outcome, Option<bool>, bool, Option<CompileInputs>) {
     let (at, frames) = selection_depth(true);
     let settings = ConstantSetting::of(settings);
-    let context = match selected_context(project, dialect, contract, &settings, frames, true, None)
-    {
+    let context = match selected_context(
+        project, dialect, contract, &settings, frames, true, None, parses,
+    ) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), None, false, None),
     };
@@ -1201,10 +1212,11 @@ pub fn _emit_selected(
     read_sources_only: bool,
     as_main: bool,
     request: Option<&Request>,
+    parses: Option<&mut ModuleParses>,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let (at, frames) = selection_depth(as_main);
     let context = selected_context(
-        project, dialect, contract, settings, frames, as_main, request,
+        project, dialect, contract, settings, frames, as_main, request, parses,
     );
     let context = match request {
         Some(request) => request.aggregated(context),
@@ -1236,6 +1248,7 @@ fn selected_context(
     frames: u32,
     as_main: bool,
     request: Option<&Request>,
+    parses: Option<&mut ModuleParses>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         &encoded_project(project)?,
@@ -1248,6 +1261,7 @@ fn selected_context(
         Some(dialect),
         as_main && dialect == "mysql",
         &mut None,
+        parses,
     )
     .and_then(|context| for_dialect(context, dialect, contract))
 }
@@ -1263,6 +1277,7 @@ fn emit_check(
     settings: &[ConstantSetting],
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
+    parses: Option<&mut ModuleParses>,
 ) -> (Vec<u8>, _Protected, Vec<Arc<Diagnostic>>) {
     let failed = |outcome: Arc<EmissionOutcome>| {
         let diagnostics = outcome.diagnostics.clone();
@@ -1270,7 +1285,7 @@ fn emit_check(
         (data, vec![], diagnostics)
     };
     let (_, frames) = selection_depth(false);
-    let context = match _prepared(project, contract, settings, frames, dialect) {
+    let context = match _prepared(project, contract, settings, frames, dialect, parses) {
         Ok(context) => context,
         Err(common) => return failed(common),
     };
@@ -1322,13 +1337,16 @@ pub fn compile_project_checks(
     dialect: &str,
     contract: &PyStr,
     settings: &[(PyStr, PyStr)],
+    parses: Option<&mut ModuleParses>,
     take: &mut dyn FnMut(checks::ProjectCheck),
 ) -> Result<Option<checks::Carrier>, (String, Arc<EmissionOutcome>)> {
     let of_none = |outcome| (String::new(), outcome);
     let (_, frames) = selection_depth(true);
     let settings = ConstantSetting::of(settings);
-    let context = selected_context(project, dialect, contract, &settings, frames, false, None)
-        .map_err(of_none)?;
+    let context = selected_context(
+        project, dialect, contract, &settings, frames, false, None, parses,
+    )
+    .map_err(of_none)?;
     let catalog = checks::catalog(&context);
     let rules: Vec<&checks::ProjectRule> = (catalog.iter())
         .filter(|rule| {
@@ -1552,6 +1570,7 @@ pub fn query_capabilities(
                 Some(dialect),
                 false,
                 &mut checked,
+                None,
             )
             .and_then(|context| for_dialect(context, dialect, contract))
         });
@@ -1714,6 +1733,7 @@ pub(crate) fn _prepared(
     settings: &[ConstantSetting],
     frames: u32,
     dialect: &str,
+    parses: Option<&mut ModuleParses>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     _prepare_emission_context_at(
         &encoded_project(project)?,
@@ -1721,6 +1741,7 @@ pub(crate) fn _prepared(
         settings,
         frames,
         dialect,
+        parses,
     )
 }
 
@@ -1803,6 +1824,7 @@ pub fn _prepare_emission_context(
         None,
         false,
         &mut None,
+        None,
     )
 }
 
@@ -1814,6 +1836,7 @@ pub fn _prepare_emission_context_at(
     settings: &[ConstantSetting],
     frames: u32,
     dialect: &str,
+    parses: Option<&mut ModuleParses>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         project,
@@ -1826,6 +1849,7 @@ pub fn _prepare_emission_context_at(
         Some(dialect),
         false,
         &mut None,
+        parses,
     )
     .and_then(|context| for_dialect(context, dialect, contract))
 }
@@ -1908,6 +1932,7 @@ pub fn _prepare_contract_context(
         Some(dialect),
         false,
         &mut None,
+        None,
     )
 }
 
@@ -1922,6 +1947,7 @@ fn prepare_context(
     dialect: Option<&str>,
     retain_mysql_original: bool,
     checked: &mut Option<bool>,
+    parses: Option<&mut ModuleParses>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     let anchor_ints = matches!(dialect, Some("postgres" | "mysql"));
     let rejected = |diagnostics: &[Arc<Diagnostic>], error: InputError| {
@@ -1944,6 +1970,7 @@ fn prepare_context(
         admission,
         settings,
         anchor_ints,
+        parses,
     );
     let diagnostics = parsed.diagnostics.clone();
     if !parsed.errors.is_empty() {
@@ -2904,6 +2931,7 @@ impl<'a> PreparedBatch<'a> {
         contract: &str,
         settings: &[ConstantSetting],
         dialect: &'a str,
+        parses: Option<&mut ModuleParses>,
     ) -> Self {
         Self {
             prepared: _prepare_emission_context_at(
@@ -2912,6 +2940,7 @@ impl<'a> PreparedBatch<'a> {
                 settings,
                 BATCH_FRAMES,
                 dialect,
+                parses,
             ),
             dialect,
         }
@@ -2967,9 +2996,10 @@ pub fn _run_project_emit_sql_batch(
     text: bool,
     output: Option<&Path>,
     python: Version,
+    parses: Option<&mut ModuleParses>,
 ) -> Result<Arc<ProjectEmitResult>, _BatchStop> {
     emit_batch(
-        || _prepared(project, contract, settings, BATCH_FRAMES, dialect),
+        || _prepared(project, contract, settings, BATCH_FRAMES, dialect, parses),
         module,
         kind,
         name,
