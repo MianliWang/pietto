@@ -65,7 +65,7 @@ fn duckdb_refusals(case: &str, body: &str) -> Vec<(String, String)> {
                 .map(|b| (b.code.clone(), b.detail.clone()))
                 .collect()
         }
-        Outcome::SQLiteEmission(_) => panic!("a SQLite emission"),
+        Outcome::SQLiteEmission(_) | Outcome::Warehouse(_) => panic!("a non-DuckDB emission"),
     }
 }
 

@@ -69,14 +69,19 @@ pub const _FORMAT_JSON: &str = "json";
 /// `explain --lineage --format openlineage`.
 pub const _FORMAT_OPENLINEAGE: &str = "openlineage";
 /// py: `cli.py:59`
-pub const _ENABLED_SQL_DIALECTS: &[&str] = &["postgres", "mysql", "sqlite"];
+pub const _ENABLED_SQL_DIALECTS: &[&str] = &[
+    "postgres",
+    "mysql",
+    "sqlite",
+    "snowflake",
+    "bigquery",
+    "trino",
+    "redshift",
+];
 /// py: `cli.py:60`
 pub const _CHECK_MODES: &[&str] = &["loose", "checked", "strict"];
 /// py: `cli.py:61`
 pub const _CHECK_MODE_HELP: &str = "check mode (default: checked)";
-/// py: `cli.py:62`
-pub const _PROJECT_EMIT_SQL_USAGE: &str = "project mode: pietto emit-sql --project PATH (--module LOGICAL_MODULE --kind {table,query,check} --name NAME | --request FILE) --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}] [--output FILE]. In project mode --output writes the JSON artifact in either --format. Project batch mode: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}] [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}] [--output DIR] emits every matching table and query and, without --kind, the checks of the project's modules after them; --output writes a new directory.";
-
 /// py: `cli.py:74`
 fn _metadata_failure_message(stage: SemanticMetadataFailureStage) -> &'static str {
     match stage {
@@ -804,7 +809,7 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             Some("emit SQL for one Pietto file or one explicit project owner"),
         )
         .expect("subparsers");
-    emit.epilog = Some(_PROJECT_EMIT_SQL_USAGE.into());
+    emit.epilog = Some(pietto_emit::_project::project_sql_emission_cli::project_help());
     _configure_emit_sql_parser(emit);
     let explain = parser
         .add_parser("explain", Some("explain one Pietto file or project"))
@@ -1022,7 +1027,7 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
     report.add_argument(once("--name").type_(selector).required());
     report.add_argument(
         once("--dialect")
-            .choices(&["postgres", "mysql", "duckdb", "sqlite"])
+            .choices(pietto_emit::_project::project_sql_emission_cli::DIALECTS)
             .required(),
     );
     report.add_argument(
@@ -1563,7 +1568,10 @@ fn emitted_file(
                 .unwrap_or_else(|e| uncaught(e))
                 .unwrap_or(result)
         }
-        other => unreachable!("enabled SQL dialect has no emitter: {other}"),
+        other => match pietto_sql::sql::warehouse::Dialect::named(other) {
+            Some(target) => pietto_sql::sql::warehouse::emit_file(target, script_ir, file),
+            None => unreachable!("enabled SQL dialect has no emitter: {other}"),
+        },
     };
     if let Some(blocks) = blocks {
         blocks.public_diagnostics(&mut result.diagnostics);
@@ -3338,7 +3346,7 @@ fn _print_emit_sql_usage_error(message: impl Into<PyStr>) {
     _write_stderr_py(&pycat!(
         format!(
             "usage: pietto emit-sql [-h] --dialect {{{}}} [--kind {{check}}] [--name NAME] \
-             [--output OUTPUT] [--format {{text,json}}] \
+             [--output OUTPUT] [--rewrite-rules {{off,{DEFAULT_RULES}}}] [--format {{text,json}}] \
              [--check-mode {{loose,checked,strict}}] [--set NAME=VALUE] path\n\
              pietto emit-sql: error: ",
             _ENABLED_SQL_DIALECTS.join(",")

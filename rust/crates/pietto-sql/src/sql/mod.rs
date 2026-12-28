@@ -52,4 +52,5 @@ pub mod sqlite_render;
 mod sqlite_stages;
 mod sqlite_times;
 pub mod time_zones;
+pub mod warehouse;
 pub mod window_strategy;

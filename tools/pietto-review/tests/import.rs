@@ -307,6 +307,25 @@ fn federation(w: &Workspace) -> (Value, Value) {
 }
 
 #[test]
+fn federation_binds_offline_providers_without_changing_the_parser() {
+    let w = Workspace::new("offline");
+    let (_, mut cut) = federation(&w);
+    for dialect in ["snowflake", "bigquery", "trino", "redshift"] {
+        cut["providers"][1]["dialect"] = json!(dialect);
+        w.write("cut.json", &cut.to_string());
+        let plan = w.ok(FEDERATE);
+        assert_eq!(plan["providers"][1]["dialect"], dialect);
+        assert_eq!(plan["dialect"], "postgres");
+        assert_eq!(plan["execution"], "not_run");
+        w.write("saved.json", &plan.to_string());
+        assert_eq!(w.ok(VERIFY)["matches"], true);
+        cut["providers"][1]["dialect"] = json!("mysql");
+        w.write("cut.json", &cut.to_string());
+        w.refuses(VERIFY, "federation_mismatch");
+    }
+}
+
+#[test]
 fn federation_keeps_the_readers_ordinals_masks_and_self_join_edges() {
     let w = Workspace::new("federate");
     let (review, cut) = federation(&w);

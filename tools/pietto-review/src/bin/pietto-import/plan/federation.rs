@@ -64,7 +64,7 @@ fn snapshots(rows: &[Value], review: &Value, cut: &Value) -> R<()> {
         let provider = text(&entry["provider"])?;
         let mut required = providers.remove(provider).ok_or("federation_providers")?;
         let dialect = text(&entry["dialect"])?;
-        if !matches!(dialect, "postgres" | "mysql" | "duckdb" | "sqlite")
+        if !pietto_emit::_project::project_sql_emission_cli::DIALECTS.contains(&dialect)
             || (review["executor"] == provider && review["dialect"] != dialect)
         {
             return Err("federation_dialect");

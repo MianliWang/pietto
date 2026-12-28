@@ -14,6 +14,13 @@ For reusable measures, [try three model requests in 15 minutes](../docs/models.m
 `check` and `emit-sql` commands for [PostgreSQL order totals](#postgresql).
 Use 0.2.9 for the other commands.
 
+## Offline warehouse SQL
+
+With a local build after 0.2.9, [compile a BigQuery report](../docs/spec/warehouse-sql-v1.md#try-it)
+from [sales.pietto](projects/bigquery/sales.pietto) and its
+[contract](projects/bigquery/contract.json). The same guide covers
+Snowflake, Trino and Redshift.
+
 ## Single files
 
 For a table-backed query, open [active email addresses](queries/active_user_emails.pietto).
@@ -42,6 +49,8 @@ the seeds and edges from two sources instead.
 
 ```bash
 pietto emit-sql examples/queries/reachable.pietto --dialect postgres
+pietto emit-sql examples/queries/reachable.pietto --dialect mysql
+pietto emit-sql examples/queries/reachable.pietto --dialect sqlite
 ```
 
 [Review changes](queries/review_changes.pietto) shares a shape between
@@ -195,4 +204,17 @@ validates the stored values before running the query.
 ```bash
 pietto emit-sql --project examples/projects/sqlite --module main.pietto \
     --kind query --name event_calendar --dialect sqlite --emission-contract contract.json
+```
+
+### A warehouse query without a connection
+
+[Regional sales](projects/bigquery/sales.pietto) filters out missing amounts,
+groups the remaining rows by region and shows the top four by peak amount.
+The [offline contract](projects/bigquery/contract.json) maps the logical
+columns to BigQuery. This [compilation](../docs/spec/warehouse-sql-v1.md)
+requires a build from this checkout. It reads no data or credentials.
+
+```bash
+pietto emit-sql --project examples/projects/bigquery --module sales.pietto \
+    --kind query --name grouped --dialect bigquery --emission-contract contract.json
 ```

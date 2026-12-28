@@ -38,8 +38,12 @@ directory. The process waits for messages on standard input.
 * Use project-relative module and contract paths, with forward slashes
   and no empty, `.`, `..` or option-like components. The project root
   can also be `.`, an ordinary relative directory or an absolute POSIX
-  directory. Use a query identifier and one of `postgres`, `mysql`,
-  `duckdb` or `sqlite`. Duplicate flags, bad selectors and unknown
+  directory. Use an identifier and one of `postgres`, `mysql`,
+  `duckdb`, `sqlite`, `snowflake`, `bigquery`, `trino` or `redshift`.
+  The last four use [offline compilation](../../docs/spec/warehouse-sql-v1.md)
+  with an offline contract in both modes. Unsupported operations, including
+  comparisons on unsupported literal types, cannot produce SQL.
+  Duplicate flags, bad selectors and unknown
   options stop startup with exit 2. A missing declaration or contract
   is checked when the tool is called.
 * No database credentials are required. The service uses the compiler

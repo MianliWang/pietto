@@ -33,12 +33,17 @@ pietto emit-sql --project examples/projects/postgres --module main.pietto \
 
 For an explicit-module project, use `pietto capabilities` with the same
 project arguments as `emit-sql` to distinguish checking from SQL generation.
-The report covers all four targets, on the 0.2.7 wheel PostgreSQL and MySQL
-alone. With the local
-MCP tool, use the launcher’s fixed selection and the available read-only
-tools. Default summaries omit file names, messages and suggestions.
+The 0.2.9 wheel covers PostgreSQL, MySQL, SQLite and DuckDB. A local build
+after 0.2.9 also covers offline compilation for BigQuery, Snowflake, Trino
+and Redshift. Execution and readback are unsupported on those four.
+With the local MCP tool, use the launcher's fixed selection and the
+available read-only tools. Default summaries omit file names, messages and suggestions.
 When the launcher offers `describe` and `compile_request`, use only the
-granted dimension and measure labels. Preserve every `measures.outputs`
+granted dimension and measure labels. If `describe` accepts lists, a blocked
+combination can be narrowed to the fields needed for the report. Use
+structured filters and sort keys only when the tool advertises them.
+A page cursor must carry all sort values from the last row. Never infer a
+missing value. Preserve every `measures.outputs`
 entry, including repeated output labels. If an entry has `additive: false`,
 report its `overlap_keys` and compile the total separately when permitted.
 Keep missing location details unspecified and respect the disclosure

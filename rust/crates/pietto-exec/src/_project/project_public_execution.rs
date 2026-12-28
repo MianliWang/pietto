@@ -166,6 +166,7 @@ pub fn live_template(
                 Some(artifact) => Artifact::EmissionArtifact(artifact.clone()),
             }
         }
+        Outcome::Warehouse(_) => return Ok(None),
         Outcome::DuckDBEmission(outcome, _) if outcome.status != "VERIFIED" => return Ok(None),
         Outcome::SQLiteEmission(outcome) if outcome.status != "VERIFIED" => return Ok(None),
         // build_compiled reads a project request these targets' artifacts do not have.
@@ -274,6 +275,7 @@ fn over_a_limit(outcome: &Outcome) -> bool {
     let blockers = match outcome {
         Outcome::EmissionOutcome(outcome) => &outcome.blockers,
         Outcome::DuckDBEmission(outcome, _) => &outcome.blockers,
+        Outcome::Warehouse(_) => return false,
         Outcome::SQLiteEmission(outcome) => &outcome.blockers,
     };
     blockers.iter().any(|blocker| blocker.code == "PIE-B1007")

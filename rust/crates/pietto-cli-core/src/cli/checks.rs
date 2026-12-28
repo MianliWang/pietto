@@ -54,6 +54,9 @@ pub(super) fn emit(
     check_mode: Option<CheckMode>,
     name: Option<&PyStr>,
 ) -> Result<Emission, PyStr> {
+    if pietto_sql::sql::warehouse::Dialect::named(dialect).is_some() {
+        return Err("Warehouse SQL compilation accepts tables and queries only.".into());
+    }
     let mut emission = Emission {
         result: refused(&[]),
         owner: RuleKind::Check.value().to_owned(),

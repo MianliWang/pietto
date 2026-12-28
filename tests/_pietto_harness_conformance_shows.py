@@ -255,6 +255,14 @@ SHOWS: dict[str, str] = {
     "RG-TOOLS-7": r"\Aexit 0\n.*reads: ",
     "RG-TOOLS-8": r"PIE-P1000",
     "RG-TOOLS-9": r"PIE-S2006",
+    "RG-WAREHOUSE-1": (
+        r'\Aexit 2\n(?P<batch>\{"failure":)?\{"artifact":null,"blockers":\[\],'
+        r'"cli_errors":\[\{"kind":"usage","message":"argument --dialect: '
+        r"invalid choice: '(?:oracle|sqlserver|\\\\udcff)' \(choose from postgres, "
+        r'mysql, duckdb, sqlite, snowflake, bigquery, trino, redshift\)","path":null\}\],'
+        r'"diagnostics":\[\],"format":"pietto\.sql-emission\.v1","status":"INPUT_REJECTED"\}'
+        r'(?(batch),"format":"pietto\.sql-emission\.batch\.v1","items":\[\],"status":"INPUT_REJECTED"\})\n\n\Z'
+    ),
 }
 # The rows of the ties that 0.2.3 took and that are refused since: each of them holds every cell
 # of the register which shows its refusal, whatever other row holds the cell too.

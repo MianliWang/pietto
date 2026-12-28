@@ -115,6 +115,7 @@ pub(super) fn outcome_premises<'a>(
             .and_then(|request| plan_of(&request.verification).zip(request_premises(request))),
         Outcome::DuckDBEmission(found, _) => plan_of(&found.artifact.as_ref()?.checked)
             .map(|plan| (plan, statement_premises(ast, plan, &[]))),
+        Outcome::Warehouse(_) => return None,
         Outcome::SQLiteEmission(found) => {
             let artifact = found.artifact.as_ref()?;
             (artifact.plan().zip(sum_bound_keys(artifact)))

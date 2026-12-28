@@ -1,6 +1,7 @@
 //! Project review adapter. The caller owns the fixed target and permission
 //! to disclose it. Only the operation can vary between requests.
 use pietto_diag::details::{lookup, split};
+use pietto_emit::_project::{project_sql_emission_cli::DIALECTS, project_warehouse::Dialect};
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 use serde_json::{Value, json};
 
@@ -38,7 +39,7 @@ pub fn valid_target(
     path(project, true)
         && path(module, false)
         && path(contract, false)
-        && matches!(dialect, "postgres" | "mysql" | "duckdb" | "sqlite")
+        && DIALECTS.contains(&dialect)
         && (1..=4096).contains(&query.len())
         && !query.as_bytes()[0].is_ascii_digit()
         && query
@@ -83,7 +84,10 @@ pub fn report(
         ]),
         _ => return json!({"status":"INVALID_REQUEST"}),
     };
-    let selection = (operation == "capabilities").then_some((module, query, dialect));
+    let selection = Some(Selection {
+        dialect,
+        query: Some((module, query)),
+    });
     summarize(operation, captured, detailed, selection)
         .unwrap_or_else(|| json!({"status":"UNKNOWN"}))
 }
@@ -129,7 +133,10 @@ pub fn compile_request(
         "compile",
         (result.exit_code, result.stdout.clone(), vec![]),
         true,
-        None,
+        Some(Selection {
+            dialect,
+            query: None,
+        }),
     )?;
     let document = report.as_object_mut()?.remove("document")?;
     Some((report, document))
@@ -238,11 +245,40 @@ fn items(rows: &[Value], truncated: &mut bool) -> Vec<Value> {
         .collect()
 }
 
+struct Selection<'a> {
+    dialect: &'a str,
+    query: Option<(&'a str, &'a str)>,
+}
+
+impl Selection<'_> {
+    fn matches_emission(&self, doc: &Value) -> bool {
+        if doc["target"]["family"] != self.dialect {
+            return false;
+        }
+        let owner = &doc["request"]["owner"];
+        if let Some((module, name)) = self.query
+            && (owner["module"] != module || owner["name"] != name || owner["kind"] != "query")
+        {
+            return false;
+        }
+        if Dialect::named(self.dialect).is_some() {
+            doc["format"] == "pietto.warehouse-sql.v1"
+                && doc["target"]["release"] == "offline"
+                && doc["requirements"] == json!([{"kind":"offline_only"}])
+        } else {
+            matches!(
+                doc["format"].as_str(),
+                Some("pietto.sql-emission.v1" | "pietto.sql-emission.v2")
+            )
+        }
+    }
+}
+
 fn summarize(
     operation: &str,
     (exit, stdout, stderr): (i64, Vec<u8>, Vec<u8>),
     detailed: bool,
-    selection: Option<(&str, &str, &str)>,
+    selection: Option<Selection<'_>>,
 ) -> Option<Value> {
     // Capture still uses the CLI's own project and presentation budgets.
     if !stderr.is_empty() || stdout.len() > MAX_DOCUMENT {
@@ -269,10 +305,11 @@ fn summarize(
             (status, &[], errors)
         }
         "compile" => match (exit, doc["format"].as_str()?, doc["status"].as_str()?) {
-            (0, "pietto.sql-emission.v1" | "pietto.sql-emission.v2", "VERIFIED")
-                if doc["sql"]
-                    .as_str()
-                    .is_some_and(|sql| !sql.trim().is_empty())
+            (0, _, "VERIFIED")
+                if selection.as_ref()?.matches_emission(&doc)
+                    && doc["sql"]
+                        .as_str()
+                        .is_some_and(|sql| !sql.trim().is_empty())
                     && doc.get("blockers").is_none()
                     && doc.get("cli_errors").is_none() =>
             {
@@ -291,14 +328,21 @@ fn summarize(
             _ => return None,
         },
         "capabilities" if doc["format"] == "pietto.capabilities.v1" => {
-            let (module, query, dialect) = selection?;
+            let selection = selection?;
+            let (module, query) = selection.query?;
+            let dialect = selection.dialect;
+            let runtime = if Dialect::named(dialect).is_some() {
+                "unsupported"
+            } else {
+                "unknown"
+            };
             let request = &doc["selection"];
             if request["kind"] != "query"
                 || request["module"] != module
                 || request["name"] != query
                 || request["dialect"] != dialect
-                || doc["execution"]["limitation"] != "unknown"
-                || doc["result_reading"]["limitation"] != "unknown"
+                || doc["execution"]["limitation"] != runtime
+                || doc["result_reading"]["limitation"] != runtime
             {
                 return None;
             }
@@ -603,7 +647,10 @@ query order_totals:
                 "capabilities",
                 (exit, serde_json::to_vec(doc).unwrap(), vec![]),
                 false,
-                Some(("private.pietto", "private_query", "mysql")),
+                Some(Selection {
+                    dialect: "mysql",
+                    query: Some(("private.pietto", "private_query")),
+                }),
             )
         };
         let brief = summary(1, &doc).unwrap();

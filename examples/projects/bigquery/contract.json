@@ -1,0 +1,81 @@
+{
+  "format": "pietto.emission-contract.v1",
+  "target": {
+    "family": "bigquery",
+    "release": "offline"
+  },
+  "sources": [
+    {
+      "selector": {
+        "module": "sales.pietto",
+        "kind": "source",
+        "name": "sales"
+      },
+      "relation": {
+        "namespace": "example-project.shop",
+        "name": "sales"
+      },
+      "scan": "relation_rows",
+      "fields": [
+        {
+          "ordinal": 0,
+          "name": "id",
+          "column": "id",
+          "representation": {
+            "storage": {
+              "kind": "INT64"
+            },
+            "domain": {
+              "kind": "int64"
+            },
+            "nullable": false
+          }
+        },
+        {
+          "ordinal": 1,
+          "name": "region",
+          "column": "region",
+          "representation": {
+            "storage": {
+              "kind": "STRING"
+            },
+            "domain": {
+              "kind": "utf8"
+            },
+            "nullable": false
+          }
+        },
+        {
+          "ordinal": 2,
+          "name": "amount",
+          "column": "amount",
+          "representation": {
+            "storage": {
+              "kind": "INT64"
+            },
+            "domain": {
+              "kind": "int64"
+            },
+            "nullable": true
+          }
+        },
+        {
+          "ordinal": 3,
+          "name": "active",
+          "column": "active",
+          "representation": {
+            "storage": {
+              "kind": "BOOL"
+            },
+            "domain": {
+              "kind": "boolean"
+            },
+            "nullable": false
+          }
+        }
+      ],
+      "premises": []
+    }
+  ],
+  "environment": []
+}

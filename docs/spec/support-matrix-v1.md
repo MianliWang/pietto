@@ -34,7 +34,7 @@ A skipped test or a development build alone cannot qualify a release.
 
 | Surface | Scope | Evidence and limits |
 | --- | --- | --- |
-| Project sessions | Alpha. Explicit CLI and Python sessions can reuse parsed modules, analysis, IR and verified plans for schema 2 and 4 projects. Every request checks current inputs and package pins. The language server reuses local module parses in schema 2. | [Session rules](python-compile-api-v1.md#incremental-parsing), [CLI tests](../../tests/test_cli_project_emit_sql.py), [compiler tests](../../tests/test_sql_compile_api.py), [query tests](../../tests/test_execution_api_queries.py) and [check tests](../../tests/test_execution_data_checks.py). |
+| Project sessions | Alpha. Python and the language server can reuse parsed local modules of schema 2 projects. Every request still checks the full project. | [Session rules](python-compile-api-v1.md#incremental-parsing), [compiler tests](../../tests/test_sql_compile_api.py), [query tests](../../tests/test_execution_api_queries.py) and [check tests](../../tests/test_execution_data_checks.py). |
 | Models and imports | Alpha. Describe models, request measures, import supported SQL and compare contracts or results offline. | [Features by target](#features-by-target), [order reports](../models.md) and [import limits](../import.md). |
 | Query results | Empty sums, decimal literals, byte comparisons, ordering and ties can affect existing reports. PostgreSQL and MySQL use rewrite rules `v2` by default. | [Upgrade checklist](../upgrading.md#moving-from-028-to-029) and [rewrite rules](../language.md#rewrite-rules). Check generated SQL against the declared keys and types. |
 | Execution | The Arrow and execution extras select PyArrow 27.0.0. Server routes check the catalog by default. | [Route pins and receipts](#execution-routes) and [premise verification](../execution.md#premise-verification). Existing platform limits still apply. |
@@ -183,6 +183,28 @@ pin
 as `AttemptFailed` when the attempt opens ([Errors](../execution.md#errors)).
 When an existing extra's pin may move is the compatibility policy's.
 
+## Source builds after 0.2.9
+
+The following additions require a [local build](../development.md#install-from-a-checkout).
+They are absent from the published 0.2.9 wheels.
+
+| Surface | Scope | Evidence and limits |
+| --- | --- | --- |
+| Project sessions | Alpha. Explicit CLI and Python sessions can reuse parsed modules, analysis, IR and verified plans for schema 2 and 4 projects. Every request checks current inputs and package pins. The language server reuses local module parses in schema 2. | [Session rules](python-compile-api-v1.md#incremental-parsing), [CLI tests](../../tests/test_cli_project_emit_sql.py), [compiler tests](../../tests/test_sql_compile_api.py), [query tests](../../tests/test_execution_api_queries.py) and [check tests](../../tests/test_execution_data_checks.py). |
+| Distinct table walks | Project SQL on all four engines. File SQL on PostgreSQL, MySQL and SQLite. | [Traversal semantics](../language.md#recursive-relation-lets) and [file checks](../../tests/test_sql_file_sets.py). A database may refuse a traversal at its resource limit. |
+| Model report export | Fixed PostgreSQL requests for dbt and Cube. | [Examples and grain](../models.md#export-one-report-at-its-original-grain). Keep totals separate from overlapping groups. |
+
+### Offline compilation after 0.2.9
+
+[Snowflake, BigQuery, Trino and Redshift](warehouse-sql-v1.md) are
+compile-only targets in a source build. The CLI accepts a file or a
+schema 2 project. Python accepts a project, batch or model request.
+Both file and project modes support [literal graph walks](warehouse-sql-v1.md#literal-graphs).
+The [offline checks](warehouse-sql-v1.md#evidence) qualify no service
+version or execution route. There is no driver, data check, change or
+result reader for these targets. The table below covers the four
+independently tested database engines.
+
 ## Features by target
 
 | Surface | PostgreSQL 18.7 | MySQL 8.4.13 | DuckDB 2.0.1 | SQLite 3.53.1 |
@@ -194,7 +216,7 @@ When an existing extra's pin may move is the compatibility policy's.
 | [Model measures](../models.md) in project queries, including a [JSON request](request-v1.md) | Alpha. Direct and merged plans and totals (Order reports) | Alpha. Direct and merged plans and totals within the [repeated-read limits](../language.md#mysql-relations-that-a-statement-reads-twice) (Order reports) | Alpha. Direct and merged plans and totals in [stages](duckdb-arrow-route-v1.md#multiple-stages) (Order reports) | Alpha. Direct and [merged plans](sqlite-project-v1.md#measures-of-several-relations) and totals with integer-backed Decimal inputs (Order reports) |
 | [`describe`](semantic-catalog-v1.md) | The models of a file or project, dialect-independent (CI, Gate 2) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 | [Recursive `let`](../language.md#recursive-relation-lets) over literals | Single file and explicit-module project | Same | Explicit-module project | Same as PostgreSQL |
-| Recursive `let` over source columns, `union distinct` | Single file and explicit-module project | Same, subject to MySQL's recursion limit | Explicit-module project | Same as PostgreSQL |
+| Recursive `let` over source columns, `union distinct` (source build after 0.2.9) | Single file and explicit-module project | Same, subject to MySQL's recursion limit | Explicit-module project | Same as PostgreSQL |
 | Recursive `let` over source columns, `union all limit` | Explicit-module project, depth 0–8 | Same | Same | Same |
 | [`numeric` without digits](../project-package.md#numeric-without-digits) | A project checks values against the declared `Decimal(p, s)` on `postgres_rows` and `postgres_adbc`. No receipt covers this storage. | No such storage | No such storage | No such storage |
 | [`Duration`](../language.md#duration-sql) | Single files and projects, returned by `postgres_rows` and `postgres_adbc`; no receipt runs one, and CI replays what a server of this release returned | The same, returned by `mysql_rows` | [Projects](duckdb-arrow-route-v1.md#durations), returned by `duckdb_arrow` (alpha); no receipt runs one | [Single files](../language.md#sqlite-single-files) and [projects](sqlite-project-v1.md#durations), whose results `sqlite_file` returns (alpha); no receipt runs one, and CI runs the SQL of both |
@@ -215,7 +237,7 @@ When an existing extra's pin may move is the compatibility policy's.
 | TLS | qualified: `require` with SCRAM-SHA-256, which without a caller's `ca_file` encrypts but does not verify the server, and with one verifies the server's certificate and host name against it (DEP; [TLS](#tls)) | qualified: one profile, a caller's CA with certificate and server-identity verification (MySQL witness; [TLS](#tls)) | —: in process, with no connection | —: in process, with no connection |
 | `pietto.interop` | the functions of the five extras are qualified on the batches that their receipts build, on the platforms above (CI, DEP, Sparse COO; [field admission](../interop.md#field-admission)); a `postgres_rows` or `postgres_adbc` batch, with the route's extra beside an interop extra, is not verified: it is expected to work but not tested on its own ([installing](../interop.md#installing)) | as PostgreSQL, for a `mysql_rows` batch | as PostgreSQL, for a `duckdb_arrow` batch | as PostgreSQL, for a `sqlite_file` batch |
 | `pietto lsp` | qualified: the diagnostic protocol (CI); alpha (CI): partial analysis, the five editor-only messages, formatting of the open buffer, document symbols, workspace symbols, import links, completion, hover, definition, references and the [contract help](lsp-editor-facts-v1.md#contract-help) ([editor support](../editor-lsp.md)) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
-| The VS Code extension | [Repository CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582) checks the [language sync](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7) with Pietto `0.2.7`. This evidence applies to that extension commit. The [published extension](../editor-lsp.md#the-pietto-extension-for-vs-code) `0.4.0` requires Pietto `0.1.10` or later. Its separate CI covered through `0.2.2`. See [vocabulary sync](../editor-lsp.md#the-vocabulary-file-alpha). | as PostgreSQL | as PostgreSQL | as PostgreSQL |
+| The VS Code extension | [Source CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/52332176234) checked [`969f709`](https://github.com/MianliWang/pietto-vscode-extension/commit/969f709427befa69b58e7ac7f5ded36b25f95814) through Pietto `0.2.9`, including Windows host tests. The [published extension](../editor-lsp.md#the-pietto-extension-for-vs-code) `0.4.0` requires Pietto `0.1.10` or later. Its separate CI covered through `0.2.2`. See [vocabulary sync](../editor-lsp.md#the-vocabulary-file-alpha). | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 
 A successful [change report](cli-json-v1.md#emit-change) still says
 `catalog: not_read` and `execution: not_run`. Its SQL includes literal values.

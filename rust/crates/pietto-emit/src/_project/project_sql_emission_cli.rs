@@ -97,28 +97,60 @@ use crate::_project::project_sqlite_emission::emit_sqlite_sql;
 use crate::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 
 /// py: `_project/project_sql_emission_cli.py:87`
-pub const DIALECTS: &[&str] = &["postgres", "mysql", "duckdb", "sqlite"];
+pub const DIALECTS: &[&str] = &[
+    "postgres",
+    "mysql",
+    "duckdb",
+    "sqlite",
+    "snowflake",
+    "bigquery",
+    "trino",
+    "redshift",
+];
+use super::project_warehouse;
+use pietto_sql::sql::warehouse::Dialect as Warehouse;
 
 // py: `_project/project_sql_emission_cli.py:88` `_ADAPTERS` is the `match dialect` of `_emit_owner`.
 
 /// py: `_project/project_sql_emission_cli.py:89`
-pub const _DIALECT_CHOICES: &str = "{postgres,mysql,duckdb,sqlite}";
+pub const _DIALECT_CHOICES: &str =
+    "{postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift}";
 
 /// py: `_project/project_sql_emission_cli.py:91`
 pub const USAGE: &str =
     "usage: pietto emit-sql --project PATH
                        (--module LOGICAL_MODULE --kind {table,query,check} --name NAME | --request FILE)
-                       --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE
+                       --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift} --emission-contract FILE
                        [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}]
-                       [--set NAME=VALUE] [--format {text,json}] [--output FILE]";
+                       [--statistics JSON] [--index-advice]
+                       [--set NAME=VALUE] [--format {text,json}] [--output FILE | --session]";
 
 /// py: `_project/project_sql_emission_cli.py:100`
-pub const BATCH_USAGE: &str = "usage: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}
+pub const BATCH_USAGE: &str = "usage: pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift}
                        --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}]
                        [--name NAME]
                        [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}]
-                       [--set NAME=VALUE] [--format {text,json}] [--output DIR]
+                       [--set NAME=VALUE] [--format {text,json}] [--output DIR | --session]
 ";
+
+/// Keep file help and both project parsers on the same usage strings.
+pub fn project_help() -> String {
+    let command = |usage: &str| {
+        usage
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    format!(
+        "project mode: {}. In project mode --output writes the JSON artifact in either --format. \
+         Project batch mode: {} emits every matching table and query and, without --kind, \
+         the checks of the project's modules after them. Batch --output writes a new directory. \
+         Use --session with --format json and one compile line per request.",
+        command(USAGE),
+        command(BATCH_USAGE)
+    )
+}
 
 /// py: `_project/project_sql_emission_cli.py:107`
 pub const POLICIES: &[(&str, ProjectSQLLiteralPolicy)] = &[
@@ -649,6 +681,18 @@ pub fn _run_project_emit_sql_single(
         let required = |name: &str| option(namespace, name).expect("required");
         if choice(namespace, "kind").as_deref() == Some(checks::KIND) {
             let dialect = choice(namespace, "dialect").expect("required");
+            if Warehouse::named(&dialect).is_some() {
+                let refused = project_warehouse::checks_refused();
+                return _finish(
+                    &Outcome::EmissionOutcome(refused),
+                    &[],
+                    output,
+                    text,
+                    Some(&dialect),
+                    rewrite_rules,
+                    None,
+                );
+            }
             let (data, protected, diagnostics) = emit_check(
                 &required("project"),
                 &required("module"),
@@ -792,6 +836,7 @@ fn _finish(
     }
     let diagnostics = match outcome {
         Outcome::EmissionOutcome(outcome) => &outcome.diagnostics,
+        Outcome::Warehouse(found) => &found.diagnostics,
         Outcome::SQLiteEmission(outcome) => &outcome.diagnostics,
         Outcome::DuckDBEmission(outcome, _) => &outcome.diagnostics,
     };
@@ -883,6 +928,7 @@ pub(super) fn status(outcome: &Outcome) -> &str {
     match outcome {
         Outcome::EmissionOutcome(outcome) => &outcome.status,
         Outcome::DuckDBEmission(outcome, _) => &outcome.status,
+        Outcome::Warehouse(_) => "VERIFIED",
         Outcome::SQLiteEmission(outcome) => &outcome.status,
     }
 }
@@ -1139,6 +1185,7 @@ fn accepted_contract(outcome: &Outcome) -> Option<Vec<u8>> {
         Outcome::DuckDBEmission(outcome, _) => {
             outcome.artifact.as_ref()?.contract.normalized.clone()
         }
+        Outcome::Warehouse(_) => return None,
         Outcome::SQLiteEmission(outcome) => outcome.artifact.as_ref()?.contract.normalized.clone(),
     })
 }
@@ -1774,7 +1821,14 @@ pub fn query_capabilities(
             ("name", Value::Str(name.clone())),
             ("dialect", string(dialect)),
         ]);
-        let unknown = || object(vec![("limitation", string("unknown"))]);
+        let execution = || {
+            let limitation = if Warehouse::named(dialect).is_some() {
+                "unsupported"
+            } else {
+                "unknown"
+            };
+            object(vec![("limitation", string(limitation))])
+        };
         let mut emission = vec![
             ("status", string(&status)),
             ("limitation", limitation),
@@ -1791,8 +1845,8 @@ pub fn query_capabilities(
                 object(vec![("ok", checked.map_or(Value::Null, Value::Bool))]),
             ),
             ("sql_emission", object(emission)),
-            ("execution", unknown()),
-            ("result_reading", unknown()),
+            ("execution", execution()),
+            ("result_reading", execution()),
             (
                 "diagnostics",
                 project_fields("diagnostics", &["code", "severity", "location"]),
@@ -2019,6 +2073,9 @@ fn for_dialect(
 /// How to get a first contract `file` for `dialect`.
 #[must_use]
 pub fn drafted_by(dialect: Option<&str>, file: &str) -> String {
+    if dialect.and_then(Warehouse::named).is_some() {
+        return "use the offline contract described in docs/spec/warehouse-sql-v1.md".to_owned();
+    }
     let dialect = dialect.unwrap_or("DIALECT");
     // One word of a shell's command line.
     let plain = |c: char| c.is_alphanumeric() || "/._-+=@%:,".contains(c);
@@ -2496,6 +2553,7 @@ fn serialize_for_cli(outcome: &Outcome) -> (Vec<u8>, bool) {
         Outcome::DuckDBEmission(outcome, ast) => {
             serialize_duckdb_emission(ast, outcome).unwrap_or_else(|r| raise(&r))
         }
+        Outcome::Warehouse(found) => found.document.clone(),
         Outcome::SQLiteEmission(outcome) => {
             crate::_project::project_sqlite_emission::serialize_sqlite_emission(outcome)
         }
@@ -2742,6 +2800,19 @@ fn emit_owner(
         ))
     };
     let data = &context.contract_bytes;
+    if let Some(target) = Warehouse::named(dialect) {
+        return match project_warehouse::emit(
+            target,
+            ast,
+            checked,
+            data,
+            rewrites,
+            read_sources_only,
+        ) {
+            Ok(adapted) => mismatch().unwrap_or_else(|| Outcome::Warehouse(Arc::new(adapted))),
+            Err(problem) => Outcome::EmissionOutcome(listed(problem, &own)),
+        };
+    }
     match dialect {
         "duckdb" => {
             let adapted =
@@ -3270,6 +3341,9 @@ fn emit_batch(
                 && (kind.is_some() || (!rule.dependency && rule.rule.form.is_some()))
         })
         .collect();
+    if Warehouse::named(dialect).is_some() && (kind == Some(checks::KIND) || !rules.is_empty()) {
+        return failed(&project_warehouse::checks_refused(), false);
+    }
     // A name that no rule has selects the rules that the tables and queries of this name rely on.
     let relied = kind == Some(checks::KIND) && name.is_some() && rules.is_empty();
     let owners: Vec<&Arc<ProjectDeclarationOccurrence>> = (context.owners.iter())

@@ -152,6 +152,12 @@ def test_examples_guide_emits_each_project_on_its_own_target(
         ],
         "balances": [("seq", "Int"), ("delta_cents", "Int"), ("balance_cents", "Int")],
         "wait_summary": [("measured", "Int"), ("median_minutes", "Float")],
+        "grouped": [
+            ("region", "Text"),
+            ("rows", "Int"),
+            ("peak", "Int"),
+            ("total", "Int"),
+        ],
         "event_calendar": [
             ("id", "Int"),
             ("event_date", "Date"),

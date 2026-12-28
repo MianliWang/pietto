@@ -63,6 +63,7 @@ pub mod project_sqlite_emission;
 mod project_sqlite_first;
 pub mod project_sqlite_quotients;
 pub mod project_sqlite_sql;
+pub mod project_warehouse;
 
 /// Test-only stand-in for a function that a test makes wrong (compiled only under `cargo test`,
 /// as pietto-cli-core's `seam`).

@@ -1,10 +1,16 @@
 # Capabilities by mode and target
 
-Use this guide to see what **Pietto 0.2.9** can check and emit. For the
+Use this guide to see what **Pietto 0.2.9** and a newer source build
+can check and emit. For the
 builds, interpreters and execution routes covered by tests, use the
 [support matrix](spec/support-matrix-v1.md). The [language reference](language.md)
 and each target's contract give the full rules. These tables describe
 examples. Combining two supported forms can require additional evidence.
+
+A local build after 0.2.9 also supports [offline warehouse SQL](spec/warehouse-sql-v1.md)
+in files and schema 2 projects. Snowflake, BigQuery, Trino and Redshift
+accept a read-only subset. No live execution or result reading is available
+for those targets. The four-engine tables below describe the other targets.
 
 ## Choose an entry point
 
@@ -17,7 +23,7 @@ examples. Combining two supported forms can require additional evidence.
 | Generate data rule SQL for a project | [`emit-sql --project ROOT --all --kind check`](language.md#data-rules-of-a-project) | All four targets with a matching emission contract. Tests each field against the contract's domain too. With `--name QUERY`, those that a query relies on. |
 | Run a project's data rules | [`compile_checks` and `check`](execution.md#data-checks) | All five routes of [Execution](execution.md). Counts the violations of each rule in one read-only attempt and, with `samples`, returns some of the violating rows. |
 | Generate project SQL | [`emit-sql --project ROOT`](project-package.md#project-sql-emission) | All four targets with a matching emission contract. Use the [Python compile API](spec/python-compile-api-v1.md) for the same documents. |
-| Compile repeatedly | [`emit-sql --project ROOT --format json --session`](spec/project-cli-json-v2.md#project-emission-sessions) or [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing) | Reopen current inputs, reuse unchanged syntax and reuse analysis and plans on a complete match. |
+| Compile repeatedly (source build after 0.2.9) | [`emit-sql --project ROOT --format json --session`](spec/project-cli-json-v2.md#project-emission-sessions) or [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing) | Reopen current inputs, reuse unchanged syntax and reuse analysis and plans on a complete match. |
 | Generate project SQL without a query | [`emit-sql --project ROOT --request FILE`](spec/request-v1.md) | All four targets. A JSON document names a model, its dimensions and measures, and the conditions. |
 | Check one query against a contract | [`capabilities --project ROOT`](spec/capability-report-v1.md) | All four targets in explicit-module projects (`schema_version = 2`). |
 | Review a change | [`emit-change`](spec/cli-json-v1.md#emit-change) | One named change in one file or project module. All four dialects, including DuckDB for a single file. |
@@ -54,6 +60,7 @@ starts with the exit code. These results apply to the named queries.
 | `first_events` | `mysql` | 0 OK | 0 OK | 0 VERIFIED | 0 VERIFIED |
 | `wait_summary` | `duckdb` | 1 PIE-S2306 | 2 `unsupported_dialect` | 0 VERIFIED | 1 PIE-B1003 |
 | `event_calendar` | `sqlite` | 0 OK | 0 OK | 0 VERIFIED | 1 PIE-B1003 |
+| `grouped` | `bigquery` | 0 OK | 0 OK | 0 VERIFIED | 1 PIE-B1003 |
 
 For `first_events` the project commands include [`--index-advice`](spec/index-advice-v1.md).
 The [order reports](models.md) import their models. Outside the project,
@@ -126,12 +133,14 @@ even for a VERIFIED result. The report does not connect to the database.
   `recursive union distinct` emits each reachable vertex once.
   `recursive union all limit N` preserves repeated paths and their depth.
   Use a PostgreSQL, MySQL or SQLite single file or an explicit-module
-  project on any of the four targets.
+  project on any of the four targets. A source build also supports
+  [literal graphs in all four offline dialects](spec/warehouse-sql-v1.md#literal-graphs)
+  in either mode.
   The compiler expands a literal graph into typed VALUES. The maximum
   depth for ALL is 256, with at most 1,000 expanded rows per graph.
 - For [source-backed walks](language.md#recursive-relation-lets), use one
   anchor column and two edge columns of type `Int` or `Int | None`.
-  With `union distinct`, recursive SQL returns each reachable vertex once
+  In a source build after 0.2.9, `union distinct` returns each reachable vertex once
   in a PostgreSQL, MySQL or SQLite file or an explicit-module project on
   any of the four targets. MySQL can fail at its session recursion limit.
   In projects only, a table walk with `union all limit N` uses joins and

@@ -26,22 +26,50 @@ pub const _MYSQL_TABLE: &str = "mysql.table";
 
 pub const _SQLITE_TABLE: &str = "sqlite.table";
 
+pub const _BIGQUERY_TABLE: &str = "bigquery.table";
+pub const _REDSHIFT_TABLE: &str = "redshift.table";
+pub const _SNOWFLAKE_TABLE: &str = "snowflake.table";
+pub const _TRINO_TABLE: &str = "trino.table";
+
 pub const _DUCKDB_ARROW: &str = "duckdb.arrow";
 
 /// The built-in connectors of each compilation mode. A single file's set grows with its
 /// emitters; a LEGACY_FLAT project emits no SQL and keeps its own set, so a single-file-only
 /// connector (D78.01) stays unknown there. `duckdb.arrow` is project-only (AD78.03), so only an
 /// EXPLICIT_MODULES project knows it; such a project also knows `sqlite.table` (PL.47).
-pub const SINGLE_FILE_CONNECTORS: &[&str] = &[_POSTGRES_TABLE, _MYSQL_TABLE, _SQLITE_TABLE];
+pub const SINGLE_FILE_CONNECTORS: &[&str] = &[
+    _POSTGRES_TABLE,
+    _MYSQL_TABLE,
+    _SQLITE_TABLE,
+    _BIGQUERY_TABLE,
+    _REDSHIFT_TABLE,
+    _SNOWFLAKE_TABLE,
+    _TRINO_TABLE,
+];
 
 pub const LEGACY_FLAT_CONNECTORS: &[&str] = &[_POSTGRES_TABLE, _MYSQL_TABLE];
 
-pub const EXPLICIT_MODULE_CONNECTORS: &[&str] =
-    &[_POSTGRES_TABLE, _MYSQL_TABLE, _DUCKDB_ARROW, _SQLITE_TABLE];
+pub const EXPLICIT_MODULE_CONNECTORS: &[&str] = &[
+    _POSTGRES_TABLE,
+    _MYSQL_TABLE,
+    _DUCKDB_ARROW,
+    _SQLITE_TABLE,
+    _BIGQUERY_TABLE,
+    _REDSHIFT_TABLE,
+    _SNOWFLAKE_TABLE,
+    _TRINO_TABLE,
+];
 
 /// The connectors whose one argument is a non-empty string literal; a project's `sqlite.table`
 /// too, while a single file checks that string's table-name form.
-pub const _LITERAL_KEY_CONNECTORS: &[&str] = &[_MYSQL_TABLE, _DUCKDB_ARROW];
+pub const _LITERAL_KEY_CONNECTORS: &[&str] = &[
+    _MYSQL_TABLE,
+    _DUCKDB_ARROW,
+    _BIGQUERY_TABLE,
+    _REDSHIFT_TABLE,
+    _SNOWFLAKE_TABLE,
+    _TRINO_TABLE,
+];
 
 /// py: `_TABLE_NAME_FORMS`: the table names a single-file connector string spells; a
 /// `sqlite.table` string names a bare table only (D78.01).
@@ -49,6 +77,9 @@ pub fn _table_name_forms(connector: &str) -> &'static [&'static str] {
     match connector {
         _POSTGRES_TABLE | _MYSQL_TABLE => &["<table>", "<schema>.<table>"],
         _SQLITE_TABLE => &["<table>"],
+        _BIGQUERY_TABLE | _REDSHIFT_TABLE | _SNOWFLAKE_TABLE | _TRINO_TABLE => {
+            &["<table>", "<schema>.<table>", "<catalog>.<schema>.<table>"]
+        }
         _ => &[],
     }
 }
@@ -288,6 +319,10 @@ pub fn connector_target(ast: &Ast, connector: Expr) -> (Option<&'static str>, Op
         _MYSQL_TABLE => Some("mysql"),
         _SQLITE_TABLE => Some("sqlite"),
         _DUCKDB_ARROW => Some("duckdb"),
+        _BIGQUERY_TABLE => Some("bigquery"),
+        _REDSHIFT_TABLE => Some("redshift"),
+        _SNOWFLAKE_TABLE => Some("snowflake"),
+        _TRINO_TABLE => Some("trino"),
         _ => None,
     };
     let text = match ast.get(call).arguments.first() {

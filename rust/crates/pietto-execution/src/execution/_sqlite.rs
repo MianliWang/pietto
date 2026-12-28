@@ -370,6 +370,7 @@ pub fn prepare_sqlite_live_template(
     let (status, artifact) = match outcome {
         Outcome::EmissionOutcome(o) => (&o.status, o.artifact.is_some()),
         Outcome::DuckDBEmission(o, _) => (&o.status, o.artifact.is_some()),
+        Outcome::Warehouse(_) => return Ok(None),
         Outcome::SQLiteEmission(o) => (&o.status, o.artifact.is_some()),
     };
     if status != "VERIFIED" || !artifact {

@@ -400,6 +400,18 @@ pub fn physical_columns(
     let Some(family) = family else {
         return Err(refusals(errors));
     };
+    if let Some(d) = pietto_sql::sql::warehouse::Dialect::named(family) {
+        let sources = super::project_warehouse::bindings(
+            d,
+            ast,
+            &completed.semantic_result.modules,
+            &bundle.root(),
+            None,
+            doc,
+        )
+        .map_err(refusals)?;
+        return Ok(physical(family, sources, |f| (f.field, f.column)));
+    }
     let (scan, representation): (_, Representation) = match family {
         "duckdb" => (
             project_duckdb_contract::SCAN,
@@ -459,10 +471,19 @@ pub fn physical_columns(
     if !errors.is_empty() {
         return Err(refusals(errors));
     }
+    Ok(physical(family, binding.sources, |pair| pair))
+}
+
+fn physical<F>(
+    family: &str,
+    sources: Vec<contract::RawBinding<'_, Option<F>>>,
+    mapped: impl Fn(F) -> (String, String),
+) -> Physical {
     let mut columns = HashMap::new();
-    for source in binding.sources {
+    for source in sources {
         let identity = &source.owner.identity;
-        for (name, column) in source.fields.into_iter().flatten() {
+        for field in source.fields.into_iter().flatten() {
+            let (name, column) = mapped(field);
             columns.insert(
                 (
                     identity.module_path.clone(),
@@ -473,10 +494,10 @@ pub fn physical_columns(
             );
         }
     }
-    Ok(Physical {
+    Physical {
         family: family.to_owned(),
         columns,
-    })
+    }
 }
 
 /// The premises of one array of a contract, each with the path its errors name.

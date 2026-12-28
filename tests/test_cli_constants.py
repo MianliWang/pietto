@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from _pietto_cli_public import EMIT_USAGE
 from _pietto_project_constants import table, write_project
 from _pietto_sql_emission_document import MYSQL_HINT
 from pietto import cli
@@ -39,12 +40,6 @@ EXPLAIN_USAGE = (
     " [--format {text,json,openlineage}] [--check-mode {loose,checked,strict}]"
     " [--set NAME=VALUE] [--lineage] [--module MODULE]"
     " [--emission-contract FILE] [--uses SOURCE.FIELD] [path]\npietto explain: error: "
-)
-EMIT_USAGE = (
-    "usage: pietto emit-sql [-h] --dialect {postgres,mysql,sqlite} [--kind {check}]"
-    " [--name NAME] [--output OUTPUT] [--format {text,json}]"
-    " [--check-mode {loose,checked,strict}]"
-    " [--set NAME=VALUE] path\npietto emit-sql: error: "
 )
 
 

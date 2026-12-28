@@ -80,6 +80,11 @@ pub const FUNCTIONS: &[FunctionDoc] = &[
         "The mean of the values of x that are not None.",
     ),
     doc(
+        "bigquery.table",
+        &["bigquery.table(name: Text)"],
+        "The BigQuery table with that name for offline SQL compilation.",
+    ),
+    doc(
         "coalesce",
         &["coalesce(x: T, y: T, ...) -> T"],
         "The first argument that is not None.",
@@ -374,6 +379,11 @@ pub const FUNCTIONS: &[FunctionDoc] = &[
         "The rank of the current row, with a gap after rows that tie.",
     ),
     doc(
+        "redshift.table",
+        &["redshift.table(name: Text)"],
+        "The Redshift table with that name for offline SQL compilation.",
+    ),
+    doc(
         "replace",
         &["replace(text: Text, old: Text, new: Text) -> Text"],
         "The text with new in place of each old.",
@@ -410,6 +420,11 @@ pub const FUNCTIONS: &[FunctionDoc] = &[
         "sign",
         &["sign(x: Int | Decimal) -> Int"],
         "-1, 0 or 1, as x is below, at or above zero.",
+    ),
+    doc(
+        "snowflake.table",
+        &["snowflake.table(name: Text)"],
+        "The Snowflake table with that name for offline SQL compilation.",
     ),
     doc(
         "sqlite.table",
@@ -460,6 +475,11 @@ pub const FUNCTIONS: &[FunctionDoc] = &[
         "trim",
         &["trim(text: Text) -> Text"],
         "The text without the spaces at its ends.",
+    ),
+    doc(
+        "trino.table",
+        &["trino.table(name: Text)"],
+        "The Trino table with that name for offline SQL compilation.",
     ),
     doc(
         "unnest",

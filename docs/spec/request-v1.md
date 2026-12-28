@@ -7,7 +7,7 @@ no server.
 
 ```text
 pietto emit-sql --project ROOT --request FILE|- \
-    --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
+    --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift} --emission-contract FILE \
     [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] \
     [--set NAME=VALUE] [--format {text,json}] [--output FILE]
 ```
@@ -24,6 +24,10 @@ The PostgreSQL exporters also accept the same document for a
 request in the emission document are kept alpha
 ([alpha surfaces](compatibility-policy-v1.md#alpha-surfaces)): a `0.2.x` release may add members, and
 each change is listed in the release notes.
+
+After 0.2.9 a local build can also emit [offline warehouse SQL](warehouse-sql-v1.md)
+for direct model requests in the supported query subset. The same
+`request.sources` and `measures` rules apply.
 
 ## Fixed report metadata
 

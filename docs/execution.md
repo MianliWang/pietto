@@ -2401,8 +2401,6 @@ except AttemptFailed as error:
     assert error.outcome.primary == error.failure
 ```
 
-<a id="postgresql-views"></a>
-
 ### PostgreSQL views
 
 `postgres_rows` and `postgres_adbc` read a view when what it computes follows from its rows
@@ -2564,8 +2562,6 @@ A query over `app.orders`, of whose ten rows five are `app_reader`'s, gives `app
   hidden as a violation.
 - The SQL is the same with and without the premise. In a single file, and where you run the SQL yourself,
   the server applies its policies to the role that runs it.
-
-<a id="mysql-views"></a>
 
 ### MySQL views
 

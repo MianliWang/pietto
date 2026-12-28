@@ -114,8 +114,8 @@ member.
 
 `--kind check`, on single-file `emit-sql`, emits the file's
 [data rules](../language.md#the-sql-of-data-rules) in place of its tables and
-queries, on each of the three dialects and with every other option; `check` is
-its one value. `--name NAME` selects one rule by its name, or, where no rule has
+queries for PostgreSQL, MySQL and SQLite. Its one value is `check`.
+[Offline warehouse targets](warehouse-sql-v1.md) refuse this option. `--name NAME` selects one rule by its name, or, where no rule has
 it, the [rules that the table or query of that name relies
 on](../language.md#the-rules-that-a-query-relies-on). Without `--kind`
 the output is unchanged. Each of these is a `usage` error with exit `2`:
@@ -309,7 +309,7 @@ the selected backend (`PIE-B1000`) can still refuse it.
 | `command` | string | Always `"emit-sql"` |
 | `ok` | Boolean | Computed using the rules below |
 | `path` | string or null | Input path, or `null` when unavailable |
-| `dialect` | string or null | Selected dialect; successful values are `"postgres"`, `"mysql"` or `"sqlite"`, and an unsupported supplied value is preserved |
+| `dialect` | string or null | Selected dialect. A single file accepts `"postgres"`, `"mysql"` or `"sqlite"` and, after 0.2.9, the [four offline warehouse targets](warehouse-sql-v1.md). An unsupported supplied value is preserved |
 | `diagnostics` | array | Ordered parser, semantic, IR, and backend diagnostics |
 | `cli_errors` | array | Handled command, file, dialect, or output errors |
 | `artifacts` | array | SQL artifacts in backend order |

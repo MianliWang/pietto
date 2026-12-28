@@ -130,8 +130,10 @@ the original report and transfer authority separately before use.
 
 ## Limits and refusals
 
-Use `postgres`, `mysql`, `duckdb` or `sqlite` for each engine. Only the
-executor dialect parses the SQL, under the [single SELECT restrictions](PLAN.md#interpret-the-result).
+Use `postgres`, `mysql`, `duckdb` or `sqlite` as the executor. A source
+provider may also use `snowflake`, `bigquery`, `trino` or `redshift`.
+The name binds evidence about that provider. Only the executor dialect
+parses the SQL, under the [single SELECT restrictions](PLAN.md#interpret-the-result).
 The parser profile makes no server version claim. The normal
 [SQL input limits](EFFECTS.md#when-review-stops) apply, including
 64 KiB per SQL file. Each JSON file is limited to 1 MiB with unique

@@ -49,6 +49,8 @@ pub enum EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission {
         std::sync::Arc<pietto_ast::ast_nodes::Ast>,
     ),
     SQLiteEmission(std::sync::Arc<crate::_project::project_sqlite_emission::SQLiteEmission>),
+    /// A read-only warehouse statement has no live template.
+    Warehouse(std::sync::Arc<crate::_project::project_warehouse::Emission>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

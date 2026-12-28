@@ -47,7 +47,7 @@ pub const OUTPUT_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// The refusal of a definition for the size of its SQL (PIE-B1000, the single-file emitter's one
 /// code, worded as its other refusals are). `backend` is the name the backend's messages begin
 /// with.
-fn refusal(backend: &str, definition: &DefinitionIR, reason: &str) -> Arc<Diagnostic> {
+pub(super) fn refusal(backend: &str, definition: &DefinitionIR, reason: &str) -> Arc<Diagnostic> {
     let (class, name, span) = definition_facts(definition);
     Arc::new(Diagnostic {
         code: "PIE-B1000".to_owned(),

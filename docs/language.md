@@ -3349,7 +3349,15 @@ shape User:
 source users: User = postgres.table("public.users")
 ```
 
-In single-file mode the connector string names one table: `"users"`, or with
+For [offline warehouse SQL](spec/warehouse-sql-v1.md), a local build after
+0.2.9 accepts `snowflake.table`, `bigquery.table`, `trino.table` and
+`redshift.table` in single files and explicit-module projects. Each takes a
+nonempty string literal. A single file admits up to three components for
+these connectors. For example, `bigquery.table("example-project.shop.sales")`
+selects the `sales` table in the `shop` dataset.
+
+In single-file PostgreSQL and MySQL the connector string names one table,
+such as `"users"`, or a qualified table with
 exactly one dot `"<schema>.<table>"`, where the schema is a PostgreSQL schema
 for `postgres.table` and a MySQL database for `mysql.table`. A `sqlite.table`
 string names a bare table only, so one with a dot fails `check` with
@@ -7310,7 +7318,8 @@ The compiler builds typed VALUES. It accepts up to 4,096 anchors and 4,096
 edges per graph, depth 0 through 256, and at most 1,000 expanded rows per
 graph and 4,096 per file. Exceeding a limit fails the whole check.
 
-To read a graph from tables with `union distinct`, use a PostgreSQL,
+Reading a graph from tables with `union distinct` requires a source
+build after 0.2.9. Use a PostgreSQL,
 MySQL or SQLite file, or an explicit-module PostgreSQL, MySQL, DuckDB
 or SQLite project. Use one anchor column and one pair of step columns.
 Both endpoints must belong to the same source. The anchor may use
@@ -7369,7 +7378,9 @@ the nesting limit, each has its own diagnostic at the same let.
 
 Both forms over literals work in PostgreSQL, MySQL and SQLite single
 files and in explicit-module PostgreSQL, MySQL, DuckDB and SQLite
-projects. A project query may group or aggregate directly over the walk.
+projects. A build after 0.2.9 also compiles both literal forms to
+[offline warehouse SQL](spec/warehouse-sql-v1.md#literal-graphs) in both
+modes. A project query may group or aggregate directly over the walk.
 A query may also aggregate the rows of a JOIN with it. Each row of
 the walk is [a row of its own](#each-stored-row-once).
 Ordinary cyclic bindings, arbitrary recursive functions and
@@ -12150,6 +12161,7 @@ such as `orders.id` cannot supply a bound.
 | `all(condition for row in relation) -> Bool` | True when the condition holds for every row of the relation. |
 | `any(condition for row in relation) -> Bool` | True when the condition holds for at least one row of the relation. |
 | `avg(x: Int \| Float) -> Float \| None`<br>`avg(x: Decimal) -> Decimal \| None`<br>`avg(x: Duration) -> Duration \| None` | The mean of the values of x that are not None. |
+| `bigquery.table(name: Text)` | The BigQuery table with that name for offline SQL compilation. |
 | `coalesce(x: T, y: T, ...) -> T` | The first argument that is not None. |
 | `concat(x: Text, y: Text, ...) -> Text` | The texts joined in order, or None where one of them is None. |
 | `contains(text: Text, part: Text) -> Bool` | True when part occurs in text. |
@@ -12206,6 +12218,7 @@ such as `orders.id` cannot supply a bound.
 | `quantile(x: Int \| Float, q: Float) -> Float \| None`<br>`quantile(x: Decimal(p, s), q: Float) -> Decimal(p + k, s + k) \| None` | The value below which the share q of the values of x lies, interpolated between two values; k is the number of decimal places of q. |
 | `quarter(x: Date \| Timestamp) -> Int` | The quarter of the year, 1 to 4. |
 | `rank() -> Int` | The rank of the current row, with a gap after rows that tie. |
+| `redshift.table(name: Text)` | The Redshift table with that name for offline SQL compilation. |
 | `replace(text: Text, old: Text, new: Text) -> Text` | The text with new in place of each old. |
 | `round(x: Float) -> Float`<br>`round(x: Decimal, digits: Int = 0, mode: Text = "half_away_from_zero") -> Decimal` | The nearest value with digits decimal places; a tie rounds away from zero. |
 | `row_number() -> Int` | The number of the current row in the window's order, from 1. |
@@ -12213,6 +12226,7 @@ such as `orders.id` cannot supply a bound.
 | `second(x: Timestamp) -> Int` | The whole second, 0 to 59. |
 | `seconds(n: Int) -> Duration` | The Duration of n seconds, which may be negative. A number that the query writes may have decimal places, as in seconds(1.5). |
 | `sign(x: Int \| Decimal) -> Int` | -1, 0 or 1, as x is below, at or above zero. |
+| `snowflake.table(name: Text)` | The Snowflake table with that name for offline SQL compilation. |
 | `sqlite.table(name: Text)` | The SQLite table with that name. |
 | `starts_with(text: Text, part: Text) -> Bool` | True when text starts with part. |
 | `stddev(x: Int \| Float) -> Float \| None` | The sample standard deviation of the values of x that are not None. |
@@ -12222,6 +12236,7 @@ such as `orders.id` cannot supply a bound.
 | `total(m: T) -> T` | The measure m over all rows of the query, whatever its group by. |
 | `total_seconds(x: Duration) -> Decimal(18, 6)` | The seconds of x, exact to the microsecond. |
 | `trim(text: Text) -> Text` | The text without the spaces at its ends. |
+| `trino.table(name: Text)` | The Trino table with that name for offline SQL compilation. |
 | `unnest(row.field)` | One row for each row that a collected field holds, for the JOIN that names it. |
 | `upper(text: Text) -> Text` | The text in upper case. |
 | `variance(x: Int \| Float) -> Float \| None` | The sample variance of the values of x that are not None. |

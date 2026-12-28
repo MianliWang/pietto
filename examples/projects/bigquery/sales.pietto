@@ -1,0 +1,29 @@
+shape Sale:
+    id: Int
+    region: Text
+    amount: Int | None
+    active: Bool
+
+source sales: Sale = bigquery.table("example-project.shop.sales")
+
+query recent:
+    from sales
+    where active and amount > 3
+    select:
+        id
+        region
+        n = amount
+    order by n desc, id, region
+    limit 7
+
+query grouped:
+    from sales
+    where amount is not None
+    group by region
+    select:
+        region
+        rows = count()
+        peak = max(amount)
+        total = sum(amount)
+    order by peak desc, region
+    limit 4

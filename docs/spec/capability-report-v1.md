@@ -22,7 +22,7 @@ selection for the SQL.
 
 ```text
 pietto capabilities --project ROOT --module MODULE --kind query --name NAME \
-    --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
+    --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift} --emission-contract FILE \
     [--set NAME=VALUE] [--format json]
 ```
 
@@ -147,7 +147,9 @@ blockers contribute to one verdict. Empty arrays are present.
 
 ## Limits
 
-Execution and result reading always report `unknown`. The command neither
+For [offline warehouse targets](warehouse-sql-v1.md), available in a
+source build after 0.2.9, execution and result reading both report
+`unsupported`. They report `unknown` for the other targets. The command neither
 executes SQL nor reads results. It has no platform qualification input.
 Consult the [support matrix](support-matrix-v1.md) separately. Use
 `emit-sql` for the SQL, parameter descriptions, full messages and suggestions.

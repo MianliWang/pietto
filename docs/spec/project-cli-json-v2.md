@@ -114,15 +114,15 @@ pietto explain --project ROOT
 pietto explain --project ROOT --format json
 [--set NAME=VALUE]
 pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query,check} \
-    --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
+    --name NAME --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift} --emission-contract FILE \
     [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] \
     [--index-advice] [--statistics JSON] \
     [--set NAME=VALUE] [--format {text,json}] [--output FILE]
-pietto emit-sql --project ROOT --all --dialect {postgres,mysql,duckdb,sqlite} \
+pietto emit-sql --project ROOT --all --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift} \
     --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}] \
     [--name NAME] [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] \
     [--set NAME=VALUE] [--format {text,json}] [--output DIR]
-pietto emit-sql --project ROOT --request FILE|- --dialect {postgres,mysql,duckdb,sqlite} \
+pietto emit-sql --project ROOT --request FILE|- --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift} \
     --emission-contract FILE [--literal-policy {preserve,bind-safe}] \
     [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}] [--output FILE]
 ```
@@ -327,7 +327,7 @@ The [alpha surfaces](compatibility-policy-v1.md#alpha-surfaces) include
 
 ### Project emission sessions
 
-Use `--session` once with `emit-sql --project ROOT --format json` to
+In a source build after 0.2.9, use `--session` once with `emit-sql --project ROOT --format json` to
 compile repeatedly in one process. Keep the selector, `--all` or
 `--request FILE` and all other arguments fixed. Leave out `--output`
 and `--request -`. For example, from the repository root run
@@ -545,7 +545,12 @@ reason, or private diagnostic metadata.
 
 ## Emit-SQL Result
 
-Project `emit-sql` does not produce this schema. Its output is the closed
+A source build after 0.2.9 adds [offline warehouse targets](warehouse-sql-v1.md).
+Their verified documents have format `pietto.warehouse-sql.v1`. The
+existing failure and batch envelopes apply. Use `query` or `table` for
+a named selection and `preserve` for literals.
+
+For PostgreSQL and MySQL, project `emit-sql` uses the closed
 `pietto.sql-emission.v1` tagged union (`VERIFIED`, `INPUT_REJECTED`,
 `BLOCKED`) introduced by the Phase66 route lock and delivered by the
 [Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md),

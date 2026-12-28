@@ -11,7 +11,9 @@
 
 Write typed queries with Python-style indentation. Pietto checks names,
 types and joins that can inflate totals, then emits SQL for PostgreSQL,
-MySQL, DuckDB or SQLite.
+MySQL, DuckDB or SQLite. A build from this checkout also compiles
+[read-only warehouse SQL](docs/spec/warehouse-sql-v1.md) for Snowflake,
+BigQuery, Trino and Redshift. That feature is newer than the 0.2.9 wheels.
 
 ## Install
 

@@ -9550,3 +9550,48 @@ the client choose other paths. Assemble the request locally and report
 overlap keys for the selected dimensions and every contributing measure
 branch. A fixed catalog flag would misdescribe the same amount grouped
 by shipping method and by nation. SQL disclosure stays opt-in.
+
+## Read-only targets and follow-ups to the existing compiler work, 2026-12-28
+
+The starting point is `90b832acc3` on main. Its [push checks](https://github.com/MianliWang/pietto/actions/runs/52343418941)
+and [macOS fetch check](https://github.com/MianliWang/pietto/actions/runs/52343419214)
+passed. They give no evidence for another platform or dialect. The previous
+project session could reuse parses, the MCP launcher could grant model fields,
+and a table walk needed a finite bound. On indexed ASOF inputs, taking the
+first left rows before testing for matches gave different results. These
+observations determine where to check equivalence.
+
+* The owner chose structured requests over free text in the local MCP tool.
+  Keep the launcher, model, field and path grants through filtering and
+  paging. Check totals and multiplicities against unpaged answers. Keep
+  request-specific additivity and the default SQL redaction.
+* A table walk with `recursive union distinct` computes the least fixed point
+  of the reached vertices. Keep bounded bag walks. Require native duplicate
+  elimination, including on cycles, and refuse a target that would truncate.
+* Snowflake, BigQuery, Trino and Redshift gain read-only compilation under
+  the existing file and project entry points. Share a typed SQL subset with
+  explicit identifier, type and ordering rules. Each backend must account for
+  every operator before rendering. A successful compilation confers no
+  execution, import, version, connectivity or result-reader qualification.
+  The offline cross-provider tool binds supplied snapshot evidence. Shipping
+  rows and certifying a coordinated read remain outside this work.
+* Keep reuse local to a caller-owned session. Recheck the opened inputs,
+  package identity, settings and selected owner before reusing a successful
+  result. Compare cold and warm results, including errors after an edit.
+  Maintain the stateless CLI and ordinary Python paths.
+* An equivalent plan must preserve errors, multiplicity, NULLs, ordering
+  and provenance before a time comparison counts. Measure opposite
+  distributions. Offline statistics cannot authorize a rewrite. Keep
+  upstream correctness guards. Omit or explicitly refuse any model export
+  whose grain, arithmetic or dependency identity cannot be represented.
+* Keep all CI checks and independent collection. Use native platform
+  measurements to change placement. Reuse existing test owners and verify
+  compressed test data byte for byte. Leave local caches, private worktrees
+  and the distribution channels alone.
+
+Each change uses its existing contract owner, feature tests and release
+fragment. Check the integrated wheel, standalone tools and generated inputs
+before a fast-forward publication. A wrong answer, an unbound input, or a
+failure of an existing guard blocks its change. Preserve failed heads for
+diagnosis. The next release, external review, vendor accounts, live cloud
+tests and changing the qualified server versions need separate decisions.

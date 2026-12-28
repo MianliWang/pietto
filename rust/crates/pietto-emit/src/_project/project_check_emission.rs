@@ -1892,6 +1892,7 @@ impl<'a> Checks<'a> {
                 }
                 (&artifact.checked, &artifact.sql, &contract.premises)
             }
+            Outcome::Warehouse(_) => return Err(lost()),
             Outcome::SQLiteEmission(found) => {
                 let artifact = found.artifact.as_ref().ok_or_else(lost)?;
                 let contract = &artifact.contract;

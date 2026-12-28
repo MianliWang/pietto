@@ -366,10 +366,12 @@ def test_project_batch_usage_errors_keep_the_batch_envelope(
 def test_batch_help_is_explicit_and_does_not_change_single_help() -> None:
     code, single, error = run(["emit-sql", "--project", "not-opened", "--help"])
     assert (code, error) == (0, "")
-    assert b"--all" not in single and b"[--output FILE]" in single
+    assert b"--all" not in single and b"[--output FILE | --session]" in single
+    assert b"[--statistics JSON] [--index-advice]" in single
     code, batch, error = run(["emit-sql", "--project", "not-opened", "--all", "--help"])
     assert (code, error) == (0, "")
-    assert b"--all" in batch and b"[--output DIR]" in batch
+    assert b"--all" in batch and b"[--output DIR | --session]" in batch
+    assert b"--statistics" not in batch and b"--index-advice" not in batch
     assert b"[--module LOGICAL_MODULE]" in batch
 
 
@@ -724,11 +726,11 @@ def test_legacy_single_file_forms_are_unchanged(
     )
     # It lists the batch form too, as `--project PATH --all --help` prints it.
     batch = (
-        "pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite}"
+        "pietto emit-sql --project PATH --all --dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift}"
         " --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}]"
         " [--name NAME] [--literal-policy {preserve,bind-safe}]"
         " [--rewrite-rules {off,v1,v2}] [--set NAME=VALUE] [--format {text,json}]"
-        " [--output DIR]"
+        " [--output DIR | --session]"
     )
     # Compared without whitespace: the wrap may also break inside `emit-sql`.
     squeezed = b"".join(run(["emit-sql", "--help"])[1].split())
@@ -804,11 +806,12 @@ def test_text_usage_error_uses_stderr_banner_and_help_opens_nothing(
     assert not root.exists()
 
 
-def test_project_dialects_are_postgres_mysql_duckdb_and_sqlite(
+def test_project_dialects_in_help_and_contract_family_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # AD78.03 adds duckdb and PL.47 sqlite to the project dialects.
-    choices = "--dialect {postgres,mysql,duckdb,sqlite}"
+    choices = (
+        "--dialect {postgres,mysql,duckdb,sqlite,snowflake,bigquery,trino,redshift}"
+    )
     for form in ([], ["--all"]):
         code, usage, _ = run(["emit-sql", "--project", "not-opened", *form, "--help"])
         assert code == 0 and choices in " ".join(usage.decode().split())
@@ -818,7 +821,7 @@ def test_project_dialects_are_postgres_mysql_duckdb_and_sqlite(
     # The argument parser takes each adapter dialect; its adapter refuses the
     # postgres contract's target family as contract structure.
     root, _ = project(tmp_path, "postgres")
-    for dialect in ("duckdb", "sqlite"):
+    for dialect in ("duckdb", "sqlite", "snowflake", "bigquery", "trino", "redshift"):
         _, out, err = run(argv(root, dialect))
         assert err == "" and "usage" not in dict(kinds(out))
         assert ("emission_contract_schema", "target/family") in kinds(out)

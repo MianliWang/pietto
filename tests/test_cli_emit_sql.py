@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from _pietto_cli_public import invalid_kind
+from _pietto_cli_public import EMIT_USAGE, invalid_kind
 import pietto.cli as cli
 
 SOURCE = (
@@ -496,8 +496,11 @@ def test_the_rule_options_are_usage_errors_where_they_select_nothing(
     assert cli.main([*emit, *options]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith("usage: pietto emit-sql [-h] --dialect ")
-    assert captured.err.endswith(f"\npietto emit-sql: error: {error}\n")
+    # Argparse wraps long option lists to the terminal width. Post-parse
+    # usage errors show the same options on one line.
+    usage, marker, message = captured.err.partition("\npietto emit-sql: error: ")
+    assert " ".join(line.strip() for line in usage.splitlines()) + marker == EMIT_USAGE
+    assert message == f"{error}\n"
 
     assert cli.main([*emit, *options, "--format", "json"]) == 2
     document = json.loads(capsys.readouterr().out)

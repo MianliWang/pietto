@@ -377,12 +377,17 @@ cases without a quick fix.
 
 ## The Pietto extension for VS Code
 
-For Pietto `0.2.7`, the [extension source](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7)
-reads the [vocabulary file](#the-vocabulary-file-alpha) and tests examples
-against a trusted compiler checkout. It includes snippets for change
-blocks and recursive queries. The [extension CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582)
-tested this revision, including the Windows host. The Marketplace
-package `0.4.0` predates this work. The server still comes from the
+The [extension source](https://github.com/MianliWang/pietto-vscode-extension/commit/969f709427befa69b58e7ac7f5ded36b25f95814)
+uses the [vocabulary file](#the-vocabulary-file-alpha) and tests the grammar
+against compiler examples. It adds highlighting for models, paths, checks,
+grouping sets and explicit NULL ordering. Its `model` snippet needs Pietto
+`0.2.9`. Its `change` and `recursive` snippets need `0.2.7` or later.
+[CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/52332176234)
+exercised the Windows host with `0.2.9`.
+
+The Marketplace package `0.4.0` predates these snippets. To try them,
+[build the extension at the tested revision](https://github.com/MianliWang/pietto-vscode-extension/blob/969f709427befa69b58e7ac7f5ded36b25f95814/README.md).
+The server still comes from the
 Pietto installation selected by the user. The answers in every relation, the
 types in hovers, the completion of columns and the dot as its trigger all come
 from the server through the standard protocol, so any version of the

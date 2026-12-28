@@ -22,6 +22,13 @@ from pietto.cli import main
 
 PROJECT_CONFIG = 'schema_version = 2\n\n[sources]\ninclude = ["*.pietto"]\n'
 
+EMIT_USAGE = (
+    "usage: pietto emit-sql [-h] --dialect {postgres,mysql,sqlite,snowflake,bigquery,trino,redshift} [--kind {check}]"
+    " [--name NAME] [--output OUTPUT] [--rewrite-rules {off,v2}] [--format {text,json}]"
+    " [--check-mode {loose,checked,strict}]"
+    " [--set NAME=VALUE] path\npietto emit-sql: error: "
+)
+
 
 def invalid_kind(value: str, *choices: str) -> str:
     """The running interpreter's argparse decides how to quote the choices."""

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 #[path = "pietto-mcp/model.rs"]
 mod model;
 
-const USAGE: &str = "pietto-mcp --project DIR --module FILE (--query NAME | --model NAME [--dimension [ALIAS=]PATH]... --measure [ALIAS=]PATH ...) --dialect postgres|mysql|duckdb|sqlite --contract FILE [--details]";
+const USAGE: &str = "pietto-mcp --project DIR --module FILE (--query NAME | --model NAME [--dimension [ALIAS=]PATH]... --measure [ALIAS=]PATH ...) --dialect postgres|mysql|duckdb|sqlite|snowflake|bigquery|trino|redshift --contract FILE [--details]";
 const LEGACY: &str = "2025-11-25";
 const MODERN: &str = "2026-07-28";
 const VERSIONS: [&str; 2] = [MODERN, LEGACY];

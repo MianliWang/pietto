@@ -1232,3 +1232,149 @@ fn one_stdio_session_tracks_repair_and_later_regression_without_disclosing_edits
     assert!(output.status.success() && output.stderr.is_empty());
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn offline_compilation_keeps_grants_and_cursor_checks() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/projects/bigquery");
+    let root = std::env::temp_dir().join(format!("pietto-mcp-offline-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::copy(fixture.join("pietto.toml"), root.join("pietto.toml")).unwrap();
+    let src = std::fs::read_to_string(fixture.join("sales.pietto")).unwrap();
+    let raw = std::fs::read_to_string(fixture.join("contract.json")).unwrap();
+    for (dialect, integer, text, boolean) in [
+        ("snowflake", "NUMBER(19,0)", "VARCHAR", "BOOLEAN"),
+        ("bigquery", "INT64", "STRING", "BOOL"),
+        ("trino", "BIGINT", "VARCHAR", "BOOLEAN"),
+        ("redshift", "BIGINT", "VARCHAR", "BOOLEAN"),
+    ] {
+        let src = src
+            .replace("bigquery.table", &format!("{dialect}.table"))
+            .replace("example-project", "warehouse");
+        std::fs::write(root.join("sales.pietto"),format!(
+            "{src}\nmodel sales:\n    n = count()\n    gross = sum(amount)\n\nexport model sales\n"
+        )).unwrap();
+        let contract = raw
+            .replace("example-project", "warehouse")
+            .replace("bigquery", dialect)
+            .replace("INT64", integer)
+            .replace("STRING", text)
+            .replace("BOOL", boolean);
+        std::fs::write(root.join("contract.json"), contract).unwrap();
+        let launch = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pietto-mcp"));
+            cmd.current_dir(&root).args([
+                "--project",
+                ".",
+                "--module",
+                "sales.pietto",
+                "--dialect",
+                dialect,
+                "--contract",
+                "contract.json",
+            ]);
+            cmd
+        };
+        let calls = ["check", "compile", "capabilities"]
+            .map(|name| modern(1, "tools/call", json!({"name":name,"arguments":{}})));
+        let out = exchange(
+            launch().args(["--query", "grouped"]),
+            transcript(&calls).as_bytes(),
+        );
+        assert_eq!(out.len(), 3);
+        for (item, status) in out.iter().zip(["CHECKED", "VERIFIED", "VERIFIED"]) {
+            assert_eq!(structured(item)["status"], status, "{dialect}: {item}");
+            assert!(!item.to_string().contains("SELECT "));
+        }
+
+        let args = json!({
+            "dimensions":["area"], "measures":["rows","gross"],
+            "where":[{"field":"enabled","op":"eq","value":true}],
+            "having":[{"field":"rows","op":"gt","value":0}],
+            "order_by":[{"field":"area"}],"limit":3,"after":{"area":"North"}
+        });
+        let mut bad = args.clone();
+        bad["where"][0]["field"] = json!("id");
+        let tied = json!({
+            "dimensions":["number","amount"],"measures":["rows"],
+            "order_by":[{"field":"rows","direction":"desc","nulls":"first"},
+                        {"field":"amount","nulls":"first"},{"field":"number","nulls":"first"}],
+            "after":{"rows":2,"amount":null,"number":1},"limit":3
+        });
+        let wire = transcript(&[
+            modern(1, "tools/call", json!({"name":"describe","arguments":{}})),
+            compile_model(2, args),
+            compile_model(3, bad),
+            compile_model(4, tied),
+        ]);
+        let mut cmd = launch();
+        cmd.args([
+            "--model",
+            "sales",
+            "--measure",
+            "rows=n",
+            "--measure",
+            "gross",
+            "--dimension",
+            "area=region",
+            "--dimension",
+            "enabled=active",
+            "--dimension",
+            "number=id",
+            "--dimension",
+            "amount",
+        ]);
+        let out = exchange(&mut cmd, wire.as_bytes());
+        assert_eq!(
+            structured(&out[0])["status"],
+            "CHECKED",
+            "{dialect}: {out:?}"
+        );
+        let page = structured(&out[1]);
+        assert_eq!(page["status"], "VERIFIED", "{dialect}: {page}");
+        assert_eq!(
+            page["measures"]["outputs"],
+            json!([
+                {"output":"rows","additive":true,"overlap_keys":[]},
+                {"output":"gross","additive":true,"overlap_keys":[]},
+            ])
+        );
+        assert_eq!(structured(&out[2])["status"], "INVALID_ARGUMENTS");
+        for hidden in [
+            "SELECT ",
+            "North",
+            "region",
+            "contract.json",
+            "sales.pietto",
+        ] {
+            assert!(!json!(out).to_string().contains(hidden));
+        }
+        let out = exchange(cmd.arg("--details"), wire.as_bytes());
+        let sql = structured(&out[1])["sql"].as_str().unwrap();
+        for keyword in ["WHERE ", "HAVING ", "ORDER BY ", "LIMIT 3", "SUM("] {
+            assert!(sql.contains(keyword), "{dialect}: {sql}");
+        }
+        for i in [0, 2] {
+            assert!(structured(&out[i]).get("sql").is_none());
+        }
+        // A tied count and NULL amount still need the last key. The warehouse
+        // request test runs this grouped predicate against duplicate rows.
+        let request = json!({
+            "format":"pietto.request.v1","module":"sales.pietto","model":"sales",
+            "dimensions":["number = id","amount"],"measures":["rows = n"],
+            "having":["rows < 2 or (rows == 2 and (amount is not None or (amount is None and number > 1)))"],
+            "order_by":["rows desc nulls first","amount asc nulls first","number asc nulls first"],
+            "limit":3
+        });
+        let (_, expected) = context::compile_request(
+            root.to_str().unwrap(),
+            dialect,
+            "contract.json",
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(expected["status"], "VERIFIED", "{expected}");
+        assert_eq!(structured(&out[3])["sql"], expected["sql"], "{dialect}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

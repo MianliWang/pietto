@@ -11,7 +11,7 @@ See the [support matrix](spec/support-matrix-v1.md) for current coverage.
 | Item | State |
 | --- | --- |
 | Repository package and CLI | `0.2.9` public alpha. The same four wheels are available on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.9) and [PyPI](https://pypi.org/project/pietto/0.2.9/). |
-| VS Code extension | [Extension commit `15404eac`](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7) synchronizes the vocabulary, highlighting and snippets with Pietto `0.2.7`. [CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582) covers Pietto `0.1.10` through `0.1.12` and `0.2.0` through `0.2.7`, with Windows host tests on `0.2.7`. The extension version stays at `0.4.0`. No new VSIX or Marketplace release accompanied this update. |
+| VS Code extension | [Source at `969f709`](https://github.com/MianliWang/pietto-vscode-extension/commit/969f709427befa69b58e7ac7f5ded36b25f95814) includes model, change and recursive snippets. [CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/52332176234) checked Pietto `0.1.10` through `0.1.12` and `0.2.0` through `0.2.9`, including the Windows host on `0.2.9`. The Marketplace package `0.4.0` predates these snippets. See [editor setup](editor-lsp.md#the-pietto-extension-for-vs-code). |
 
 ## Recent milestones
 
@@ -32,14 +32,28 @@ the conditions for further work.
 | Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities, SQL compilation and selection of authorized model fields with per-request additivity. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
 
-## Alpha features in `0.2.9`
+## Additions in the source tree after `0.2.9`
 
-The wheel includes the compiler, CLI and language server. The standalone
-review tools require a separate build.
+Use a [local build](development.md#install-from-a-checkout) for these
+features. The [review tools](../tools/pietto-review/README.md) build
+separately on Linux.
 
 | Work | Scope and limits |
 | --- | --- |
+| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile an offline subset in files and projects. No live service has been qualified. |
+| Model requests | An [MCP server](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) can accept structured filters, grouping, sorting, limits and cursors over authorized fields. SQL stays hidden by default. |
+| Recursive queries | [Distinct reachability](language.md#recursive-relation-lets) over integer edges keeps one row per vertex. For bounded paths use `union all limit`. |
+| Cross-database reports | [Plan and verify](../tools/pietto-review/FEDERATION.md) against provider snapshots and policy evidence offline. The tool cannot move data or create a coordinated snapshot. |
+| Export one report | [dbt or Cube](models.md#export-one-report-at-its-original-grain) can receive a fixed PostgreSQL model request, including measures that cannot be regrouped safely. |
 | Incremental compilation | Explicit [Python](spec/python-compile-api-v1.md#incremental-parsing), [CLI](spec/project-cli-json-v2.md#project-emission-sessions) and [batch tool](../tools/pietto-review/CACHE.md) sessions can reuse syntax, project analysis and verified plans after rechecking inputs. The language server reuses unchanged local syntax. |
+
+## Alpha features in `0.2.9`
+
+The wheel includes the compiler, CLI and language server. An explicit
+Python session can reuse syntax from unchanged local modules.
+
+| Work | Scope and limits |
+| --- | --- |
 | Models and measures | [Model orders and their lines](models.md) at different grains. Inspect the [catalog](spec/semantic-catalog-v1.md) with `pietto describe` or [request measures](spec/request-v1.md) with `emit-sql --request`. |
 | Offline comparison | [Compare contracts](import.md#compare-two-contracts) from supplied snapshots or [compare result files](import.md#compare-two-results) with duplicate counts. Check live schema changes, ordering and downstream readers separately. |
 | SQL migration | [`pietto import`](import.md) scans SQL files and converts [supported statements](import.md#see-what-converts) or [built dbt projects](import.md#convert-a-dbt-project). Conversion runs no SQL. The separate [Linux review tool](../tools/pietto-review/IMPORT.md) checks a converted directory for edits. |

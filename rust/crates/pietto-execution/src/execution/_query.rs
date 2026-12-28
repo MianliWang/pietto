@@ -440,6 +440,7 @@ fn live_template(
             prepare_duckdb_live_template(ast, emission, supported)
                 .map(|t| t.map(|t| Template::DuckDB(t, ast.clone())))
         }
+        Outcome::Warehouse(_) => Ok(None),
         Outcome::SQLiteEmission(_) => {
             prepare_sqlite_live_template(outcome, supported).map(|t| t.map(Template::SQLite))
         }
@@ -458,7 +459,8 @@ pub(crate) fn rejected(heading: &str, outcome: &Outcome, dialect: &str) -> Compi
     let status = match outcome {
         Outcome::EmissionOutcome(o) => &o.status,
         Outcome::DuckDBEmission(o, _) => &o.status,
-        Outcome::SQLiteEmission(o) => &o.status,
+        Outcome::Warehouse(_) => "VERIFIED",
+        Outcome::SQLiteEmission(o) => o.status.as_str(),
     };
     CompileQueryError::CompileRejected(CompileRejected::new(
         status,
