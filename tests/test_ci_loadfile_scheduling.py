@@ -147,10 +147,11 @@ def test_without_estimates_the_order_is_exactly_stock_loadfile():
 
 
 @pytest.mark.parametrize("size", [0, 1, 3, 8, 9, 10, 11, 16])
+@pytest.mark.parametrize("shard", ["sql-a-f-and-areas", "sql-h-z"])
 def test_windows_sql_interleaves_adjacent_cases_without_changing_collection(
-    monkeypatch: pytest.MonkeyPatch, size: int
+    monkeypatch: pytest.MonkeyPatch, size: int, shard: str
 ):
-    monkeypatch.setenv("SHARD", "sql-h-z")
+    monkeypatch.setenv("SHARD", shard)
     workers = 4
     scheduler = conftest.pytest_xdist_make_scheduler(
         _config("worksteal", workers), _quiet()
@@ -166,7 +167,7 @@ def test_windows_sql_interleaves_adjacent_cases_without_changing_collection(
 def test_other_worksteal_shards_keep_the_stock_scheduler(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    for shard in ("sql-a-f-and-areas", "sql-g-and-semantic"):
+    for shard in ("unrelated", "sql-g-and-semantic"):
         monkeypatch.setenv("SHARD", shard)
         assert (
             conftest.pytest_xdist_make_scheduler(_config("worksteal"), _quiet()) is None

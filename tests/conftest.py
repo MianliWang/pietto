@@ -1,4 +1,4 @@
-"""Order Pietto's loadfile units and distribute the Windows SQL shard.
+"""Order Pietto's loadfile units and distribute the Windows SQL shards.
 
 Stock ``--dist=loadfile`` keeps each test file on one worker but queues files
 by test count, so heavy files with few tests start late and stack on one
@@ -110,7 +110,10 @@ def pytest_xdist_make_scheduler(
     config: pytest.Config, log: Producer
 ) -> LoadFileScheduling | WorkStealingScheduling | None:
     dist = config.getvalue("dist")
-    if dist == "worksteal" and os.environ.get("SHARD") == "sql-h-z":
+    if dist == "worksteal" and os.environ.get("SHARD") in {
+        "sql-a-f-and-areas",
+        "sql-h-z",
+    }:
         return InterleavedWorkStealingScheduling(config, log)
     if dist != "loadfile":
         return None

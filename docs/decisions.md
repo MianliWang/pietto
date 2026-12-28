@@ -9528,6 +9528,29 @@ jobs, the largest initial sum on one worker fell from 160 to 101 s
 and from 168 to 100 s respectively. These sums exclude other cases and
 subsequent work stealing. They do not predict elapsed time.
 
+## Windows output cases and ARM checks, 2026-12-28
+
+Two adjacent output-limit cases in `sql-a-f-and-areas` took 91–158 s
+each. All 20 longest calls in each of four Windows jobs matched the
+8,768-case collection. Replaying their initial assignment across the same
+four workers, the largest sum for one worker changed from 318 to 217 s
+on [3.13](https://github.com/MianliWang/pietto/actions/runs/52264133793/job/161626589804)
+and from 435 to 303 s on [3.14](https://github.com/MianliWang/pietto/actions/runs/52264133793/job/161626589737).
+In the later [3.13](https://github.com/MianliWang/pietto/actions/runs/52279972323/job/161678815849)
+and [3.14](https://github.com/MianliWang/pietto/actions/runs/52279972323/job/161678815987)
+jobs, the sums changed from 437 to 308 s and from 273 to 190 s. This
+replay omits shorter cases and subsequent work stealing. Extend the
+`sql-h-z` initial distribution to this shard. Keep the same tests,
+workers and dependencies. Timing data plays no part in dispatch.
+
+The ARM wheel comparisons cover the existing conformance subset. Exercise
+newer features separately on those same wheels, leaving both comparison
+environments intact. The Linux ARM [jobs shard](https://github.com/MianliWang/pietto/actions/runs/52343418941/job/161892322248)
+finished in 181 s against 337–596 s for its three peers in the same run.
+Run the independent Linux command tests there after the main workspace
+cache save. The tools can reuse compatible builds without entering that
+cache. This keeps the complete x86-64 checks and all existing jobs.
+
 ## Offline plan choice, 2026-12-28
 
 The [offline statistics option](spec/index-advice-v1.md) compares two

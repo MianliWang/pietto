@@ -506,6 +506,22 @@ previous push tip. It skips these commands only if the base is present
 and the tools, compiler inputs, project examples and CI inputs are
 unchanged. A shallow checkout without that base runs the checks.
 
+Linux ARM64 also runs the MCP and import command tests from the
+`native_tests` jobs shard after saving its workspace cache. To reproduce
+that check on Linux, run this from `rust/`.
+
+```sh
+cargo test --locked --manifest-path ../tools/pietto-review/Cargo.toml --target-dir target --test mcp --test import
+```
+
+After their existing comparisons, Linux ARM64 and macOS ARM64 run
+`python -m pytest -q @ci/arm-wheel-tests.txt` in a separate environment
+with the locked development dependencies and that job's downloaded wheel.
+This covers compile-only warehouse targets, a recursive walk executed
+by the DuckDB oracle, project sessions, statistics and fixed reports.
+The tests require no database credentials. They confer no new platform
+qualification.
+
 [Dependabot](../.github/dependabot.yml) groups weekly Cargo patch and
 minor version proposals separately for each workspace. Review major
 versions independently. In the wheel workspace, review `duckdb` and
@@ -956,7 +972,7 @@ interpreter): recorded as the measured lever, not scheduled.
 
 ## SQLite target validation
 
-The Linux runtime jobs and the Windows SQL shard use
+The Linux runtime jobs and the Windows `sql-h-z` shard use
 [`scripts/ci_sqlite.py`](../scripts/ci_sqlite.py) for the standard library's
 `sqlite3`. It checks the `libsqlite3-sys` archive against `rust/Cargo.lock`
 before compiling its SQLite amalgamation into the job's temporary directory.

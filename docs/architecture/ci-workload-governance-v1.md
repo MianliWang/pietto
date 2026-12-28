@@ -139,9 +139,15 @@ L3起拓扑仍为6，job数不变：重的差分测试随L3进入，四个`Nativ
 `run_cost` 按当前依赖计算每个平台各自的最长路径。历史记录的实际时长和任务时长总和仍来自原始运行。
 
 `windows.yml` 的 Python 3.13 和 3.14 各自保留三个分片，每个分片四个进程。
-只有 `SHARD=sql-h-z` 的 `worksteal` 任务调整首次分配。xdist 核对每个进程收集的测试完全一致后，
+只有 `sql-h-z` 和 [`sql-a-f-and-areas`](../decisions.md#windows-output-cases-and-arm-checks-2026-12-28)
+的 `worksteal` 任务调整首次分配。xdist 核对每个进程收集的测试完全一致后，
 `tests/conftest.py` 按进程数轮流分配相邻测试，后续仍由 xdist 动态调度。
 测试清单、跳过条件、安装检查和其他分片保持不变。历史耗时只用于评估改动。
+
+Linux ARM64 和 macOS ARM64 完成原有 wheel 比对后，在独立环境中安装同一 wheel，
+再运行 [平台示例](../../ci/arm-wheel-tests.txt)。这些普通测试不依赖外部服务器或系统 SQLite 版本。
+Linux ARM64 还在 `jobs` 分片保存构建缓存后运行独立工具的 MCP 和导入命令测试。
+这些补充检查不改变主套件分区、覆盖率统计、发布流程及平台支持范围。
 
 ## managed locality与观察
 

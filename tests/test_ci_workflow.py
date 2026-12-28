@@ -467,6 +467,29 @@ def test_macos_and_windows_compare_with_0_2_3_on_their_runner() -> None:
     assert job.index(reference) < job.index(compare) < job.index(against)
 
 
+def test_arm_examples_use_the_run_wheel_outside_the_comparison_environment() -> None:
+    for path in (WORKFLOW_PATH, WINDOWS_PATH):
+        job = _job(path.read_text(encoding="utf-8"), "native_ab")
+        steps = (
+            '--against "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json"',
+            "if: matrix.platform == 'linux-aarch64' || matrix.platform == 'macos-arm64'",
+            'export UV_PYTHON="$RUNNER_TEMP/ab-venv/bin/python"',
+            'export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/platform-venv"',
+            "uv sync --locked --no-install-project",
+            'uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl',
+            '"$UV_PROJECT_ENVIRONMENT/bin/python" -I -c "import duckdb, pietto"',
+            '"$UV_PROJECT_ENVIRONMENT/bin/python" -m pytest -q @ci/arm-wheel-tests.txt',
+        )
+        assert sorted(steps, key=job.index) == list(steps)
+    nodes = (
+        (REPO_ROOT / "ci/arm-wheel-tests.txt").read_text(encoding="utf-8").splitlines()
+    )
+    assert nodes and len(nodes) == len(set(nodes))
+    assert all(
+        re.fullmatch(r"tests/test_\w+\.py::test_\w+(?:\[\w+\])?", n) for n in nodes
+    )
+
+
 def test_the_linux_wheel_is_built_by_the_release_recipe() -> None:
     """PL.138 (8): Qualified 3.13 and the Linux A/B need the qualified SQLite build,
     whose compiler is the release image's, so the push's Linux wheel, which every Linux
@@ -519,12 +542,22 @@ def test_native_builds_restore_two_cache_layers_that_no_pull_request_saves() -> 
         # windows.yml's copies of ci.yml's jobs keep their names (the copy test).
         names.setdefault(job, block.split(restore, 1)[1].split("\n", 1)[0])
         # After the toolchain (the Linux wheel's recipe brings its own) and before any
-        # build; the save last, after any upload.
+        # build. Save after uploads and before the separate review workspace.
         at = block.index
         builds = [at(c) for c in ("cargo ", "maturin build", RECIPE) if c in block]
         assert at(restore) < min(builds)
         if job != "native_wheel_linux":
             assert at("rustup toolchain install") < at(restore)
+        if job == "native_tests":
+            block, review = block.split(
+                "      - name: Test the standalone review commands"
+            )
+            assert (
+                "        if: matrix.platform == 'linux-aarch64' && matrix.shard == 'jobs'\n"
+                "        working-directory: rust\n"
+                "        run: cargo test --locked --manifest-path ../tools/pietto-review/Cargo.toml "
+                "--target-dir target --test mcp --test import\n"
+            ) in review
         assert block.endswith(save)
     # A job's cache name names its build: one whose cargo commands, features or
     # profile change takes a new one, as does the Linux wheel's image. The daily
@@ -1004,7 +1037,7 @@ def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
             "          SHARD: ${{ matrix.shard }}\n",
             # An unknown shard fails rather than run pytest's default selection.
             "            *) exit 1 ;;\n",
-            # The SQL H-Z scheduler distributes individual cases across four workers.
+            # All three shards keep four workers and xdist work stealing.
             "uv run pytest -n 4 --dist=worksteal ",
             # The installed wheel smoke without extras backs the Windows claim;
             # one shard of each Python runs it.

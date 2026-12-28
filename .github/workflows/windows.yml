@@ -132,7 +132,7 @@ jobs:
             sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
             *) exit 1 ;;
           esac
-          # tests/conftest.py spreads adjacent sql-h-z cases across the four workers.
+          # tests/conftest.py spreads adjacent cases in sql-a-f-and-areas and sql-h-z.
           uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
       - name: Smoke test installed package
         if: matrix.shard == 'sql-g-and-semantic'
@@ -200,7 +200,7 @@ jobs:
             sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
             *) exit 1 ;;
           esac
-          # tests/conftest.py spreads adjacent sql-h-z cases across the four workers.
+          # tests/conftest.py spreads adjacent cases in sql-a-f-and-areas and sql-h-z.
           uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
       - name: Smoke test installed package
         if: matrix.shard == 'sql-g-and-semantic'
@@ -456,6 +456,15 @@ jobs:
             set -- --reference "$RUNNER_TEMP/ref-venv/$BIN/python"
           fi
           python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/ab-venv/$BIN/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4 $NO_LSP $EXEC --against "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json" "$@"
+      - name: Test the installed ARM wheel in a separate environment
+        if: matrix.platform == 'linux-aarch64' || matrix.platform == 'macos-arm64'
+        run: |
+          export UV_PYTHON="$RUNNER_TEMP/ab-venv/bin/python"
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/platform-venv"
+          uv sync --locked --no-install-project
+          uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
+          "$UV_PROJECT_ENVIRONMENT/bin/python" -I -c "import duckdb, pietto"
+          "$UV_PROJECT_ENVIRONMENT/bin/python" -m pytest -q @ci/arm-wheel-tests.txt
 
   native_tests:
     name: Native / tests ${{ matrix.platform }} ${{ matrix.shard }}
@@ -558,3 +567,8 @@ jobs:
           PIETTO_ADBC_LIBRARY="$RUNNER_TEMP/adbc/adbc_driver_postgresql/libadbc_driver_postgresql.so" cargo test --locked -p pietto-exec --test integration -- --include-ignored postgres_scripted::
       - name: Save the build cache
         uses: ./.github/actions/rust-cache/save
+      - name: Test the standalone review commands on Linux ARM
+        # Reuse the jobs build after its cache is saved. The tools have a separate lock.
+        if: matrix.platform == 'linux-aarch64' && matrix.shard == 'jobs'
+        working-directory: rust
+        run: cargo test --locked --manifest-path ../tools/pietto-review/Cargo.toml --target-dir target --test mcp --test import
