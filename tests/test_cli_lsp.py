@@ -1027,9 +1027,12 @@ def test_checks_that_the_analysis_cannot_hold_are_published(
     assert all("could not be analysed" in item["message"] for item in found)
 
 
-@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize(
+    ("physical", "project"),
+    [(None, True), ("all limit 1", True), ("distinct", True), ("distinct", False)],
+)
 def test_recursive_let_names_its_binding_and_the_fields_it_reads(
-    tmp_path: Path, physical: bool
+    tmp_path: Path, physical: str | None, project: bool
 ) -> None:
     text = """query q:
     let __walk:
@@ -1040,26 +1043,29 @@ def test_recursive_let_names_its_binding_and_the_fields_it_reads(
     select vertex
 """
     if physical:
-        text = """shape Edge:
+        text = f"""shape Edge:
     src: Int
     dst: Int
 source edges: Edge = postgres.table("app.edges")
 query q:
     let __walk:
-        recursive union all limit 1:
+        recursive union {physical}:
             anchor edges.src
             step edges.src, edges.dst
     from __walk
     select vertex
 """
-    (tmp_path / "pietto.toml").write_text(
-        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
-    )
+    if project:
+        (tmp_path / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+        )
     path = tmp_path / "main.pietto"
     path.write_text(text, encoding="utf-8")
     uri = path.as_uri()
     client = ProcessClient()
-    client.send(init(tmp_path), notify("initialized"), opened(uri, text))
+    client.send(
+        init(tmp_path) if project else init(), notify("initialized"), opened(uri, text)
+    )
     while not publishes(client.received, uri):
         assert client.receive() is not None
     lines = text.splitlines()

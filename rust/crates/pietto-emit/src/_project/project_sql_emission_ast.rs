@@ -7159,6 +7159,7 @@ pub fn row_generated_requirements<R: EmissionRequest + ?Sized>(
 ) -> Vec<GeneratedRequirement> {
     let units = statement_units(ast, query);
     let generated_scopes = units.len() > 1;
+    let recursive = units.iter().any(|u| matches!(u, Unit::Set(s) if s.kind == pietto_ast::ast_nodes::SetOperationKind::RecursiveUnion));
     let naming = _naming(request);
     let named = |kind: &str, subject: Subject, rule: &str| {
         GeneratedRequirement::new(kind, subject, rule, naming.clone())
@@ -7220,7 +7221,11 @@ pub fn row_generated_requirements<R: EmissionRequest + ?Sized>(
     }
     if generated_scopes {
         generated.push(GeneratedRequirement::new(
-            "nonrecursive_with_bytes",
+            if recursive {
+                "recursive_with_bytes"
+            } else {
+                "nonrecursive_with_bytes"
+            },
             Subject::Query(query.clone()),
             "R23",
             Vec::new(),

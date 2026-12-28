@@ -36,7 +36,9 @@ pietto emit-sql examples/queries/paid_customers.pietto --dialect postgres
 
 [Reachable vertices](queries/reachable.pietto) follows two paths to vertex
 4 and an edge back to 1. `recursive union distinct` returns each vertex
-once. Expect 1, 2, 3 and 4 when the SQL runs.
+once. Expect 1, 2, 3 and 4 when the SQL runs. In a project, the
+[table example](../docs/language.md#recursive-relation-lets) reads
+the seeds and edges from two sources instead.
 
 ```bash
 pietto emit-sql examples/queries/reachable.pietto --dialect postgres

@@ -1,6 +1,6 @@
 //! A recursive let denotes a finite relation. Preserve the author's CST,
-//! including every edge, and lower to normal typed VALUES or ordered local
-//! relations. No new SQL or source authority is introduced here.
+//! including every edge, and lower to typed VALUES or ordered local
+//! relations. Only a table's fixed point needs a recursive set operator.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,10 +68,7 @@ impl B<'_, '_> {
                     "Use one anchor column and one step with two columns of the same source.",
                 ));
             };
-            let Some(depth) = depth else {
-                return Err(self.graph_error(body, "Recursive UNION DISTINCT requires a literal graph. A source has no proven bound on reachable vertices."));
-            };
-            if depth > 8 {
+            if depth.is_some_and(|n| n > 8) {
                 return Err(
                     self.graph_error(body, "A recursive source walk supports at most 8 steps.")
                 );
@@ -84,7 +81,10 @@ impl B<'_, '_> {
                     self.graph_error(*dst, "Both step columns must belong to the same source.")
                 );
             }
-            self.physical_walk(body, depth, [anchor, from, to], out)?
+            match depth {
+                Some(limit) => self.physical_walk(body, limit, [anchor, from, to], out)?,
+                None => self.reachable(body, [anchor, from, to], out)?,
+            }
         } else {
             let rows = self.walk(&anchors, &steps, depth)?;
             self.literal_walk(body, rows, depth.is_some(), out)?
@@ -330,7 +330,7 @@ impl B<'_, '_> {
                 self.graph_item(body, field, read)
             })
             .collect();
-        Ok(self.graph_select(body, &name, items, vec![], true))
+        Ok(self.graph_select(body, &name, items, vec![], true, false))
     }
 
     // Only direct Int fields of an explicitly shaped source are eligible.
@@ -419,6 +419,7 @@ impl B<'_, '_> {
         items: Vec<J>,
         joins: Vec<J>,
         empty: bool,
+        distinct: bool,
     ) -> J {
         let from = obj(
             "FromClause",
@@ -439,6 +440,11 @@ impl B<'_, '_> {
         } else {
             J::Null
         };
+        let distinct = if distinct {
+            obj("DistinctClause", vec![("span", self.graph_span(at))])
+        } else {
+            J::Null
+        };
         obj(
             "SelectBody",
             vec![
@@ -454,7 +460,7 @@ impl B<'_, '_> {
                 ("let_clause", J::Null),
                 ("named_windows", J::Arr(vec![])),
                 ("join_clauses", J::Arr(joins)),
-                ("distinct_clause", J::Null),
+                ("distinct_clause", distinct),
                 ("naming_declarations", J::Arr(vec![])),
                 ("join_filters", J::Arr(vec![])),
             ],
@@ -493,6 +499,39 @@ impl B<'_, '_> {
         )
     }
 
+    // The second column is an input key only. Each iteration consumes the
+    // edge key in an equality and resets it to NULL, so UNION compares just
+    // the vertex. No path or depth can keep a cycle alive. The last projection
+    // also keeps downstream readers away from the recursive working table.
+    fn reachable(&mut self, body: u32, [anchor, from, to]: [Field; 3], out: &mut Vec<J>) -> BR<J> {
+        let mut operands = Vec::new();
+        for (field, edge) in [(&anchor, None), (&to, Some(&from))] {
+            let vertex = self.field_read(field, true);
+            let (at, key) = match edge {
+                Some(key) => (key.at, self.field_read(key, true)),
+                None => (field.at, self.graph_literal(field.at, J::Null)),
+            };
+            let items = vec![
+                self.graph_item(field.at, "vertex", vertex),
+                self.graph_item(at, "edge_key", key),
+            ];
+            let input = self.graph_select(field.at, &field.source, items, vec![], false, false);
+            let name = self.graph_layer(body, field.at, input, out)?;
+            operands.push(obj(
+                "SetOperand",
+                vec![
+                    ("span", self.graph_span(field.at)),
+                    ("relation_name", J::s(&name)),
+                ],
+            ));
+        }
+        let union = self.graph_union(body, operands, "recursive_union", "distinct")?;
+        let name = self.graph_layer(body, body, union, out)?;
+        let read = self.graph_read(body, &name, "vertex");
+        let vertex = self.graph_item(body, "vertex", read);
+        Ok(self.graph_select(body, &name, vec![vertex], vec![], false, true))
+    }
+
     // One layer references its predecessor exactly once. A final UNION ALL
     // retains repeated paths and uses only nonrecursive, checked relations.
     fn physical_walk(
@@ -519,7 +558,7 @@ impl B<'_, '_> {
                 vec![self.graph_join(&previous, &from, depth == 1)]
             };
             // Even a zero-step request must bind the declared edge source.
-            let relation = self.graph_select(at, &previous, items, joins, depth > limit);
+            let relation = self.graph_select(at, &previous, items, joins, depth > limit, false);
             previous = self.graph_layer(body, at, relation, out)?;
             operands.push(obj(
                 "SetOperand",
@@ -529,6 +568,10 @@ impl B<'_, '_> {
                 ],
             ));
         }
+        self.graph_union(body, operands, "union", "all")
+    }
+
+    fn graph_union(&self, body: u32, operands: Vec<J>, kind: &str, mode: &str) -> BR<J> {
         let quantifier = self.required(body, RULE_setQuantifier)?;
         let key = self.token(body, UNION)?;
         let token = self.c.tk(key);
@@ -537,9 +580,9 @@ impl B<'_, '_> {
             "SetOperationBody",
             vec![
                 ("span", self.span(body)),
-                ("kind", J::s("union")),
+                ("kind", J::s(kind)),
                 ("operator_span", operator_span),
-                ("quantifier", J::s("all")),
+                ("quantifier", J::s(mode)),
                 ("quantifier_span", self.span(quantifier)),
                 ("operands", J::Arr(operands)),
             ],

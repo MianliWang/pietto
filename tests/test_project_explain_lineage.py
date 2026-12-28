@@ -1538,12 +1538,20 @@ query reach:
 """
 
 
-def test_a_recursive_table_walk_reaches_its_anchor_and_steps(tmp_path: Path) -> None:
-    _project(tmp_path, {"main.pietto": WALK})
+@pytest.mark.parametrize("distinct", (False, True))
+def test_a_recursive_table_walk_reaches_its_anchor_and_steps(
+    tmp_path: Path, distinct: bool
+) -> None:
+    source = WALK
+    if distinct:
+        source = source.replace("all limit 2", "distinct").replace(
+            "        depth\n", ""
+        )
+    _project(tmp_path, {"main.pietto": source})
     code, document = _json("--project", str(tmp_path))
     assert code == 0
     (reach,) = document["relations"]
-    vertex, depth = reach["outputs"]
+    vertex, *rest = reach["outputs"]
     # One value per leaf, however many generated layers lead to it.
     assert [(v["transform"], *_leaves([v])) for v in vertex["values"]] == [
         ("rename", "seeds.id"),
@@ -1553,7 +1561,18 @@ def test_a_recursive_table_walk_reaches_its_anchor_and_steps(tmp_path: Path) -> 
     assert {
         (hop["hop"], hop["name"]) for value in vertex["values"] for hop in value["hops"]
     } == {("relation_let", "walk")}
-    assert [v["transform"] for v in depth["values"]] == ["literal"]
+    if distinct:
+        assert not rest
+        file_code, single = _json(str(tmp_path / "main.pietto"))
+        assert file_code == 0
+        assert _without_places(single["relations"]) == _without_places(
+            document["relations"]
+        )
+        branches = [row for row in reach["rows"] if row["role"] == "set_branch"]
+        assert _leaves(branches) == ["seeds.id", "edges.dst", "edges.src"]
+    else:
+        (depth,) = rest
+        assert [v["transform"] for v in depth["values"]] == ["literal"]
     assert "$" not in json.dumps(document)
 
 

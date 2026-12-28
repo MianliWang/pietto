@@ -14,7 +14,10 @@ pub fn _set_operand_select(
 ) -> Raises<()> {
     let reference = Subject::from(&operand.operand.r#ref());
     let alias = operand.symbol.name.as_str();
-    w.syntax("(", "set_operand_open", &reference)?;
+    let recursive = unit.kind == SetOperationKind::RecursiveUnion;
+    if !recursive {
+        w.syntax("(", "set_operand_open", &reference)?;
+    }
     w.syntax("SELECT ", "select", &reference)?;
     if operand.columns.len() != operand.inputs.len() || operand.columns.len() != unit.columns.len()
     {
@@ -32,12 +35,39 @@ pub fn _set_operand_select(
             w.syntax(", ", "separator", &subject)?;
         }
         let none = (column.realization.as_deref()).is_some_and(rows::_typed_null);
-        if none {
+        if none || recursive && position == 1 {
             let null = setting::untyped_null(w.family(), &output.realization, unit.r#final)
                 .ok_or_else(|| unrenderable("set operand type"))?;
             w.syntax(&null, "set_null", &subject)?;
         } else {
+            // Each engine determines the type of the working table from
+            // the seed. Widen it before visiting a larger destination.
+            if recursive {
+                w.syntax("CAST(", "set_cast_open", &subject)?;
+            }
             set_operand_value(w, unit, (operand, position), (column, output), &subject)?;
+            if recursive {
+                let close = match w.family() {
+                    "mysql" => " AS SIGNED)",
+                    "postgres" => {
+                        match output
+                            .realization
+                            .storage
+                            .get("kind")
+                            .and_then(|v| match v {
+                                pyvalue::json::Value::Str(s) => s.as_str(),
+                                _ => None,
+                            }) {
+                            Some("pg_int2") => " AS pg_catalog.int2)",
+                            Some("pg_int4") => " AS pg_catalog.int4)",
+                            Some("pg_int8") => " AS pg_catalog.int8)",
+                            _ => return Err(unrenderable("recursive integer carrier")),
+                        }
+                    }
+                    _ => return Err(unrenderable("recursive target")),
+                };
+                w.syntax(close, "set_cast_close", &subject)?;
+            }
         }
         // PostgreSQL shows the row of one operand. A grouped set adds the zero to its groups.
         w.one_zero(
@@ -89,7 +119,39 @@ pub fn _set_operand_select(
     if let Producer::Unit(producer) = &operand.producer {
         w.copy_columns(producer)?;
     }
-    w.syntax(")", "set_operand_close", &reference)
+    if !recursive {
+        return w.syntax(")", "set_operand_close", &reference);
+    }
+    if operand.position == 1 {
+        let symbol = unit
+            .symbol
+            .as_ref()
+            .ok_or_else(|| unrenderable("recursive name"))?;
+        let vertex = unit
+            .columns
+            .first()
+            .ok_or_else(|| unrenderable("recursive vertex"))?;
+        let key = operand
+            .columns
+            .get(1)
+            .ok_or_else(|| unrenderable("edge key"))?;
+        let relation = Subject::from(&unit.body.r#ref());
+        w.syntax(" INNER JOIN ", "walk_join", &reference)?;
+        w.identifier(&symbol.name, "walk_input", &relation)?;
+        w.syntax(" ON ", "walk_on", &reference)?;
+        w.identifier(&symbol.name, "walk_scope", &relation)?;
+        w.syntax(".", "qualifier", &reference)?;
+        w.identifier(
+            &vertex.label,
+            "walk_vertex",
+            &Subject::from(&vertex.export.r#ref()),
+        )?;
+        w.syntax(" = ", "walk_equal", &reference)?;
+        w.identifier(alias, "set_input_scope", &reference)?;
+        w.syntax(".", "set_input_qualifier", &reference)?;
+        w.identifier(&key.name, "set_input_column", &Subject::from(&key.terminal))?;
+    }
+    Ok(())
 }
 
 /// The end of the CAST of a column of an operand to the digits of the set. PostgreSQL gives an
@@ -182,7 +244,12 @@ fn set_operand_value(
 /// Whether MySQL computes this set as an INTERSECT or EXCEPT, in a table that keeps the
 /// removed rows beside a hidden counter.
 pub(super) fn mysql_counted(w: &_Writer<'_>, unit: &SetBody) -> bool {
-    w.family() == "mysql" && unit.kind != SetOperationKind::Union && !grouped_set(w, unit)
+    w.family() == "mysql"
+        && matches!(
+            unit.kind,
+            SetOperationKind::Intersect | SetOperationKind::Except
+        )
+        && !grouped_set(w, unit)
 }
 
 /// Whether MySQL SQL numbers the copies of the rows of this set.
@@ -311,7 +378,7 @@ fn set_group(w: &mut _Writer<'_>, unit: &SetBody, alias: &str) -> Raises<()> {
     }
     let last = unit.operands.len();
     let tests = match unit.kind {
-        SetOperationKind::Union => Vec::new(),
+        SetOperationKind::Union | SetOperationKind::RecursiveUnion => Vec::new(),
         SetOperationKind::Except => vec![("MAX(", ") = 1".to_owned())],
         // A row of every operand: the first tag, each between and the last.
         SetOperationKind::Intersect => (1..=last)
@@ -377,6 +444,18 @@ fn set_derived_columns(
 /// py: `_project/project_sql_emission_rendering.py:1904`: one SET unit, an explicit left fold
 /// of operand SELECTs: `((o0) OP (o1)) OP (o2)`.
 pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
+    if unit.kind == SetOperationKind::RecursiveUnion
+        && (unit.r#final
+            || unit.quantifier != SetOperationQuantifier::Distinct
+            || unit.operands.len() != 2
+            || unit.columns.len() != 2
+            || unit
+                .columns
+                .iter()
+                .any(|column| column.realization.tag != "Int"))
+    {
+        return Err(unrenderable("recursive set shape"));
+    }
     let reference = Subject::from(&unit.body.r#ref());
     let counted = mysql_counted(w, unit);
     // server fault: hashed-set-out-of-memory
@@ -413,7 +492,7 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
     // The operands that an EXCEPT takes away share a tag.
     let tag = |position: usize| match unit.kind {
         _ if !grouped => None,
-        SetOperationKind::Union => None,
+        SetOperationKind::Union | SetOperationKind::RecursiveUnion => None,
         SetOperationKind::Intersect => Some(position),
         SetOperationKind::Except => Some(position.min(2)),
     };

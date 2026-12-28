@@ -7,7 +7,8 @@ use pietto_ast::ast_nodes::{
     AnyExpr, Ast, BlockRelationDef, CallExpr, Definition, DottedNameExpr, Expr, FieldDef,
     FromClause, Id, LiteralExpr, LiteralValue, ModuleDeclarationKind, NameExpr, NameOrDotted,
     QueryLetDeclaration, RelationBody, Script, SelectBody, SelectFrom, SelectItem, SetOperand,
-    SetOperationBody, SetRelationDef, ShapeDef, ShapeItem, SourceDef, Span, ValuesRelationDef,
+    SetOperationBody, SetOperationKind, SetRelationDef, ShapeDef, ShapeItem, SourceDef, Span,
+    ValuesRelationDef,
 };
 use pietto_ast::syntax_admission::{
     MAX_RELATION_LETS, excess_relation_lets, recursive_let_owner, source_order,
@@ -28,7 +29,8 @@ use pyvalue::{PyInt, PyStr};
 
 use super::module_catalog::_relation_block_view;
 use super::module_relation_resolution::{
-    LET_NESTING_CODE, LET_NESTING_LIMIT, LET_UNREAD_CODE, let_depths, let_issue_text,
+    LET_NESTING_CODE, LET_NESTING_LIMIT, LET_UNREAD_CODE, WalkLayer, let_depths, let_issue_text,
+    walk_layer,
 };
 use super::project_total_order::written_keys;
 use super::project_values::{_diagnostic, ProjectValuesRelation};
@@ -114,14 +116,19 @@ fn private_prefix(ast: &Ast) -> String {
     format!("${prefix}$")
 }
 
-/// Whether a body is the set of layers that the parser writes for a walk over source columns, which
-/// only projects have. No author can write the name of a layer.
-fn walks_a_table(ast: &Ast, body: RelationBody) -> bool {
+/// Bounded table walks remain project-only. Their private layers form a
+/// UNION ALL, while a fixed point has its own RecursiveUnion operator.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn bounded_table_walk(ast: &Ast, body: RelationBody) -> bool {
     let RelationBody::SetOperationBody(id) = body else {
         return false;
     };
-    let mut operands = ast.get(id).operands.iter();
-    operands.any(|operand| ast.get(*operand).relation_name.contains('$'))
+    let set = ast.get(id);
+    set.kind != SetOperationKind::RecursiveUnion
+        && set
+            .operands
+            .iter()
+            .any(|operand| ast.get(*operand).relation_name.contains('$'))
 }
 
 /// Keep the ordinary file path, including its complete pre-admission
@@ -159,7 +166,7 @@ pub fn lower_file_relations(
                     .any(|&n| ast.cast::<AnyExpr>(n).is_some())
                 || lets
                     .iter()
-                    .any(|item| walks_a_table(ast, ast.get(*item).body))
+                    .any(|item| bounded_table_walk(ast, ast.get(*item).body))
         }
         _ => false,
     };
@@ -221,7 +228,7 @@ pub fn lower_file_relations(
             let display = recursive_let_owner(ast, &block, &node.span)
                 .map_or(node.name, |owner| owner.name.clone());
             result.locals.insert(symbol.clone(), display);
-            let body = bind_locals(ast, node.body, &scope, &block.span);
+            let body = bind_locals(ast, node.body, &scope, &block);
             let view = _relation_block_view(
                 ast,
                 node.span,
@@ -233,7 +240,7 @@ pub fn lower_file_relations(
             .expect("a closed local table");
             result.append_view(ast, &mut file, view, &mut errors);
         }
-        let body = bind_locals(ast, block.body, &scope, &block.span);
+        let body = bind_locals(ast, block.body, &scope, &block);
         let view = _relation_block_view(ast, block.span, &block.name, block.kind, body, &[])
             .expect("a closed statement");
         result.append_view(ast, &mut file, view, &mut errors);
@@ -329,11 +336,12 @@ fn local_scope(
 
 // Introduce only aliases this body can use. The ordinary file binder
 // resolves these in exactly this SELECT, preserving each authored qualifier.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn bind_locals(
     ast: &mut Ast,
     body: RelationBody,
     scope: &BTreeMap<String, String>,
-    start: &Span,
+    block: &BlockRelationDef,
 ) -> RelationBody {
     if let RelationBody::SetOperationBody(id) = body {
         let mut node = ast.get(id).clone();
@@ -354,7 +362,17 @@ fn bind_locals(
     let mut node = ast.get(id).clone();
     let mut reads = BTreeSet::new();
     if let SelectFrom::FromClause(from) = node.from_clause {
-        reads.insert(ast.get(from).source_name.as_str());
+        let name = ast.get(from).source_name.as_str();
+        // Only the parser can read a private recursive layer. Its UNION
+        // already deduplicates on vertex alone. Drop the redundant DISTINCT
+        // of that projection without admitting DISTINCT over authored lets.
+        if node.distinct_clause.is_some()
+            && name.starts_with('$')
+            && matches!(walk_layer(ast, block, name), Some(WalkLayer::Union))
+        {
+            node.distinct_clause = None;
+        }
+        reads.insert(name);
     }
     for join in &node.join_clauses {
         reads.insert(ast.get(*join).target_relation_name.as_str());
@@ -380,7 +398,7 @@ fn bind_locals(
     }
     let mut aliases = Vec::new();
     for (name, private) in used {
-        let span = start.clone();
+        let span = block.span.clone();
         let expression = Expr::NameExpr(ast.push(NameExpr {
             span: span.clone(),
             name: private.clone(),

@@ -19,7 +19,7 @@ use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AuthoredJoinKind, BlockRelationDef, Definition, Expr, FieldValue, FromClause, Id,
     JoinClause, LetBinding, LetClause, LetRelationDef, LimitClause, NamedWindowDeclaration, NodeId,
     NodeKind, Nullability, OrderByClause, QualifyClause, RelationBody, SatisfyingClause,
-    SelectItem, Span, WhereClause,
+    SelectItem, SetOperationKind, Span, WhereClause,
 };
 use pietto_ast::syntax_admission::{Body, recursive_let_owner, text_membership_way, unnest_lets};
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
@@ -1907,8 +1907,43 @@ pub(super) fn let_depths(
     depths
 }
 
+pub(super) enum WalkLayer {
+    Anchor,
+    Step,
+    Union,
+}
+
+/// Only a recursive UNION has two private inputs at the same depth.
+/// Use the operator and its references, never the generated ordinals.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn walk_layer(ast: &Ast, block: &BlockRelationDef, name: &str) -> Option<WalkLayer> {
+    for &id in &block.let_relations {
+        let local = ast.get(id);
+        let RelationBody::SetOperationBody(id) = local.body else {
+            continue;
+        };
+        let set = ast.get(id);
+        if set.kind != SetOperationKind::RecursiveUnion {
+            continue;
+        }
+        if local.name == name {
+            return Some(WalkLayer::Union);
+        }
+        if let [anchor, step] = set.operands.as_slice() {
+            if ast.get(*anchor).relation_name == name {
+                return Some(WalkLayer::Anchor);
+            }
+            if ast.get(*step).relation_name == name {
+                return Some(WalkLayer::Step);
+            }
+        }
+    }
+    None
+}
+
 /// The checked identity and depth still belong to the individual layer.
 /// Only a diagnostic uses the enclosing let's authored name and location.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub(super) fn let_issue_text<'a>(
     ast: &'a Ast,
     block: Option<&BlockRelationDef>,
@@ -1919,8 +1954,15 @@ pub(super) fn let_issue_text<'a>(
     let (subject, at) = if span.occurrence == 0 {
         (format!("Let relation {name}"), span)
     } else if let Some(owner) = block.and_then(|b| recursive_let_owner(ast, b, span)) {
+        // Keep both diagnostics when the anchor and step exceed the limit
+        // together. Project diagnostics with identical text and spans merge.
+        let layer = match block.and_then(|b| walk_layer(ast, b, name)) {
+            Some(WalkLayer::Anchor) => "The anchor",
+            Some(WalkLayer::Step) => "The step",
+            _ => "An expanded layer",
+        };
         (
-            format!("An expanded layer of let relation {}", owner.name),
+            format!("{layer} of let relation {}", owner.name),
             &owner.span,
         )
     } else {

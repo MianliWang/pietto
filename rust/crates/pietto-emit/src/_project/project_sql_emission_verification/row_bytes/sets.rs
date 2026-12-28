@@ -38,7 +38,10 @@ impl RowBytes<'_> {
     ) -> Check<()> {
         let reference = sub(&operand.operand.r#ref());
         let alias = operand.symbol.name.as_str();
-        self.syn("set_operand_open", &reference, "(")?;
+        let recursive = unit.kind == SetOperationKind::RecursiveUnion;
+        if !recursive {
+            self.syn("set_operand_open", &reference, "(")?;
+        }
         self.syn("select", &reference, "SELECT ")?;
         for (position, column) in operand.columns.iter().enumerate() {
             let subject = sub(&operand.inputs.get(position).ok_or("IndexError")?.r#ref());
@@ -46,11 +49,31 @@ impl RowBytes<'_> {
                 self.syn("separator", &subject, ", ")?;
             }
             let output = unit.columns.get(position).ok_or("IndexError")?;
-            if column.realization.as_deref().is_some_and(is_none) {
+            if column.realization.as_deref().is_some_and(is_none) || recursive && position == 1 {
                 let null = self.set_null(&output.realization, unit.r#final)?;
                 self.syn("set_null", &subject, &null)?;
             } else {
+                if recursive {
+                    self.syn("set_cast_open", &subject, "CAST(")?;
+                }
                 self.set_value(unit, position, operand, (column, output), &subject)?;
+                if recursive {
+                    let close = if self.pg() {
+                        let carrier = output
+                            .realization
+                            .storage
+                            .get("kind")
+                            .ok_or("recursive type")?;
+                        let name = ["int2", "int4", "int8"]
+                            .into_iter()
+                            .find(|tag| rows::str_is(carrier, &format!("pg_{tag}")))
+                            .ok_or("recursive integer carrier")?;
+                        format!(" AS pg_catalog.{name})")
+                    } else {
+                        " AS SIGNED)".to_owned()
+                    };
+                    self.syn("set_cast_close", &subject, &close)?;
+                }
             }
             // MySQL's groups have the zero instead of its operands.
             let merged = self.pg() && in_groups(unit) && holds_zeros(unit, position);
@@ -103,7 +126,26 @@ impl RowBytes<'_> {
         if let Producer::Unit(producer) = &operand.producer {
             self.copy_columns(producer, copied)?;
         }
-        self.syn("set_operand_close", &reference, ")")
+        if !recursive {
+            return self.syn("set_operand_close", &reference, ")");
+        }
+        if operand.position == 1 {
+            let name = &unit.symbol.as_ref().ok_or("recursive name")?.name;
+            let vertex = unit.columns.first().ok_or("recursive vertex")?;
+            let key = operand.columns.get(1).ok_or("edge key")?;
+            let body = sub(&unit.body.r#ref());
+            self.syn("walk_join", &reference, " INNER JOIN ")?;
+            self.ident("walk_input", &body, name)?;
+            self.syn("walk_on", &reference, " ON ")?;
+            self.ident("walk_scope", &body, name)?;
+            self.syn("qualifier", &reference, ".")?;
+            self.ident("walk_vertex", &sub(&vertex.export.r#ref()), &vertex.label)?;
+            self.syn("walk_equal", &reference, " = ")?;
+            self.ident("set_input_scope", &reference, alias)?;
+            self.syn("set_input_qualifier", &reference, ".")?;
+            self.ident("set_input_column", &sub(&key.terminal), &key.name)?;
+        }
+        Ok(())
     }
 
     /// One read of an operand, in the type of its column.
@@ -318,7 +360,7 @@ impl RowBytes<'_> {
         }
         let count = unit.operands.len();
         let (first, last) = match unit.kind {
-            SetOperationKind::Union => return Ok(()),
+            SetOperationKind::Union | SetOperationKind::RecursiveUnion => return Ok(()),
             SetOperationKind::Except => (" HAVING MAX(", ") = 1".to_owned()),
             SetOperationKind::Intersect => (" HAVING MIN(", format!(") = {count}")),
         };
@@ -390,6 +432,27 @@ impl RowBytes<'_> {
     }
 
     pub(super) fn set_select(&mut self, unit: &Arc<SetBody>) -> Check<()> {
+        if unit.kind == SetOperationKind::RecursiveUnion {
+            let [seed, edge] = unit.operands.as_slice() else {
+                return Err("recursive arity");
+            };
+            if unit.quantifier != SetOperationQuantifier::Distinct
+                || unit.r#final
+                || seed.position != 0
+                || edge.position != 1
+                || unit.columns.len() != 2
+                || seed.columns.len() != 2
+                || edge.columns.len() != 2
+                || !unit.columns.iter().all(|c| c.realization.tag == "Int")
+                || !seed.columns[1].realization.as_deref().is_some_and(is_none)
+                || !edge.columns[1]
+                    .realization
+                    .as_deref()
+                    .is_some_and(|r| r.tag == "Int")
+            {
+                return Err("recursive shape");
+            }
+        }
         let reference = sub(&unit.body.r#ref());
         let all = unit.quantifier == SetOperationQuantifier::All;
         // MySQL loses duplicates of an ALL that outgrows its buffer, but no numbered row.

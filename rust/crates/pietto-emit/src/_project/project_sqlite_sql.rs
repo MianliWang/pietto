@@ -7452,8 +7452,14 @@ impl Renderer<'_> {
     /// for the n-th of another. EXCEPT ALL takes away the copies of all operands but the first,
     /// which one number counts.
     fn compound(&mut self, set: &SQLiteSet) {
+        let recursive = set.operation == SetOperationKind::RecursiveUnion;
+        if recursive {
+            self.emit("WITH RECURSIVE ", "syntax", "clause", set.subject);
+            self.emit(&quoted("visited"), "identifier", "relation", set.subject);
+            self.emit(" AS (", "syntax", "clause", set.subject);
+        }
         let word = match set.operation {
-            SetOperationKind::Union => " UNION ",
+            SetOperationKind::Union | SetOperationKind::RecursiveUnion => " UNION ",
             SetOperationKind::Intersect => " INTERSECT ",
             SetOperationKind::Except => " EXCEPT ",
         };
@@ -7483,6 +7489,23 @@ impl Renderer<'_> {
                 self.emit(" FROM (", "syntax", "clause", set.subject);
             }
             self.operand(set, operand, at + 1, set.numbers() && !together);
+        }
+        if recursive {
+            self.emit(") SELECT ", "syntax", "clause", set.subject);
+            for (i, column) in set.columns.iter().enumerate() {
+                if i > 0 {
+                    self.emit(", ", "syntax", "separator", set.subject);
+                }
+                self.emit(
+                    &quoted(&positional(column.position)),
+                    "identifier",
+                    "column",
+                    set.subject,
+                );
+            }
+            self.emit(" FROM ", "syntax", "clause", set.subject);
+            self.emit(&quoted("visited"), "identifier", "relation", set.subject);
+            return;
         }
         if apart && set.all {
             self.emit(")", "syntax", "close", set.subject);
@@ -7547,7 +7570,12 @@ impl Renderer<'_> {
             if at > 0 {
                 self.emit(", ", "syntax", "separator", operand.subject);
             }
-            self.compared_value(value, column, operand.subject, apart.contains(&at));
+            if set.operation == SetOperationKind::RecursiveUnion && at == 1 {
+                // Consume the edge key below. Its value must never distinguish visited rows.
+                self.emit("NULL", "literal", "literal", value.subject());
+            } else {
+                self.compared_value(value, column, operand.subject, apart.contains(&at));
+            }
             let name = positional(column.position);
             self.named(&name, value.subject());
         }
@@ -7561,6 +7589,23 @@ impl Renderer<'_> {
         if let Some(input) = self.ast.nested.get(alias - 1) {
             let input = input.clone();
             self.table(&input.table, alias, input.source);
+        }
+        if set.operation == SetOperationKind::RecursiveUnion
+            && alias == 2
+            && let Some(E::SQLiteColumn(key)) = operand.values.get(1)
+            && let Some(vertex) = set.columns.first()
+        {
+            self.emit(" INNER JOIN ", "syntax", "clause", operand.subject);
+            self.emit(
+                &quoted("visited"),
+                "identifier",
+                "relation",
+                operand.subject,
+            );
+            self.emit(" ON ", "syntax", "clause", operand.subject);
+            self.derived("visited", &positional(vertex.position), operand.subject);
+            self.emit(" = ", "syntax", "operator", operand.subject);
+            self.column(key);
         }
     }
 
@@ -8561,6 +8606,25 @@ fn totals_hold(ast: &SQLiteSelect) -> bool {
 /// `ast_rules_hold` for a SELECT that reads a set operation: it has no other clause, each operand
 /// gives every column a value of its own input, and the operation compares text by its bytes.
 fn set_holds(ast: &SQLiteSelect, set: &SQLiteSet, text_fields: &BTreeSet<(i64, i64)>) -> bool {
+    if set.operation == SetOperationKind::RecursiveUnion {
+        let [seed, edges] = set.operands.as_slice() else {
+            return false;
+        };
+        if set.all
+            || set.columns.len() != 2
+            || set
+                .columns
+                .iter()
+                .any(|column| column.collate || column.zero)
+            || !matches!(seed.values.as_slice(), [E::SQLiteColumn(_), key] if is_null(key))
+            || !matches!(
+                edges.values.as_slice(),
+                [E::SQLiteColumn(_), E::SQLiteColumn(_)]
+            )
+        {
+            return false;
+        }
+    }
     let inputs = ast.inputs();
     let bare = ast.table.is_empty()
         && !ast.values.contains_key(&0)

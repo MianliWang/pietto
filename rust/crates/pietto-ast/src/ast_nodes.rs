@@ -999,8 +999,9 @@ str_enum! {
 }
 
 str_enum! {
-    /// `SetOperationKind`.
-    SetOperationKind { Union = "union", Intersect = "intersect", Except = "except" }
+    /// RecursiveUnion is internal to a source-backed recursive let. Its
+    /// second input is an edge relation, and its quantifier is always DISTINCT.
+    SetOperationKind { Union = "union", Intersect = "intersect", Except = "except", RecursiveUnion = "recursive_union" }
 }
 
 str_enum! {

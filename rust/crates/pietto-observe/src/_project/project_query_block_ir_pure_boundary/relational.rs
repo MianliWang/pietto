@@ -890,7 +890,8 @@ pub(super) fn validate_sets<'a>(document: &'a ProjectQueryBlockIRPureDocument, d
         let quantifier_is = |literal: &str| en_is(record, "quantifier", literal);
         let count = int(record, "operand_count")?;
         let requires = !(kind_is("union")? && quantifier_is("all")?);
-        if !en_in(record, "kind", &["union", "intersect", "except"])?
+        if !en_in(record, "kind", &["union", "intersect", "except", "recursive_union"])?
+            || kind_is("recursive_union")? && (count != 2 || !quantifier_is("distinct")?)
             || !en_in(record, "quantifier", &["all", "distinct"])?
             || count < 2
             || boolean(record, "requires_equivalence")? != requires
@@ -908,6 +909,9 @@ pub(super) fn validate_sets<'a>(document: &'a ProjectQueryBlockIRPureDocument, d
             return reject(S::InvalidProperty);
         }
         let fields = rs(result[0], "fields")?;
+        if kind_is("recursive_union")? && fields.len() != 2 {
+            return reject(S::InvalidProperty);
+        }
         let mut local = Vec::new();
         for operand in &operands {
             if r(operand, "node")? == node {

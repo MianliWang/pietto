@@ -831,6 +831,7 @@ pub fn _lower_relation(
 }
 
 /// The set operation that a relation of a single file stands for.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn _lower_set(
     ast: &Ast,
     definition: &Derived<'_>,
@@ -877,6 +878,7 @@ fn _lower_set(
             SetOperationKind::Union => SetKindIR::Union,
             SetOperationKind::Intersect => SetKindIR::Intersect,
             SetOperationKind::Except => SetKindIR::Except,
+            SetOperationKind::RecursiveUnion => SetKindIR::RecursiveUnion,
         },
         distinct: set.quantifier == SetOperationQuantifier::Distinct,
         operands: operands.collect::<Lowered<_>>()?,

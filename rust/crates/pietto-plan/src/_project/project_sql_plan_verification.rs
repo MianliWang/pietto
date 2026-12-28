@@ -9586,6 +9586,9 @@ pub fn _set_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raised> 
             || base_entry_id(&scope.base_entry) != base_entry_id(&semantic.base_entry())
             || !completion.entries.iter().any(|c| base_entry_id(c) == base_entry_id(&scope.base_entry))
             || kind != ast_body.kind
+            || kind == SetOperationKind::RecursiveUnion
+                && (quantifier != SetOperationQuantifier::Distinct
+                    || body.operands.len() != 2 || body.columns.len() != 2)
             || Some(quantifier) != ast_body.quantifier
             || body.multiplicity != operation.multiplicity
             || body.multiplicity.value() != format!("{}_{}", kind.value(), quantifier.value())

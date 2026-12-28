@@ -338,7 +338,7 @@ fn input(entry: &Entry) -> Option<NodeId> {
 fn row_branches(set: &ProjectSetOperation) -> impl Iterator<Item = (NodeId, &Entry)> {
     use ProjectSetMultiplicityLaw as Law;
     let used = match set.multiplicity {
-        Law::UnionAll | Law::UnionDistinct => set.uses.len(),
+        Law::UnionAll | Law::UnionDistinct | Law::RecursiveUnionDistinct => set.uses.len(),
         Law::IntersectAll | Law::IntersectDistinct | Law::ExceptAll | Law::ExceptDistinct => 1,
     };
     set.uses.iter().take(used).map(|operand| {

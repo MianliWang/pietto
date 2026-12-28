@@ -7310,26 +7310,68 @@ The compiler builds typed VALUES. It accepts up to 4,096 anchors and 4,096
 edges per graph, depth 0 through 256, and at most 1,000 expanded rows per
 graph and 4,096 per file. Exceeding a limit fails the whole check.
 
-In an explicit-module project an alternative to literal input is one
-`anchor seeds.id` and one `step edges.src, edges.dst`. Declare both
-sources and their shapes in that file. Use direct `Int` or `Int | None`
-fields. Only `union all limit N` with N from 0 through 8 is available
-for this form. The compiler generates one layer per depth using joins and
-`UNION ALL`, including a checked, empty step at depth zero. A file allows
-up to 64 generated auxiliary relations. A table walk uses the larger
-of two or N + 1 layers. An empty literal result uses one helper relation.
-These layers count towards the existing 64 local relations per declaration
-and 16 nested reads. Diagnostics refer back to the written let.
-These limits bound compilation. The number of matching rows still
-depends on the data. Schema declarations
-cannot prove how far distinct reachability must traverse a table. Such a
-request fails without guessing a limit.
+To read a graph from tables with `union distinct`, use a PostgreSQL,
+MySQL or SQLite file, or an explicit-module PostgreSQL, MySQL, DuckDB
+or SQLite project. Use one anchor column and one pair of step columns.
+Both endpoints must belong to the same source. The anchor may use
+that source or another one.
+Declare the sources and shapes in this file and use direct `Int` or
+`Int | None` fields. This SQLite query reads seeds and edges from two
+tables.
 
-Literal walks use the usual local relation rules for single-file PostgreSQL
-and explicit-module PostgreSQL, MySQL, DuckDB and SQLite projects. Table
-walks need a project, on any of the four targets. A project query may group or aggregate directly over the walk. A query
-may also aggregate the rows of a JOIN with it: each row of the walk is [a row of
-its own](#each-stored-row-once).
+```pietto
+shape Seed:
+    id: Int | None
+
+source seeds: Seed = sqlite.table("seeds")
+
+shape Edge:
+    src: Int | None
+    dst: Int | None
+
+source edges: Edge = sqlite.table("edges")
+
+query result:
+    let walk:
+        recursive union distinct:
+            anchor seeds.id
+            step edges.src, edges.dst
+    from walk
+    select vertex
+```
+
+The database starts with the distinct seeds. Each new vertex follows
+all edges whose `src` equals that vertex. The recursive SQL adds each
+`dst` at most once, so the finite set of seeds and destinations bounds
+the result even when the graph has cycles. For seeds 1 and 1 and edges
+(1, 2), (2, 1), (2, NULL) and (NULL, 3), the result is 1, 2 and NULL
+in unspecified order. Only `vertex` is visible. A NULL seed or
+destination contributes one NULL, which follows no further edges.
+Pietto sets no depth bound for this form. Database resource limits
+still apply. In particular MySQL can fail the statement with error
+3636 at `cte_max_recursion_depth`. Pietto leaves this setting unchanged.
+
+For a single file, use `check` and `emit-sql` as usual. To see which
+columns supply the vertices and control the walk, use `explain --lineage`.
+Plain `explain` does not cover single-file relation lets.
+
+For a table walk with `union all limit N`, use an explicit-module
+project and N from 0 through 8.
+The compiler generates one layer per depth using joins and `UNION ALL`,
+including a checked, empty step at depth zero. The number of matching
+rows depends on the data. A file allows up to 64 generated auxiliary
+relations. A distinct table walk uses three, a bounded table walk uses
+the larger of two or N + 1, and an empty literal result uses one. These
+count towards the existing 64 local relations per declaration and
+16 nested reads. Diagnostics refer back to the written let. The anchor
+and step of a distinct table walk are parallel inputs. If both exceed
+the nesting limit, each has its own diagnostic at the same let.
+
+Both forms over literals work in PostgreSQL, MySQL and SQLite single
+files and in explicit-module PostgreSQL, MySQL, DuckDB and SQLite
+projects. A project query may group or aggregate directly over the walk.
+A query may also aggregate the rows of a JOIN with it. Each row of
+the walk is [a row of its own](#each-stored-row-once).
 Ordinary cyclic bindings, arbitrary recursive functions and
 mixed table and literal graphs remain outside this syntax.
 

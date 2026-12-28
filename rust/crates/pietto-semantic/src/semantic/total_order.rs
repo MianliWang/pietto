@@ -4343,7 +4343,7 @@ impl<'a> FileRows<'a> {
     fn branches(&self, source: Id<SourceDef>) -> Option<Branches> {
         let set = self.facts.set_inputs.get(&source)?;
         let used = match set.kind {
-            SetOperationKind::Union => set.operands.len(),
+            SetOperationKind::Union | SetOperationKind::RecursiveUnion => set.operands.len(),
             SetOperationKind::Except | SetOperationKind::Intersect => 1,
         };
         let names = |rows: Option<&Arc<RowSchema>>| -> Vec<String> {

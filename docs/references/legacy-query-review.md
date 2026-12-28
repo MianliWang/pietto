@@ -60,14 +60,16 @@ also differ.
 
 Use [finite graph replay](../../tools/pietto-review/GRAPH.md) to inspect these cases.
 Use a [recursive let](../language.md#recursive-relation-lets) for a literal
-graph or a bounded walk over integer columns. A more general recursive
-relation needs an explicit anchor, a typed step,
+graph or a walk over integer source columns. With `union distinct`, the
+finite set of seeds and destinations bounds the set of reachable vertices.
+With `union all limit N`, each path contributes a row up to depth N.
+A more general recursive relation needs an explicit anchor, a typed step,
 per-column type and nullability convergence, a row equality rule and a
 termination policy for each target. Preserve multiplicity in provenance.
 A recursion bound in a parser cannot establish termination of the query.
 Keep ordinary module and local binding cycles under the current rules.
-Until a concrete recursive workload justifies that design, keep the
-original materialized result under its current owner.
+For queries outside these forms, keep the original materialized result
+under its current owner.
 
 ### Different providers
 
@@ -132,7 +134,7 @@ before replacing the existing report.
 | Example | What Pietto can check or generate | What still needs an execution owner |
 | --- | --- | --- |
 | Which orders can be reached in three links? | A [bounded walk](../language.md#recursive-relation-lets) using joins | The selected database evaluates it against its own snapshot. |
-| Which orders can be reached at any distance in a live table? | Preserve the legacy query pending verification of native recursive SQL. | The database needs defined cycle, type and resource behavior. An arbitrary depth could lose rows. |
+| Which orders can be reached at any distance in a live table? | A recursive CTE for `union distinct` over integer order IDs. | Check that the source columns match the declaration. Handle resource limits, including MySQL's recursion limit, as failures of the statement. |
 | Which customers have no orders across two stores? | [Compare snapshots and reader evidence](../../tools/pietto-review/PLAN.md) | An existing integration job must establish a common snapshot, transport the data and enforce access. |
 | Has a backfill already changed an order? | Show a [change](../spec/cli-json-v1.md#emit-change) with the predicate and target spelled out. | A migration system must resolve the object, own transactions and reconcile a lost acknowledgement before retrying. |
 | Is a five-minute total final after a late order? | [Replay a finite event trace](../../tools/pietto-review/STREAM.md) | A stream processor owns offsets, watermarks, state retention, restarts and output delivery. |

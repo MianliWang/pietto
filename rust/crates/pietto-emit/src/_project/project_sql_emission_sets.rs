@@ -52,7 +52,7 @@ use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRRefe
 #[allow(non_snake_case)] // the Python dict, as its lookup
 pub fn KIND_SPELLING(kind: SetOperationKind) -> &'static str {
     match kind {
-        SetOperationKind::Union => "UNION",
+        SetOperationKind::Union | SetOperationKind::RecursiveUnion => "UNION",
         SetOperationKind::Intersect => "INTERSECT",
         SetOperationKind::Except => "EXCEPT",
     }
@@ -180,6 +180,24 @@ pub struct SetBody {
     pub aggregation: (),
     pub window: (),
 }
+/// A recursive step must see one snapshot of its edges, even if the
+/// source is a view which could choose different rows on another scan.
+pub(super) fn recursive_edges(units: &[Unit]) -> HashSet<Unit> {
+    units
+        .iter()
+        .filter_map(|unit| {
+            let Unit::Set(set) = unit else { return None };
+            if set.kind != SetOperationKind::RecursiveUnion {
+                return None;
+            }
+            let Producer::Unit(edge) = &set.operands.get(1)?.producer else {
+                return None;
+            };
+            Some(edge.clone())
+        })
+        .collect()
+}
+
 pyvalue::identity_eq!(SetBody);
 name_debug!(SetOperandBody, SetColumn, SetBody);
 impl SetBody {
@@ -244,6 +262,10 @@ pub fn bodies_admitted(plan: &ProjectSQLPlan) -> bool {
     }
     plan.set_bodies.iter().all(|body| {
         body.fold == "source_order_left_fold"
+            && (body.kind != SetOperationKind::RecursiveUnion
+                || body.quantifier == SetOperationQuantifier::Distinct
+                    && body.operands.len() == 2
+                    && body.columns.len() == 2)
             && body.operands.len() >= 2
             && !body.columns.is_empty()
             && body.operands.iter().all(|r| operands.contains_key(r))

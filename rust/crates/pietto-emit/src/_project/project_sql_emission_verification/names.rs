@@ -42,6 +42,8 @@ struct Level {
     columns: Columns,
     /// The CTEs are defined here.
     with: bool,
+    /// Only the second SELECT of a recursive UNION DISTINCT reads its own CTE.
+    step: bool,
     /// A derived table without LATERAL, which reads nothing of the SELECT around it.
     apart: bool,
     /// The CTE that is defined next, with its column list.
@@ -111,6 +113,8 @@ fn quoted(sql: &str, quote: char, escaped: bool) -> Option<(String, usize)> {
 
 /// Reads the statement; None when a read finds no column.
 fn read(tokens: &[Token]) -> Option<()> {
+    let recursive = matches!(tokens, [Token::Word(with), Token::Word(rec), ..]
+        if with == "WITH" && rec == "RECURSIVE");
     let mut ctes: HashMap<String, Columns> = HashMap::new();
     let mut levels = vec![Level::default()];
     // The columns of the query that the last parenthesis closed.
@@ -152,6 +156,11 @@ fn read(tokens: &[Token]) -> Option<()> {
             Token::Word(text) if text == "SELECT" => {
                 let mut level = levels.pop()?;
                 level.finish(&mut levels)?;
+                level.step = recursive
+                    && level.cte.is_some()
+                    && level.columns.is_some()
+                    && word(2, "UNION")
+                    && word(1, "DISTINCT");
                 level.with = false;
                 level.select = Some(Select {
                     listed: true,
@@ -224,7 +233,18 @@ fn read(tokens: &[Token]) -> Option<()> {
                         select.reads.push((name.clone(), column.clone()));
                     }
                 } else if from {
-                    let columns = ctes.get(name)?.clone();
+                    // In a step, the working table has the seed's column list. It is
+                    // unavailable in the seed, in nested SELECTs or to other CTEs
+                    // until its closing parenthesis.
+                    let columns = if level.step
+                        && word(1, "JOIN")
+                        && let Some((own, list)) = &level.cte
+                        && own == name
+                    {
+                        list.clone().or_else(|| level.columns.clone())
+                    } else {
+                        ctes.get(name)?.clone()
+                    };
                     nearest(&mut levels)?.item(name, columns, tokens.get(next));
                 }
             }
@@ -317,6 +337,20 @@ impl Level {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_reads_only_the_working_table_of_its_seed() {
+        let sql = r#"WITH RECURSIVE "p0" AS (SELECT 1 AS "v" UNION DISTINCT SELECT "e"."dst" AS "v" FROM "app"."edges" AS "e" INNER JOIN "p0" ON "p0"."v" = "e"."src") SELECT "p0"."v" AS "v" FROM "p0""#;
+        assert!(resolve(false, sql.as_bytes()));
+        for faulty in [
+            sql.replace(" RECURSIVE", ""),
+            sql.replace("UNION DISTINCT", "UNION ALL"),
+            sql.replace(r#"ON "p0"."v""#, r#"ON "p0"."x""#),
+            sql.replace(r#"JOIN "p0""#, r#"JOIN "p1""#),
+        ] {
+            assert!(!resolve(false, faulty.as_bytes()));
+        }
+    }
 
     #[test]
     fn a_read_finds_the_column_that_its_relation_writes() {

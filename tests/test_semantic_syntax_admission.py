@@ -570,10 +570,13 @@ query result:
     select vertex, depth
 """
     assert _located(_diagnostics(tmp_path, source)) == [("PIE-S2345", 6, 5)]
+    distinct = source.replace("all limit 3", "distinct").replace(", depth", "")
+    assert not _diagnostics(tmp_path, distinct)
     empty = source.replace(" edges.src, edges.dst", "").replace(" edges.src", "")
-    path = cli.source(tmp_path, empty)
-    run = cli.run("explain", path.name, "--format", "json", cwd=tmp_path)
-    assert _located(run.json["diagnostics"]) == [("PIE-S2345", 6, 5)]
+    for walk in (distinct, empty):
+        path = cli.source(tmp_path, walk)
+        run = cli.run("explain", path.name, "--format", "json", cwd=tmp_path)
+        assert _located(run.json["diagnostics"]) == [("PIE-S2345", 6, 5)]
 
 
 def test_recursive_layers_keep_the_depth_budget_and_name_the_authored_let(
@@ -609,6 +612,23 @@ query result:
     # Nine source layers and one authored let leave space for six readers.
     assert not _project_diagnostics(tmp_path, chain(source, 6))
     assert _described(_project_diagnostics(tmp_path, chain(source, 7))) == expected
+    # The recursive UNION reads its two inputs side by side, then the let
+    # reads its vertex. This costs three levels in files and projects.
+    distinct = source.replace("all limit 8", "distinct")
+    last = chain(distinct, 13).replace(", depth", "")
+    too_deep = chain(distinct, 14).replace(", depth", "")
+    parallel = [
+        (
+            "PIE-S2360",
+            f"The {part} of let relation walk is nested 17 query blocks deep; the limit is 16.",
+            6,
+            5,
+        )
+        for part in ("anchor", "step")
+    ]
+    for check in (_diagnostics, _project_diagnostics):
+        assert not check(tmp_path, last)
+        assert _described(check(tmp_path, too_deep)) == parallel
     # Empty literals expand to a filtered placeholder and the authored let.
     empty = source.replace(" edges.src, edges.dst", "").replace(" edges.src", "")
     assert not _diagnostics(tmp_path, chain(empty, 14))

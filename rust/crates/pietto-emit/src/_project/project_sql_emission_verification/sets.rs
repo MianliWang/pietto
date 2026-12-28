@@ -290,7 +290,7 @@ pub fn resolved_set_column_realization(
     };
     // Every Int range contributes to the proof, even for a left-hand row.
     let given = reads.iter().take(match kind {
-        SetOperationKind::Union => usize::MAX,
+        SetOperationKind::Union | SetOperationKind::RecursiveUnion => usize::MAX,
         _ if tag == "Int" => usize::MAX,
         _ => usize::from(operand_one),
     });

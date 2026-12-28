@@ -3049,13 +3049,18 @@ fn verify_set_record(refs: &Refs<'_>, record: &Record) -> R<()> {
     let get = |n: &str| record.get(n);
     refs.one(get("owner")?, &["declaration"])?;
     need(
-        is_in(get("kind")?, &["union", "intersect", "except"])
-            && is_in(get("quantifier")?, &["all", "distinct"]),
+        is_in(
+            get("kind")?,
+            &["union", "intersect", "except", "recursive_union"],
+        ) && is_in(get("quantifier")?, &["all", "distinct"]),
         "SET_KIND",
     )?;
     let uses = refs.all(get("operands")?, &["use"])?;
     let outputs = refs.all(get("outputs")?, &["port"])?;
-    let mut ok = uses.len() >= 2 && !outputs.is_empty();
+    let mut ok = uses.len() >= 2
+        && !outputs.is_empty()
+        && (!is(get("kind")?, "recursive_union")
+            || (is(get("quantifier")?, "distinct") && uses.len() == 2 && outputs.len() == 2));
     for (i, u) in uses.iter().enumerate() {
         ok = ok
             && points(u.get("consumer")?, &record.address)

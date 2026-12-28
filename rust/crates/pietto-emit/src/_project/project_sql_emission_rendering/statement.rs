@@ -259,6 +259,7 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
             );
             w.stored
                 .extend(units.iter().filter(|u| has_sets(u)).cloned());
+            w.stored.extend(setting::recursive_edges(units));
             let read = |unit: &Unit| {
                 Reading::of(unit, w.apart.contains_key(unit), w.stored.contains(unit))
             };
@@ -307,8 +308,15 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;
-        let picked = partner_groups(w.ast, units);
-        w.syntax("WITH ", "with", &scope)?;
+        let mut picked = partner_groups(w.ast, units);
+        let recursive = setting::recursive_edges(cte_units);
+        let opening = if recursive.is_empty() {
+            "WITH "
+        } else {
+            "WITH RECURSIVE "
+        };
+        picked.extend(recursive);
+        w.syntax(opening, "with", &scope)?;
         for (index, unit) in cte_units.iter().enumerate() {
             let reference = unit_subject(unit)?;
             if index > 0 {

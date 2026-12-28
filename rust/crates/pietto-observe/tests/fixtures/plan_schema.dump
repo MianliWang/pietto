@@ -980,13 +980,13 @@ F	source	243
 L	162	project_set_operation
 S	244	ref	162	1	-	-
 F	operation	244
-L	163	union,intersect,except
+L	163	union,intersect,except,recursive_union
 S	245	enum	1	163	-	-
 F	kind	245
 L	164	all,distinct
 S	246	enum	1	164	-	-
 F	quantifier	246
-L	165	union_all,union_distinct,intersect_all,intersect_distinct,except_all,except_distinct
+L	165	union_all,union_distinct,intersect_all,intersect_distinct,except_all,except_distinct,recursive_union_distinct
 S	247	enum	1	165	-	-
 F	multiplicity	247
 F	requires_equivalence	188

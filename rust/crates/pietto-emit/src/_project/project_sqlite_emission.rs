@@ -4093,7 +4093,7 @@ impl<'r, 'a> Ranges<'r, 'a> {
         // INTERSECT and EXCEPT return rows of the first operand, UNION at most those of all.
         let most = view.set().map_or(most, |body| {
             let taken = match body.kind {
-                SetOperationKind::Union => body.operands.len(),
+                SetOperationKind::Union | SetOperationKind::RecursiveUnion => body.operands.len(),
                 _ => 1,
             };
             (view.inputs.iter().skip(1).take(taken))
@@ -6104,6 +6104,10 @@ impl Builder<'_, '_> {
         let view = self.view;
         let subject = self.number(&body.r#ref);
         let all = body.quantifier == SetOperationQuantifier::All;
+        let recursive = body.kind == SetOperationKind::RecursiveUnion;
+        if recursive && (all || exports.len() != 2 || body.operands.len() != 2) {
+            return Err(Missing);
+        }
         let compares = body.kind != SetOperationKind::Union || !all;
         let mut operands: Vec<_> = (body.operands.iter())
             .map(|operand| SQLiteOperand {
@@ -6118,6 +6122,9 @@ impl Builder<'_, '_> {
                 .exports
                 .get(*position)
                 .and_then(|export| _type_name(export));
+            if recursive && tag.as_deref() != Some("Int") {
+                return Err(Missing);
+            }
             columns.push(SQLiteSetColumn {
                 position: *position,
                 collate: compares && binary_collation(tag.as_deref()),

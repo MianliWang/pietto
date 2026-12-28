@@ -7757,9 +7757,11 @@ pub fn _verify_set_operations(
         valid = zero_input_fields_valid(fields, &semantic.fields, |f| (&f.field, &f.identity))?
             && valid;
         let multiplicity = operation.multiplicity.value();
-        let kind = multiplicity.split('_').next().unwrap_or(multiplicity);
+        let kind = multiplicity
+            .rsplit_once('_')
+            .map_or(multiplicity, |(kind, _)| kind);
         let subsets: &[Props] = match kind {
-            "union" => &[],
+            "union" | "recursive_union" => &[],
             "intersect" => &inputs,
             _ => &inputs[..inputs.len().min(1)],
         };
@@ -8899,13 +8901,14 @@ mod compiled {
                         })
                         .collect::<R<Vec<_>>>()?;
                     let set_kind = record.get("kind")?;
-                    let subset: &[Props] = if is_str(set_kind, "union") {
-                        &[]
-                    } else if is_str(set_kind, "intersect") {
-                        &inputs
-                    } else {
-                        &inputs[..inputs.len().min(1)]
-                    };
+                    let subset: &[Props] =
+                        if is_str(set_kind, "union") || is_str(set_kind, "recursive_union") {
+                            &[]
+                        } else if is_str(set_kind, "intersect") {
+                            &inputs
+                        } else {
+                            &inputs[..inputs.len().min(1)]
+                        };
                     let mut groups: Vec<Vec<i64>> = (0..width).map(|i| vec![i]).collect();
                     for incoming in subset {
                         for c in &incoming.value_classes {

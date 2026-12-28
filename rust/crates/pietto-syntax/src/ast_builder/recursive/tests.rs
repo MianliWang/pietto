@@ -187,6 +187,28 @@ fn physical_layers_are_separate_and_previous_only() {
 }
 
 #[test]
+fn a_table_fixed_point_keeps_the_edge_key_private() {
+    let file = SOURCES
+        .replace("all limit 3", "distinct")
+        .replace(", depth", "");
+    let p = parse_source(&file, None);
+    let defs = locals(&p);
+    let (walk, layers) = defs.split_last().unwrap();
+    let RelationBody::SelectBody(project) = walk.body else {
+        panic!("expected the vertex projection")
+    };
+    assert_eq!(p.nodes.get(project).select_items.len(), 1);
+    let RelationBody::SetOperationBody(id) = layers.last().unwrap().body else {
+        panic!("expected the fixed point")
+    };
+    let set = p.nodes.get(id);
+    assert_eq!(set.kind.value(), "recursive_union");
+    assert_eq!(set.quantifier.unwrap().value(), "distinct");
+    assert_eq!(set.operands.len(), 2);
+    assert_eq!(set.operator_span.column, 19);
+}
+
+#[test]
 fn malformed_bounds_sources_and_excess_work_fail_at_the_authored_line() {
     for (file, line) in [
         (GRAPH.replace("limit 3", "limit 257"), 3),
@@ -208,7 +230,13 @@ fn malformed_bounds_sources_and_excess_work_fail_at_the_authored_line() {
             6,
         ),
         (SOURCES.replace("limit 3", "limit 9"), 13),
-        (SOURCES.replace("all limit 3", "distinct"), 13),
+        (SOURCES.replace("all limit 3", "distinct limit 8"), 13),
+        (
+            SOURCES
+                .replace("all limit 3", "distinct")
+                .replace("edges.src", "1"),
+            15,
+        ),
         (SOURCES.replace("seeds.id", "missing.id"), 14),
         (SOURCES.replace("edges.dst", "seeds.id"), 15),
         (SOURCES.replace("src: Int", "src: Text"), 15),

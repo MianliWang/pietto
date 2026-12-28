@@ -3339,7 +3339,20 @@ impl<'a> Builder<'a> {
         self.syntax(id, &sql::zero_close(&sum.tag, sum.decimal));
     }
     fn cte(&mut self, id: &IdRef, name: &str, joined: Vec<String>) {
-        self.syntax(id, if self.ctes.is_empty() { "WITH " } else { ", " });
+        let separator = if !self.ctes.is_empty() {
+            ", "
+        } else if self
+            .values
+            .plan
+            .set_bodies
+            .iter()
+            .any(|body| body.kind == pietto_ast::ast_nodes::SetOperationKind::RecursiveUnion)
+        {
+            "WITH RECURSIVE "
+        } else {
+            "WITH "
+        };
+        self.syntax(id, separator);
         self.part(id, "identifier", "relation", name);
         let at = self.statement.code.len();
         self.ctes.push((name.into(), at, joined));
@@ -5012,6 +5025,15 @@ impl<'a> Builder<'a> {
         {
             return None;
         }
+        let recursive = body.kind == K::RecursiveUnion;
+        if recursive
+            && (last
+                || body.quantifier != Q::Distinct
+                || body.operands.len() != 2
+                || def.exports.len() != 2)
+        {
+            return None;
+        }
         let table = format!("\"s{}\"", id.position);
         if !last {
             self.cte(id, &table, vec![]);
@@ -5045,6 +5067,7 @@ impl<'a> Builder<'a> {
             }
             self.syntax(key, "SELECT ");
             let mut written = 0;
+            let mut edge = None;
             for (n, (input, out)) in op.fields.iter().zip(&def.exports).enumerate() {
                 if !self.writes(&out.r#ref) {
                     continue;
@@ -5061,7 +5084,17 @@ impl<'a> Builder<'a> {
                 let column = column.map(|own| (own.precision, own.scale));
                 // An operand that is only None there gives a NULL, which DuckDB types as the
                 // column of the others.
-                let mut shape = if untyped_none(&f.evidence) {
+                let mut shape = if recursive && n == 1 {
+                    if (i == 0) != untyped_none(&f.evidence) {
+                        return None;
+                    }
+                    if i == 1 {
+                        edge = Some((&f.binding.r#ref, input));
+                    }
+                    // The join consumes the edge key. Only vertices distinguish visited rows.
+                    self.part(input, "literal", "literal", "CAST(NULL AS BIGINT)");
+                    Shape::new("Int", true)
+                } else if untyped_none(&f.evidence) {
                     self.part(input, "literal", "literal", "NULL");
                     let mut none = Shape::new(&out.field.evidence.resolved_type.name, true);
                     none.decimal = column;
@@ -5074,6 +5107,7 @@ impl<'a> Builder<'a> {
                 }
                 let compares = (body.kind, body.quantifier) != (K::Union, Q::All);
                 if shape.tag != out.field.evidence.resolved_type.name
+                    || recursive && shape.tag != "Int"
                     || shape.tag == COLLECTION
                     || compares && unordered(&shape.tag)
                 {
@@ -5098,7 +5132,7 @@ impl<'a> Builder<'a> {
                             return None;
                         }
                         current.nullable = match body.kind {
-                            K::Union => current.nullable || shape.nullable,
+                            K::Union | K::RecursiveUnion => current.nullable || shape.nullable,
                             K::Except => current.nullable,
                             K::Intersect => current.nullable && shape.nullable,
                         };
@@ -5125,6 +5159,24 @@ impl<'a> Builder<'a> {
             self.rows_only(key, written, false);
             self.syntax(key, " FROM ");
             self.relation(&op.producer)?;
+            if recursive && written != 2 {
+                return None;
+            }
+            if let Some((binding, input)) = edge {
+                self.syntax(id, " INNER JOIN ");
+                self.part(id, "identifier", "relation", table.clone());
+                self.syntax(id, " ON ");
+                self.part(
+                    id,
+                    "identifier",
+                    "column",
+                    format!("{}.\"e{}\"", table, def.exports.first()?.r#ref.position),
+                );
+                self.syntax(id, " = ");
+                if self.read(binding, input)?.tag != "Int" {
+                    return None;
+                }
+            }
             if i > 0 && i + 1 < body.operands.len() {
                 self.syntax(id, ")");
             }

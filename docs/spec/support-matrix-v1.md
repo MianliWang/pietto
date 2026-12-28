@@ -53,7 +53,7 @@ A skipped test or a development build alone cannot qualify a release.
 | Surface | Published scope | Evidence and limits |
 | --- | --- | --- |
 | Change review | File-local [change blocks](../language.md#change-blocks) and `emit-change` for all four SQL dialects | [Change JSON](cli-json-v1.md#emit-change). Checks and SQL for review only. No database changes are applied. |
-| Recursive relations | [Literal graph walks and bounded source walks](../language.md#recursive-relation-lets) | See [Features by target](#features-by-target) for the differences between files and projects. |
+| Recursive relations | [Literal and source-backed graph walks](../language.md#recursive-relation-lets) | See [Features by target](#features-by-target) for the differences between files and projects. |
 | `pietto capabilities` | [One query](capability-report-v1.md) in a schema 2 project, PostgreSQL or MySQL | Separate checking and SQL emission results. Execution and result reading stay unknown. |
 | Packages and exports | [Fetch](../project-package.md#fetching-dependencies), [`pietto package`](../project-package.md#re-pinning-edited-packages), the manifest `source` key, the package stream, [dbt](dbt-export-v1.md) and [Cube](cube-export-v1.md) export | Alpha. See the Fetch, dbt 1.12 and Cube 1.8 receipts. Both exporters take PostgreSQL contracts. |
 | Keys and rewrites | Declared-key checks on PostgreSQL and MySQL and opt-in PostgreSQL rewrites | Declared keys and Rewrites receipts. In 0.2.7 `verify_keys` defaulted to false and rewrites were off by default. See [changes in 0.2.9](#changes-in-029). |
@@ -193,8 +193,9 @@ When an existing extra's pin may move is the compatibility policy's.
 | [`emit-change`](cli-json-v1.md#emit-change) | One named change in a file or selected project module | Same | Same, including single files | Same |
 | [Model measures](../models.md) in project queries, including a [JSON request](request-v1.md) | Alpha. Direct and merged plans and totals (Order reports) | Alpha. Direct and merged plans and totals within the [repeated-read limits](../language.md#mysql-relations-that-a-statement-reads-twice) (Order reports) | Alpha. Direct and merged plans and totals in [stages](duckdb-arrow-route-v1.md#multiple-stages) (Order reports) | Alpha. Direct and [merged plans](sqlite-project-v1.md#measures-of-several-relations) and totals with integer-backed Decimal inputs (Order reports) |
 | [`describe`](semantic-catalog-v1.md) | The models of a file or project, dialect-independent (CI, Gate 2) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
-| [Recursive `let`](../language.md#recursive-relation-lets) over literals | Single file and explicit-module project | Explicit-module project | Explicit-module project | Explicit-module project |
-| Recursive `let` over source columns | Explicit-module project, `union all limit` with depth 0–8 | Same | Same | Same |
+| [Recursive `let`](../language.md#recursive-relation-lets) over literals | Single file and explicit-module project | Same | Explicit-module project | Same as PostgreSQL |
+| Recursive `let` over source columns, `union distinct` | Single file and explicit-module project | Same, subject to MySQL's recursion limit | Explicit-module project | Same as PostgreSQL |
+| Recursive `let` over source columns, `union all limit` | Explicit-module project, depth 0–8 | Same | Same | Same |
 | [`numeric` without digits](../project-package.md#numeric-without-digits) | A project checks values against the declared `Decimal(p, s)` on `postgres_rows` and `postgres_adbc`. No receipt covers this storage. | No such storage | No such storage | No such storage |
 | [`Duration`](../language.md#duration-sql) | Single files and projects, returned by `postgres_rows` and `postgres_adbc`; no receipt runs one, and CI replays what a server of this release returned | The same, returned by `mysql_rows` | [Projects](duckdb-arrow-route-v1.md#durations), returned by `duckdb_arrow` (alpha); no receipt runs one | [Single files](../language.md#sqlite-single-files) and [projects](sqlite-project-v1.md#durations), whose results `sqlite_file` returns (alpha); no receipt runs one, and CI runs the SQL of both |
 | [`Instant`](../language.md#instant-sql) and the zone `"UTC"` | Single files and projects, returned by `postgres_rows` and `postgres_adbc`; no receipt runs one, and CI replays what a server of this release returned | The same, returned by `mysql_rows` | [Projects](duckdb-arrow-route-v1.md#instants), returned by `duckdb_arrow` (alpha); no receipt runs one | [Projects](sqlite-project-v1.md#instants), returned by `sqlite_file` (alpha); no receipt runs one, and CI runs the SQL. Single files refuse it |
@@ -219,10 +220,11 @@ When an existing extra's pin may move is the compatibility policy's.
 A successful [change report](cli-json-v1.md#emit-change) still says
 `catalog: not_read` and `execution: not_run`. Its SQL includes literal values.
 It gives no evidence of binding, permissions or the rows affected.
-For recursion, `union distinct` over literals returns reachable vertices
-once. `union all limit N` keeps paths through the inclusive depth.
-Source walks expand to joins and UNION ALL, so their depth limit does
-not bound the number of returned rows.
+For recursion, `union distinct` returns each reachable vertex once.
+Over sources it uses a recursive CTE. MySQL can reject a long traversal
+at `cte_max_recursion_depth`. No platform receipt covers this form yet.
+`union all limit N` keeps paths through the inclusive depth. Over sources
+it expands to joins and UNION ALL. Depth does not bound the number of rows.
 
 ## Execution routes
 

@@ -1138,19 +1138,24 @@ def test_an_order_written_like_a_selected_column_loads(tmp_path, target, order):
 @pytest.mark.parametrize("target", ("postgres", "mysql"))
 @pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
 @pytest.mark.parametrize(
-    "walk",
+    "mode,walk,columns",
     (
-        "anchor rows.id\n            step rows.id, rows.id",
-        "anchor\n            step",
+        (
+            "all limit 2",
+            "anchor rows.id\n            step rows.id, rows.id",
+            "vertex, depth",
+        ),
+        ("all limit 2", "anchor\n            step", "vertex, depth"),
+        ("distinct", "anchor rows.id\n            step rows.id, rows.id", "vertex"),
     ),
 )
-def test_a_walk_bundle_loads(tmp_path, target, policy, walk):
+def test_a_walk_bundle_loads(tmp_path, target, policy, mode, walk, columns):
     """The relations that a table walk and an empty walk expand to load."""
     import _pietto_sql_emission as probe
 
     body = (
-        "query result:\n    let walk:\n        recursive union all limit 2:\n"
-        f"            {walk}\n    from walk\n    select vertex, depth\n"
+        f"query result:\n    let walk:\n        recursive union {mode}:\n"
+        f"            {walk}\n    from walk\n    select {columns}\n"
     )
     item = probe.parameterized_fixture(target, body)
     probe.write_case(tmp_path, item["source"])

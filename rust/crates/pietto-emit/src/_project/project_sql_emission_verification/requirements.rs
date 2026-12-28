@@ -64,6 +64,9 @@ pub fn verify_row_generated_requirements(
 ) -> Check<bool> {
     use crate::_project::project_sql_emission_ast::statement_units;
     let units = statement_units(ast, query);
+    let recursive = units
+        .iter()
+        .any(|u| matches!(u, Unit::Set(s) if s.kind == SetOperationKind::RecursiveUnion));
     let mut expect = Expectations::new(ast, request);
     for unit in &units[..units.len().saturating_sub(1)] {
         let Some(block) = unit.checked_block_ref() else {
@@ -85,7 +88,11 @@ pub fn verify_row_generated_requirements(
     }
     if units.len() > 1 {
         expect.plain(
-            "nonrecursive_with_bytes",
+            if recursive {
+                "recursive_with_bytes"
+            } else {
+                "nonrecursive_with_bytes"
+            },
             Subject::Query(query.clone()),
             "R23",
         );

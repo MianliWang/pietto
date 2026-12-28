@@ -740,7 +740,7 @@ impl<'a> Reads<'a> {
     /// the units tell.
     fn repeats_read(&self) -> bool {
         self.kept.keys().any(|unit| {
-            let native = matches!(unit, Unit::Set(body) if body.kind != SetOperationKind::Union);
+            let native = matches!(unit, Unit::Set(body) if matches!(body.kind, SetOperationKind::Intersect | SetOperationKind::Except));
             let named = (unit.symbol()).and_then(|symbol| self.named.get(&symbol.name));
             native && named.is_some_and(|named| *named > 1)
         })

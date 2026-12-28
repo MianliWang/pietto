@@ -2781,6 +2781,8 @@ pub enum SetKindIR {
     Union,
     Intersect,
     Except,
+    /// The fixed point of an anchor and a directed edge relation.
+    RecursiveUnion,
 }
 
 /// The rows that a relation of a single file takes from a set operation. Its projections name the

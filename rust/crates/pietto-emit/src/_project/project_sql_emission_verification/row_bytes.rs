@@ -294,6 +294,7 @@ pub(super) fn verify(
             .collect();
         // Subtotals end in a LIMIT before either guard pass, independently of size cuts.
         let sets = units.iter().filter(|u| has_sets(u)).cloned();
+        let recursive_edges = crate::_project::project_sql_emission_sets::recursive_edges(units);
         let mut untold = HashSet::new();
         let (mut stored, uncut) = loop {
             let (_, mut stored) = extended_values(ast, units, &r.extended, &HashSet::new());
@@ -307,6 +308,7 @@ pub(super) fn verify(
             ends.extend(limited_units(&apart));
             let (markers, _) = extended_values(ast, units, &r.extended, &ends);
             ends.extend(sets.clone());
+            ends.extend(recursive_edges.iter().cloned());
             let filled = |column: &JoinColumn| markers.get(&column.r#match.r#ref()).cloned();
             let read =
                 |unit: &Unit| Reading::of(unit, apart.contains_key(unit), ends.contains(unit));
@@ -333,8 +335,9 @@ pub(super) fn verify(
         let limited = |unit: &&Unit| r.cut.contains(*unit) && !stored.contains(*unit);
         chained = earlier.iter().filter(limited).cloned().collect();
         stored.extend(chained.iter().cloned());
-        r.cut
-            .retain(|unit| !stored.contains(unit) && !has_sets(unit));
+        r.cut.retain(|unit| {
+            !stored.contains(unit) && !has_sets(unit) && !recursive_edges.contains(unit)
+        });
         // The relations that `laterals_apart` ends in the same LIMIT are none of the cuts, and it
         // finds them beside the relations that the cuts store.
         for unit in limited_units(&laterals_apart(ast, units, &r.extended, &stored)) {
@@ -345,6 +348,7 @@ pub(super) fn verify(
         stored.extend(limited_units(&r.apart));
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
         stored.extend(sets);
+        stored.extend(recursive_edges);
         let filled = |column: &JoinColumn| r.markers.get(&column.r#match.r#ref()).cloned();
         let read =
             |unit: &Unit| Reading::of(unit, r.apart.contains_key(unit), stored.contains(unit));
@@ -392,7 +396,13 @@ pub(super) fn verify(
         r.cut.retain(kept);
     }
     // The groups that a partner's keys pick are stored, and not for their size.
-    let picked = partner_groups(ast, units);
+    let mut picked = partner_groups(ast, units);
+    let recursive = ctes
+        .iter()
+        .any(|unit| matches!(unit, Unit::Set(set) if set.kind == SetOperationKind::RecursiveUnion));
+    picked.extend(crate::_project::project_sql_emission_sets::recursive_edges(
+        ctes,
+    ));
     // So is a set whose conversion of a value can fail.
     let converting: HashSet<Unit> = (ctes.iter())
         .filter(|unit| matches!(unit, Unit::Set(set) if r.conversion_fails(set)))
@@ -407,7 +417,15 @@ pub(super) fn verify(
             Some(request) => sub(&request.plan().map_err(|_| "ValueError")?.scope),
             None => RenderSubject::CompiledScope,
         };
-        r.syn("with", &scope, "WITH ")?;
+        r.syn(
+            "with",
+            &scope,
+            if recursive {
+                "WITH RECURSIVE "
+            } else {
+                "WITH "
+            },
+        )?;
         for (index, unit) in ctes.iter().enumerate() {
             let reference = unit_subject(unit)?;
             if index > 0 {
@@ -474,7 +492,7 @@ pub(super) fn verify(
         // Two reads of MySQL's own INTERSECT or EXCEPT lose rows, by copies or by name.
         let native = |i: usize| {
             matches!(&ctes[i], Unit::Set(set)
-                if set.kind != pietto_ast::ast_nodes::SetOperationKind::Union
+                if matches!(set.kind, SetOperationKind::Except | SetOperationKind::Intersect)
                     && !sets::in_groups(set))
         };
         // MySQL would compute a relation of `laterals_apart` for each read that it merges.

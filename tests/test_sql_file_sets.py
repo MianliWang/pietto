@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter
+from contextlib import closing
 from itertools import product
 from pathlib import Path
 
@@ -523,7 +524,128 @@ def test_postgres_types_a_column_that_is_None_in_the_first_two_operands(
     assert result.text.count(f"CAST(NULL AS {kind}) AS") == 2
 
 
-def test_a_walk_over_source_columns_stays_a_project_form() -> None:
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "sqlite"])
+def test_literal_walk_expands_like_typed_values(tmp_path: Path, dialect: str) -> None:
+    for mode, depth, rows in (
+        ("distinct", "", [(1,), (2,), (None,)]),
+        (
+            "all limit 2",
+            ", depth",
+            [(1, 0), (2, 1), (2, 1), (1, 2), (None, 2), (1, 2), (None, 2)],
+        ),
+    ):
+        start = "query result:\n    let walk:\n"
+        end = f"    from walk\n    select vertex{depth}\n"
+        graph = emit_sql(
+            tmp_path,
+            start
+            + f"""        recursive union {mode}:
+            anchor 1
+            step 1, 2
+            step 1, 2
+            step 2, 1
+            step 2, None
+            step None, 9
+"""
+            + end,
+            dialect,
+        )
+        fields = "vertex: Int | None" + (", depth: Int" if depth else "")
+        explicit = emit_sql(
+            tmp_path,
+            start
+            + f"        values({fields}):\n"
+            + "".join(f"            {', '.join(map(str, row))}\n" for row in rows)
+            + end,
+            dialect,
+        )
+        assert (graph.code, explicit.code) == (0, 0)
+        assert graph.text == explicit.text
+        if dialect == "sqlite":
+            db = sqlite3.connect(":memory:")
+            try:
+                assert Counter(db.execute(graph.text)) == Counter(rows)
+            finally:
+                db.close()
+
+
+_REACHABLE = """query q:
+    let walk:
+        recursive union distinct:
+            anchor sales.qty
+            step sales.qty, sales.id
+    from walk
+    select vertex
+"""
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql", "sqlite"))
+def test_recursive_union_reads_the_same_source_twice_without_capturing_it(
+    tmp_path: Path, target: str
+) -> None:
+    text = _source(_REACHABLE, target).replace('"sales"', '"$LET$2$2$walk"')
+    result = emit_sql(tmp_path, text, target, "--format", "json")
+    assert (result.code, result.err) == (0, b""), result
+    (query,) = result.json["artifacts"]
+    assert query["name"] == "q"
+    sql = query["sql"]
+    assert sql.count("$LET$2$2$walk") >= 2
+    assert "WITH RECURSIVE " in sql
+    assert "\nUNION\n" in sql
+    assert "UNION ALL" not in sql and "cte_max_recursion_depth" not in sql
+    if target == "sqlite":
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(
+                'CREATE TABLE "$LET$2$2$walk"(id INTEGER PRIMARY KEY, '
+                "region TEXT NOT NULL DEFAULT 'r', nation TEXT, qty INTEGER, rate REAL);"
+                'INSERT INTO "$LET$2$2$walk"(id, qty) VALUES (1, 2), (2, 1), (3, 2), (4, NULL);'
+            )
+            cursor = db.execute(sql)
+            assert [field[0] for field in cursor.description] == ["vertex"]
+            assert Counter(cursor) == Counter([(None,), (1,), (2,), (3,)])
+
+
+def test_sqlite_recursive_union_deduplicates_vertices_without_a_depth_cutoff(
+    tmp_path: Path,
+) -> None:
+    body = """shape Edge:
+    src: Int | None
+    dst: Int | None
+
+source edges: Edge = sqlite.table("edges")
+
+""" + _REACHABLE.replace("sales.qty, sales.id", "edges.src, edges.dst")
+    sql = _emitted(tmp_path, body, "sqlite", "q")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(
+            "CREATE TABLE sales(id INTEGER PRIMARY KEY, region TEXT NOT NULL DEFAULT 'r', "
+            "nation TEXT, qty INTEGER, rate REAL);"
+            "CREATE TABLE edges(src INTEGER, dst INTEGER);"
+            "INSERT INTO edges VALUES (0, 0), (0, 1), (2, 1), (2, NULL), (NULL, -1);"
+        )
+        assert db.execute(sql).fetchall() == []
+        db.execute("INSERT INTO sales(qty) VALUES (0), (0)")
+        db.executemany(
+            "INSERT INTO edges VALUES (?, ?)", ((i, i + 1) for i in range(1200))
+        )
+        expected = Counter((i,) for i in [None, *range(1201)])
+        assert Counter(db.execute(sql)) == expected
+
+
+def test_recursive_let_keeps_private_columns_and_source_checks() -> None:
+    for column in ("edge_key", "depth"):
+        assert _found(_REACHABLE.replace("select vertex", f"select {column}")) == [
+            ("PIE-S2102", 7, 12)
+        ]
+    assert _found(_REACHABLE.replace("sales.qty", "sales.region")) == [
+        ("PIE-P1000", 4, 20)
+    ]
+    assert _found(_REACHABLE.replace("select vertex", "select distinct vertex")) == [
+        ("PIE-S2334", 7, 12)
+    ]
+
+
+def test_a_bounded_walk_over_source_columns_stays_a_project_form() -> None:
     body = (
         "query q:\n    let walk:\n        recursive union all limit 2:\n"
         "            anchor sales.id\n            step sales.id, sales.qty\n"

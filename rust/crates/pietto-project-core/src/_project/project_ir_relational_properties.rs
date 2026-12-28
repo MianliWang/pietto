@@ -3100,7 +3100,7 @@ pub fn transfer_resolved_set_properties(
         panic!("ValueError: Set property transfer requires every exact positional input.");
     }
     let subsets: &[Arc<ProjectIROutputRelationalProperties>] = match kind {
-        SetOperationKind::Union => &[],
+        SetOperationKind::Union | SetOperationKind::RecursiveUnion => &[],
         SetOperationKind::Intersect => inputs,
         _ => &inputs[..1],
     };

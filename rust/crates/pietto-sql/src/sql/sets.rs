@@ -1,5 +1,6 @@
 //! Set operations of a single file: one SELECT for each operand, by the places of its columns.
-//! The operators of one body are all the same, so each target folds them to the left by itself.
+//! Ordinary sets fold to the left. A recursive UNION computes a fixed point on its vertex.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -21,6 +22,8 @@ use crate::sql::render::{FILE_ONE_ZERO, SqlResultOf, quote_identifier, value_err
 use crate::sql::sqlite_relations::{_value_type, cast as sqlite_cast};
 use crate::sql::sqlite_render;
 
+mod recursive;
+
 /// The most SELECTs of one compound SELECT of SQLite.
 const SQLITE_COMPOUND: usize = 500;
 
@@ -31,7 +34,7 @@ const MYSQL_INTERSECT: usize = 128;
 
 fn keyword(set: &SetIR) -> &'static str {
     match set.kind {
-        SetKindIR::Union => "UNION",
+        SetKindIR::Union | SetKindIR::RecursiveUnion => "UNION",
         SetKindIR::Intersect => "INTERSECT",
         SetKindIR::Except => "EXCEPT",
     }
@@ -121,6 +124,15 @@ pub(crate) fn render_postgres_set(
     let selects = (set.operands.iter()).map(select);
     let all = if set.distinct { "DISTINCT" } else { "ALL" };
     let selects = selects.collect::<SqlResultOf<Vec<_>>>()?;
+    if set.kind == SetKindIR::RecursiveUnion {
+        return recursive::render(
+            recursive::Target::Postgres,
+            relation,
+            set,
+            &selects,
+            &marker,
+        );
+    }
     Ok(selects.join(&format!("\n{} {all}\n", keyword(set))))
 }
 
@@ -175,11 +187,14 @@ pub(crate) fn render_sqlite_set(
         shown.collect::<Vec<_>>().join(",\n")
     };
     let operands = set.operands.iter().zip(tables);
-    if set.distinct || set.kind == SetKindIR::Union {
+    if set.distinct || matches!(set.kind, SetKindIR::Union | SetKindIR::RecursiveUnion) {
         let selects = operands
             .map(|(operand, table)| Ok(format!("SELECT\n{}\nFROM {table}", shown(&own(operand)?))));
         let all = if set.distinct { "" } else { " ALL" };
         let selects = selects.collect::<SqlResultOf<Vec<_>>>()?;
+        if set.kind == SetKindIR::RecursiveUnion {
+            return recursive::render(recursive::Target::Sqlite, relation, set, &selects, "");
+        }
         return Ok(selects.join(&format!("\n{}{all}\n", keyword(set))));
     }
     let mut used: BTreeSet<String> = columns
@@ -334,7 +349,10 @@ fn select_each(
     let Some(set) = relation.set.take() else {
         return vec![(relation.symbol.clone(), Arc::new(relation))];
     };
-    let (compares, numbered) = (set.compares(), set.compares() && !set.distinct);
+    // A fixpoint compares only its vertex in the recursive UNION itself.
+    // Its edge key is needed until that join and cannot be a GROUP BY key.
+    let compares = set.compares() && set.kind != SetKindIR::RecursiveUnion;
+    let numbered = compares && !set.distinct;
     let columns = relation.row_schema.fields.clone();
     let [tag, number] = mysql_names(&relation);
     let span = relation.source.span.clone();
@@ -588,8 +606,9 @@ pub(crate) fn mysql_union(relation: &RelationIR, read: bool) -> SqlResultOf<Opti
             "An `intersect` takes at most {MYSQL_INTERSECT} operands; combine some of them in another table or query first"
         )));
     }
-    let own = set.kind == SetKindIR::Union
-        && !(set.distinct && (read || fields.iter().any(|column| is_float(column))));
+    let own = set.kind == SetKindIR::RecursiveUnion
+        || set.kind == SetKindIR::Union
+            && !(set.distinct && (read || fields.iter().any(|column| is_float(column))));
     Ok(own.then(|| OPERANDS.to_owned()))
 }
 
@@ -599,7 +618,7 @@ pub(crate) fn mysql_having(relation: &RelationIR, set: &SetIR) -> SqlResultOf<Op
     let tag = quote(&tag, "column identifier")?;
     let last = set.operands.len();
     let tests: Vec<String> = match set.kind {
-        SetKindIR::Union => return Ok(None),
+        SetKindIR::Union | SetKindIR::RecursiveUnion => return Ok(None),
         SetKindIR::Except => vec![format!("MAX({tag}) = 1")],
         SetKindIR::Intersect => (1..=last)
             .map(|place| match place {
@@ -634,6 +653,14 @@ pub(crate) fn in_place(
         });
         let selects = selects.collect::<SqlResultOf<Vec<_>>>()?;
         let body = bodies.get_mut(at).unwrap_or(&mut *sql);
+        if set.kind == SetKindIR::RecursiveUnion {
+            let tail = body
+                .strip_prefix(OPERANDS)
+                .ok_or_else(|| mysql_error("A recursive set requires its own statement"))?;
+            let rows = recursive::render(recursive::Target::MySql, relation, set, &selects, "")?;
+            *body = format!("{rows}{tail}");
+            continue;
+        }
         let own = set.distinct && body.starts_with(OPERANDS);
         let union = if own { "DISTINCT" } else { "ALL" };
         *body = body.replacen(OPERANDS, &selects.join(&format!("\nUNION {union}\n")), 1);

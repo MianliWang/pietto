@@ -1228,6 +1228,11 @@ fn set_body(cx: &Cx<'_>, r: &O, primary: &IndexMap<O, O>) -> P<()> {
     let operands = body.at("operands")?.items()?.iter().map(|x| pr(primary, x).cloned()).collect::<P<Vec<_>>>()?;
     let columns = body.at("columns")?.items()?.iter().map(|x| pr(primary, x).cloned()).collect::<P<Vec<_>>>()?;
     req(operands.len() >= 2 && !columns.is_empty())?;
+    let recursive = body.at("kind")?.is("recursive_union");
+    req(recursive == body.at("multiplicity")?.is("recursive_union_distinct"))?;
+    if recursive {
+        req(operands.len() == 2 && columns.len() == 2 && body.at("quantifier")?.is("distinct"))?;
+    }
     req(body.at("fold")?.is("source_order_left_fold"))?;
     let body_ref = body.at("ref")?;
     req(column(cx, &operands, "body")? == vec![body_ref.clone(); operands.len()])?;

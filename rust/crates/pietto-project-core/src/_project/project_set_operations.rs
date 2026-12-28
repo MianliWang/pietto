@@ -92,6 +92,8 @@ pub enum ProjectSetMultiplicityLaw {
     ExceptAll,
     /// `EXCEPT_DISTINCT`
     ExceptDistinct,
+    /// A set of reachable vertices. Each edge consumes the preceding vertex.
+    RecursiveUnionDistinct,
 }
 impl ProjectSetMultiplicityLaw {
     pub const ALL: &'static [Self] = &[
@@ -101,6 +103,7 @@ impl ProjectSetMultiplicityLaw {
         Self::IntersectDistinct,
         Self::ExceptAll,
         Self::ExceptDistinct,
+        Self::RecursiveUnionDistinct,
     ];
     #[must_use]
     pub fn value(self) -> &'static str {
@@ -111,6 +114,7 @@ impl ProjectSetMultiplicityLaw {
             Self::IntersectDistinct => "intersect_distinct",
             Self::ExceptAll => "except_all",
             Self::ExceptDistinct => "except_distinct",
+            Self::RecursiveUnionDistinct => "recursive_union_distinct",
         }
     }
     /// `ProjectSetMultiplicityLaw(f"{kind.value}_{quantifier.value}")`.
@@ -121,6 +125,7 @@ impl ProjectSetMultiplicityLaw {
         match (kind, quantifier) {
             (K::Union, Q::All) => Self::UnionAll,
             (K::Union, Q::Distinct) => Self::UnionDistinct,
+            (K::RecursiveUnion, _) => Self::RecursiveUnionDistinct,
             (K::Intersect, Q::All) => Self::IntersectAll,
             (K::Intersect, Q::Distinct) => Self::IntersectDistinct,
             (K::Except, Q::All) => Self::ExceptAll,

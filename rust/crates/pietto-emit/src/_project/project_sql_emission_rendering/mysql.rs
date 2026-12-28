@@ -1896,7 +1896,7 @@ pub(super) fn merged_too_far(units: &[Unit], w: &_Writer<'_>) -> [Vec<Unit>; 2] 
 /// its name do (r4-matrix-b.json; EN-1, m1-matrix-P.md).
 // server fault: set-read-more-than-once
 fn native_set(unit: &Unit) -> bool {
-    matches!(unit, Unit::Set(set) if set.kind != SetOperationKind::Union && !sets::merges_floats(set))
+    matches!(unit, Unit::Set(set) if matches!(set.kind, SetOperationKind::Intersect | SetOperationKind::Except) && !sets::merges_floats(set))
 }
 
 /// Blocker detail of `mysql_repeated_read`.

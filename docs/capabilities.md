@@ -124,14 +124,19 @@ even for a VERIFIED result. The report does not connect to the database.
 - For a [literal graph](../examples/queries/reachable.pietto),
   `recursive union distinct` emits each reachable vertex once.
   `recursive union all limit N` preserves repeated paths and their depth.
-  Use a PostgreSQL single file or an explicit-module project on any target.
+  Use a PostgreSQL, MySQL or SQLite single file or an explicit-module
+  project on any of the four targets.
   The compiler expands a literal graph into typed VALUES. The maximum
   depth for ALL is 256, with at most 1,000 expanded rows per graph.
-- For [source-backed walks](language.md#recursive-relation-lets), use an
-  explicit-module project on any target with one anchor column and two edge
-  columns. Only `union all limit N` with N from 0 to 8 is admitted. The joins
-  and UNION ALL bound the depth. The number of matching rows depends on the
-  data. General recursive functions are outside the language.
+- For [source-backed walks](language.md#recursive-relation-lets), use one
+  anchor column and two edge columns of type `Int` or `Int | None`.
+  With `union distinct`, recursive SQL returns each reachable vertex once
+  in a PostgreSQL, MySQL or SQLite file or an explicit-module project on
+  any of the four targets. MySQL can fail at its session recursion limit.
+  In projects only, a table walk with `union all limit N` uses joins and
+  UNION ALL to preserve every path to inclusive depth N from 0 to 8.
+  The number of matching rows depends on the data. General recursive
+  functions are outside the language.
 
 ### Packages, rewrites and exports
 

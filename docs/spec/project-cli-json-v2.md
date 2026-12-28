@@ -534,6 +534,17 @@ omit it. The optional MySQL lookup can add a `text_lookup_separator`
 syntax range for the ` AND ` at the authored JOIN condition. Its operands
 retain the original column references. Statistics alone add no JSON member.
 
+For a [distinct table walk](../language.md#recursive-relation-lets),
+the PostgreSQL and MySQL documents identify the recursive CTE with
+`recursive_with_bytes` (R23). The generated R22 set operation and
+row-equivalence evidence use `kind: "recursive_union"`,
+`quantifier: "distinct"` and two operands in seed, step order. The
+ranges `walk_join`, `walk_input`, `walk_on`, `walk_scope`, `walk_vertex`
+and `walk_equal` locate the recursive join and the comparison with
+the previous vertex. The edge source column keeps its input reference.
+DuckDB and SQLite use their own SQL documents. In all four targets
+the walk exposes only the `vertex` column to the enclosing query.
+
 The `diagnostics` of an emission document, of any of its formats, hold every
 error, a warning inside a table or query only where the statement holds the SQL
 of that relation, itself included, and a warning inside a data rule (a `check`

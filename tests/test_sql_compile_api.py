@@ -14,6 +14,7 @@ import inspect
 import io
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable
@@ -169,6 +170,100 @@ def test_recursive_let_preserves_rows_and_source_checks(
     assert result["sql"].count("UNION ALL") == 2
     assert result["sql"].count("INNER JOIN") == 2
     assert [c["label"] for c in result["columns"]] == ["vertex", "depth"]
+
+    closure = walk.replace("all limit 2", "distinct").replace("vertex, depth", "vertex")
+    assert compile_report(closure)["status"] != "VERIFIED"
+    result = compile_report(closure, physical=True)
+    assert result["status"] == "VERIFIED", result
+    assert "WITH RECURSIVE " in result["sql"]
+    assert "UNION ALL" not in result["sql"]
+    assert [c["label"] for c in result["columns"]] == ["vertex"]
+    if dialect in TARGETS:
+        requirements = result["requirements"]
+        assert any(r["kind"] == "recursive_with_bytes" for r in requirements)
+        (operation,) = [r for r in requirements if r["kind"] == "set_operation"]
+        assert operation["evidence"][0]["kind"] == "recursive_union"
+        assert operation["evidence"][0]["quantifier"] == "distinct"
+        assert operation["evidence"][0]["operands"] == 2
+    for column in ("depth", "edge_key"):
+        hidden = closure.replace("select vertex", f"select {column}")
+        assert compile_report(hidden, physical=True)["status"] != "VERIFIED"
+
+
+@pytest.mark.parametrize("dialect", ("duckdb", "sqlite"))
+def test_table_closure_visits_vertices_once_across_cycles(
+    tmp_path: Path, dialect: str
+) -> None:
+    """Compare both embedded renderers to an independent graph traversal."""
+    target = duckdb if dialect == "duckdb" else sqlite
+    read = "duckdb.arrow" if target is duckdb else "sqlite.table"
+    header = f"""shape Seed:
+    node: Int | None
+shape Edge:
+    src: Int | None
+    dst: Int | None
+source seeds: Seed = {read}("seeds")
+source edges: Edge = {read}("edges")
+"""
+    body = """query result:
+    let walk:
+        recursive union distinct:
+            anchor seeds.node
+            step edges.src, edges.dst
+    from walk
+    select vertex
+"""
+    contract = target.contract(
+        target.source_entry("seeds", (("node", "Int", True),)),
+        target.source_entry("edges", (("src", "Int", True), ("dst", "Int", True))),
+    )
+    root = target.write(tmp_path / "graph", body, contract, header)
+    options = single(dialect, kind="query")
+    doc = same(compile_sql(root, **options), space_argv(root, options, batch=False))
+    assert doc["status"] == "VERIFIED"
+    (column,) = doc["columns"]
+    assert column["label"] == "vertex" and column["nullable"] is True
+    if target is duckdb:
+        db = pytest.importorskip("duckdb").connect(config={"temp_directory": ""})
+        seeds, edges = "pietto_arrow_0", "pietto_arrow_1"
+        fields = "c0 BIGINT", "c1 BIGINT, c2 BIGINT"
+    else:
+        db = sqlite3.connect(":memory:")
+        seeds, edges = "seeds", "edges"
+        fields = "node INTEGER", "src INTEGER, dst INTEGER"
+    with contextlib.closing(db):
+        db.execute(
+            f"CREATE {'TEMP ' if target is duckdb else ''}TABLE {seeds}({fields[0]})"
+        )
+        db.execute(
+            f"CREATE {'TEMP ' if target is duckdb else ''}TABLE {edges}({fields[1]})"
+        )
+        assert db.execute(doc["sql"]).fetchall() == []
+        roots = [0, 0, -(2**63)]
+        links = [
+            *((i, i + 1) for i in range(20)),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (20, 0),
+            (20, None),
+            (None, 42),
+            (42, 43),
+            (43, 42),
+            (-(2**63), 2**63 - 1),
+        ]
+        db.executemany(f"INSERT INTO {seeds} VALUES (?)", [(v,) for v in roots])
+        db.executemany(f"INSERT INTO {edges} VALUES (?, ?)", links)
+        seen = set(roots)
+        todo = list(seen)
+        while todo:
+            v = todo.pop()
+            for src, dst in links:
+                if v is not None and src == v and dst not in seen:
+                    seen.add(dst)
+                    todo.append(dst)
+        rows = db.execute(doc["sql"]).fetchall()
+        assert len(rows) == len(seen) and set(rows) == {(v,) for v in seen}
 
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
