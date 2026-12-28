@@ -835,6 +835,10 @@ that a user writes wraps, since parsing checks every range and the proofs
 use checked arithmetic, while turning overflow checks on costs 15–25% in
 the measured workloads and changes the wheel's bytes with no visible effect.
 
+The [native size comparison](references/native-size.md) records the
+package-specific release settings, their tradeoffs and how to repeat
+the measurements.
+
 The crate graph layers the crates: base crates depend only on base crates,
 compile crates also on compile crates, runtime crates also on runtime crates,
 nothing depends on the shell `pietto-native`, and only the shell depends on

@@ -22,6 +22,30 @@ panic = "unwind"
 # every call (R-W9-33); no symbols keeps the extension small (R-W9-46).
 strip = "symbols"
 
+# Measure these six separately from the bundled engines. A single codegen
+# unit reduces duplicate code across units. Keep normal speed optimization
+# on the compilation path. See docs/references/native-size.md.
+[profile.release.package.pietto-emit]
+codegen-units = 1
+
+[profile.release.package.pietto-semantic]
+codegen-units = 1
+
+[profile.release.package.pietto-sql]
+codegen-units = 1
+
+[profile.release.package.pietto-import]
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.pietto-contract]
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.sqlparser]
+codegen-units = 1
+opt-level = "s"
+
 [profile.dev]
 panic = "unwind"
 
