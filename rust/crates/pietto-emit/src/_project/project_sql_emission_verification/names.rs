@@ -145,7 +145,7 @@ fn read(tokens: &[Token]) -> Option<()> {
                     closed = level.columns;
                 }
             }
-            Token::Sign(b'*') if word(1, "SELECT") => {
+            Token::Sign(b'*') if word(1, "SELECT") || word(1, "DISTINCT") && word(2, "SELECT") => {
                 levels.last_mut()?.select.as_mut()?.star = true;
             }
             Token::Word(text) if text == "WITH" => levels.last_mut()?.with = true,
@@ -336,6 +336,10 @@ mod tests {
             (
                 r#"SELECT "m0"."a" AS "a", (SELECT "e0"."c0" FROM (SELECT "m0"."b" AS "c0") AS "e0") AS "b" FROM (SELECT 1 AS "a", 2 AS "b") AS "m0" WHERE "m0"."a" IS DISTINCT FROM 3"#,
                 r#", 2 AS "b""#,
+            ),
+            (
+                "WITH `p0` AS (SELECT 1 AS `c0`, 2 AS `c1`) SELECT `t0`.`c1` AS `b` FROM (SELECT DISTINCT * FROM `p0`) AS `t0`",
+                ", 2 AS `c1`",
             ),
             (
                 "WITH `p0` AS (SELECT `s0`.`a` AS `c0`, 1 AS `c1` FROM `x`.`t` AS `s0` UNION ALL SELECT 1, 2) SELECT /*+ X(`q`.`z`) */ `t0`.`c1` AS `b` FROM (SELECT * FROM `p0` LIMIT 9) AS `t0`",

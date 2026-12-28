@@ -125,7 +125,7 @@ use mysql::{
     chained_windows, guarded, keeps, kept_keys, kept_places, lateral_body, limited, merged_too_far,
     mysql_copies, repeats_read, rowless, told_column, told_items, told_of_set, told_of_table,
 };
-pub(in crate::_project) use mysql::{merged_inputs, scanned, uncorrelated};
+pub(in crate::_project) use mysql::{member_sets, merged_inputs, scanned, uncorrelated};
 pub use results::_result_select;
 use results::{direction, sort_key};
 pub use scalars::OPERATORS;
@@ -310,6 +310,8 @@ pub struct _Writer<'a> {
     pushed: HashMap<Arc<SQLOperation>, usize>,
     /// The keys that a MySQL statement hides from every index.
     hidden: lookups::Hidden,
+    /// Membership reads whose own input is the set of a named column.
+    member_sets: HashSet<Arc<SQLBlockRead>>,
     members: HashSet<Arc<SQLBlockRead>>,
     looked: LookedUp,
     /// One direct text equality whose native comparison the caller chose to add.
@@ -483,6 +485,7 @@ impl<'a> _Writer<'a> {
             untyped: HashSet::new(),
             pushed: HashMap::new(),
             hidden: lookups::Hidden::default(),
+            member_sets: HashSet::new(),
             members: HashSet::new(),
             looked: LookedUp::default(),
             text_lookup: None,

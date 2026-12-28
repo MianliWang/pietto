@@ -94,7 +94,18 @@ impl RowBytes<'_> {
                 self.syn("inline_close", &producer, ")")?;
             }
             (None, Producer::Unit(unit)) => {
-                copied = self.unit_read(unit, "in_reference", &unit_subject(unit)?)?;
+                let producer = unit_subject(unit)?;
+                if self.member_sets.contains(value) {
+                    self.syn("member_set_open", &producer, "(SELECT DISTINCT * FROM ")?;
+                    self.ident(
+                        "in_reference",
+                        &producer,
+                        &unit.symbol().ok_or("AttributeError: symbol")?.name,
+                    )?;
+                    self.syn("member_set_close", &producer, ")")?;
+                } else {
+                    copied = self.unit_read(unit, "in_reference", &producer)?;
+                }
             }
             _ => return Err("AttributeError: producer"),
         }

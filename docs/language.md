@@ -5250,8 +5250,8 @@ or another subquery has one of these:
   condition of the query or of one of its tests that compares by `==`, `!=` or `in` with a literal, or
   with a field that a relation calculates or fills with a literal.
 
-In our measurements the tests themselves took as long as before or less. But the switch holds for the whole
-statement. Without the stored rows MySQL reads a relation again for each row in these places:
+The switch holds for the whole statement. Without stored rows MySQL can read
+a relation again for each outer row in these places.
 
 - a `not in` whose value or whose relation's column can be None, wherever it stands;
 - an `in` that a row need not meet: under an `or`, or as a selected value;
@@ -5264,6 +5264,46 @@ statement. Without the stored rows MySQL reads a relation again for each row in 
   On MySQL 8.4.13, TPC-H query 20 at scale 0.1 took 0.27 s without indexes where the
   previous plan exceeded 40 s, and 0.19 s with primary keys.
 
+In a project Pietto can give one such read its own set of values. For example,
+the SQL for `u.a not in ids` can read the one column of `ids` through
+``(SELECT DISTINCT * FROM `p1`)`` where `p1` is the CTE of `ids`. This lets MySQL
+index that set even with `materialization=off`. Other readers still see all rows
+of `ids`. A match, the presence of a NULL and an empty input all survive removing
+duplicates. For example, a NULL left value passes `not in` on an empty input,
+and gives unknown on a nonempty one.
+
+Both sides must be `Int` fields. The right side is one field projected from a
+source, optionally after a simple filter. This applies to a nullable `not in`
+and to a membership test in a result or under an `or`. It leaves a required
+`in` and a required `not in` of two never-null columns alone. It needs a
+statement of plain reads, filters and projections without operations that
+can fail. A capturing let, a scalar subquery, a JOIN, grouping, a window, a
+page, an explicit `resource_limits` premise or a guarded R1 read keeps the
+original form for the affected read. Pietto also keeps that form unless
+the SELECTs of the row stages, the subqueries and all proposed sets fit
+together within the server's 64 nesting levels.
+
+For `any(z.id == t.b and any(c.id == z.a for c in kept) for z in u)` testing
+a row of `t`, the inner `any` can also become `(EXISTS (...) <> 0)`. This
+applies when `u` is a source, both equalities are on `Int` fields in those
+scopes, and MySQL already stores `kept` filtered by the membership above.
+An `EXISTS` always answers yes or no. This form let MySQL use a hash join
+on `z.id == t.b` in place of scanning all of `u` for each `t`.
+
+On MySQL 8.4.13, 398 synthetic cases with preserved or bound literals
+covered empty inputs, duplicates, NULLs, repeated keys and keys with no
+match. All 554 runs of the new SQL and 545 completed runs of the previous
+SQL agreed with an independent calculation. Three previous statements
+reached the six-second cutoff.
+With 5,000 rows per table, one NULL in 20 right keys and no indexes, three
+runs gave median times of 4.6 ms in place of 900 ms for a nullable `not in`,
+13 ms in place of 858 ms for `in` under `or`, and 8 ms in place of 5.21 s
+for the nested `any`. With 100,000 rows per table, indexes and 5,000 NULL
+keys, the nullable `not in` took 72 ms in place of 2.57 s. The extra work
+can cost more than it saves. With indexes, 5,000 rows and no NULLs in the
+right key, one nested `any` took 5.56 ms in place of 3.57 ms.
+
+Earlier measurements of the repeated scans used the original membership SQL.
 With 5,000 rows on each side and no index on the relation's column, such statements took 5 to 11 s in
 place of 0.02 to 0.04 s. With 20,000 rows they took 19 s, or longer than our limit of 30 s, in place of
 0.1 s. An `in` that each row must meet, and a `not in` of two values that are never None, took

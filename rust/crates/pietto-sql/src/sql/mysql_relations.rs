@@ -17,8 +17,8 @@ use pietto_ir::ir::model::{
     NullabilityIR, OrderDirectionIR, OrderItemIR, ProjectionIR, RelationIR, RelationInputIR,
     RelationInputRoleIR, RelationSourceIR, RowFieldIR, SourceIR, SourceSpan, StaticValue, SymbolId,
     SymbolNamespace, TypeKindIR, WindowCallIR, WindowFrameBoundKindIR, WindowFrameUnitIR,
-    WindowFunctionIdentityIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowSpecIR,
-    WindowUseKindIR, quantile_places,
+    WindowFunctionIdentityIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowUseKindIR,
+    quantile_places,
 };
 use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::semantic::decimal_types::DecimalType;
@@ -51,8 +51,8 @@ use crate::sql::mysql_expressions::{
     is_text, output_sql, output_type, render_mysql_aggregate_window_call, render_mysql_expression,
     render_mysql_output, render_mysql_value, render_mysql_window_call,
     render_mysql_window_components, running_extreme, runs_again, runs_alone, sorted_extreme,
-    text_columns, types_times, whole_partition, wide_integer, window_extreme, with_reader,
-    with_select,
+    text_columns, types_times, whole_partition, wide_integer, window_extreme, window_text,
+    with_reader, with_select,
 };
 use crate::sql::mysql_lookups::{hidden_key, with_plain_keys};
 use crate::sql::mysql_render::{
@@ -1139,6 +1139,11 @@ fn relation_sql(
         && relation.distinct.is_none()
         && relation.joins.is_empty()
         && windows.calls.is_empty();
+    // Only repeated windows can get a name. Release the rest before building
+    // the projection list, which can itself approach the statement limit.
+    windows
+        .calls
+        .retain(|window, calls| *calls > 1 && !window.0.starts_with('`'));
     let ordered = LazyCell::new(|| {
         relation
             .order_by
@@ -2881,6 +2886,8 @@ pub struct SharedWindows {
 impl SharedWindows {
     fn new(relation: &RelationIR, decision: Option<&NamedWindowLoweringDecision>) -> Self {
         let own = Self::with(relation, decision, false);
+        // Both analyses contribute to the statement's rendering budget,
+        // even when the window strategies produce identical SQL.
         let found = Self::with(relation, decision, true);
         if found.fits(decision, &own) {
             found
@@ -2978,9 +2985,8 @@ impl SharedWindows {
     /// The name by which several calls read a window; None for the name of an authored window and
     /// for a window that one call reads.
     fn name(&mut self, window: &WindowText) -> SqlResultOf<Option<String>> {
-        let (window, _) = match self.calls.get_key_value(window) {
-            Some((window, calls)) if *calls > 1 && !window.0.starts_with('`') => (window, calls),
-            _ => return Ok(None),
+        let Some((window, _)) = self.calls.get_key_value(window) else {
+            return Ok(None);
         };
         let name = match self
             .declared
@@ -3080,12 +3086,6 @@ fn window_over(
 
 fn whole_window(expression: &ExpressionIR) -> SqlResultOf<String> {
     window_text(window_spec_of(expression))
-}
-
-fn window_text(spec: &WindowSpecIR) -> SqlResultOf<String> {
-    let components =
-        render_mysql_window_components(&spec.partition_by, &spec.order_by, spec.frame.as_ref())?;
-    Ok(format!("({})", components.join(" ")))
 }
 
 /// A relation without its order and its LIMIT whose MIN and MAX calls are read in two SELECTs.

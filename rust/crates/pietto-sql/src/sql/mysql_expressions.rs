@@ -2956,6 +2956,32 @@ pub fn _is_integer_division(expression: &ExpressionIR) -> bool {
             .all(|part| is_builtin(part, "Int"))
 }
 
+/// A call can borrow its precomputed OVER text. An expanded key alone
+/// can take several MiB, even when the key is shared by many calls.
+fn over_text<'a>(spec: &WindowSpecIR, over: Option<&'a str>) -> SqlResultOf<Cow<'a, str>> {
+    match over {
+        Some(text) => Ok(Cow::Borrowed(text)),
+        None => window_text(spec).map(Cow::Owned),
+    }
+}
+
+pub(crate) fn window_text(spec: &WindowSpecIR) -> SqlResultOf<String> {
+    let components =
+        render_mysql_window_components(&spec.partition_by, &spec.order_by, spec.frame.as_ref())?;
+    let mut text = String::with_capacity(
+        2 + components.iter().map(String::len).sum::<usize>() + components.len().saturating_sub(1),
+    );
+    text.push('(');
+    for (index, clause) in components.iter().enumerate() {
+        if index > 0 {
+            text.push(' ');
+        }
+        text.push_str(clause);
+    }
+    text.push(')');
+    Ok(text)
+}
+
 /// py: `sql/mysql_expressions.py:324`: one independently validated private-MySQL window call
 /// (the exact-type checks are the Rust types').
 pub fn render_mysql_window_call(
@@ -3044,18 +3070,7 @@ pub fn render_mysql_window_call(
         .map(|argument| _render_mysql_expression(argument, true))
         .collect::<SqlResultOf<Vec<_>>>()?
         .join(", ");
-    let over_sql = match over_sql {
-        Some(over_sql) => over_sql.to_owned(),
-        None => format!(
-            "({})",
-            render_mysql_window_components(
-                &spec.partition_by,
-                &spec.order_by,
-                spec.frame.as_ref()
-            )?
-            .join(" ")
-        ),
-    };
+    let over_sql = over_text(spec, over_sql)?;
     if over_sql.is_empty() {
         return Err(mysql_error("MySQL window OVER SQL must be nonempty"));
     }
@@ -3230,18 +3245,7 @@ pub fn render_mysql_aggregate_window_call(
         return Err(mysql_error(refusal));
     }
     let aggregate_sql = _render_aggregate_call(&aggregate, true)?;
-    let over_sql = match over_sql {
-        Some(over_sql) => over_sql.to_owned(),
-        None => format!(
-            "({})",
-            render_mysql_window_components(
-                &spec.partition_by,
-                &spec.order_by,
-                spec.frame.as_ref()
-            )?
-            .join(" ")
-        ),
-    };
+    let over_sql = over_text(spec, over_sql)?;
     if over_sql.is_empty() {
         return Err(mysql_error(
             "MySQL aggregate window OVER SQL must be nonempty",
@@ -3856,7 +3860,7 @@ fn split_sum(value: &str, over: &str) -> SqlResultOf<String> {
 /// as MySQL computes each OVER clause that repeats a window's text apart.
 // server fault: float-sum-past-the-largest
 fn float_total(function: &str, argument: &str, over: &str) -> String {
-    let sum = format!("SUM({argument}){over}");
+    let sum = format_args!("SUM({argument}){over}");
     let total = format!(
         "CASE WHEN ABS({sum}) < 1e300 THEN {sum} + 0e0 ELSE SUM({argument} * 0.5e0){over} * 2e0 END"
     );

@@ -34,7 +34,7 @@ impl<'a> _Writer<'a> {
             return Err(unrenderable("block read kind"));
         }
         self.syntax(" FROM ", &format!("{kind}_from"), &reference)?;
-        self.block_producer(target, kind, &use_ref)?;
+        self.block_producer(target, kind, &use_ref, false)?;
         if let Some(predicate) = &value.predicate {
             self.syntax(" WHERE ", "exists_where", &reference)?;
             let over_stored = keeps(&target.producer, &self.readers, &self.stored);
@@ -58,6 +58,7 @@ impl<'a> _Writer<'a> {
         target: &SQLBlockTarget,
         kind: &str,
         use_ref: &Subject,
+        distinct: bool,
     ) -> Raises<()> {
         match (&target.source, &target.producer) {
             (Some(source), Producer::Source(bound)) => {
@@ -77,7 +78,13 @@ impl<'a> _Writer<'a> {
             }
             (None, Producer::Unit(unit)) => {
                 let producer = unit_subject(unit)?;
+                if distinct {
+                    self.syntax("(SELECT DISTINCT * FROM ", "member_set_open", &producer)?;
+                }
                 self.unit_read(unit, &format!("{kind}_reference"), &producer)?;
+                if distinct {
+                    self.syntax(")", "member_set_close", &producer)?;
+                }
             }
             _ => return Err(unrenderable("block producer")),
         }
@@ -196,7 +203,7 @@ impl<'a> _Writer<'a> {
         self.collate(collates[1], &reference)?;
         self.canonical_zero(zeroed, &reference)?;
         self.syntax(" FROM ", "in_from", &reference)?;
-        self.block_producer(target, "in", &use_ref)?;
+        self.block_producer(target, "in", &use_ref, self.member_sets.contains(value))?;
         let close = if compared { ")) <> 0)" } else { "))" };
         self.syntax(close, "in_close", &reference)?;
         self.enclose("relation_membership", &reference, start);
@@ -223,7 +230,7 @@ impl<'a> _Writer<'a> {
         let read = |w: &mut Self, column: bool, cast: Option<DecimalType>| -> Raises<()> {
             w.emit(SENTINEL, "literal", "not_in_sentinel", &reference)?;
             w.syntax(" FROM ", "not_in_from", &reference)?;
-            w.block_producer(target, "in", &use_ref)?;
+            w.block_producer(target, "in", &use_ref, false)?;
             if column {
                 w.syntax(" WHERE ", "not_in_where", &reference)?;
                 let char = rows::block_char_source(target, 0).filter(|_| !bare[1]);

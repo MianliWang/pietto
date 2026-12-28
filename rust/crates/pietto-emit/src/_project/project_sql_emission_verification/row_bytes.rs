@@ -23,8 +23,8 @@ use crate::_project::project_sql_emission_looked_up::{Form, LookedUp};
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
 use crate::_project::project_sql_emission_pushed::pushed_equalities;
 use crate::_project::project_sql_emission_rendering::{
-    MysqlNeeds, OPERATORS, RenderingEvent, TIE_ITEM, alone_units, laterals_apart, limited_units,
-    operator_token,
+    MysqlNeeds, OPERATORS, RenderingEvent, TIE_ITEM, WriterRequest, alone_units, laterals_apart,
+    limited_units, member_sets, operator_token,
 };
 use crate::_project::project_sql_emission_results::RowResultBody;
 use crate::_project::project_sql_emission_rows::{
@@ -155,9 +155,19 @@ pub(super) fn verify(
         return Ok(false);
     }
     std::str::from_utf8(&rendered.sql).map_err(|_| "UnicodeError")?;
-    let (family, premises, sources) = match (request, compiled) {
-        (Some(r), _) => (r.family.as_str(), &r.premises, &r.sources),
-        (None, Some(c)) => (c.family.as_str(), &c.premises, &c.sources),
+    let (family, premises, sources, writer) = match (request, compiled) {
+        (Some(r), _) => (
+            r.family.as_str(),
+            &r.premises,
+            &r.sources,
+            WriterRequest::Project(r),
+        ),
+        (None, Some(c)) => (
+            c.family.as_str(),
+            &c.premises,
+            &c.sources,
+            WriterRequest::Compiled(c),
+        ),
         (None, None) => unreachable!("matched above"),
     };
     if i64::try_from(rendered.sql.len()).unwrap_or(i64::MAX)
@@ -220,6 +230,7 @@ pub(super) fn verify(
         pushed: HashMap::new(),
         hides: HashMap::new(),
         shown: HashMap::new(),
+        member_sets: HashSet::new(),
         members: HashSet::new(),
         looked: LookedUp::default(),
         late: HashMap::new(),
@@ -365,6 +376,7 @@ pub(super) fn verify(
         // MySQL stores no relation of an `in` under such a hint.
         if MysqlNeeds::default().read_in(&rendered.sql).stored {
             r.looked = LookedUp::default();
+            r.member_sets = member_sets(ast, writer, units, &limited, &stored, &mut r.compared);
         }
         r.pushed.extend(r.looked.twice());
         r.stored = stored;
@@ -668,6 +680,8 @@ struct RowBytes<'a> {
     /// a SELECT shows.
     hides: HashMap<Arc<SQLOperation>, bool>,
     shown: HashMap<*const AggregateKeyColumn, bool>,
+    /// Membership reads whose own input is the set of a named column.
+    member_sets: HashSet<Arc<SQLBlockRead>>,
     members: HashSet<Arc<SQLBlockRead>>,
     looked: LookedUp,
     /// `late_arguments` of a MySQL statement.

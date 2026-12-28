@@ -286,6 +286,14 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         // The hint of the statement as it was written before: MySQL stores no relation of an `in`.
         if w.needs.stored {
             w.looked = LookedUp::default();
+            w.member_sets = member_sets(
+                w.ast,
+                w.request,
+                units,
+                &limited,
+                &w.stored,
+                &mut w.compared,
+            );
         }
         w.pushed.extend(w.looked.twice());
         let kept = |unit: &Unit| {

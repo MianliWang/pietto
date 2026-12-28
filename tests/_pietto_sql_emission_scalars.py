@@ -29,6 +29,7 @@ from _pietto_sql_emission_document import (
 from _pietto_sql_emission_fractions import HALF_AWAY, can_be_none
 from _pietto_sql_emission_parameters import _fixed_payload, _fixed_physical
 from _pietto_sql_emission_state import _State
+from _pietto_sql_mysql_plans import stores_tests
 
 CIVIL_CLOSES = {
     "postgres": {
@@ -1530,14 +1531,65 @@ class _Scalars(_State):
             ]
         return []
 
+    def member_lookup(self, node, start):
+        """An inner EXISTS over a stored CTE filtered by a membership set."""
+        if (
+            self.family != "mysql"
+            or len(self.any_frames) != 1
+            or node["kind"] != "logical"
+            or node["operator"] != " AND "
+        ):
+            return False
+        key, lookup = node["operands"]
+        read = lookup.get("correlated")
+        if lookup["kind"] != "exists" or not read or read["scan"] is not None:
+            return False
+        outer = self.any_frames[0]
+        for test, parent in ((key, None), (read["predicate"], outer)):
+            if test["kind"] != "comparison" or test["operator"] != " = ":
+                return False
+            left, right = test["operands"]
+            if (
+                left["kind"] != "reference"
+                or right["kind"] != "reference"
+                or left["frame"] is None
+                or right["frame"] is not parent
+            ):
+                return False
+        names = [
+            text
+            for token, text in self.lexical[start : self.cursor]
+            if token["role"] == "exists_reference"
+        ]
+        if len(names) != 1 or "every_row" not in self.row_ctes[names[0]]:
+            return False
+        # Follow only the stages of this lookup, not a set in an unrelated CTE.
+        for _, name, cells, *_ in reversed(self.cte_copies):
+            if names == [name]:
+                if any(token["role"] == "member_set_open" for token, _ in cells):
+                    return True
+                names = [
+                    text
+                    for token, text in cells
+                    if token["role"] in {"stage_reference", "cte_reference"}
+                ]
+        return False
+
     def condition_parse(self, block, port_kind="stage_port", place="once"):
         """The condition of an ON or a WHERE that MySQL runs `once`, of a `test`, or of an
         ON or a WHERE in SQL that MySQL may `rerun` for each outer row."""
-        begin = len(self.compared_tests)
+        start, begin = self.cursor, len(self.compared_tests)
         kept, self.kept = self.kept, 1
         node = self.row_parse(block, port_kind)
         self.kept = kept
         test = place == "test"
+        if test and self.compared_tests[begin:] and self.member_lookup(node, start):
+            # The CTE's required LIMIT is settled before this last comparison.
+            _need(
+                self.compared_tests[begin:] == [node["operands"][1]["expression"]],
+                "only the nested lookup compares with zero",
+            )
+            del self.compared_tests[begin:]
         self.conditions.append(
             (
                 self.semijoins(node),
@@ -2614,7 +2666,25 @@ class _Scalars(_State):
             self.take("syntax", "in_from", " FROM ", original)
             producer = self.lexical[self.cursor][0]["subject"]
             inline = name = copied = None
-            if self.peek() == "inline_open":
+            if self.peek() == "member_set_open":
+                _need(
+                    self.family == "mysql" and stores_tests(self.sql.decode()),
+                    "a membership set requires the MySQL materialization switch",
+                )
+                self.take(
+                    "syntax", "member_set_open", "(SELECT DISTINCT * FROM ", producer
+                )
+                _, name = self.take("identifier", "in_reference", subject=producer)
+                self.take("syntax", "member_set_close", ")", producer)
+                source_body = self.row_ctes.get(name)
+                _need(
+                    source_body is not None
+                    and len(source_body["outgoing"]) == 1
+                    and source_body["outgoing"][0]["realization"]["tag"] == "Int",
+                    "a membership set holds one integer column",
+                )
+                copied = False
+            elif self.peek() == "inline_open":
                 # Phase70 S14: a let with capture lines read by `in`.
                 source_body, inline = self.test_inline_read(producer, original)
             else:

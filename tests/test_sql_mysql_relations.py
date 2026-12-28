@@ -2550,6 +2550,9 @@ def test_mysql_checks_a_wide_integer_product_before_sorting(tmp_path: Path) -> N
     ordered = _read(tmp_path, totals + product + "    order by v, b\n    limit 1\n")
     assert check in ordered
     assert check not in _read(tmp_path, totals + product)
+    # Even an unshared window makes this a materialized projection.
+    windowed = product.rstrip() + ", n = count() window(partition by b)\n"
+    assert check in _read(tmp_path, totals + windowed)
     assert check not in _read(
         tmp_path,
         totals + "query q:\n    from g\n    select v = k * 2\n    order by v\n",

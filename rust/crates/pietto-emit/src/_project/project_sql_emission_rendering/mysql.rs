@@ -862,6 +862,210 @@ fn stores(unit: &Unit, stored: &HashSet<Unit>) -> bool {
     })
 }
 
+/// Under `materialization=off` MySQL can rescan the whole relation of a NOT IN,
+/// or of an IN outside a required conjunct, for each outer row. Give that read
+/// a DISTINCT table of just its own column. Membership needs to know whether
+/// there is a match, any NULL, or no row at all. None depends on multiplicity.
+/// Never change the producer or another read of it, including a guarded R1.
+pub(in crate::_project) fn member_sets(
+    ast: &Ast,
+    request: WriterRequest<'_>,
+    units: &[Unit],
+    limited: &HashSet<Unit>,
+    stored: &HashSet<Unit>,
+    compared: &mut Vec<Arc<SQLBlockRead>>,
+) -> HashSet<Arc<SQLBlockRead>> {
+    let mut sets = HashSet::new();
+    let premises = match request {
+        WriterRequest::Project(r) => &r.premises,
+        WriterRequest::Compiled(r) => &r.premises,
+    };
+    // A caller may have budgeted exactly the previous statement or artifact.
+    if premises.iter().any(|p| p.key == "resource_limits") {
+        return sets;
+    }
+    let mut selects = units.len();
+    for unit in units {
+        // Keep failures in their original order. Only plain scans and filters
+        // participate. No joins, grouping, captures, windows or row selection.
+        let Unit::Row(body) = unit else {
+            return HashSet::new();
+        };
+        if inline_body(unit)
+            || body.apart.is_some()
+            || body.window.is_some()
+            || body.aggregation.is_some()
+            || !body.laterals.is_empty()
+        {
+            return HashSet::new();
+        }
+        let mut required = HashMap::new();
+        if let Some(test) = &body.predicate {
+            required.extend(semijoins(ast, &test.value, false));
+        }
+        for value in inline_values(unit).iter().flat_map(rows::value_nodes) {
+            if fails_itself(ast, &value)
+                || matches!(
+                    value,
+                    RowValue::SQLCapturedReference(_) | RowValue::SQLListOperation(_)
+                )
+            {
+                return HashSet::new();
+            }
+            let RowValue::SQLBlockRead(read) = value else {
+                continue;
+            };
+            selects += 1;
+            if read.kind == "scalar"
+                || matches!(request, WriterRequest::Project(r) if read.guarded(r))
+                || matches!(&read.target.producer, Producer::Unit(target) if inline_body(target))
+            {
+                return HashSet::new();
+            }
+            // Nodes are visited before their predicates, so each nested test
+            // also knows which of its inputs MySQL can join directly.
+            if let Some(test) = &read.predicate {
+                required.extend(semijoins(ast, test, false));
+            }
+            if required.get(&read) != Some(&true)
+                && matches!(&read.target.producer, Producer::Unit(target) if !limited.contains(target))
+                && integer_members(ast, &read, required.contains_key(&read))
+            {
+                sets.insert(read);
+            }
+        }
+    }
+    // In these plain statements each row unit, subquery and proposed set
+    // adds one SELECT. Allow even the path that nests all of them.
+    if selects + sets.len() > MAX_NESTING {
+        return HashSet::new();
+    }
+    if !sets.is_empty()
+        && let Some(test) = nested_lookup(ast, units, stored, &sets)
+    {
+        compared.push(test);
+    }
+    sets
+}
+
+/// A source test `any(z.k == t.b and any(c.id == z.a for c in h) for z in u)`.
+/// Its inner test looks up a stored, filtered relation. Merging the two tests
+/// can scan all of u for each t. Comparing the inner EXISTS with zero leaves
+/// its truth value intact and lets MySQL hash the outer equality instead.
+fn nested_lookup(
+    ast: &Ast,
+    units: &[Unit],
+    stored: &HashSet<Unit>,
+    sets: &HashSet<Arc<SQLBlockRead>>,
+) -> Option<Arc<SQLBlockRead>> {
+    let predicate = |unit: &Unit| {
+        let mut unit = unit.clone();
+        while let Unit::Row(body) = unit {
+            if let Some(filter) = &body.predicate {
+                return Some(filter.value.clone());
+            }
+            unit = scanned(&body)?;
+        }
+        None
+    };
+    let RowValue::SQLBlockRead(outer) = predicate(units.last()?)? else {
+        return None;
+    };
+    let RowValue::SQLOperation(both) = outer.predicate.as_ref()? else {
+        return None;
+    };
+    let [key, RowValue::SQLBlockRead(inner)] = both.operands.as_slice() else {
+        return None;
+    };
+    let Producer::Unit(target) = &inner.target.producer else {
+        return None;
+    };
+    let equality = |value: &RowValue, own: &Arc<SQLSymbol>, parent: Option<&Arc<SQLSymbol>>| {
+        let RowValue::SQLOperation(test) = value else {
+            return false;
+        };
+        let [
+            RowValue::SQLStageReference(left),
+            RowValue::SQLStageReference(right),
+        ] = test.operands.as_slice()
+        else {
+            return false;
+        };
+        test.original.operator(ast) == Some("==")
+            && left.realization.tag == "Int"
+            && right.realization.tag == "Int"
+            && left.scope.as_ref() == Some(own)
+            && right.scope.as_ref() == parent
+    };
+    if outer.kind != "exists"
+        || outer.target.source.is_none()
+        || inner.kind != "exists"
+        || !stored.contains(target)
+        || both.original.operator(ast) != Some("and")
+        || !equality(key, &outer.target.symbol, None)
+        || !equality(
+            inner.predicate.as_ref()?,
+            &inner.target.symbol,
+            Some(&outer.target.symbol),
+        )
+    {
+        return None;
+    }
+    matches!(predicate(target)?, RowValue::SQLBlockRead(read) if sets.contains(&read))
+        .then(|| inner.clone())
+}
+
+/// A single named Int field, optionally behind a filter of its source.
+/// A set over a computed column or a capturing let could force an earlier error.
+fn integer_members(ast: &Ast, read: &SQLBlockRead, required: bool) -> bool {
+    let (Producer::Unit(Unit::Row(body)), [RowValue::SQLStageReference(left)]) =
+        (&read.target.producer, read.operands.as_slice())
+    else {
+        return false;
+    };
+    let Some((_, right)) = rows::block_read_column(&read.target) else {
+        return false;
+    };
+    // Two never-null columns in a required NOT IN already allow an antijoin.
+    if !matches!(read.kind.as_str(), "in" | "not_in")
+        || left.realization.tag != "Int"
+        || right.tag != "Int"
+        || required
+            && left.realization.nullable == BoolOrStr::Bool(false)
+            && right.nullable == BoolOrStr::Bool(false)
+        || body.cte_columns.len() != 1
+        || body.columns.len() != 1
+        || !matches!(body.columns.first(), Some(RowColumn::Value(column))
+            if matches!(column.value, RowValue::SQLStageReference(_)))
+    {
+        return false;
+    }
+    let source = match &body.scan {
+        Scan::Source(_) => body,
+        Scan::Stage(input)
+            if body.predicate.is_none() && matches!(input.body.scan, Scan::Source(_)) =>
+        {
+            &input.body
+        }
+        _ => return false,
+    };
+    // A literal equality or another subquery in the source can itself be
+    // part of the evidence for the statement's materialization switch.
+    source
+        .predicate
+        .iter()
+        .flat_map(|p| rows::value_nodes(&p.value))
+        .all(|node| match node {
+            RowValue::SQLBlockRead(_) | RowValue::SQLListOperation(_) => false,
+            RowValue::SQLOperation(op) => match op.kind.as_str() {
+                "logical" | "null_test" | "not" => true,
+                "comparison" => matches!(op.original.operator(ast), Some("<" | "<=" | ">" | ">=")),
+                _ => false,
+            },
+            _ => true,
+        })
+}
+
 /// Whether MySQL finds the rows of the column that an `in` reads by an index.
 fn member_indexed(ast: &Ast, test: &SQLBlockRead) -> bool {
     let (Some((_, column)), [value]) = (

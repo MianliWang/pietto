@@ -1,7 +1,10 @@
 """The relation of an `in` or a `not in` on MySQL, which computes it once and then reads a column within a
 value as the first column that the equalities of its class name."""
 
+import contextlib
+import json
 import re
+import sqlite3
 
 import pytest
 
@@ -437,3 +440,167 @@ def test_mysql_keeps_the_key_of_a_shared_lookup_out_of_one_or_arm(tmp_path, flip
     assert sql.count("COALESCE(") == 1
     other = body.replace(on, f"{arms[0]} or r.key == lhs.id + 0")
     assert "COALESCE(" not in plain(emit(tmp_path, "mysql", other))
+
+
+_MEMBER_IDS = """table ids:
+    from lhs
+    select key
+"""
+_MEMBER_QUERY = """query result:
+    from rhs
+    where:
+        {test}
+        not any(rhs.id < -5 and x.id == 3 for x in lhs)
+    select id
+"""
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+@pytest.mark.parametrize(
+    "test", ["rhs.key not in ids", "rhs.key in ids or rhs.id == 1"]
+)
+def test_mysql_collects_a_membership_column_without_changing_the_switch(
+    tmp_path, policy, test
+):
+    body = _MEMBER_IDS + _MEMBER_QUERY.format(test=test)
+    doc = emit(tmp_path, "mysql", body, policy=policy)
+    sql = doc["sql"]
+    assert "materialization=off" in sql
+    assert " IN (SELECT " in sql and "FROM (SELECT DISTINCT * FROM `p0`)" in sql
+    assert "DISTINCT" not in emit(tmp_path, "postgres", body, policy=policy)["sql"]
+    with pytest.raises(ValueError):
+        emission_public.decode_public(
+            probe.encoded({**doc, "sql": sql.replace("DISTINCT", "distinct")})
+        )
+
+
+def test_mysql_keeps_the_unwrapped_read_for_a_tight_resource_contract(tmp_path):
+    body = _MEMBER_IDS + _MEMBER_QUERY.format(test="rhs.key not in ids")
+    size = len(emit(tmp_path, "mysql", body)["sql"].encode())
+    item = probe.join_witness("mysql", body)
+    contract = json.loads(item["contract"])
+    contract["environment"].append(
+        {
+            "scope": "statement",
+            "key": "resource_limits",
+            "value": {"sql_bytes": size - 1},
+        }
+    )
+    _, out = probe.compile_case(tmp_path, item["source"], probe.encoded(contract))
+    doc = emission_public.decode_public(out)
+    assert doc["status"] == "VERIFIED"
+    assert "materialization=off" in doc["sql"] and "DISTINCT" not in doc["sql"]
+
+
+def test_mysql_keeps_a_membership_at_the_select_nesting_limit(tmp_path):
+    body = _MEMBER_IDS + _MEMBER_QUERY.format(test="rhs.key not in ids").replace(
+        "query result", "table parent"
+    )
+    previous = "parent"
+    # ids, its membership read, the filter and the two projections need five levels.
+    # These projections bring the path through ids to the server's 64 SELECTs.
+    for i in range(59):
+        body += f"table chain{i}:\n    from {previous}\n    select id\n"
+        previous = f"chain{i}"
+    body += f"query result:\n    from {previous}\n    select id\n"
+    sql = emit(tmp_path, "mysql", body)["sql"]
+    assert "materialization=off" in sql and "DISTINCT" not in sql
+
+
+def test_mysql_leaves_a_required_read_of_the_same_relation_alone(tmp_path):
+    body = _MEMBER_IDS + _MEMBER_QUERY.format(test="rhs.key in ids").replace(
+        "select id", "select id, missing = rhs.id not in ids"
+    )
+    sql = emit(tmp_path, "mysql", body)["sql"]
+    assert sql.count(" IN (SELECT ") == 2
+    assert sql.count("FROM (SELECT DISTINCT * FROM ") == 1
+    assert " NOT IN (SELECT `e2`.`c0` FROM (SELECT DISTINCT *" in sql
+
+
+def test_mysql_keeps_unknown_and_empty_membership_results(tmp_path):
+    body = (
+        _MEMBER_IDS
+        + """query result:
+    from rhs
+    where not any(rhs.id < -5 and x.id == 3 for x in lhs)
+    select id, missing = rhs.key not in ids
+"""
+    )
+    sql = emit(tmp_path, "mysql", body)["sql"]
+    assert "materialization=off" in sql
+    assert "FROM (SELECT DISTINCT * FROM `p0`)" in sql
+    # These generated SELECTs also run as written on SQLite.
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute("ATTACH ':memory:' AS phase66")
+        for table in ("lhs", "rhs"):
+            db.execute(
+                f"CREATE TABLE phase66.`phase66 {table} é` (`order.id`, `key value`)"
+            )
+        db.execute("INSERT INTO phase66.`phase66 rhs é` VALUES (1,NULL),(2,4),(3,5)")
+        assert sorted(db.execute(sql)) == [(1, 1), (2, 1), (3, 1)]
+        insert = "INSERT INTO phase66.`phase66 lhs é` VALUES "
+        db.execute(insert + "(1,4),(2,4)")
+        assert sorted(db.execute(sql)) == [(1, None), (2, 0), (3, 1)]
+        db.execute(insert + "(3,NULL),(4,NULL)")
+        assert sorted(db.execute(sql)) == [(1, None), (2, 0), (3, None)]
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+def test_mysql_keeps_the_membership_set_inside_nested_any(tmp_path, policy):
+    body = """table ids:
+    from lhs
+    where key is not None and key > 3
+    select key
+table kept:
+    from rhs
+    where rhs.key not in ids
+    select id
+query result:
+    from lhs
+    where any(z.id == lhs.key and any(c.id == z.key for c in kept) for z in rhs)
+    select id
+"""
+    sql = emit(tmp_path, "mysql", body, policy=policy)["sql"]
+    assert "materialization=off" in sql
+    assert sql.count("EXISTS (") == 2
+    assert sql.count(") <> 0)") == 1
+    assert "NOT IN (SELECT " in sql and "FROM (SELECT DISTINCT * FROM " in sql
+    # Referencing the root row skips the intermediate lookup.
+    other = body.replace("c.id == z.key", "c.id == lhs.key")
+    sql = emit(tmp_path, "mysql", other, policy=policy)["sql"]
+    assert "DISTINCT" in sql and ") <> 0)" not in sql
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _MEMBER_IDS
+        + "query result:\n    from rhs\n    where rhs.key not in ids\n    select id\n",
+        _MEMBER_IDS + _MEMBER_QUERY.format(test="rhs.key in ids"),
+        _MEMBER_IDS + _MEMBER_QUERY.format(test="rhs.key + 1 not in ids"),
+        _MEMBER_IDS.replace("select key", "select k = key + 1")
+        + _MEMBER_QUERY.format(test="rhs.key not in ids"),
+        _MEMBER_IDS
+        + _MEMBER_QUERY.format(
+            test="any(z.key in ids and z.id == rhs.id for z in lhs)"
+        ),
+        _MEMBER_IDS.replace("select key", "select id")
+        + _MEMBER_QUERY.format(test="rhs.id not in ids"),
+        _MEMBER_IDS
+        + _MEMBER_QUERY.format(test="rhs.key not in ids").replace(
+            "select id", "select id, next_id = rhs.id + 1"
+        ),
+    ],
+    ids=[
+        "ordinary",
+        "required",
+        "computed value",
+        "computed relation",
+        "required nested in",
+        "required nonnull not in",
+        "error elsewhere",
+    ],
+)
+def test_mysql_keeps_the_plan_of_an_ordinary_or_failing_membership(tmp_path, body):
+    sql = emit(tmp_path, "mysql", body)["sql"]
+    assert "DISTINCT" not in sql
