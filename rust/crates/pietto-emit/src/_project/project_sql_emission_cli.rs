@@ -79,6 +79,7 @@ use crate::_project::project_duckdb_emission::{
     DuckDBEmission, emit_duckdb_sql, serialize_duckdb_emission,
 };
 use crate::_project::project_needed_rows::needed;
+use crate::_project::project_sql_emission::advice;
 use crate::_project::project_sql_emission::{
     EmissionOutcome, checked_diagnostics, measure_apart, object, realize_project_sql,
     realize_project_sql_rewritten, serialize_project_sql_emission, serialize_with_verification,
@@ -267,6 +268,14 @@ pub fn _build_parser(batch: bool) -> _Parser {
         parser.add_argument(once("--request").help(
             "query over one model as a pietto.request.v1 JSON file (- reads standard input)",
         ));
+        parser.add_argument(Arg::option(&["--index-advice"]).store_true().help(
+            "include offline index candidates for a named PostgreSQL or MySQL query or table (JSON)",
+        ));
+        parser.add_argument(
+            once("--statistics").help(
+                "inline pietto.statistics.v1 JSON to cost a MySQL text lookup (v2, preserve)",
+            ),
+        );
     }
     parser.add_argument(once("--dialect").choices(DIALECTS));
     parser.add_argument(once("--emission-contract").help("project-relative contract file"));
@@ -532,6 +541,53 @@ pub fn _run_project_emit_sql_single(
 ) -> Arc<ProjectEmitResult> {
     entry(|| {
         let dialect = choice(namespace, "dialect");
+        let advice = matches!(namespace.get("index_advice"), Some(ArgValue::Bool(true)));
+        let raw = option(namespace, "statistics");
+        let stats = raw.as_ref().and_then(advice::Statistics::parse);
+        if advice || raw.is_some() {
+            let single = matches!(
+                choice(namespace, "kind").as_deref(),
+                Some("query" | "table")
+            );
+            let error = if raw.is_some()
+                && (!single
+                    || dialect.as_deref() != Some("mysql")
+                    || rewrite_rules != DEFAULT_RULES
+                    || !matches!(policy, ProjectSQLLiteralPolicy::PreserveLiterals))
+            {
+                Some(input_error(
+                    "statistics_input",
+                    "--statistics needs a named MySQL query or table, --rewrite-rules v2 and --literal-policy preserve.",
+                ))
+            } else if raw.is_some() && stats.is_none() {
+                Some(input_error(
+                    "statistics_input",
+                    "Expected inline pietto.statistics.v1 JSON with consistent counts (at most 16384 UTF-8 bytes).",
+                ))
+            } else if advice
+                && (!single || text || !matches!(dialect.as_deref(), Some("postgres" | "mysql")))
+            {
+                Some(input_error(
+                    "index_advice",
+                    "--index-advice needs a named PostgreSQL or MySQL query or table and JSON output.",
+                ))
+            } else {
+                None
+            };
+            if let Some(problem) = error {
+                let failure =
+                    EmissionOutcome::failure("INPUT_REJECTED", vec![], vec![], vec![problem], None);
+                return _finish(
+                    &Outcome::EmissionOutcome(Arc::new(failure)),
+                    &[],
+                    None,
+                    text,
+                    dialect.as_deref(),
+                    rewrite_rules,
+                    None,
+                );
+            }
+        }
         if let Some(problem) = output.and_then(_validate_output) {
             let outcome =
                 EmissionOutcome::failure("INPUT_REJECTED", vec![], vec![], vec![problem], None);
@@ -608,6 +664,12 @@ pub fn _run_project_emit_sql_single(
             request.as_ref(),
             parses,
         );
+        let outcome = match outcome {
+            Outcome::EmissionOutcome(base) if advice || stats.is_some() => {
+                Outcome::EmissionOutcome(advice::apply(&base, stats.as_ref(), advice))
+            }
+            unchanged => unchanged,
+        };
         _finish(
             &outcome,
             &protected,

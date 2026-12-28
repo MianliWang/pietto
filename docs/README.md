@@ -16,6 +16,7 @@ to read the guides, examples and reference in a browser without a server.
 | Move from one file to modules | [Projects and packages](project-package.md) · [Configuration](spec/pietto-config-v1.md) | [Bind a database contract](project-package.md#writing-a-contract-for-an-existing-database) |
 | Select a database | [One payment report on four targets](payments/README.md) · [Feature overview](capabilities.md) | [Numbers and precision](numeric-types.md) · [Target versions and evidence](spec/support-matrix-v1.md#targets-and-accepted-releases) |
 | Investigate a refusal | [Check and emission by mode](capabilities.md) | [Check a project query against its target](spec/capability-report-v1.md) |
+| Review an expensive query | [Read candidate index keys](spec/index-advice-v1.md) | [When a MySQL lookup helps](spec/index-advice-v1.md#measurements) |
 | See what a column reads | [Column lineage](spec/lineage-v1.md) · [Readers of a field](project-package.md#column-lineage) | Lineage reports what the check resolved; it reads no database, and an emission contract only for physical names. |
 | Count each order once alongside its lines | [Try models in 15 minutes](models.md#try-models-in-15-minutes) · [Run five reports](models.md#run-the-five-reports) | [When groups overlap](models.md#can-i-add-the-groups) · [Model rules](language.md#models-paths-and-measures) |
 | See the models of a project | [Semantic catalog](spec/semantic-catalog-v1.md) | `describe` reports what the check proved; it reads no database. |

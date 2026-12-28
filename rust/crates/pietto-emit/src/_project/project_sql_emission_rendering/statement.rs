@@ -584,9 +584,21 @@ pub fn render_join_sql(
     ast: &Ast,
     query: &Arc<crate::_project::project_sql_emission_ast::SQLJoinQuery>,
 ) -> Raises<Arc<RenderedSQL>> {
+    render_join_variant(ast, query, None)
+}
+
+pub(in crate::_project) fn render_join_variant(
+    ast: &Ast,
+    query: &Arc<crate::_project::project_sql_emission_ast::SQLJoinQuery>,
+    text_lookup: Option<&Arc<JoinBody>>,
+) -> Raises<Arc<RenderedSQL>> {
     let of = crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery::SQLJoinQuery(query.clone());
     let w = render_all(
-        || _Writer::new(ast, &query.request),
+        || {
+            let mut writer = _Writer::new(ast, &query.request);
+            writer.text_lookup = text_lookup.cloned();
+            writer
+        },
         statement_units(ast, &of),
     )?;
     w.rendered(of)

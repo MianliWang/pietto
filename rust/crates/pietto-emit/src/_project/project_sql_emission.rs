@@ -63,6 +63,8 @@ use pietto_plan::_project::project_sql_plan_literals::{
 };
 use pietto_plan::_project::project_sql_plan_nested::ProjectSQLCollect;
 
+pub(super) mod advice;
+
 /// py: `_project/project_sql_emission.py:70`
 pub const FORMAT: &str = "pietto.sql-emission.v1";
 

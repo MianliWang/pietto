@@ -148,6 +148,25 @@ pub fn _join_condition(w: &mut _Writer<'_>, unit: &JoinBody) -> Raises<()> {
             Place::Once
         };
         w.condition(predicate, "", place)?;
+        if w.text_lookup
+            .as_deref()
+            .is_some_and(|site| std::ptr::eq(site, unit))
+        {
+            let RowValue::SQLOperation(op) = predicate else {
+                return Err(unrenderable("text lookup condition"));
+            };
+            let [left, right] = op.operands.as_slice() else {
+                return Err(unrenderable("text lookup columns"));
+            };
+            let on = unit.on().ok_or_else(|| unrenderable("JOIN predicate"))?;
+            let subject = Subject::from(&on);
+            w.syntax(" AND ", "text_lookup_separator", &subject)?;
+            w.syntax("(", "comparison_open", &subject)?;
+            w.scalar(left, "")?;
+            w.syntax(" = ", "comparison_operator", &subject)?;
+            w.scalar(right, "")?;
+            w.syntax(")", "comparison_close", &subject)?;
+        }
         for ([column, key], twice) in w.looked.implied_keys(w.ast, unit) {
             let on = unit.on().ok_or_else(|| unrenderable("JOIN predicate"))?;
             let subject = Subject::from(&on);

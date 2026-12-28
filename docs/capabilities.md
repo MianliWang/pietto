@@ -50,9 +50,11 @@ starts with the exit code. These results apply to the named queries.
 | `order_totals` | `postgres` | 0 OK | 0 OK | 0 VERIFIED | 0 VERIFIED |
 | `m03` | `postgres` | 1 PIE-S2708 + PIE-S2301 + … | 1 PIE-S2708 + PIE-S2301 + … | 0 VERIFIED | 0 VERIFIED |
 | `balances` | `mysql` | 0 OK | 0 OK | 0 VERIFIED | 0 VERIFIED |
+| `first_events` | `mysql` | 0 OK | 0 OK | 0 VERIFIED | 0 VERIFIED |
 | `wait_summary` | `duckdb` | 1 PIE-S2306 | 2 `unsupported_dialect` | 0 VERIFIED | 1 PIE-B1003 |
 | `event_calendar` | `sqlite` | 0 OK | 0 OK | 0 VERIFIED | 1 PIE-B1003 |
 
+For `first_events` the project commands include [`--index-advice`](spec/index-advice-v1.md).
 The [order reports](models.md) import their models. Outside the project,
 `PIE-S2708` says that the import needs project mode, then `PIE-S2301`
 reports the missing relation. The ellipsis stands for further diagnostics

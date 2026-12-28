@@ -1,0 +1,24 @@
+{
+  "format": "pietto.statistics.v1",
+  "statement_sha256": "3f31bb90f07cc834496119d1b9e547c3f4feffd52462d21b748a18c558e33708",
+  "collation": "utf8mb4_0900_ai_ci",
+  "left": {
+    "namespace": "app",
+    "relation": "buyers",
+    "column": "label",
+    "rows": 30000,
+    "selected": 300,
+    "nulls": 0,
+    "distinct": 300
+  },
+  "right": {
+    "namespace": "app",
+    "relation": "events",
+    "column": "label",
+    "rows": 30000,
+    "nulls": 0,
+    "distinct": 30000,
+    "max_frequency": 1,
+    "indexed": true
+  }
+}

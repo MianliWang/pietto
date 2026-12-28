@@ -720,6 +720,106 @@ fn verifies_edited(artifact: &dyn EmissionArtifact, edits: &[(&str, &str, &str, 
     verify_row_bytes(ast, &base.ast, &edited).expect("verdict")
 }
 
+/// Both comparisons and the relation identities must survive independent
+/// verification. The cost decision alone establishes none of these.
+#[test]
+fn row_verifier_checks_both_halves_of_a_statistics_selected_lookup() {
+    use pietto_emit::_project::forge_hooks::patch;
+    use pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql;
+    use pietto_emit::_project::project_sql_emission_contract::PreparedEmission;
+    use pietto_emit::_project::project_sql_emission_verification::EmissionVerification;
+
+    thread_local! {
+        static CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    fn examine(
+        artifact: &Arc<dyn EmissionArtifact>,
+        request: &Arc<PreparedEmission>,
+    ) -> EmissionVerification {
+        let verdict = verify_project_sql_emission(artifact, request);
+        let base = artifact.base().expect("base");
+        let rendered = &base.rendered;
+        let sep = "text_lookup_separator";
+        if rendered.events.iter().any(|event| event.role == sep) {
+            assert!(verdict.verified());
+            assert!(!verifies_edited(
+                artifact.as_ref(),
+                &[(sep, sep, " AND ", " OR  ")]
+            ));
+            let sql = std::str::from_utf8(&rendered.sql).expect("UTF-8");
+            for (original, changed) in [
+                ("`m0`.`key` = `m1`.`key`", "`m0`.`key` = `m0`.`key`"),
+                ("`m0`.`key` = `m1`.`key`", "`m0`.`key` < `m1`.`key`"),
+                ("utf8mb4_0900_bin = ", "utf8mb4_0900_bin < "),
+            ] {
+                assert_eq!(sql.matches(original).count(), 1);
+                let edited = RenderedSQL {
+                    ast: base.ast.clone(),
+                    sql: sql.replace(original, changed).into_bytes(),
+                    events: rendered.events.clone(),
+                    expression_ranges: rendered.expression_ranges.clone(),
+                };
+                assert!(!verify_row_bytes(&base.arena, &base.ast, &edited).expect("verdict"));
+            }
+            CHECKED.set(true);
+        }
+        verdict
+    }
+    use sha2::{Digest, Sha256};
+    let directory = "verification_text_lookup";
+    let outcome = project_with(
+        "mysql",
+        directory,
+        "query result:\n    from rows\n    inner join others on rows.key == others.key\n    where rows.id == 1\n    select id = rows.id, other = others.id\n",
+        &[],
+        Some("utf8mb4_0900_ai_ci"),
+    );
+    let base = outcome
+        .artifact
+        .as_ref()
+        .and_then(|a| a.base())
+        .expect("baseline");
+    let sum: String = Sha256::digest(&base.rendered.sql)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let stats = format!(
+        r#"{{"format":"pietto.statistics.v1","statement_sha256":"{sum}","collation":"utf8mb4_0900_ai_ci",
+        "left":{{"namespace":"app","relation":"rows","column":"key","rows":5,"selected":1,"nulls":0,"distinct":1}},
+        "right":{{"namespace":"app","relation":"others","column":"key","rows":30000,"nulls":0,"distinct":30000,"max_frequency":1,"indexed":true}}}}"#
+    );
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(directory);
+    let _hook = patch(
+        "emission.verify_project_sql_emission",
+        examine as fn(&Arc<dyn EmissionArtifact>, &Arc<PreparedEmission>) -> EmissionVerification,
+    );
+    let args = [
+        "--project",
+        root.to_str().expect("path"),
+        "--module",
+        "main.pietto",
+        "--kind",
+        "query",
+        "--name",
+        "result",
+        "--dialect",
+        "mysql",
+        "--emission-contract",
+        "contract.json",
+        "--statistics",
+        &stats,
+    ]
+    .map(PyStr::from);
+    let answer = run_project_emit_sql(&args).expect("emission");
+    assert_eq!(
+        answer.exit_code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&answer.stdout)
+    );
+    assert!(CHECKED.get(), "the test must reach the second rendering");
+}
+
 /// A MySQL outer JOIN's ON with an existence test as the renderer writes it verifies; the same
 /// statement with the bare test, each later token moved, does not.
 #[test]

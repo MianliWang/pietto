@@ -290,7 +290,9 @@ stream format and the manifest's `source` key,
 [`pietto contract` commands and their documents](contract-snapshot-v1.md#status), the
 [`pietto import` commands and their documents](../import.md), the
 [vocabulary file](../editor-lsp.md#the-vocabulary-file-alpha), the
-[rewrite rules option](../language.md#rewrite-rules) or
+[rewrite rules option](../language.md#rewrite-rules),
+[index advice and offline statistics](index-advice-v1.md#status) with
+their `compile_sql` keywords, or
 [column lineage](lineage-v1.md#status) with `pietto.compiler.lineage`,
 [`model` blocks](../language.md#models-paths-and-measures), the
 [semantic catalog](semantic-catalog-v1.md#status) of `pietto describe`, or

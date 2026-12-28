@@ -133,6 +133,7 @@ pub(super) use scalars::operator_token;
 pub use sets::{_set_operand_select, _set_select};
 pub use stages::{_grouping_tail, _row_select, _scan_from};
 use stages::{column_label, export_subject};
+pub(super) use statement::render_join_variant;
 use statement::unit_subject;
 use statement::unnamed_columns;
 pub use statement::{
@@ -333,6 +334,8 @@ pub struct _Writer<'a> {
     hidden: lookups::Hidden,
     members: HashSet<Arc<SQLBlockRead>>,
     looked: LookedUp,
+    /// One direct text equality whose native comparison the caller chose to add.
+    text_lookup: Option<Arc<JoinBody>>,
     /// `late_arguments` of a MySQL statement.
     late: HashMap<PlanRef, Vec<bool>>,
     /// `single_operands` of a MySQL statement.
@@ -504,6 +507,7 @@ impl<'a> _Writer<'a> {
             hidden: lookups::Hidden::default(),
             members: HashSet::new(),
             looked: LookedUp::default(),
+            text_lookup: None,
             late: HashMap::new(),
             single: HashMap::new(),
             nullable: HashSet::new(),

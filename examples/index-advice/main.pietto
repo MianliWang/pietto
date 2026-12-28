@@ -1,0 +1,26 @@
+shape Buyer:
+    id: Int
+    label: Text | None
+    buyer_key = unique(id)
+
+shape Event:
+    id: Int
+    label: Text | None
+    amount_cents: Int | None
+    event_key = unique(id)
+
+source buyers: Buyer = mysql.table("app.buyers")
+
+source events: Event = mysql.table("app.events")
+
+query matches:
+    from buyers
+    inner join events on buyers.label == events.label
+    where buyers.id <= 300
+    select buyer_id = buyers.id, event_id = events.id
+
+query first_events:
+    from events
+    select id, price = amount_cents
+    order by price, id
+    limit 10

@@ -29,7 +29,7 @@ from pietto.compiler import (
 
 compile_sql(project, *, module, kind, name, dialect, emission_contract,
             literal_policy="preserve", rewrite_rules="v2",
-            constants=None) -> SqlEmission
+            constants=None, index_advice=False, statistics=None) -> SqlEmission
 compile_all_sql(project, *, dialect, emission_contract, module=None,
                 kind=None, name=None, literal_policy="preserve",
                 rewrite_rules="v2", constants=None) -> SqlEmission
@@ -47,8 +47,13 @@ compile_request(project, *, request, dialect, emission_contract,
 ([rewrite rules](../language.md#rewrite-rules)). `constants`, added after
 `0.2.7`, maps the name of each top-level constant to change to the text that
 `--set NAME=VALUE` gives it, such as `constants={"cutoff": "2024-02-29"}`
-([Constants in projects](../language.md#constants-in-projects)). The other
-names and keywords are frozen as above.
+([Constants in projects](../language.md#constants-in-projects)).
+
+The [offline index options](index-advice-v1.md) are alpha on `compile_sql`
+only. `index_advice=True` adds `--index-advice`. A `statistics` string
+adds `--statistics=JSON` with the given inline document. Neither default
+adds an argument. Both options work with `ProjectSession` and are scoped
+to one call. They do not change execution or batch compilation.
 
 `SqlEmission` is a frozen value with two fields: `status`, one of
 `VERIFIED`, `BLOCKED` and `INPUT_REJECTED`, and `document`, the complete JSON
@@ -63,7 +68,7 @@ with the argv of
 ```text
 pietto emit-sql --project PROJECT --module MODULE --kind KIND --name NAME
   --dialect DIALECT --emission-contract CONTRACT --literal-policy POLICY
-  --rewrite-rules RULES [--set NAME=VALUE ...] --format json
+  --rewrite-rules RULES [--set NAME=VALUE ...] [--index-advice] [--statistics=JSON] --format json
 ```
 
 and `compile_all_sql` those of the same command with `--all`, where only the
@@ -108,7 +113,9 @@ documents, and a batch over 64 MiB (`batch_output_limit`).
 ## Raised Exceptions
 
 - `TypeError` when `project` is not a `str` or `os.PathLike[str]` (a `bytes`
-  path included), or another argument is not a `str`; `compile_all_sql` also
+  path included). `index_advice` requires `bool`, `statistics` requires
+  `str` or `None` and `constants` takes a mapping of strings or `None`.
+  Other option values are strings. `compile_all_sql` also
   accepts `None` for `module`, `kind` and `name`, and the `request` of
   `compile_request` may be an `os.PathLike[str]` or `bytes`. A missing keyword argument
   is Python's own `TypeError`. Nothing is read first.

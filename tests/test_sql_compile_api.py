@@ -681,7 +681,8 @@ def test_the_frozen_names_signatures_and_fields_are_exact() -> None:
         "(project: str | os.PathLike[str], *, module: str, kind: str, name: str,"
         " dialect: str, emission_contract: str, literal_policy: str = 'preserve',"
         " rewrite_rules: str = 'v2',"
-        " constants: collections.abc.Mapping[str, str] | None = None)"
+        " constants: collections.abc.Mapping[str, str] | None = None,"
+        " index_advice: bool = False, statistics: str | None = None)"
         " -> pietto.compiler.SqlEmission",
         "(project: str | os.PathLike[str], *, dialect: str, emission_contract: str,"
         " module: str | None = None, kind: str | None = None,"

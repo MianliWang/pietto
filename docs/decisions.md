@@ -9527,3 +9527,17 @@ and [3.14](https://github.com/MianliWang/pietto/actions/runs/52264133793/job/161
 jobs, the largest initial sum on one worker fell from 160 to 101 s
 and from 168 to 100 s respectively. These sums exclude other cases and
 subsequent work stealing. They do not predict elapsed time.
+
+## Offline plan choice, 2026-12-28
+
+The [offline statistics option](spec/index-advice-v1.md) compares two
+forms of one MySQL text equality. The binary comparison stays in both.
+The second spelling can turn zero exact matches into 96,000 candidate
+pairs, so even an available index is insufficient reason to add it.
+The caller supplies a statement digest, physical columns and aggregate
+counts for this invocation. Only a verified implication permits a second
+form. Estimates can affect its cost ranking alone. The separate advice
+option lets a reviewer inspect suggested keys without changing the SQL.
+This leaves join order, execution, database access and release checks
+unchanged. The [patch comparison](references/patch-projections.md)
+justifies no change to the accepted database versions.

@@ -92,14 +92,22 @@ def compile_sql(
     literal_policy: str = "preserve",
     rewrite_rules: str = "v2",
     constants: Mapping[str, str] | None = None,
+    index_advice: bool = False,
+    statistics: str | None = None,
 ) -> SqlEmission:
     """Compile one ``table`` or ``query``, or for ``kind="check"`` the statements
     of one data rule, or of the rules that the table or query ``name`` relies
     on, as ``emit-sql --project`` does. ``constants`` holds the ``--set`` value
-    of each top-level constant to change, as that option's text."""
+    of each top-level constant to change, as that option's text.
+    For a named PostgreSQL or MySQL query or table, `index_advice` adds
+    offline index candidates to a verified document. `statistics` is
+    inline pietto.statistics.v1 JSON for MySQL (v2, preserve)."""
+    if not isinstance(index_advice, bool):
+        raise TypeError("index_advice must be a bool")
     return _emit(
         project,
         None,
+        *(("--index-advice",) if index_advice else ()),
         *_settings(constants),
         module=module,
         kind=kind,
@@ -108,6 +116,7 @@ def compile_sql(
         emission_contract=emission_contract,
         literal_policy=literal_policy,
         rewrite_rules=rewrite_rules,
+        **({"statistics": statistics} if statistics is not None else {}),
     )
 
 

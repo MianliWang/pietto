@@ -116,6 +116,7 @@ pietto explain --project ROOT --format json
 pietto emit-sql --project ROOT --module LOGICAL_MODULE --kind {table,query,check} \
     --name NAME --dialect {postgres,mysql,duckdb,sqlite} --emission-contract FILE \
     [--literal-policy {preserve,bind-safe}] [--rewrite-rules {off,v1,v2}] \
+    [--index-advice] [--statistics JSON] \
     [--set NAME=VALUE] [--format {text,json}] [--output FILE]
 pietto emit-sql --project ROOT --all --dialect {postgres,mysql,duckdb,sqlite} \
     --emission-contract FILE [--module LOGICAL_MODULE] [--kind {table,query,check}] \
@@ -148,6 +149,9 @@ The argument rules are:
   together with `--project ROOT`: `check` and `explain` write argparse-style
   text to stderr even with `--format json`, and `emit-sql` reports an
   unrecognized argument;
+- [`--index-advice` and `--statistics JSON`](index-advice-v1.md) are alpha
+  options for one named table or query. Advice requires PostgreSQL or MySQL
+  and JSON output. Statistics require MySQL with `v2` and `preserve`.
 - `--rewrite-rules {off,v1,v2}`, default `v2`, is an option of `emit-sql`
   ([rewrite rules](../language.md#rewrite-rules)). `v2` changes the SQL text of
   a VERIFIED statement that computes more than its result needs, `off` gives
@@ -523,6 +527,12 @@ Project `emit-sql` does not produce this schema. Its output is the closed
 [Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md),
 or the v2 document below; the `mode: "project"` JSON v2 envelope applies to
 `check` only.
+
+With [`--index-advice`](index-advice-v1.md) a verified emission gains
+one top-level member `index_advice`. The ordinary document and failures
+omit it. The optional MySQL lookup can add a `text_lookup_separator`
+syntax range for the ` AND ` at the authored JOIN condition. Its operands
+retain the original column references. Statistics alone add no JSON member.
 
 The `diagnostics` of an emission document, of any of its formats, hold every
 error, a warning inside a table or query only where the statement holds the SQL

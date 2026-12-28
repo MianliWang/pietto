@@ -1,0 +1,588 @@
+//! Opt-in, offline suggestions from the verified physical statement. Estimates
+//! may select a second rendering, never establish an equality or a key.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use crate::_project::project_sql_emission_ast::{
+    SQLJoinQuery, Scan, build_row_requirements, resource_limits,
+};
+use crate::_project::project_sql_emission_contract::{get_member, read_contract, str_of};
+use crate::_project::project_sql_emission_joins::{JoinBody, JoinInput};
+use crate::_project::project_sql_emission_rendering::{mysql_repeated_read, render_join_variant};
+use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
+use pietto_ast::ast_nodes::AuthoredJoinKind;
+use pietto_sql::sql::null_order::{NullOrderDialect, null_order_sql};
+use sha2::{Digest, Sha256};
+
+const COLLATION: &str = "utf8mb4_0900_ai_ci";
+
+#[derive(PartialEq, Eq)]
+struct Column {
+    namespace: String,
+    relation: String,
+    column: String,
+}
+impl Column {
+    fn read(record: &Value) -> Option<Self> {
+        let name = |key| {
+            let text = str_of(get_member(record, key)?)?;
+            (!text.is_empty() && text.chars().count() <= 64 && !text.contains('\0'))
+                .then(|| text.to_owned())
+        };
+        Some(Self {
+            namespace: name("namespace")?,
+            relation: name("relation")?,
+            column: name("column")?,
+        })
+    }
+
+    fn document(&self) -> Value {
+        object(vec![
+            ("namespace", string(&self.namespace)),
+            ("relation", string(&self.relation)),
+            ("column", string(&self.column)),
+        ])
+    }
+}
+
+/// Every count fits a signed 64-bit integer. Products of two counts therefore
+/// fit in u128, including snapshots too large for exact JSON floats.
+struct Population {
+    column: Column,
+    rows: u128,
+    non_null: u128,
+    distinct: u128,
+}
+
+fn count(record: &Value, name: &str) -> Option<u128> {
+    let Value::Int(n) = get_member(record, name)? else {
+        return None;
+    };
+    let value = n.decimal_unlimited().parse::<u64>().ok()?;
+    (value <= i64::MAX as u64).then_some(u128::from(value))
+}
+
+fn fields(record: &Value, n: usize) -> Option<()> {
+    matches!(record, Value::Object(pairs) if pairs.len() == n).then_some(())
+}
+
+impl Population {
+    fn read(record: &Value, selected: Option<u128>) -> Option<Self> {
+        let rows = count(record, "rows")?;
+        let kept = selected.unwrap_or(rows);
+        let non_null = kept.checked_sub(count(record, "nulls")?)?;
+        let distinct = count(record, "distinct")?;
+        if kept > rows || distinct > non_null || (distinct == 0) != (non_null == 0) {
+            return None;
+        }
+        Some(Self {
+            column: Column::read(record)?,
+            rows,
+            non_null,
+            distinct,
+        })
+    }
+}
+
+pub(in crate::_project) struct Statistics {
+    statement: String,
+    left: Population,
+    selected: u128,
+    right: Population,
+    max_frequency: u128,
+    indexed: bool,
+}
+
+impl Statistics {
+    pub(in crate::_project) fn parse(raw: &PyStr) -> Option<Self> {
+        let bytes = raw.as_str()?.as_bytes();
+        if bytes.len() > 16 * 1024 {
+            return None;
+        }
+        // The same duplicate-key (including escaped keys), Unicode, depth and
+        // number checks as the contract reader. No paths, values or SQL.
+        let (record, _) = read_contract(bytes).ok()?;
+        fields(&record, 5)?;
+        if str_of(get_member(&record, "format")?)? != "pietto.statistics.v1"
+            || str_of(get_member(&record, "collation")?)? != COLLATION
+        {
+            return None;
+        }
+        let statement = str_of(get_member(&record, "statement_sha256")?)?;
+        if statement.len() != 64
+            || !statement
+                .bytes()
+                .all(|c| matches!(c,b'0'..=b'9'|b'a'..=b'f'))
+        {
+            return None;
+        }
+        let left = get_member(&record, "left")?;
+        let right = get_member(&record, "right")?;
+        fields(left, 7)?;
+        fields(right, 8)?;
+        let selected = count(left, "selected")?;
+        let max_frequency = count(right, "max_frequency")?;
+        let Value::Bool(indexed) = get_member(right, "indexed")? else {
+            return None;
+        };
+        let right = Population::read(right, None)?;
+        // A largest bucket must cover at least the mean and leave one row
+        // for each other nonempty bucket.
+        if max_frequency * right.distinct < right.non_null
+            || max_frequency > right.non_null
+            || max_frequency + right.distinct > right.non_null + 1
+        {
+            return None;
+        }
+        Some(Self {
+            statement: statement.to_owned(),
+            left: Population::read(left, Some(selected))?,
+            selected,
+            right,
+            max_frequency,
+            indexed: *indexed,
+        })
+    }
+
+    fn cost(&self) -> (&'static str, u128) {
+        let bound = self.left.non_null * self.max_frequency;
+        let reason = if !self.indexed {
+            "no_leading_index"
+        } else if bound == 0 || self.right.rows < 10_000 {
+            "small_or_empty"
+        } else if self.selected > 1 && self.selected * 100 > self.left.rows {
+            "broad_filter"
+        } else if self.left.distinct * 2 < self.left.non_null
+            || self.right.distinct * 100 < self.right.non_null * 95
+        {
+            "repeated_keys"
+        } else if bound > self.right.rows / 100 {
+            "many_candidates"
+        } else {
+            "selective_lookup"
+        };
+        (reason, bound)
+    }
+}
+
+fn source_key(input: &JoinInput, read: &rows::SQLStageReference) -> Option<Column> {
+    let Producer::Source(source) = &input.producer else {
+        return None;
+    };
+    let field = read.column.field.as_ref()?;
+    if !Arc::ptr_eq(&input.symbol, read.scope.as_ref()?)
+        || !source.fields.iter().any(|f| Arc::ptr_eq(f, field))
+        || rows::declared_storage(field).as_deref() != Some("my_varchar")
+        || rows::text_collation(&read.realization) != Some(COLLATION)
+        || read.realization.domain.get("encoding").and_then(str_of) != Some("utf8mb4")
+        || read.realization.domain.get("padding").and_then(str_of) != Some("NO PAD")
+    {
+        return None;
+    }
+    Some(Column {
+        namespace: source.namespace.clone(),
+        relation: source.name.clone(),
+        column: field.column.clone(),
+    })
+}
+
+struct Lookup<'a> {
+    join: &'a Arc<JoinBody>,
+    left: Column,
+    right: Column,
+    filtered: bool,
+}
+
+fn left_filter(ast: &Ast, join: &JoinBody, value: &RowValue) -> bool {
+    let RowValue::SQLOperation(op) = value else {
+        return false;
+    };
+    if op.kind != "comparison"
+        || !matches!(
+            op.original.operator(ast),
+            Some("==" | "<=" | "<" | ">=" | ">")
+        )
+    {
+        return false;
+    };
+    let (read, literal) = match op.operands.as_slice() {
+        [
+            RowValue::SQLStageReference(read),
+            RowValue::SQLAnchor(literal),
+        ]
+        | [
+            RowValue::SQLAnchor(literal),
+            RowValue::SQLStageReference(read),
+        ] => (read, literal),
+        _ => return false,
+    };
+    let Producer::Source(source) = &join.inputs.0.producer else {
+        return false;
+    };
+    read.realization.tag == "Int"
+        && tag_of(ast, &literal.original) == Some("Int")
+        && read
+            .column
+            .field
+            .as_ref()
+            .is_some_and(|field| source.fields.iter().any(|f| Arc::ptr_eq(field, f)))
+}
+
+fn lookup<'a>(base: &EmissionArtifactBase, units: &'a [Unit]) -> Option<Lookup<'a>> {
+    if base.request.family != "mysql" || !matches!(&base.ast, Query::SQLJoinQuery(_)) {
+        return None;
+    }
+    let [Unit::Join(join), rest @ ..] = units else {
+        return None;
+    };
+    if join.kind() != AuthoredJoinKind::Inner
+        || join.narrowed.is_some()
+        || join.latest.is_some()
+        || !join.equalities.is_empty()
+        || join.membership.is_some()
+    {
+        return None;
+    }
+    let RowValue::SQLOperation(op) = join.predicate.as_ref()? else {
+        return None;
+    };
+    if op.kind != "comparison"
+        || op.original.operator(&base.arena) != Some("==")
+        || !op.repeats.is_empty()
+    {
+        return None;
+    }
+    let [
+        RowValue::SQLStageReference(a),
+        RowValue::SQLStageReference(b),
+    ] = op.operands.as_slice()
+    else {
+        return None;
+    };
+    let (left, right) = if Arc::ptr_eq(a.scope.as_ref()?, &join.inputs.0.symbol) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let left = source_key(&join.inputs.0, left)?;
+    let right = source_key(&join.inputs.1, right)?;
+    if left.namespace == right.namespace && left.relation == right.relation {
+        return None;
+    }
+    let mut filtered = false;
+    for item in rest {
+        let Unit::Row(row) = item else { return None };
+        if row.window.is_some() || !row.laterals.is_empty() || row.apart.is_some() {
+            return None;
+        }
+        if let Some(test) = &row.predicate {
+            if filtered
+                || row.block.kind().value() != "where"
+                || test.guard_copy
+                || !left_filter(&base.arena, join, &test.value)
+            {
+                return None;
+            }
+            filtered = true;
+        }
+    }
+    Some(Lookup {
+        join,
+        left,
+        right,
+        filtered,
+    })
+}
+
+fn quote(column: &str, mysql: bool) -> String {
+    let mark = if mysql { "`" } else { "\"" };
+    format!("{mark}{}{mark}", column.replace(mark, &mark.repeat(2)))
+}
+
+/// Match the emitted direction and placement of NULL, even after renaming.
+/// The owning source must still be known by identity. A computed expression
+/// with the same name as a source field does not qualify.
+fn order_index(base: &EmissionArtifactBase, units: &[Unit]) -> Option<Value> {
+    let [rows @ .., Unit::Result(body)] = units else {
+        return None;
+    };
+    // The contract can name other sources. Follow the statement's scan and
+    // match every key by field identity within that same physical source.
+    let Unit::Row(first) = rows.first()? else {
+        return None;
+    };
+    let Scan::Source(scan) = &first.scan else {
+        return None;
+    };
+    let source = &scan.realization;
+    if !body.r#final
+        || body.distinct.is_some()
+        || body.limit.is_none()
+        || rows.iter().any(|row| {
+            !matches!(row, Unit::Row(row)
+            if row.aggregation.is_none() && row.window.is_none() && row.laterals.is_empty())
+        })
+    {
+        return None;
+    }
+    let mysql = base.request.family == "mysql";
+    let dialect = if mysql {
+        NullOrderDialect::MySql
+    } else {
+        NullOrderDialect::PostgreSql
+    };
+    let mut keys = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in &body.order.as_ref()?.items {
+        let read = &item.read;
+        let field = read.field.as_ref()?;
+        let real = read.realization.as_deref()?;
+        if !source.fields.iter().any(|f| Arc::ptr_eq(f, field))
+            || !matches!(real.tag.as_str(), "Int" | "Decimal" | "Date")
+            || !seen.insert(&field.column)
+        {
+            return None;
+        }
+        let column = quote(&field.column, mysql);
+        let dir = match item.direction.as_str() {
+            "asc" => "ASC",
+            "desc" => "DESC",
+            _ => return None,
+        };
+        let nullable = !real.nullable_false() && !body.scan.body.tested_not_none(&base.arena, read);
+        let nulls = null_order_sql(dialect, dir == "DESC", item.nulls.is_first(), nullable);
+        if let Some(test) = nulls.test {
+            let direction = if test.ends_with(" DESC") {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            keys.push(string(format!("({column} IS NULL) {direction}")));
+        }
+        keys.push(string(format!("{column} {dir}{}", nulls.place)));
+    }
+    if keys.is_empty() || keys.len() > if mysql { 16 } else { 32 } {
+        return None;
+    }
+    Some(object(vec![
+        ("kind", string("ordered_limit")),
+        ("namespace", string(&source.namespace)),
+        ("relation", string(&source.name)),
+        ("keys", Value::Array(keys)),
+        (
+            "applies_when",
+            string(
+                "Check the full key order, directions and NULL placement against the plan for a small LIMIT.",
+            ),
+        ),
+        (
+            "counterexample",
+            string(
+                "A plain column index can miss an IS NULL prefix or the required NULL order. A large OFFSET or a selective filter may favor another plan.",
+            ),
+        ),
+    ]))
+}
+
+impl Lookup<'_> {
+    fn advice(&self) -> Value {
+        object(vec![
+            ("kind", string("text_lookup")),
+            ("namespace", string(&self.right.namespace)),
+            ("relation", string(&self.right.relation)),
+            (
+                "keys",
+                Value::Array(vec![string(quote(&self.right.column, true))]),
+            ),
+            ("left", self.left.document()),
+            ("right", self.right.document()),
+            ("collation", string(COLLATION)),
+            (
+                "applies_when",
+                string(
+                    "Check a full leading key in the native collation for a selective left filter. The exact binary comparison must remain.",
+                ),
+            ),
+            (
+                "counterexample",
+                string(
+                    "240 copies of 'a' against 400 of 'A' or 'á' yield 96000 folded candidates but zero exact pairs. A scan can win.",
+                ),
+            ),
+        ])
+    }
+
+    fn decide(&self, digest: &str, stats: Option<&Statistics>) -> (&'static str, Option<u128>) {
+        if !self.filtered {
+            return ("no_left_filter", None);
+        }
+        let Some(stats) = stats else {
+            return ("no_statistics", None);
+        };
+        if stats.statement != digest
+            || stats.left.column != self.left
+            || stats.right.column != self.right
+        {
+            return ("snapshot_mismatch", None);
+        }
+        let (reason, bound) = stats.cost();
+        (reason, Some(bound))
+    }
+
+    fn alternative(
+        &self,
+        base: &EmissionArtifactBase,
+        query: &Arc<SQLJoinQuery>,
+        units: &[Unit],
+        diagnostics: &[Arc<Diagnostic>],
+    ) -> Arc<EmissionOutcome> {
+        let rendered = match render_join_variant(&base.arena, query, Some(self.join)) {
+            Ok(rendered) => rendered,
+            Err(error) => return render_failure(diagnostics, &error),
+        };
+        if mysql_repeated_read(units, &rendered).is_some() {
+            return blocked(
+                diagnostics,
+                one("PIE-B1008", "internal_artifact_correspondence"),
+            );
+        }
+        let (original_requirements, generated_requirements) =
+            build_row_requirements(&base.arena, &base.request, &base.ast);
+        verified_outcome(
+            &base.request,
+            diagnostics,
+            EmissionArtifactBase {
+                arena: base.arena.clone(),
+                request: base.request.clone(),
+                ast: base.ast.clone(),
+                rendered,
+                original_requirements,
+                generated_requirements,
+                fixed_values: base.fixed_values.clone(),
+                parameter_uses: base.parameter_uses.clone(),
+                proven: Default::default(),
+            },
+        )
+    }
+}
+
+/// Called only for an explicitly requested single project emission. No
+/// estimates survive the call. Keep the ordinary serializer's final check
+/// and byte limit, including the optional advice in the latter.
+pub(in crate::_project) fn apply(
+    baseline: &Arc<EmissionOutcome>,
+    statistics: Option<&Statistics>,
+    advice: bool,
+) -> Arc<EmissionOutcome> {
+    let Some(base) = baseline.artifact.as_ref().and_then(|item| item.base()) else {
+        return baseline.clone();
+    };
+    if baseline.status != "VERIFIED" {
+        return baseline.clone();
+    }
+    let digest: String = Sha256::digest(&base.rendered.sql)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    // The outer units alone cannot rule out a second read inside a WHERE or
+    // a projected expression. The plan records those reads independently.
+    let plan = base.request.plan().ok();
+    let units = match base.ast {
+        Query::SQLJoinQuery(_) | Query::SQLRowQuery(_)
+            if plan
+                .as_ref()
+                .is_some_and(|p| p.expression_block_uses.is_empty()) =>
+        {
+            statement_units(&base.arena, &base.ast)
+        }
+        _ => &[],
+    };
+    let site = lookup(base, units);
+    let (mut reason, bound) = match &site {
+        Some(_)
+            if baseline.changed.get().is_some()
+                || !plan.is_some_and(|p| p.parameters.is_empty()) =>
+        {
+            ("unsupported_statement", None)
+        }
+        Some(site) => site.decide(&digest, statistics),
+        None => ("unsupported_statement", None),
+    };
+    let mut chosen = baseline.clone();
+    if let (Some(site), Query::SQLJoinQuery(query), "selective_lookup") = (&site, &base.ast, reason)
+    {
+        let candidate = site.alternative(base, query, units, &baseline.diagnostics);
+        if candidate.status == "VERIFIED" {
+            chosen = candidate;
+        } else if !candidate.blockers.is_empty()
+            && candidate.blockers.iter().all(|b| b.code == "PIE-B1007")
+        {
+            reason = "statement_limit";
+        } else {
+            return candidate;
+        }
+    }
+    let written = if advice {
+        let mut candidates = Vec::new();
+        if let Some(order) = order_index(base, units) {
+            reason = "ordered_limit";
+            candidates.push(order);
+        }
+        if let Some(site) = site {
+            candidates.push(site.advice());
+        }
+        loop {
+            let original = Arc::ptr_eq(&chosen, baseline);
+            let plan = if original {
+                "baseline"
+            } else {
+                "exact_with_lookup"
+            };
+            let report = object(vec![
+                ("format", string("pietto.index-advice.v1")),
+                ("statement_sha256", string(digest.as_str())),
+                ("plan", string(plan)),
+                ("reason", string(reason)),
+                (
+                    "candidate_pairs_upper_bound",
+                    optional(bound, |n| Value::Int(n.into())),
+                ),
+                ("candidates", Value::Array(candidates.clone())),
+            ]);
+            let mut document = _public_document(&chosen);
+            let Value::Object(ref mut fields) = document else {
+                return blocked(
+                    &baseline.diagnostics,
+                    one("PIE-B1008", "internal_artifact_correspondence"),
+                );
+            };
+            fields.push((Key::Str(PyStr::from("index_advice")), report));
+            let data = canonical_bytes(&document);
+            // Reserve the final newline. Retry at most once, preserving the
+            // requested advice. The ordinary serializer checks the baseline too.
+            if original
+                || i64::try_from(data.len())
+                    .is_ok_and(|n| n < resource_limits(&base.request).artifact_bytes)
+            {
+                break data.into();
+            }
+            chosen = baseline.clone();
+            reason = "statement_limit";
+        }
+    } else {
+        if Arc::ptr_eq(&chosen, baseline) {
+            return chosen;
+        }
+        chosen.written.clone()
+    };
+    Arc::new(EmissionOutcome {
+        status: chosen.status.clone(),
+        diagnostics: chosen.diagnostics.clone(),
+        artifact: chosen.artifact.clone(),
+        blockers: chosen.blockers.clone(),
+        cli_errors: chosen.cli_errors.clone(),
+        family: baseline.family.clone(),
+        written,
+        changed: chosen.changed.clone(),
+    })
+}

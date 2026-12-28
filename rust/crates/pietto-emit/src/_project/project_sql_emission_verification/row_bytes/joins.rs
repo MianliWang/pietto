@@ -166,6 +166,9 @@ impl RowBytes<'_> {
                 None => Of::Statement,
             };
             self.condition(predicate, "", of)?;
+            if self.t.peek() == Some("text_lookup_separator") {
+                self.text_lookup(unit, predicate)?;
+            }
             for ([column, key], twice) in self.looked.implied_keys(self.ast, unit) {
                 let on = unit.join.on.as_ref().ok_or("ValueError: ON")?;
                 let subject = sub(on);
@@ -198,6 +201,67 @@ impl RowBytes<'_> {
             return Err("ValueError: empty rendered JOIN condition");
         }
         Ok(())
+    }
+
+    // The exact comparison was consumed above. Independently prove that adding
+    // equality in the columns' common native collation cannot lose an exact pair.
+    // No estimate or claimed index enters this check.
+    fn text_lookup(&mut self, unit: &JoinBody, predicate: &RowValue) -> Check<()> {
+        use crate::_project::project_sql_emission_contract::str_of;
+
+        let invalid = "ValueError: not an implied text lookup";
+        let RowValue::SQLOperation(op) = predicate else {
+            return Err(invalid);
+        };
+        let [left, right] = op.operands.as_slice() else {
+            return Err(invalid);
+        };
+        if self.family != "mysql"
+            || unit.kind() != AuthoredJoinKind::Inner
+            || unit.narrowed.is_some()
+            || unit.membership.is_some()
+            || unit.latest.is_some()
+            || !unit.equalities.is_empty()
+            || op.kind != "comparison"
+            || op.original.operator(self.ast) != Some("==")
+            || !op.repeats.is_empty()
+        {
+            return Err(invalid);
+        }
+        let mut seen = [false; 2];
+        for operand in [left, right] {
+            let RowValue::SQLStageReference(read) = operand else {
+                return Err(invalid);
+            };
+            let scope = read.scope.as_ref().ok_or(invalid)?;
+            let field = read.column.field.as_ref().ok_or(invalid)?;
+            let (side, input) = [&unit.inputs.0, &unit.inputs.1]
+                .into_iter()
+                .enumerate()
+                .find(|(_, input)| Arc::ptr_eq(&input.symbol, scope))
+                .ok_or(invalid)?;
+            let Producer::Source(bound) = &input.producer else {
+                return Err(invalid);
+            };
+            if seen[side]
+                || !bound.fields.iter().any(|f| Arc::ptr_eq(field, f))
+                || rows::declared_storage(field).as_deref() != Some("my_varchar")
+                || rows::text_collation(&read.realization) != Some("utf8mb4_0900_ai_ci")
+                || read.realization.domain.get("encoding").and_then(str_of) != Some("utf8mb4")
+                || read.realization.domain.get("padding").and_then(str_of) != Some("NO PAD")
+            {
+                return Err(invalid);
+            }
+            seen[side] = true;
+        }
+        let on = unit.join.on.as_ref().ok_or(invalid)?;
+        let subject = sub(on);
+        self.syn("text_lookup_separator", &subject, " AND ")?;
+        self.syn("comparison_open", &subject, "(")?;
+        self.scalar(left, "")?;
+        self.syn("comparison_operator", &subject, " = ")?;
+        self.scalar(right, "")?;
+        self.syn("comparison_close", &subject, ")")
     }
 
     pub(super) fn join_select(&mut self, unit: &Arc<JoinBody>) -> Check<()> {

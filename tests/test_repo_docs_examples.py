@@ -143,6 +143,7 @@ def test_examples_guide_emits_each_project_on_its_own_target(
 ) -> None:
     expected = {
         "order_totals": [("order_id", "Int"), ("total_cents", "Int")],
+        "first_events": [("id", "Int"), ("price", "Int")],
         "m03": [
             ("n_name", "Text"),
             ("orders", "Int"),

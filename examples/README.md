@@ -150,6 +150,15 @@ pietto emit-sql --project examples/models --module main.pietto \
 
 ## MySQL
 
+With a wheel built from this checkout, review [candidate index keys](../docs/spec/index-advice-v1.md)
+for [the first ten events and a filtered text join](index-advice/main.pietto).
+The example uses a synthetic statistics snapshot. No database is needed.
+
+```bash
+pietto emit-sql --project examples/index-advice --module main.pietto \
+    --kind query --name first_events --dialect mysql --emission-contract contract.json --index-advice
+```
+
 [Running balances](projects/mysql/main.pietto) orders entries by their
 unique sequence number and includes the current entry in the window.
 Changes of 500, −125 and 50 cents produce balances of 500, 375 and 425.
