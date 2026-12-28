@@ -97,3 +97,7 @@ whether the supplied observations are accurate, current or complete.
 Check the original and proposed query independently using matching
 authorized snapshots. No score or digest from this command permits a
 transfer, new grant, policy rewrite, query execution or consumer change.
+
+For a record of the proposed reads, transfers and final evaluation,
+[bind the review to a snapshot file and recheck the resulting plan](FEDERATION.md).
+Keep the completed questionnaire for that step.

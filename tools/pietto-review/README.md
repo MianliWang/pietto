@@ -12,6 +12,7 @@ and do not ship in the Python wheel or extend the installed `pietto` CLI.
 | Inspect the locked dependencies and Apache notice | [Dependency inventory](DEPENDENCIES.md) |
 | Locate data changes, schema changes, locks and transaction boundaries | [Script review](EFFECTS.md) |
 | Compare providers, transfer evidence and reader policies | [Review plans](PLAN.md) |
+| Build and recheck an offline cross-database plan against supplied snapshots | [Federation review](FEDERATION.md) |
 | Replay reachability or path counts over a finite graph | [Graph replay](GRAPH.md) |
 | Review late events, retries and retractions in a finite trace | [Event replay](STREAM.md) |
 | Inspect a proposal and approve one new candidate directory locally | [Human approval](ACTIONS.md) |

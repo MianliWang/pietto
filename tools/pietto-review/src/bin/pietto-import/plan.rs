@@ -1,6 +1,7 @@
 //! Compare two sets of explicit observations. Never obtain a credential,
 //! expand a view or infer a missing grant from an observed column.
 mod columns;
+pub(super) mod federation;
 use super::{R, digest, effects, evidence, read_json};
 use pietto_import::parse::parsed;
 use serde_json::{Map, Value, json};

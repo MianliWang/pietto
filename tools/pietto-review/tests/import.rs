@@ -241,6 +241,243 @@ fn plan_binds_the_sql_and_complete_ordered_occurrences() {
     w.no_candidate();
 }
 
+const FEDERATE: &[&str] = &[
+    "plan-federation",
+    REPORT,
+    "postgres",
+    "review.json",
+    "cut.json",
+];
+const VERIFY: &[&str] = &[
+    "verify-federation",
+    REPORT,
+    "postgres",
+    "review.json",
+    "cut.json",
+    "saved.json",
+];
+
+/// A local ledger and two occurrences of a remote table. Physical columns
+/// are deliberately in a different order from the SQL reads.
+fn federation(w: &Workspace) -> (Value, Value) {
+    w.write(
+        REPORT,
+        "SELECT a.id, b.units, c.units FROM app.ledger a \
+        LEFT JOIN app.lines b ON a.id=b.id LEFT JOIN app.lines c ON a.id=c.id \
+        WHERE b.units > 0 OR c.units IS NULL",
+    );
+    let mut review = w.ok(&["review-plan", REPORT, "postgres"]);
+    let facts = |provider: &str, binding: &str| {
+        json!({
+            "provider":provider,"catalog":"shop","binding":binding,
+            "epoch":"42","snapshot":"coordinated-42","role":"reader","tenant":"east",
+            "view_authority":"caller","policy_version":"v3","row_filter":"own_tenant",
+            "grant":"allow","equality":"binary","order":"binary","precision":"exact",
+            "time_zone":"UTC","columns":[
+                {"name":"unused","type":"bigint","nullable":false,"mask":"private","grant":"allow"},
+                {"name":"units","type":"bigint","nullable":true,"mask":"regional","grant":"allow"},
+                {"name":"id","type":"bigint","nullable":false,"mask":"none","grant":"allow"}
+            ]
+        })
+    };
+    review["common_snapshot"] = json!("coordinated-42");
+    review["executor"] = json!("west");
+    review["inputs"][0]["source"] = facts("west", "ledger_v2");
+    review["inputs"][0]["proposed"] = facts("west", "ledger_v2");
+    for i in [1, 2] {
+        review["inputs"][i]["source"] = facts("east", "lines_v4");
+        review["inputs"][i]["proposed"] = facts("west", "lines_v4");
+        review["inputs"][i]["transfer"] = json!("allow");
+    }
+    let cut = json!({
+        "format":"pietto-federation-cut-v1","common_snapshot":"coordinated-42","epoch":"42",
+        "providers":[
+            {"provider":"west","dialect":"postgres","snapshot_id":"west-923","relations":[
+                {"name":["app","ledger"],"observation":facts("west","ledger_v2")},
+                {"name":["app","lines"],"observation":facts("west","lines_v4")}
+            ]},
+            {"provider":"east","dialect":"mysql","snapshot_id":"east-78","relations":[
+                {"name":["app","lines"],"observation":facts("east","lines_v4")}
+            ]}
+        ]
+    });
+    w.write("review.json", &review.to_string());
+    w.write("cut.json", &cut.to_string());
+    (review, cut)
+}
+
+#[test]
+fn federation_keeps_the_readers_ordinals_masks_and_self_join_edges() {
+    let w = Workspace::new("federate");
+    let (review, cut) = federation(&w);
+    let plan = w.ok(FEDERATE);
+    assert_eq!(plan["status"], "manual_review");
+    assert_eq!(plan["authorization"], "unknown");
+    assert_eq!(plan["execution"], "not_run");
+    assert_eq!(plan["transport"], "not_run");
+    assert_eq!(plan["inputs"][0]["references"], json!([2, 2, 2]));
+    for (i, name) in [(1, "b"), (2, "c")] {
+        let input = &plan["inputs"][i];
+        assert_eq!(input["occurrence"]["alias"]["name"], name);
+        assert_eq!(input["references"], json!([2, 1, 1]));
+        assert_eq!(input["columns"][0]["position"], 1);
+        assert_eq!(input["columns"][0]["field"]["mask"], "regional");
+        assert_eq!(input["columns"][1]["position"], 2);
+        assert_eq!(input["columns"].as_array().unwrap().len(), 2);
+    }
+    assert!(!plan.to_string().contains("unused"));
+    let steps = plan["steps"].as_array().unwrap();
+    let graph: Vec<_> = steps
+        .iter()
+        .map(|s| json!([s["operation"], s["provider"], s["depends_on"]]))
+        .collect();
+    assert_eq!(
+        json!(graph),
+        json!([
+            ["read", "west", []],
+            ["read", "east", []],
+            ["transfer", "west", [1]],
+            ["read", "east", []],
+            ["transfer", "west", [3]],
+            ["evaluate", "west", [0, 2, 4]]
+        ])
+    );
+    w.write("saved.json", &plan.to_string());
+    let result = w.ok(VERIFY);
+    assert_eq!(result["matches"], true);
+    assert_eq!(result["authorization"], "unknown");
+    // No stale cut, different evidence bytes, extra grant or changed edge passes replay.
+    for (path, edit) in [
+        ("/steps/5/depends_on", json!([0, 2, 2])),
+        ("/inputs/1/references/0", json!(1)),
+        ("/authorization", json!("allow")),
+    ] {
+        let mut altered = plan.clone();
+        *altered.pointer_mut(path).unwrap() = edit;
+        w.write("saved.json", &altered.to_string());
+        w.refuses(VERIFY, "federation_mismatch");
+    }
+    w.write("saved.json", &plan.to_string());
+    w.write("review.json", &format!("{review}\n"));
+    w.refuses(VERIFY, "federation_mismatch");
+    w.write("review.json", &review.to_string());
+    let mut newer = cut;
+    newer["providers"][1]["snapshot_id"] = json!("east-79");
+    w.write("cut.json", &newer.to_string());
+    w.refuses(VERIFY, "federation_mismatch");
+    let query = w.read(REPORT);
+    w.write(REPORT, &format!("{query}\n"));
+    w.refuses(VERIFY, "plan_identity");
+    w.no_candidate();
+}
+
+#[test]
+fn federation_binds_every_occurrence_to_an_unambiguous_physical_field() {
+    let w = Workspace::new("federation-columns");
+    let (review, cut) = federation(&w);
+    // The evidence agrees on two case-folding candidates, or two hidden
+    // aliases of one physical asset. Neither is a unique binding.
+    for (field, value) in [("/columns/0/name", "ID"), ("/binding", "lines_v4")] {
+        let mut changed = review.clone();
+        let mut witness = cut.clone();
+        for side in ["source", "proposed"] {
+            *changed["inputs"][0][side].pointer_mut(field).unwrap() = json!(value);
+        }
+        *witness["providers"][0]["relations"][0]["observation"]
+            .pointer_mut(field)
+            .unwrap() = json!(value);
+        w.write("review.json", &changed.to_string());
+        w.write("cut.json", &witness.to_string());
+        w.refuses(FEDERATE, "federation_binding");
+    }
+    // Even an identical second observation for a relation is extra input.
+    let mut duplicate = cut.clone();
+    let assets = duplicate["providers"][1]["relations"]
+        .as_array_mut()
+        .unwrap();
+    assets.push(assets[0].clone());
+    w.write("review.json", &review.to_string());
+    w.write("cut.json", &duplicate.to_string());
+    w.refuses(FEDERATE, "federation_relations");
+    w.write("cut.json", &cut.to_string());
+    let mut changed = review;
+    changed["inputs"][2]["references"] = json!(["id", "units"]);
+    w.write("review.json", &changed.to_string());
+    w.refuses(FEDERATE, "plan_inputs");
+    w.no_candidate();
+}
+
+#[test]
+fn federation_refuses_mixed_snapshots_missing_bindings_and_held_reviews() {
+    let w = Workspace::new("cut");
+    let (review, cut) = federation(&w);
+    for (path, edit, reason) in [
+        ("/epoch", json!("43"), "federation_snapshot"),
+        (
+            "/common_snapshot",
+            json!("different"),
+            "federation_snapshot",
+        ),
+        (
+            "/providers/1/snapshot_id",
+            Value::Null,
+            "federation_snapshot",
+        ),
+        (
+            "/providers/0/dialect",
+            json!("sqlite"),
+            "federation_dialect",
+        ),
+        ("/providers/1/dialect", json!("other"), "federation_dialect"),
+        (
+            "/providers/1/provider",
+            json!("west"),
+            "federation_providers",
+        ),
+        ("/providers/1/relations", json!([]), "federation_relations"),
+        (
+            "/providers/0/relations/1/name",
+            json!(["app", "ledger"]),
+            "federation_relations",
+        ),
+        (
+            "/providers/1/relations/0/observation/role",
+            json!("owner"),
+            "federation_observation",
+        ),
+        (
+            "/providers/1/relations/0/observation/columns/1/mask",
+            json!("none"),
+            "federation_observation",
+        ),
+    ] {
+        let mut changed = cut.clone();
+        *changed.pointer_mut(path).unwrap() = edit;
+        w.write("cut.json", &changed.to_string());
+        w.refuses(FEDERATE, reason);
+    }
+    w.write("cut.json", r#"{"epoch":null,"\u0065poch":null}"#);
+    w.refuses(FEDERATE, "invalid_or_duplicate_json");
+    w.write("cut.json", &cut.to_string());
+    for path in [
+        "/inputs/1/transfer",
+        "/inputs/2/source/columns/1/grant",
+        "/inputs/0/proposed/grant",
+    ] {
+        let mut changed = review.clone();
+        *changed.pointer_mut(path).unwrap() = json!("deny");
+        w.write("review.json", &changed.to_string());
+        w.refuses(FEDERATE, "federation_hold");
+    }
+    let mut changed = review;
+    for side in ["source", "proposed"] {
+        changed["inputs"][0][side]["tenant"] = json!("elsewhere");
+    }
+    w.write("review.json", &changed.to_string());
+    w.refuses(FEDERATE, "federation_scope");
+    w.no_candidate();
+}
+
 #[test]
 fn finite_replays_reject_duplicate_keys_and_leave_the_input_alone() {
     let w = Workspace::new("replay");

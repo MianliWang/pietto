@@ -87,6 +87,9 @@ distinguishes case folding from exact comparison. Reject a proposed
 transfer when policy disallows moving the data, the receiver cannot
 read the exact type, or the required common snapshot is unknown.
 Compiling a query supplies none of those permissions.
+The standalone [federation review](../../tools/pietto-review/FEDERATION.md)
+can record the steps for a simple query and recheck them against the
+original SQL, completed review and separate snapshot evidence.
 
 ### Visibility
 

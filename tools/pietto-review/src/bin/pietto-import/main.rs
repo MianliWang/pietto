@@ -251,6 +251,12 @@ fn execute(args: &[String]) -> R<Value> {
     match words {
         ["review-plan", file, dialect] => plan::review(file, dialect, None),
         ["review-plan", file, dialect, doc] => plan::review(file, dialect, Some(doc)),
+        ["plan-federation", file, dialect, review, cut] => {
+            plan::federation::run(file, dialect, review, cut, None)
+        }
+        ["verify-federation", file, dialect, review, cut, saved] => {
+            plan::federation::run(file, dialect, review, cut, Some(saved))
+        }
         ["replay-graph", path] => graph::replay(&read_json(path)?),
         ["replay-events", path] => stream::replay(&read_json(path)?),
         ["review-effects", file, dialect] => effects::review(Path::new(file), dialect),
