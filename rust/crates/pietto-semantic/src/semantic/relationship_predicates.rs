@@ -370,18 +370,7 @@ pub struct RelationshipCallFailure {
     pub expression: Id<CallExpr>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
-impl PartialEq for RelationshipCallFailure {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RelationshipCallFailure {}
-impl std::hash::Hash for RelationshipCallFailure {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RelationshipCallFailure);
 impl RelationshipCallFailure {
     /// py: line 282 (the Rust types already hold the `type(..) is` checks)
     ///

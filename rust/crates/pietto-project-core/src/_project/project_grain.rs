@@ -49,23 +49,6 @@ use crate::moved::_project::project_query_block_ir::CompiledIRReference;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pietto_semantic::semantic::premises::Relied;
 
-/// `eq=False` (or a plain class): Python identity, which is the allocation's address.
-macro_rules! identity_eq {
-    ($ty:ty) => {
-        impl PartialEq for $ty {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $ty {}
-        impl std::hash::Hash for $ty {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        }
-    };
-}
-
 /// A dataclass whose every field is `compare=False`: all its values are equal.
 macro_rules! all_eq {
     ($ty:ty) => {
@@ -325,7 +308,7 @@ pub struct ProjectDistinctGrainFactorIdentity {
     pub owner: Arc<ProjectDeclarationOccurrenceIdentity>,
     pub kind: ProjectGrainFactorKind,
 }
-identity_eq!(ProjectDistinctGrainFactorIdentity);
+pyvalue::identity_eq!(ProjectDistinctGrainFactorIdentity);
 impl ProjectDistinctGrainFactorIdentity {
     /// `self.origin` (alive while its origin is).
     pub fn origin(&self) -> Arc<ProjectDistinctGrainOrigin> {
@@ -341,7 +324,7 @@ pub struct ProjectSetGrainFactorIdentity {
     pub owner: Arc<ProjectDeclarationOccurrenceIdentity>,
     pub kind: ProjectGrainFactorKind,
 }
-identity_eq!(ProjectSetGrainFactorIdentity);
+pyvalue::identity_eq!(ProjectSetGrainFactorIdentity);
 impl ProjectSetGrainFactorIdentity {
     /// `self.origin` (alive while its origin is).
     pub fn origin(&self) -> Arc<ProjectSetGrainOrigin> {
@@ -379,7 +362,7 @@ pub struct CompiledGrainFactorIdentity {
     pub nulling_joins: Vec<Arc<CompiledIRReference>>,
     pub source_factor: Option<Arc<CompiledGrainFactorIdentity>>,
 }
-identity_eq!(CompiledGrainFactorIdentity);
+pyvalue::identity_eq!(CompiledGrainFactorIdentity);
 impl CompiledGrainFactorIdentity {
     /// py: line 202. shortcut: the compiled scope is still `py::Object` (no identity), so the
     /// `ref.scope is origin.scope` checks wait for the compiled lane's scope type.
@@ -1229,7 +1212,7 @@ pub struct CompiledGrainOrigin {
     pub scope: crate::py::Object,
     pub references: IndexMap<Arc<Address>, Arc<CompiledIRReference>>,
 }
-identity_eq!(CompiledGrainOrigin);
+pyvalue::identity_eq!(CompiledGrainOrigin);
 impl CompiledGrainOrigin {
     /// py: line 873 (scope identity: see `CompiledGrainFactorIdentity::__post_init__`)
     pub fn __post_init__(&self) {
@@ -1257,7 +1240,7 @@ pub struct CompiledGrainChange {
     pub witness: Arc<Record>,
     pub factor: Option<Arc<CompiledGrainFactorIdentity>>,
 }
-identity_eq!(CompiledGrainChange);
+pyvalue::identity_eq!(CompiledGrainChange);
 impl CompiledGrainChange {
     /// py: line 898
     pub fn __post_init__(&self) {
@@ -1287,7 +1270,7 @@ pub struct ProjectDistinctGrainOrigin {
     pub kind: ProjectGrainOriginKind,
     pub factor: Option<Arc<ProjectDistinctGrainFactorIdentity>>,
 }
-identity_eq!(ProjectDistinctGrainOrigin);
+pyvalue::identity_eq!(ProjectDistinctGrainOrigin);
 impl ProjectDistinctGrainOrigin {
     /// py: line 924. `supported`, `global_input` and `owner` are the witness's
     /// `equivalence.supported`, `global_input` and `fields[0].identity.owner` (the witness is
@@ -1330,7 +1313,7 @@ pub struct ProjectSetGrainOrigin {
     pub kind: ProjectGrainOriginKind,
     pub factor: Option<Arc<ProjectSetGrainFactorIdentity>>,
 }
-identity_eq!(ProjectSetGrainOrigin);
+pyvalue::identity_eq!(ProjectSetGrainOrigin);
 impl ProjectSetGrainOrigin {
     /// py: line 947
     pub fn new(
@@ -1377,7 +1360,7 @@ pub struct ProjectCompositeGrainOriginAuthority {
     pub right: Arc<dyn ProjectGrainOriginAuthority>,
     pub witness: crate::py::Witness,
 }
-identity_eq!(ProjectCompositeGrainOriginAuthority);
+pyvalue::identity_eq!(ProjectCompositeGrainOriginAuthority);
 impl ProjectGrainOriginAuthority for ProjectCompositeGrainOriginAuthority {}
 
 /// py: `_project/project_grain.py:989`

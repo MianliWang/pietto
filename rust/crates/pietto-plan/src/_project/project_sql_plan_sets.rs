@@ -62,18 +62,7 @@ pub struct ProjectSQLSetBody {
         >,
     >,
 }
-impl PartialEq for ProjectSQLSetBody {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLSetBody {}
-impl std::hash::Hash for ProjectSQLSetBody {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLSetBody);
 
 /// py: `_project/project_sql_plan_sets.py:62`
 pub struct ProjectSQLSetOperand {
@@ -86,18 +75,7 @@ pub struct ProjectSQLSetOperand {
     pub producer: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub fields: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLSetOperand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLSetOperand {}
-impl std::hash::Hash for ProjectSQLSetOperand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLSetOperand);
 
 /// py: `_project/project_sql_plan_sets.py:73`
 pub struct ProjectSQLSetInput {
@@ -110,18 +88,7 @@ pub struct ProjectSQLSetInput {
         pietto_project_core::_project::project_row_equivalence::ProjectRowEquivalenceField,
     >,
 }
-impl PartialEq for ProjectSQLSetInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLSetInput {}
-impl std::hash::Hash for ProjectSQLSetInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLSetInput);
 
 /// py: `_project/project_sql_plan_sets.py:83`
 pub struct ProjectSQLSetColumn {
@@ -135,18 +102,7 @@ pub struct ProjectSQLSetColumn {
     pub value_inputs: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub output: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLSetColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLSetColumn {}
-impl std::hash::Hash for ProjectSQLSetColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLSetColumn);
 
 /// py: `_project/project_sql_plan_sets.py:97`
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -217,18 +173,7 @@ pub struct ProjectSQLSetDemand {
     pub witness: crate::_project::project_sql_plan_sets::Witness,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLSetDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLSetDemand {}
-impl std::hash::Hash for ProjectSQLSetDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLSetDemand);
 
 type Ref = Arc<ProjectSQLPlanRef>;
 

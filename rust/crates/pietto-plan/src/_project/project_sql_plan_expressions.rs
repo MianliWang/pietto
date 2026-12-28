@@ -217,18 +217,7 @@ pub struct ProjectSQLExpressionSite {
     pub evidence: crate::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence,
     pub references: Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
 }
-impl PartialEq for ProjectSQLExpressionSite {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLExpressionSite {}
-impl std::hash::Hash for ProjectSQLExpressionSite {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLExpressionSite);
 
 /// py: `_project/project_sql_plan_expressions.py:175`
 pub struct ProjectSQLJoinedSite {
@@ -242,18 +231,7 @@ pub struct ProjectSQLJoinedSite {
     pub evidence: crate::py::ProjectJoinedLetValueOrProjectConcreteJoinedNamespaceExpressionEtcf43155,
     pub references: Vec<crate::py::ProjectJoinedNamespaceReferenceResolutionOrProjectScalarReferenceResolutionEtc63aa29>,
 }
-impl PartialEq for ProjectSQLJoinedSite {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoinedSite {}
-impl std::hash::Hash for ProjectSQLJoinedSite {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoinedSite);
 
 /// py: `_project/project_sql_plan_expressions.py:195`
 pub struct ProjectSQLMatchSite {
@@ -273,18 +251,7 @@ pub struct ProjectSQLMatchSite {
         >,
     >,
 }
-impl PartialEq for ProjectSQLMatchSite {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLMatchSite {}
-impl std::hash::Hash for ProjectSQLMatchSite {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLMatchSite);
 
 /// py: `_project/project_sql_plan_expressions.py:206`
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -448,18 +415,7 @@ pub struct ProjectSQLLiteral {
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
     pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LiteralExpr>,
 }
-impl PartialEq for ProjectSQLLiteral {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLLiteral {}
-impl std::hash::Hash for ProjectSQLLiteral {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLLiteral);
 
 /// py: `_project/project_sql_plan_expressions.py:228`
 pub struct ProjectSQLBoundLiteral {
@@ -469,18 +425,7 @@ pub struct ProjectSQLBoundLiteral {
     pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LiteralExpr>,
     pub r#use: std::sync::Arc<crate::_project::project_sql_plan_literals::ProjectSQLBindUse>,
 }
-impl PartialEq for ProjectSQLBoundLiteral {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLBoundLiteral {}
-impl std::hash::Hash for ProjectSQLBoundLiteral {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLBoundLiteral);
 
 /// py: `_project/project_sql_plan_expressions.py:234`
 #[derive(Debug)]
@@ -493,18 +438,7 @@ pub struct ProjectSQLQueryParameter {
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
     pub decimal: Option<(i64, i64)>,
 }
-impl PartialEq for ProjectSQLQueryParameter {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLQueryParameter {}
-impl std::hash::Hash for ProjectSQLQueryParameter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLQueryParameter);
 
 /// The entry query's header parameter that `read` names, by position and name.
 pub fn read_parameter(
@@ -529,17 +463,7 @@ pub struct ProjectSQLCountRead {
     pub expression: Id<ParameterRefExpr>,
     pub parameter: Arc<ProjectSQLQueryParameter>,
 }
-impl PartialEq for ProjectSQLCountRead {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLCountRead {}
-impl std::hash::Hash for ProjectSQLCountRead {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLCountRead);
 impl ProjectSQLCountRead {
     /// The read of `expression`, None for a static count.
     pub fn of(
@@ -588,18 +512,7 @@ pub struct ProjectSQLParameterRead {
     pub parameter:
         std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLQueryParameter>,
 }
-impl PartialEq for ProjectSQLParameterRead {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLParameterRead {}
-impl std::hash::Hash for ProjectSQLParameterRead {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLParameterRead);
 
 /// py: `_project/project_sql_plan_expressions.py:255`
 pub struct ProjectSQLReference {
@@ -611,18 +524,7 @@ pub struct ProjectSQLReference {
     pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
-impl PartialEq for ProjectSQLReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLReference {}
-impl std::hash::Hash for ProjectSQLReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLReference);
 
 /// py: `_project/project_sql_plan_expressions.py:263`
 pub struct ProjectSQLJoinedReference {
@@ -634,18 +536,7 @@ pub struct ProjectSQLJoinedReference {
     pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
-impl PartialEq for ProjectSQLJoinedReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoinedReference {}
-impl std::hash::Hash for ProjectSQLJoinedReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoinedReference);
 
 /// py: `_project/project_sql_plan_expressions.py:271`
 pub struct ProjectSQLMatchReference {
@@ -659,18 +550,7 @@ pub struct ProjectSQLMatchReference {
     pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
-impl PartialEq for ProjectSQLMatchReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLMatchReference {}
-impl std::hash::Hash for ProjectSQLMatchReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLMatchReference);
 
 /// py: `_project/project_sql_plan_expressions.py:279`
 pub struct ProjectSQLUnary {
@@ -680,18 +560,7 @@ pub struct ProjectSQLUnary {
     pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::UnaryExpr>,
     pub operand: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLUnary {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLUnary {}
-impl std::hash::Hash for ProjectSQLUnary {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLUnary);
 
 /// py: `_project/project_sql_plan_expressions.py:285`
 pub struct ProjectSQLBinary {
@@ -702,18 +571,7 @@ pub struct ProjectSQLBinary {
     pub left: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub right: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLBinary {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLBinary {}
-impl std::hash::Hash for ProjectSQLBinary {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLBinary);
 
 /// py: `_project/project_sql_plan_expressions.py:292`
 pub struct ProjectSQLComparison {
@@ -724,18 +582,7 @@ pub struct ProjectSQLComparison {
     pub left: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub right: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLComparison {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLComparison {}
-impl std::hash::Hash for ProjectSQLComparison {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLComparison);
 
 /// py: `_project/project_sql_plan_expressions.py:299`
 pub struct ProjectSQLIsNull {
@@ -745,18 +592,7 @@ pub struct ProjectSQLIsNull {
     pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::IsNullExpr>,
     pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLIsNull {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLIsNull {}
-impl std::hash::Hash for ProjectSQLIsNull {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLIsNull);
 
 /// py: `_project/project_sql_plan_expressions.py:305`
 pub struct ProjectSQLBetween {
@@ -768,18 +604,7 @@ pub struct ProjectSQLBetween {
     pub lower: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub upper: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLBetween {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLBetween {}
-impl std::hash::Hash for ProjectSQLBetween {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLBetween);
 
 /// py: `_project/project_sql_plan_expressions.py:313`
 pub struct ProjectSQLConditional {
@@ -791,18 +616,7 @@ pub struct ProjectSQLConditional {
     pub condition: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub when_false: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLConditional {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLConditional {}
-impl std::hash::Hash for ProjectSQLConditional {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLConditional);
 
 /// py: `_project/project_sql_plan_expressions.py:321`
 pub struct ProjectSQLMembership {
@@ -813,18 +627,7 @@ pub struct ProjectSQLMembership {
     pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub options: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLMembership {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLMembership {}
-impl std::hash::Hash for ProjectSQLMembership {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLMembership);
 
 /// py: `_project/project_sql_plan_expressions.py:328`
 pub struct ProjectSQLAny {
@@ -836,18 +639,7 @@ pub struct ProjectSQLAny {
     pub predicate: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub evidence: std::sync::Arc<pietto_project_core::_project::existence_values::ProjectAnyValue>,
 }
-impl PartialEq for ProjectSQLAny {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAny {}
-impl std::hash::Hash for ProjectSQLAny {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAny);
 
 /// py: `_project/project_sql_plan_expressions.py:338`
 pub struct ProjectSQLAnyReference {
@@ -861,18 +653,7 @@ pub struct ProjectSQLAnyReference {
     pub position: Option<i64>,
     pub port: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLAnyReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAnyReference {}
-impl std::hash::Hash for ProjectSQLAnyReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAnyReference);
 impl ProjectSQLAnyReference {
     /// py: line 347
     pub fn __post_init__(&self) -> Result<(), crate::_project::project_sql_plan::Raised> {
@@ -909,18 +690,7 @@ pub struct ProjectSQLRelationExists {
     pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::RelationExistsExpr>,
     pub r#use: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLRelationExists {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLRelationExists {}
-impl std::hash::Hash for ProjectSQLRelationExists {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLRelationExists);
 
 /// py: `_project/project_sql_plan_expressions.py:374`
 pub struct ProjectSQLRelationScalar {
@@ -930,18 +700,7 @@ pub struct ProjectSQLRelationScalar {
     pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::RelationScalarExpr>,
     pub r#use: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLRelationScalar {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLRelationScalar {}
-impl std::hash::Hash for ProjectSQLRelationScalar {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLRelationScalar);
 
 /// py: `_project/project_sql_plan_expressions.py:382`
 pub struct ProjectSQLRelationMembership {
@@ -952,18 +711,7 @@ pub struct ProjectSQLRelationMembership {
     pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub r#use: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLRelationMembership {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLRelationMembership {}
-impl std::hash::Hash for ProjectSQLRelationMembership {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLRelationMembership);
 
 /// py: `_project/project_sql_plan_expressions.py:392`
 pub struct ProjectSQLCapturedField {
@@ -974,18 +722,7 @@ pub struct ProjectSQLCapturedField {
     pub capture: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub position: i64,
 }
-impl PartialEq for ProjectSQLCapturedField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLCapturedField {}
-impl std::hash::Hash for ProjectSQLCapturedField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLCapturedField);
 
 /// py: `_project/project_sql_plan_expressions.py:405`
 pub struct ProjectSQLCast {
@@ -995,18 +732,7 @@ pub struct ProjectSQLCast {
     pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CastExpr>,
     pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLCast {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLCast {}
-impl std::hash::Hash for ProjectSQLCast {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLCast);
 
 /// py: `_project/project_sql_plan_expressions.py:411`
 pub struct ProjectSQLScalarCall {
@@ -1017,18 +743,7 @@ pub struct ProjectSQLScalarCall {
     pub callee_symbol: std::sync::Arc<pietto_ir::ir::model::SymbolId>,
     pub arguments: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLScalarCall {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLScalarCall {}
-impl std::hash::Hash for ProjectSQLScalarCall {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLScalarCall);
 
 /// py: `_project/project_sql_plan_expressions.py:418`
 pub struct ProjectSQLListOperation {
@@ -1043,18 +758,7 @@ pub struct ProjectSQLListOperation {
     pub body: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub condition: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLListOperation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLListOperation {}
-impl std::hash::Hash for ProjectSQLListOperation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLListOperation);
 
 /// py: `_project/project_sql_plan_expressions.py:436`
 pub struct ProjectSQLElementReference {
@@ -1065,18 +769,7 @@ pub struct ProjectSQLElementReference {
     pub operation: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub position: i64,
 }
-impl PartialEq for ProjectSQLElementReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLElementReference {}
-impl std::hash::Hash for ProjectSQLElementReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLElementReference);
 
 /// py: `_project/project_sql_plan_expressions.py:446`
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1325,18 +1018,7 @@ pub struct ProjectSQLExpressionOperand {
     pub position: i64,
     pub child: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLExpressionOperand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLExpressionOperand {}
-impl std::hash::Hash for ProjectSQLExpressionOperand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLExpressionOperand);
 
 /// py: `_project/project_sql_plan_expressions.py:486`
 pub struct ProjectSQLStagePort {
@@ -1347,18 +1029,7 @@ pub struct ProjectSQLStagePort {
     pub source: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub type_evidence: crate::py::ProjectRowFieldOrValueType,
 }
-impl PartialEq for ProjectSQLStagePort {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLStagePort {}
-impl std::hash::Hash for ProjectSQLStagePort {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLStagePort);
 
 /// py: `_project/project_sql_plan_expressions.py:505`
 pub struct ProjectSQLStageContext {
@@ -1375,18 +1046,7 @@ pub struct ProjectSQLStageContext {
         std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
     >,
 }
-impl PartialEq for ProjectSQLStageContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLStageContext {}
-impl std::hash::Hash for ProjectSQLStageContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLStageContext);
 impl ProjectSQLStageContext {
     /// py: lines 505-532 (the dataclass `__init__` and its `__post_init__` check).
     #[allow(clippy::mutable_key_type)] // plan refs hash by address (Python identity)
@@ -1456,18 +1116,7 @@ pub struct ProjectSQLLetValue {
     pub expression: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLLetValue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLLetValue {}
-impl std::hash::Hash for ProjectSQLLetValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLLetValue);
 
 /// py: `_project/project_sql_plan_expressions.py:555`
 pub struct ProjectSQLFilter {
@@ -1476,18 +1125,7 @@ pub struct ProjectSQLFilter {
     pub predicate: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub retention_effects: Vec<std::sync::Arc<pietto_project_core::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>>,
 }
-impl PartialEq for ProjectSQLFilter {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLFilter {}
-impl std::hash::Hash for ProjectSQLFilter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLFilter);
 
 /// py: `_project/project_sql_plan_expressions.py:569`
 pub struct ProjectSQLExpressionDemand {
@@ -1499,18 +1137,7 @@ pub struct ProjectSQLExpressionDemand {
     pub operand_types: Vec<std::sync::Arc<pietto_semantic::semantic::model::ValueType>>,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLExpressionDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLExpressionDemand {}
-impl std::hash::Hash for ProjectSQLExpressionDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLExpressionDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:580`
 pub struct ProjectSQLStageValueDemand {
@@ -1520,18 +1147,7 @@ pub struct ProjectSQLStageValueDemand {
     pub type_evidence: crate::py::ProjectRowFieldOrValueType,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLStageValueDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLStageValueDemand {}
-impl std::hash::Hash for ProjectSQLStageValueDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLStageValueDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:589`
 pub struct ProjectSQLFilterDemand {
@@ -1542,18 +1158,7 @@ pub struct ProjectSQLFilterDemand {
     pub retention_effects: Vec<std::sync::Arc<pietto_project_core::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>>,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLFilterDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLFilterDemand {}
-impl std::hash::Hash for ProjectSQLFilterDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLFilterDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:605`
 pub struct ProjectSQLScopeDemand {
@@ -1564,18 +1169,7 @@ pub struct ProjectSQLScopeDemand {
     pub exports: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLScopeDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLScopeDemand {}
-impl std::hash::Hash for ProjectSQLScopeDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLScopeDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:615`
 pub struct ProjectSQLRowAuthority {
@@ -1588,18 +1182,7 @@ pub struct ProjectSQLRowAuthority {
     pub r#where: Option<crate::py::ProjectModuleWhereFactOrProjectNoJoinScalarExpression>,
     pub where_references: Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
 }
-impl PartialEq for ProjectSQLRowAuthority {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLRowAuthority {}
-impl std::hash::Hash for ProjectSQLRowAuthority {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLRowAuthority);
 
 /// py: `_project/project_sql_plan_expressions.py:635`
 pub struct ProjectSQLJoinedRowAuthority {
@@ -1612,18 +1195,7 @@ pub struct ProjectSQLJoinedRowAuthority {
     pub r#where: Option<std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedNamespaceExpression>>,
     pub where_references: Vec<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution>,
 }
-impl PartialEq for ProjectSQLJoinedRowAuthority {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoinedRowAuthority {}
-impl std::hash::Hash for ProjectSQLJoinedRowAuthority {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoinedRowAuthority);
 
 /// py: `_project/project_sql_plan_expressions.py:656`
 pub fn row_authority(
@@ -2209,18 +1781,7 @@ pub struct CompiledExpressionPrimitive {
     pub operator: Option<String>,
     pub negated: bool,
 }
-impl PartialEq for CompiledExpressionPrimitive {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledExpressionPrimitive {}
-impl std::hash::Hash for CompiledExpressionPrimitive {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledExpressionPrimitive);
 
 /// py: `_project/project_sql_plan_expressions.py:1019`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2282,18 +1843,7 @@ pub struct CompiledPlanValueBase {
         >,
     >,
 }
-impl PartialEq for CompiledPlanValueBase {
-    /// Python identity (`eq=False`).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledPlanValueBase {}
-impl std::hash::Hash for CompiledPlanValueBase {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledPlanValueBase);
 
 /// py: `_project/project_sql_plan_expressions.py:1027`
 #[derive(Debug)]
@@ -2310,18 +1860,7 @@ pub struct CompiledLiteral {
         >,
     >,
 }
-impl PartialEq for CompiledLiteral {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledLiteral {}
-impl std::hash::Hash for CompiledLiteral {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledLiteral);
 
 /// py: `_project/project_sql_plan_expressions.py:1032`
 #[derive(Debug)]
@@ -2339,18 +1878,7 @@ pub struct CompiledBoundLiteral {
     >,
     pub r#use: std::sync::Arc<crate::_project::project_sql_plan::CompiledBindUse>,
 }
-impl PartialEq for CompiledBoundLiteral {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledBoundLiteral {}
-impl std::hash::Hash for CompiledBoundLiteral {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledBoundLiteral);
 
 /// py: `_project/project_sql_plan_expressions.py:1037`
 #[derive(Debug)]
@@ -2361,18 +1889,7 @@ pub struct CompiledQueryParameter {
     pub nullable: bool,
     pub decimal: Option<(i64, i64)>,
 }
-impl PartialEq for CompiledQueryParameter {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledQueryParameter {}
-impl std::hash::Hash for CompiledQueryParameter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledQueryParameter);
 
 /// py: `_project/project_sql_plan_expressions.py:1048`
 #[derive(Debug)]
@@ -2390,15 +1907,4 @@ pub struct CompiledParameterRead {
     >,
     pub parameter: std::sync::Arc<CompiledQueryParameter>,
 }
-impl PartialEq for CompiledParameterRead {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledParameterRead {}
-impl std::hash::Hash for CompiledParameterRead {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledParameterRead);

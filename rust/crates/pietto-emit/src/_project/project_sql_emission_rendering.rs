@@ -216,18 +216,7 @@ impl std::fmt::Debug for RenderingEvent {
         )
     }
 }
-impl PartialEq for RenderingEvent {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RenderingEvent {}
-impl std::hash::Hash for RenderingEvent {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RenderingEvent);
 
 /// py: `_project/project_sql_emission_rendering.py:71`
 pub struct RenderedSQL {
@@ -236,18 +225,7 @@ pub struct RenderedSQL {
     pub events: Vec<Arc<RenderingEvent>>,
     pub expression_ranges: Vec<Arc<RenderingEvent>>,
 }
-impl PartialEq for RenderedSQL {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RenderedSQL {}
-impl std::hash::Hash for RenderedSQL {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RenderedSQL);
 
 /// py: `_project/project_sql_emission_rendering.py:78`: raised as `Raised { class:
 /// "SQLSizeLimit", .. }` (a `ValueError` subclass; `project_sql_emission` catches it).

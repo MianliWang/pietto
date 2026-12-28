@@ -52,18 +52,7 @@ impl std::fmt::Debug for LiveR2Preparation {
         f.write_str("LiveR2Preparation()")
     }
 }
-impl PartialEq for LiveR2Preparation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for LiveR2Preparation {}
-impl std::hash::Hash for LiveR2Preparation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(LiveR2Preparation);
 
 /// py: `_project/project_public_r2_proposal.py:45`
 /// The preparations `prepare_live_refinement` issued and some caller still holds (Python's

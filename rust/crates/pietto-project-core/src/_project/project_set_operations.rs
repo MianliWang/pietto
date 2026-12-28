@@ -155,18 +155,7 @@ pub struct ProjectSetInputScope {
     pub available: Vec<ProjectEffectiveOutputCompletionEntry>,
     pub references: Vec<Arc<ProjectResolvedSetOperand>>,
 }
-impl PartialEq for ProjectSetInputScope {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSetInputScope {}
-impl std::hash::Hash for ProjectSetInputScope {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSetInputScope);
 impl ProjectSetInputScope {
     /// py: line 59
     ///
@@ -247,18 +236,7 @@ pub struct ProjectSetOperandUse {
     pub authority: Arc<ProjectEffectiveJoinInputAuthority>,
     pub fields: Vec<Arc<ProjectRowEquivalenceField>>,
 }
-impl PartialEq for ProjectSetOperandUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSetOperandUse {}
-impl std::hash::Hash for ProjectSetOperandUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSetOperandUse);
 impl ProjectSetOperandUse {
     /// py: line 133
     ///
@@ -378,18 +356,7 @@ pub struct ProjectSetColumn {
     pub nullability: ProjectRowFieldNullability,
     pub resolved_type: Arc<ProjectResolvedType>,
 }
-impl PartialEq for ProjectSetColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSetColumn {}
-impl std::hash::Hash for ProjectSetColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSetColumn);
 impl ProjectSetColumn {
     /// py: line 207
     ///
@@ -469,18 +436,7 @@ pub struct ProjectSetOperation {
     pub requires_equivalence: bool,
     pub full_row_unique: bool,
 }
-impl PartialEq for ProjectSetOperation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSetOperation {}
-impl std::hash::Hash for ProjectSetOperation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSetOperation);
 impl ProjectSetOperation {
     /// py: line 251
     ///
@@ -572,18 +528,7 @@ pub enum ProjectSetBlocker {
     Use(Arc<ProjectSetOperandUse>),
     Field(Arc<ProjectRowEquivalenceField>),
 }
-impl PartialEq for ProjectSetFailure {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSetFailure {}
-impl std::hash::Hash for ProjectSetFailure {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSetFailure);
 
 /// py: `_project/project_set_operations.py:308`
 ///

@@ -12,33 +12,11 @@ pub struct CompiledBlock {
     pub r#ref: Arc<CompiledIRReference>,
     pub kind: ProjectSQLStageKind,
 }
-impl PartialEq for CompiledBlock {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledBlock {}
-impl std::hash::Hash for CompiledBlock {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledBlock);
 
 /// py: `_project/project_compiled_lowering.py:55`
 #[derive(Debug)]
 pub struct CompiledSubject {
     pub r#ref: Arc<CompiledIRReference>,
 }
-impl PartialEq for CompiledSubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSubject {}
-impl std::hash::Hash for CompiledSubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSubject);

@@ -113,18 +113,7 @@ impl std::fmt::Debug for GuardSubject {
         )
     }
 }
-impl PartialEq for GuardSubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardSubject {}
-impl std::hash::Hash for GuardSubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardSubject);
 
 /// py: `_project/project_guard_program.py:27`
 pub struct GuardProgram {
@@ -135,18 +124,7 @@ pub struct GuardProgram {
     pub prefix: String,
     pub source_reads: Vec<Vec<String>>,
 }
-impl PartialEq for GuardProgram {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardProgram {}
-impl std::hash::Hash for GuardProgram {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardProgram);
 
 /// py: `_project/project_guard_program.py:37`
 #[derive(Debug)]
@@ -154,18 +132,7 @@ pub struct GuardControl {
     pub kind: String,
     pub value: i64,
 }
-impl PartialEq for GuardControl {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardControl {}
-impl std::hash::Hash for GuardControl {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardControl);
 
 /// py: `_project/project_guard_program.py:43`
 pub struct GuardStatement {
@@ -174,18 +141,7 @@ pub struct GuardStatement {
     pub subjects: Vec<Arc<GuardSubject>>,
     pub controls: Vec<Arc<GuardControl>>,
 }
-impl PartialEq for GuardStatement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardStatement {}
-impl std::hash::Hash for GuardStatement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardStatement);
 
 /// py: `_project/project_guard_program.py:51`
 /// A guard placeholder use: the refinement renderer's `ParameterUse` fields (an original use's
@@ -200,18 +156,7 @@ pub struct NativeGuardStatement {
     pub uses: Vec<Arc<GuardParameterUse>>,
     pub arguments: Vec<PyValue>,
 }
-impl PartialEq for NativeGuardStatement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for NativeGuardStatement {}
-impl std::hash::Hash for NativeGuardStatement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(NativeGuardStatement);
 
 /// `raise ValueError(category)`.
 pub(crate) fn value_error(category: &str) -> Raised {

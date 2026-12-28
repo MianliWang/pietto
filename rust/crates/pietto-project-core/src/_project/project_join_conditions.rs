@@ -101,23 +101,7 @@ macro_rules! str_enum {
     };
 }
 
-/// Python identity (`eq=False`) for the classes below.
-macro_rules! identity_eq {
-    ($($name:ident),*) => {$(
-        impl PartialEq for $name {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $name {}
-        impl std::hash::Hash for $name {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        }
-    )*};
-}
-identity_eq!(
+pyvalue::identity_eq!(
     ProjectJoinConditionEnvironment,
     ProjectJoinConditionField,
     ProjectJoinConditionReference,

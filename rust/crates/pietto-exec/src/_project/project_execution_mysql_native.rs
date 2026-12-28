@@ -436,18 +436,7 @@ pub struct NativeStatement {
     pub closed: bool,
     pub executed: bool,
 }
-impl PartialEq for NativeStatement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for NativeStatement {}
-impl std::hash::Hash for NativeStatement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(NativeStatement);
 impl NativeStatement {
     /// py: line 196
     /// Python's type refusals (`MYSQL_STATEMENT_OWNER`) are the parameters' types here; the

@@ -95,36 +95,14 @@ pub struct ExecutionSourceColumn {
     pub label: String,
     pub source_field: Arc<BoundField>,
 }
-impl PartialEq for ExecutionSourceColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionSourceColumn {}
-impl std::hash::Hash for ExecutionSourceColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionSourceColumn);
 
 /// py: `_project/project_execution_projection.py:37`
 pub struct ExecutionProjection {
     pub artifact: Artifact,
     pub columns: Vec<Arc<ExecutionSourceColumn>>,
 }
-impl PartialEq for ExecutionProjection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionProjection {}
-impl std::hash::Hash for ExecutionProjection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionProjection);
 
 /// `inspect_project_sql_emission(artifact, artifact.request)`; only the exact runtime classes
 /// pass (a guarded artifact is refused, Python's ValueError).

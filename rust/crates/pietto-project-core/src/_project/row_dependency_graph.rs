@@ -1017,18 +1017,7 @@ pub struct _GraphBuilder {
     pub nodes: Vec<std::sync::Arc<crate::_project::row_dependency_graph::ProjectRowDependencyNode>>,
     pub edges: Vec<std::sync::Arc<crate::_project::row_dependency_graph::ProjectRowDependencyEdge>>,
 }
-impl PartialEq for _GraphBuilder {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _GraphBuilder {}
-impl std::hash::Hash for _GraphBuilder {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_GraphBuilder);
 impl _GraphBuilder {
     /// py: line 683
     pub fn new() -> Self {

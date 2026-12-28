@@ -55,18 +55,7 @@ pub struct RetainedSourceRequirement {
     pub role: String,
     pub provider_guarantee: String,
 }
-impl PartialEq for RetainedSourceRequirement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RetainedSourceRequirement {}
-impl std::hash::Hash for RetainedSourceRequirement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RetainedSourceRequirement);
 
 /// py: `_project/project_execution_source.py:79`
 pub fn identifier(value: &str, family: &str) -> Result<String, SourceAdmissionError> {
@@ -271,18 +260,7 @@ pub struct SourceAdmission {
     pub _state: RequirementState,
     pub registry: Vec<Vec<PyValue>>,
 }
-impl PartialEq for SourceAdmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SourceAdmission {}
-impl std::hash::Hash for SourceAdmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SourceAdmission);
 impl SourceAdmission {
     /// py: line 156
     ///
@@ -453,18 +431,7 @@ pub struct ObservedSource {
     pub collations: Vec<(String, String)>,
     pub terminals: Vec<String>,
 }
-impl PartialEq for ObservedSource {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ObservedSource {}
-impl std::hash::Hash for ObservedSource {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ObservedSource);
 
 /// py: `_project/project_execution_source.py:258`
 /// The observation's snapshot: the requirement's identity and every field's exact text (Python
@@ -637,18 +604,7 @@ pub struct SourceAdmissions {
     pub _states: (Vec<Option<RequirementState>>, Vec<PyValue>),
     pub _observed_states: Vec<String>,
 }
-impl PartialEq for SourceAdmissions {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SourceAdmissions {}
-impl std::hash::Hash for SourceAdmissions {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SourceAdmissions);
 impl SourceAdmissions {
     /// py: line 394
     ///

@@ -355,18 +355,7 @@ pub struct ProjectSQLTargetProposition {
     pub key: Option<std::sync::Arc<pietto_semantic::semantic::capability_facts::CapabilityKey>>,
     pub gap: Option<crate::py::MappingGapOrProjectSQLLiteralRequirement>,
 }
-impl PartialEq for ProjectSQLTargetProposition {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetProposition {}
-impl std::hash::Hash for ProjectSQLTargetProposition {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetProposition);
 
 /// The original type evidence a demand carries (`type_evidence`'s result).
 #[derive(Clone, Copy)]

@@ -251,18 +251,7 @@ pub struct ProjectJoinedWindowInputBinding {
         >,
     >,
 }
-impl PartialEq for ProjectJoinedWindowInputBinding {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedWindowInputBinding {}
-impl std::hash::Hash for ProjectJoinedWindowInputBinding {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedWindowInputBinding);
 impl ProjectJoinedWindowInputBinding {
     /// py: line 147
     pub fn __post_init__(&self, ast: &Ast) {
@@ -367,18 +356,7 @@ pub struct ProjectJoinedWindowInputNamespace {
         crate::_project::project_joined_aggregation::ProjectJoinedPostAggregateNamespace,
     >,
 }
-impl PartialEq for ProjectJoinedWindowInputNamespace {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedWindowInputNamespace {}
-impl std::hash::Hash for ProjectJoinedWindowInputNamespace {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedWindowInputNamespace);
 impl ProjectJoinedWindowInputNamespace {
     /// py: line 233 (the `__post_init__` of line 249 checks and sets `post_aggregate`)
     pub fn new(
@@ -468,18 +446,7 @@ pub struct ProjectJoinedWindowInputResolution {
         std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowInputBinding>,
     >,
 }
-impl PartialEq for ProjectJoinedWindowInputResolution {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedWindowInputResolution {}
-impl std::hash::Hash for ProjectJoinedWindowInputResolution {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedWindowInputResolution);
 impl ProjectJoinedWindowInputResolution {
     /// py: line 298 (the `__post_init__` of line 315 sets `status` and `target`)
     pub fn new(
@@ -764,18 +731,7 @@ pub struct ProjectWindowComputationSite {
         std::sync::Arc<pietto_semantic::semantic::window_semantics::WindowOccurrenceIdentity>,
     >,
 }
-impl PartialEq for ProjectWindowComputationSite {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectWindowComputationSite {}
-impl std::hash::Hash for ProjectWindowComputationSite {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectWindowComputationSite);
 impl ProjectWindowComputationSite {
     /// py: line 500
     pub fn __post_init__(&self, ast: &Ast) {
@@ -842,18 +798,7 @@ pub struct ProjectWindowDependencyOccurrence {
         crate::py::ProjectJoinedWindowInputNamespaceOrProjectJoinedWindowInputBindingEtcfe7e2a,
     pub location: std::sync::Arc<pietto_diag::errors::SourceLocation>,
 }
-impl PartialEq for ProjectWindowDependencyOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectWindowDependencyOccurrence {}
-impl std::hash::Hash for ProjectWindowDependencyOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectWindowDependencyOccurrence);
 impl ProjectWindowDependencyOccurrence {
     /// py: line 558
     pub fn __post_init__(&self, ast: &Ast) {
@@ -1110,18 +1055,7 @@ pub struct ProjectConcreteWindowComputation {
         std::sync::Arc<crate::_project::project_joined_windows::ProjectWindowSemanticProvenance>,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectConcreteWindowComputation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteWindowComputation {}
-impl std::hash::Hash for ProjectConcreteWindowComputation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteWindowComputation);
 impl ProjectConcreteWindowComputation {
     /// py: line 723
     pub fn __post_init__(&self, ast: &Ast) {
@@ -1205,18 +1139,7 @@ pub struct ProjectNonConcreteWindowComputation {
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
     pub result_binding: (),
 }
-impl PartialEq for ProjectNonConcreteWindowComputation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteWindowComputation {}
-impl std::hash::Hash for ProjectNonConcreteWindowComputation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteWindowComputation);
 impl ProjectNonConcreteWindowComputation {
     /// py: line 811
     pub fn __post_init__(&self) {
@@ -1842,18 +1765,7 @@ pub struct ProjectSelectedWindowResultBinding {
         std::sync::Arc<pietto_semantic::semantic::window_semantics::WindowOccurrenceIdentity>,
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
 }
-impl PartialEq for ProjectSelectedWindowResultBinding {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSelectedWindowResultBinding {}
-impl std::hash::Hash for ProjectSelectedWindowResultBinding {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSelectedWindowResultBinding);
 impl ProjectSelectedWindowResultBinding {
     /// py: line 1208 (the `__post_init__` of line 1222 sets the `init=False` fields)
     pub fn new(ast: &Ast, computation: &Arc<ProjectConcreteWindowComputation>) -> Arc<Self> {
@@ -1895,18 +1807,7 @@ pub struct ProjectJoinedPostWindowNamespace {
         std::sync::Arc<crate::_project::project_joined_windows::ProjectSelectedWindowResultBinding>,
     >,
 }
-impl PartialEq for ProjectJoinedPostWindowNamespace {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedPostWindowNamespace {}
-impl std::hash::Hash for ProjectJoinedPostWindowNamespace {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedPostWindowNamespace);
 impl ProjectJoinedPostWindowNamespace {
     /// py: line 1261
     pub fn __post_init__(&self) {
@@ -1963,18 +1864,7 @@ pub struct ProjectJoinedWindowPreservationWitness {
     pub filters_rows: bool,
     pub establishes_relation_order: bool,
 }
-impl PartialEq for ProjectJoinedWindowPreservationWitness {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedWindowPreservationWitness {}
-impl std::hash::Hash for ProjectJoinedWindowPreservationWitness {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedWindowPreservationWitness);
 impl ProjectJoinedWindowPreservationWitness {
     /// py: line 1299 (the `__post_init__` of line 1317 sets the `init=False` fields)
     pub fn new(aggregation: &Arc<ProjectConcreteJoinedAggregation>) -> Arc<Self> {
@@ -2060,18 +1950,7 @@ pub struct ProjectConcreteJoinedWindowStage {
     >,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectConcreteJoinedWindowStage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteJoinedWindowStage {}
-impl std::hash::Hash for ProjectConcreteJoinedWindowStage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteJoinedWindowStage);
 impl ProjectConcreteJoinedWindowStage {
     /// py: line 1363
     pub fn __post_init__(&self, ast: &Ast) {
@@ -2195,18 +2074,7 @@ pub struct ProjectNonConcreteJoinedWindowStage {
         std::sync::Arc<crate::_project::project_joined_windows::ProjectSelectedWindowResultBinding>,
     >,
 }
-impl PartialEq for ProjectNonConcreteJoinedWindowStage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteJoinedWindowStage {}
-impl std::hash::Hash for ProjectNonConcreteJoinedWindowStage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteJoinedWindowStage);
 impl ProjectNonConcreteJoinedWindowStage {
     /// py: line 1418 (the `__post_init__` of line 1452 checks the evidence)
     pub fn new(
@@ -2459,18 +2327,7 @@ pub struct ProjectJoinedWindowStageSet {
         std::sync::Arc<crate::_project::project_joined_aggregation::ProjectJoinedAggregationSet>,
     pub results: Vec<crate::_project::project_joined_windows::ProjectJoinedWindowStageResult>,
 }
-impl PartialEq for ProjectJoinedWindowStageSet {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedWindowStageSet {}
-impl std::hash::Hash for ProjectJoinedWindowStageSet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedWindowStageSet);
 impl ProjectJoinedWindowStageSet {
     /// py: line 1615
     pub fn __post_init__(&self) {
@@ -2547,18 +2404,7 @@ pub struct ProjectNonConcreteHiddenWindowComputation {
     pub occurrence: (),
     pub result_binding: (),
 }
-impl PartialEq for ProjectNonConcreteHiddenWindowComputation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteHiddenWindowComputation {}
-impl std::hash::Hash for ProjectNonConcreteHiddenWindowComputation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteHiddenWindowComputation);
 impl ProjectNonConcreteHiddenWindowComputation {
     /// py: line 1673
     pub fn __post_init__(&self, ast: &Ast) {

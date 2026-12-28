@@ -16,6 +16,8 @@ use guard_fixture::recorded_orders;
 mod recorded_reliances;
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 // guard_fixture's JSON readers.
 fn get<'a>(value: &'a pyvalue::json::Value, name: &str) -> Option<&'a pyvalue::json::Value> {

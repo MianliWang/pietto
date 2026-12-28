@@ -86,18 +86,7 @@ pub struct ProjectRowEquivalenceInput {
     pub type_sources: Vec<Arc<ProjectRowEquivalenceField>>,
     pub field: Arc<ProjectRowField>,
 }
-impl PartialEq for ProjectRowEquivalenceInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectRowEquivalenceInput {}
-impl std::hash::Hash for ProjectRowEquivalenceInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectRowEquivalenceInput);
 impl ProjectRowEquivalenceInput {
     /// py: line 50
     ///
@@ -249,18 +238,7 @@ pub struct ProjectRowEquivalenceField {
     pub reason: Option<ProjectRowEquivalenceReason>,
     pub parents: Vec<Arc<ProjectRowEquivalenceField>>,
 }
-impl PartialEq for ProjectRowEquivalenceField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectRowEquivalenceField {}
-impl std::hash::Hash for ProjectRowEquivalenceField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectRowEquivalenceField);
 impl ProjectRowEquivalenceField {
     /// py: line 136
     ///
@@ -428,18 +406,7 @@ pub struct ProjectRowEquivalence {
     pub types: Arc<ProjectTypeSourceResolutionSet>,
     pub evidence: Vec<Arc<ProjectRowEquivalenceField>>,
 }
-impl PartialEq for ProjectRowEquivalence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectRowEquivalence {}
-impl std::hash::Hash for ProjectRowEquivalence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectRowEquivalence);
 impl ProjectRowEquivalence {
     /// py: line 248
     ///

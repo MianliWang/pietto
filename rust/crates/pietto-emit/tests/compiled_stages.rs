@@ -2,7 +2,7 @@
 //! `project_sql_emission_aggregation`, py line 2672, and `project_sql_emission_windows`, py line
 //! 1675, with `compiled_specification`, py line 1592) over the compiled plan, against the oracle.
 //!
-//! `tests/fixtures/compiled_stages.jsonl` (`tools/emit2/dump_compiled_stages.py`) holds each
+//! `tests/vectors/compiled_stages.jsonl.zst` (`tools/emit2/dump_compiled_stages.py`) holds each
 //! golden compiled payload with an aggregate or window record and one rendered line per record.
 //! Each cell builds the plan as `compiled_plan.rs` does and gives each record the dump's
 //! synthetic inputs in the lowering's shape: every value is an SQLStageReference over one fresh
@@ -473,7 +473,7 @@ fn lines(raw: &str) -> Vec<String> {
 
 #[test]
 fn compiled_stages_match_the_oracle() {
-    let fixture = include_str!("fixtures/compiled_stages.jsonl");
+    let fixture = crate::vectors::stored("compiled_stages.jsonl.zst");
     let (mut checked, mut mismatched) = (0, Vec::new());
     for (index, line) in fixture.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("fixture line");

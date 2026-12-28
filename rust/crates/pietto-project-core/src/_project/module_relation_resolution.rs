@@ -676,18 +676,7 @@ pub struct ProjectModuleSetOperandReference {
     pub operand_ordinal: i64,
     pub operand: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::SetOperand>,
 }
-impl PartialEq for ProjectModuleSetOperandReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectModuleSetOperandReference {}
-impl std::hash::Hash for ProjectModuleSetOperandReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectModuleSetOperandReference);
 impl ProjectModuleSetOperandReference {
     /// py: line 477 (`__post_init__` sets `operand`)
     pub fn new(
@@ -735,18 +724,7 @@ pub struct ProjectResolvedSetOperand {
     >,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectResolvedSetOperand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectResolvedSetOperand {}
-impl std::hash::Hash for ProjectResolvedSetOperand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectResolvedSetOperand);
 impl ProjectResolvedSetOperand {
     /// py: line 500 (`__post_init__` sets `candidates`, `blockers` and `diagnostics`)
     pub fn new(

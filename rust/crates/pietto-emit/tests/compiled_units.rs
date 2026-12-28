@@ -2,7 +2,7 @@
 //! `project_sql_emission_values`, py line 398, `project_sql_emission_sets`, py line 571, and
 //! `project_sql_emission_joins`, py line 550) over the compiled plan, against the oracle.
 //!
-//! `tests/fixtures/compiled_units.jsonl` (`tools/emit2/dump_compiled_units.py`) holds each
+//! `tests/vectors/compiled_units.jsonl.zst` (`tools/emit2/dump_compiled_units.py`) holds each
 //! golden compiled payload with a VALUES or table-function record and one rendered line per
 //! record. Each cell builds the plan as `compiled_plan.rs` does, gives each record the
 //! lowering's `ScopeDefinition` and renders the built body the same way. A SET record's
@@ -606,7 +606,7 @@ fn lines(raw: &str) -> Vec<String> {
 
 #[test]
 fn compiled_units_match_the_oracle() {
-    let fixture = include_str!("fixtures/compiled_units.jsonl");
+    let fixture = crate::vectors::stored("compiled_units.jsonl.zst");
     let (mut checked, mut mismatched) = (0, Vec::new());
     for (index, line) in fixture.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("fixture line");

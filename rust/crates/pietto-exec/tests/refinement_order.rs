@@ -2,7 +2,6 @@
 //! against the oracle: the cases of `tools/exec1/dump_refinement_order.py` (oracle 191f0eed).
 //! `PIETTO_REFINEMENT_ORDER=<file>` runs another dump.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_exec::_project::project_refinement_order::{
@@ -302,11 +301,7 @@ fn coordinates(value: &Value) -> Vec<Coordinate> {
 
 #[test]
 fn refinement_order_matches_the_oracle() {
-    let path = std::env::var_os("PIETTO_REFINEMENT_ORDER").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/refinement_order.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(&path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_REFINEMENT_ORDER", "refinement_order.jsonl.zst");
     let (mut total, mut unrepresentable, mut failed) = (0, 0, Vec::new());
     for (line, raw) in data.lines().enumerate() {
         let case = loads(&PyStr::from(raw), &mut Hooks::default()).expect("JSON");

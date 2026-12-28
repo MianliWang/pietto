@@ -55,18 +55,7 @@ impl Default for TieRefinement {
         }
     }
 }
-impl PartialEq for TieRefinement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for TieRefinement {}
-impl std::hash::Hash for TieRefinement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(TieRefinement);
 
 /// py: `_project/project_refinement.py:32`
 pub struct UnitRefinement {
@@ -86,18 +75,7 @@ pub struct UnitRefinement {
     pub orders: Vec<crate::_project::project_refinement_order::KeyOrder>,
     pub capacity: String,
 }
-impl PartialEq for UnitRefinement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for UnitRefinement {}
-impl std::hash::Hash for UnitRefinement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(UnitRefinement);
 
 /// py: `_project/project_refinement.py:49`
 pub struct RefinedQuery {
@@ -114,18 +92,7 @@ pub struct RefinedQuery {
     /// `(i, column)` of each output column.
     pub erasure: Vec<(i64, pietto_results::_project::project_result_output::Column)>,
 }
-impl PartialEq for RefinedQuery {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RefinedQuery {}
-impl std::hash::Hash for RefinedQuery {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RefinedQuery);
 
 /// py: `_project/project_refinement.py:62`
 /// Private proof that one live caller supplied this R2 refinement.

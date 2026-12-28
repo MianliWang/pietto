@@ -531,6 +531,16 @@ one computer it takes about ten minutes for each engine at most, and `--runner`
 takes it to other machines. A slower program is a finding for the change, not a
 gate of Gate 2 or of CI, and its times are development evidence only.
 
+## Recorded Rust test inputs
+
+Large text recordings under `rust/crates/*/tests/vectors/` use zstd.
+Inspect one with `zstd -dc FILE.zst`. The shared test reader in
+`pietto-ast/tests/vectors/mod.rs` decodes it before the ordinary test
+parser runs. A test with an external override still reads that file as
+plain text. To move a recording, compare its decompressed bytes with the
+original and run all its readers, including readers in other crates.
+The decoder is a development dependency.
+
 ## Native validation
 
 Before starting a full run, check the external comparison tools against

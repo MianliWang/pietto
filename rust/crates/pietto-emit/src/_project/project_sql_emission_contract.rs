@@ -200,18 +200,7 @@ pub struct Blocker {
     /// detail's (`blocker_suggestion`).
     pub suggestion: Option<String>,
 }
-impl PartialEq for Blocker {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Blocker {}
-impl std::hash::Hash for Blocker {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Blocker);
 impl Blocker {
     pub fn new(code: &str, detail: &str, subject: BlockerSubject, location: Option<Span>) -> Self {
         debug_assert!(
@@ -249,18 +238,7 @@ pub struct BoundField {
     pub enumeration: Option<Id<EnumDef>>,
     pub scalar_meaning: Option<Arc<ScalarMeaningBundle>>,
 }
-impl PartialEq for BoundField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for BoundField {}
-impl std::hash::Hash for BoundField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(BoundField);
 
 /// py: `_project/project_sql_emission_contract.py:115`
 pub struct BoundSource {
@@ -277,18 +255,7 @@ pub struct BoundSource {
     /// The role that reads the source, where the contract names one for its row security.
     pub row_security: Option<String>,
 }
-impl PartialEq for BoundSource {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for BoundSource {}
-impl std::hash::Hash for BoundSource {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(BoundSource);
 
 /// A premise's bound scope: `"statement"`, a source owner, or `(source owner, site)`.
 #[derive(Clone)]
@@ -344,18 +311,7 @@ impl std::fmt::Debug for Premise {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for Premise {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Premise {}
-impl std::hash::Hash for Premise {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Premise);
 
 /// py: `_project/project_sql_emission_contract.py:133`. `arena` is the project arena the
 /// verification's plan nodes live in; with the retained derivations' `source_verification`, it
@@ -385,18 +341,7 @@ pub struct PreparedEmission {
     /// Set once `prepared_current` answered yes.
     pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
-impl PartialEq for PreparedEmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PreparedEmission {}
-impl std::hash::Hash for PreparedEmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PreparedEmission);
 impl PreparedEmission {
     /// py: line 155
     pub fn plan(&self) -> Result<Arc<ProjectSQLPlan>, Raised> {
@@ -417,18 +362,7 @@ pub struct PreparationFailure {
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub family: Option<String>,
 }
-impl PartialEq for PreparationFailure {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PreparationFailure {}
-impl std::hash::Hash for PreparationFailure {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PreparationFailure);
 
 /// `prepare_project_sql_emission`'s result.
 #[derive(Clone)]
@@ -2282,18 +2216,7 @@ impl std::fmt::Debug for CompiledPreparedEmission {
             .finish()
     }
 }
-impl PartialEq for CompiledPreparedEmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledPreparedEmission {}
-impl std::hash::Hash for CompiledPreparedEmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledPreparedEmission);
 impl CompiledPreparedEmission {
     /// py: line 1055
     pub fn plan(&self) -> &Arc<pietto_plan::_project::project_sql_plan::CompiledSQLPlan> {

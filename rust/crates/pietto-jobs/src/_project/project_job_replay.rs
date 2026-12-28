@@ -170,18 +170,7 @@ impl std::fmt::Debug for SavedReadAcceptance {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for SavedReadAcceptance {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SavedReadAcceptance {}
-impl std::hash::Hash for SavedReadAcceptance {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SavedReadAcceptance);
 impl SavedReadAcceptance {
     /// py: line 100
     pub fn __reduce_ex__(&self, _protocol: i64) -> JobResult<()> {
@@ -841,18 +830,7 @@ impl std::fmt::Debug for Delivery {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for Delivery {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Delivery {}
-impl std::hash::Hash for Delivery {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Delivery);
 impl Delivery {
     /// py: line 517
     pub fn occurrences(&self) -> Vec<(String, i64)> {
@@ -903,18 +881,7 @@ impl std::fmt::Debug for ReplaySession {
         f.write_str(&self.__repr__())
     }
 }
-impl PartialEq for ReplaySession {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ReplaySession {}
-impl std::hash::Hash for ReplaySession {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ReplaySession);
 impl ReplaySession {
     /// py: line 558
     pub fn new(

@@ -1686,8 +1686,10 @@ mod runtime {
         let read = |name: &str| {
             std::fs::read_to_string(manifest.join("tests/fixtures").join(name)).expect("fixture")
         };
-        let (preparations, runtime) =
-            (read("guard_preparation.jsonl"), read("guard_runtime.jsonl"));
+        let (preparations, runtime) = (
+            read("guard_preparation.jsonl"),
+            crate::vectors::stored("guard_runtime.jsonl.zst"),
+        );
         let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("guard_runtime");
         let _ = std::fs::remove_dir_all(&base);
         let (mut checked, mut scenarios, mut failures) = (0, 0, Vec::new());

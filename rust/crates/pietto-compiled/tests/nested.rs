@@ -5,7 +5,7 @@
 //! case's policy) and its payload must equal the oracle's bytes. tests/lowering.rs lowers the same
 //! payloads. A case whose Rust path reaches a `todo!()` is counted as pending.
 //!
-//! `tests/fixtures/joins.jsonl` (`tools/compiled/dump_joins.py`, oracle 5233358b: the JOINs onto
+//! `tests/vectors/joins.jsonl.zst` (`tools/compiled/dump_joins.py`, oracle 5233358b: the JOINs onto
 //! derived inputs of the oracle's tests/test_execution_compiled_families.py, the R-REPAIR twins
 //! of ad6b2331, 29ed2062, cb3eab0d and aec4ed83) runs the same way on each line's dialect, with
 //! the line's own `supported_compatibility()`. Its two MySQL lines that read a relation that MySQL
@@ -128,8 +128,7 @@ fn joins_onto_derived_inputs_build_as_the_oracle() {
 
 fn builds_match_the_oracle(fixture: &str) {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data = std::fs::read_to_string(manifest.join(format!("tests/fixtures/{fixture}.jsonl")))
-        .expect("fixture");
+    let data = crate::vectors::stored(&format!("{fixture}.jsonl.zst"));
     let compatibility = compatibility(&manifest);
     let (mut equal, mut failures) = (0, Vec::new());
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();

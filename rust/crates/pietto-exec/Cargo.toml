@@ -42,6 +42,7 @@ arrow-data = { version = "=60.2.0", default-features = false }
 arrow-schema = { version = "=60.2.0", default-features = false }
 
 [dev-dependencies]
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # The scripted MySQL and PostgreSQL test servers' TLS (tests/scripted): the version pietto-drivers pins.
 rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 # The scripted PostgreSQL server's SCRAM-SHA-256: the version pietto-drivers pins.

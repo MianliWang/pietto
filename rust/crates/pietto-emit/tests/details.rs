@@ -9,9 +9,7 @@ use pietto_emit::_project::project_sql_emission_aggregation::{
     _domain_detail, EXTREMA_FUNCTIONS, FILTERED_FUNCTIONS, QUANTILE_FUNCTIONS, SPREAD_FUNCTIONS,
 };
 use pietto_emit::_project::project_sql_emission_ast::PREMISE_VALUES;
-use pietto_emit::_project::project_sql_emission_contract::{
-    Blocker, BlockerSubject, CODES, unavailable_detail,
-};
+use pietto_emit::_project::project_sql_emission_contract::{CODES, unavailable_detail};
 use pietto_emit::_project::project_sql_emission_suggestions::{
     _ACTIONS, _GROUPS, INTERNAL_CHECK, blocker_suggestion,
 };
@@ -117,6 +115,8 @@ fn an_internal_word_has_one_action() {
 #[test]
 #[cfg(debug_assertions)]
 fn a_blocker_takes_only_a_registered_word() {
+    use pietto_emit::_project::project_sql_emission_contract::{Blocker, BlockerSubject};
+
     let _quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for (code, detail, admitted) in [
         ("PIE-B1003", "full_join_not_admitted", true),

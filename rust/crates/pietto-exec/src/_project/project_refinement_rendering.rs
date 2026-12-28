@@ -241,18 +241,7 @@ pub struct ParameterUse {
     pub value: PyValue,
     pub original: Option<Arc<NativeUse>>,
 }
-impl PartialEq for ParameterUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ParameterUse {}
-impl std::hash::Hash for ParameterUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ParameterUse);
 
 /// py: `_project/project_refinement_rendering.py:88`
 pub struct NativeStatement {
@@ -261,18 +250,7 @@ pub struct NativeStatement {
     pub uses: Vec<Arc<ParameterUse>>,
     pub arguments: Vec<PyValue>,
 }
-impl PartialEq for NativeStatement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for NativeStatement {}
-impl std::hash::Hash for NativeStatement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(NativeStatement);
 
 /// A closed syntax node, as `syntax_work` walks it (`type(node) in syntax`).
 #[derive(Clone, Copy)]

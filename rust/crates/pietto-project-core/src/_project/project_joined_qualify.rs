@@ -292,18 +292,7 @@ pub struct ProjectQualifyReferenceResolution {
         crate::_project::module_semantic_fact_preservation::ProjectModuleCandidateBucketStatus,
     pub target: Option<crate::_project::project_joined_qualify::ProjectQualifyReferenceCandidate>,
 }
-impl PartialEq for ProjectQualifyReferenceResolution {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectQualifyReferenceResolution {}
-impl std::hash::Hash for ProjectQualifyReferenceResolution {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectQualifyReferenceResolution);
 impl ProjectQualifyReferenceResolution {
     /// py: line 93 (the `__post_init__` of line 110 sets `status` and `target`)
     pub fn new(
@@ -590,18 +579,7 @@ pub struct _ProjectQualifyPredicateAnalysis {
         std::sync::Arc<crate::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>,
     >,
 }
-impl PartialEq for _ProjectQualifyPredicateAnalysis {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _ProjectQualifyPredicateAnalysis {}
-impl std::hash::Hash for _ProjectQualifyPredicateAnalysis {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_ProjectQualifyPredicateAnalysis);
 impl _ProjectQualifyPredicateAnalysis {
     /// py: line 237 (with the `__post_init__` checks of line 252)
     pub fn new(
@@ -803,18 +781,7 @@ pub struct ProjectJoinedQualifyPreservationWitness {
         std::sync::Arc<crate::_project::project_joined_windows::ProjectSelectedWindowResultBinding>,
     >,
 }
-impl PartialEq for ProjectJoinedQualifyPreservationWitness {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedQualifyPreservationWitness {}
-impl std::hash::Hash for ProjectJoinedQualifyPreservationWitness {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedQualifyPreservationWitness);
 impl ProjectJoinedQualifyPreservationWitness {
     /// py: line 385 (the `__post_init__` of line 410 sets the `init=False` fields)
     pub fn new(
@@ -868,18 +835,7 @@ pub struct ProjectJoinedPostQualifyReadiness {
         std::sync::Arc<crate::_project::project_joined_windows::ProjectSelectedWindowResultBinding>,
     >,
 }
-impl PartialEq for ProjectJoinedPostQualifyReadiness {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedPostQualifyReadiness {}
-impl std::hash::Hash for ProjectJoinedPostQualifyReadiness {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedPostQualifyReadiness);
 impl ProjectJoinedPostQualifyReadiness {
     /// py: line 438 (the `__post_init__` of line 450 sets the `init=False` fields)
     pub fn new(
@@ -1026,18 +982,7 @@ pub struct ProjectConcreteJoinedQualify {
     pub post_qualify:
         std::sync::Arc<crate::_project::project_joined_qualify::ProjectJoinedPostQualifyReadiness>,
 }
-impl PartialEq for ProjectConcreteJoinedQualify {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteJoinedQualify {}
-impl std::hash::Hash for ProjectConcreteJoinedQualify {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteJoinedQualify);
 impl ProjectConcreteJoinedQualify {
     /// py: line 557
     pub fn __post_init__(&self, ast: &Ast) {
@@ -1186,18 +1131,7 @@ pub struct ProjectNonConcreteJoinedQualify {
     pub preservation: (),
     pub post_qualify: (),
 }
-impl PartialEq for ProjectNonConcreteJoinedQualify {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteJoinedQualify {}
-impl std::hash::Hash for ProjectNonConcreteJoinedQualify {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteJoinedQualify);
 impl ProjectNonConcreteJoinedQualify {
     /// py: line 667
     pub fn __post_init__(&self, ast: &Ast) {
@@ -1614,18 +1548,7 @@ pub struct ProjectJoinedQualifySet {
         std::sync::Arc<crate::_project::project_joined_windows::ProjectJoinedWindowStageSet>,
     pub results: Vec<crate::_project::project_joined_qualify::ProjectJoinedQualifyResult>,
 }
-impl PartialEq for ProjectJoinedQualifySet {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedQualifySet {}
-impl std::hash::Hash for ProjectJoinedQualifySet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedQualifySet);
 impl ProjectJoinedQualifySet {
     /// py: line 974
     pub fn __post_init__(&self) {

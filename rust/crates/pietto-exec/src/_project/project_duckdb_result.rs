@@ -324,18 +324,7 @@ pub fn appended(chunks: &[&ArrayData]) -> Result<ArrayData, ArrowError> {
 pub struct DuckDBBatch {
     pub _batch: RecordBatch,
 }
-impl PartialEq for DuckDBBatch {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBBatch {}
-impl std::hash::Hash for DuckDBBatch {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBBatch);
 impl DuckDBBatch {
     /// py: line 61
     pub fn new(batch: RecordBatch) -> Self {
@@ -365,18 +354,7 @@ pub struct DuckDBBatches {
     pub batches: i64,
     pub bytes: i64,
 }
-impl PartialEq for DuckDBBatches {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBBatches {}
-impl std::hash::Hash for DuckDBBatches {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBBatches);
 impl DuckDBBatches {
     /// py: line 82
     pub fn new(table: Option<Table>, limits: ExecutionLimits) -> Self {

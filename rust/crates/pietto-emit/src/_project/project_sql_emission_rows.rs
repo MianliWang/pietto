@@ -3097,18 +3097,7 @@ pub struct SQLParameterRead {
     pub physical_type: String,
     pub realization: std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
 }
-impl PartialEq for SQLParameterRead {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLParameterRead {}
-impl std::hash::Hash for SQLParameterRead {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLParameterRead);
 
 /// The value that a binding proves of a header parameter's count, None before one.
 pub fn bound_count(realization: &Realization) -> Option<i64> {
@@ -3529,18 +3518,7 @@ impl StageColumn {
             .expect("AttributeError: a nested group column has no scalar realization")
     }
 }
-impl PartialEq for StageColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for StageColumn {}
-impl std::hash::Hash for StageColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(StageColumn);
 
 /// py: `_project/project_sql_emission_rows.py:6265`
 pub struct SQLStageReference {
@@ -3551,18 +3529,7 @@ pub struct SQLStageReference {
     /// The relation alias this reference reads, when its body has more than one.
     pub scope: Option<std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>>,
 }
-impl PartialEq for SQLStageReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLStageReference {}
-impl std::hash::Hash for SQLStageReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLStageReference);
 
 /// py: `_project/project_sql_emission_rows.py:6275`
 #[derive(Clone)]
@@ -3617,18 +3584,7 @@ impl SQLOperation {
         )
     }
 }
-impl PartialEq for SQLOperation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLOperation {}
-impl std::hash::Hash for SQLOperation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLOperation);
 
 /// py: `_project/project_sql_emission_rows.py:6283`
 /// `use` is the plan's expression block use (lane compiled widens it to its subject);
@@ -3645,18 +3601,7 @@ pub struct SQLBlockTarget {
     >,
     pub symbol: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>,
 }
-impl PartialEq for SQLBlockTarget {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLBlockTarget {}
-impl std::hash::Hash for SQLBlockTarget {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLBlockTarget);
 
 /// py: `_project/project_sql_emission_rows.py:6297`
 pub struct SQLCaptureScope {
@@ -3717,18 +3662,7 @@ fn scoped_target(
     };
     std::sync::Arc::ptr_eq(&target.r#use.r#ref, reference).then_some(target)
 }
-impl PartialEq for SQLCaptureScope {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLCaptureScope {}
-impl std::hash::Hash for SQLCaptureScope {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLCaptureScope);
 
 /// py: `_project/project_sql_emission_rows.py:6310`
 pub struct SQLCapturedReference {
@@ -3739,18 +3673,7 @@ pub struct SQLCapturedReference {
     pub realization: std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
     pub scope: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>,
 }
-impl PartialEq for SQLCapturedReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLCapturedReference {}
-impl std::hash::Hash for SQLCapturedReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLCapturedReference);
 
 /// py: `_project/project_sql_emission_rows.py:6321`
 #[derive(Clone)]
@@ -3776,18 +3699,7 @@ impl SQLBlockRead {
                 if rewrite.rewrites(ProjectSQLRewriteRule::R1, &site))
     }
 }
-impl PartialEq for SQLBlockRead {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLBlockRead {}
-impl std::hash::Hash for SQLBlockRead {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLBlockRead);
 
 /// py: `_project/project_sql_emission_rows.py:6340`
 #[derive(Clone)]
@@ -3802,18 +3714,7 @@ pub struct SQLListOperation {
     pub operands: Vec<RowValue>,
     pub realization: std::sync::Arc<crate::_project::project_sql_emission_rows::Realization>,
 }
-impl PartialEq for SQLListOperation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLListOperation {}
-impl std::hash::Hash for SQLListOperation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLListOperation);
 
 /// py: `_project/project_sql_emission_rows.py:6369`
 pub const LIST_FUNCTION: &str = "pg_catalog.unnest";

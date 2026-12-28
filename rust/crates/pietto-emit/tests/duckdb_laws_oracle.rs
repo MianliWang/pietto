@@ -32,7 +32,7 @@ fn int(value: &Value) -> i64 {
 
 #[test]
 fn duckdb_table_laws_match_the_oracle() {
-    let data = include_str!("fixtures/duckdb_laws.vectors");
+    let data = crate::vectors::stored("duckdb_laws.vectors.zst");
     let (mut cases, mut failures) = (0, Vec::new());
     let quiet = crate::thread_hook::thread_panic_hook(|_| {});
     for raw in data.lines() {

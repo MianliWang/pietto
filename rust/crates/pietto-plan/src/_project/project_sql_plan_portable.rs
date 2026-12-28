@@ -134,18 +134,7 @@ pub struct _Context {
     /// then `rewritten_observation`, which also records them. A conformance aid, no contract.
     pub rewrite: Option<Arc<ProjectSQLRewrite>>,
 }
-impl PartialEq for _Context {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _Context {}
-impl std::hash::Hash for _Context {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_Context);
 
 /// py: `_project/project_sql_plan_portable.py:145`. Python's `__init__` raises `TypeError`
 /// (rooted construction only): build one with [`build_project_sql_plan_portable`].
@@ -156,18 +145,7 @@ pub struct ProjectSQLPlanPortable {
     /// Each record's ref and the identity of the object it encodes.
     pub bindings: Vec<(Ref, Key)>,
 }
-impl PartialEq for ProjectSQLPlanPortable {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLPlanPortable {}
-impl std::hash::Hash for ProjectSQLPlanPortable {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLPlanPortable);
 
 /// py: `_project/project_sql_plan_portable.py:156`
 pub struct ProjectSQLPlanPortableVerification {
@@ -176,18 +154,7 @@ pub struct ProjectSQLPlanPortableVerification {
     pub assessment: Option<Arc<targets::ProjectSQLTargetAssessmentVerification>>,
     pub issues: Vec<RuntimeIssue>,
 }
-impl PartialEq for ProjectSQLPlanPortableVerification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLPlanPortableVerification {}
-impl std::hash::Hash for ProjectSQLPlanPortableVerification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLPlanPortableVerification);
 impl ProjectSQLPlanPortableVerification {
     /// py: line 163
     pub fn verified(&self) -> bool {

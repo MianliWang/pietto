@@ -44,18 +44,7 @@ pub struct ProjectSQLCollect {
     pub semantic: std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>,
     pub fact: std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleCollectReadFact>,
 }
-impl PartialEq for ProjectSQLCollect {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLCollect {}
-impl std::hash::Hash for ProjectSQLCollect {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLCollect);
 
 /// py: `_project/project_sql_plan_nested.py:68`
 pub struct ProjectSQLUnnest {
@@ -68,18 +57,7 @@ pub struct ProjectSQLUnnest {
     pub outputs: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub semantic: std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleUnnestOccurrenceFact>,
 }
-impl PartialEq for ProjectSQLUnnest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLUnnest {}
-impl std::hash::Hash for ProjectSQLUnnest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLUnnest);
 
 /// py: `_project/project_sql_plan_nested.py:90`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,18 +111,7 @@ pub struct ProjectSQLCollectionDemand {
     pub witness: crate::py::ProjectSQLCollectOrProjectSQLUnnest,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLCollectionDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLCollectionDemand {}
-impl std::hash::Hash for ProjectSQLCollectionDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLCollectionDemand);
 
 type Ref = Arc<ProjectSQLPlanRef>;
 

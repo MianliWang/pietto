@@ -63,3 +63,35 @@ pub use error::{PyError, PyErrorKind, catch_type_or_value_error};
 pub use int::PyInt;
 pub use pystr::{CodePoints, PyPiece, PyStr};
 pub use unicode_tables::{CPYTHON_VERSION, UNIDATA_VERSION};
+
+/// Give a Python-style identity object equality and hashing by address.
+/// Keep it in a stable allocation, such as an `Arc`, while using it as a key.
+///
+/// ```
+/// use std::{collections::HashSet, sync::Arc};
+///
+/// struct Row(i32);
+/// pyvalue::identity_eq!(Row);
+/// let first = Arc::new(Row(4));
+/// let same_value = Arc::new(Row(first.0));
+/// let keys = HashSet::from([first.clone(), same_value.clone()]);
+/// assert_eq!(keys.len(), 2);
+/// assert!(keys.contains(&first));
+/// assert!(!keys.contains(&Arc::new(Row(4))));
+/// ```
+#[macro_export]
+macro_rules! identity_eq {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl ::std::cmp::PartialEq for $ty {
+            fn eq(&self, other: &Self) -> bool {
+                ::std::ptr::eq(self, other)
+            }
+        }
+        impl ::std::cmp::Eq for $ty {}
+        impl ::std::hash::Hash for $ty {
+            fn hash<H: ::std::hash::Hasher>(&self, state: &mut H) {
+                ::std::ptr::hash(self, state)
+            }
+        }
+    )+};
+}

@@ -98,18 +98,7 @@ pub struct RefinedExecutionRequest {
     /// Its own part passed the complete check: all but its `execution` and the guard.
     pub proven: Proven,
 }
-impl PartialEq for RefinedExecutionRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RefinedExecutionRequest {}
-impl std::hash::Hash for RefinedExecutionRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RefinedExecutionRequest);
 
 /// `output.binding` as the execution binding it is.
 pub(crate) fn output_binding(
@@ -469,18 +458,7 @@ pub struct PageRequest {
     pub size: i64,
     pub native: Arc<NativeStatement>,
 }
-impl PartialEq for PageRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PageRequest {}
-impl std::hash::Hash for PageRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PageRequest);
 
 /// py: `_project/project_refinement_enumeration.py:219`
 pub struct CheckedPage {
@@ -491,18 +469,7 @@ pub struct CheckedPage {
     pub raw_bytes: i64,
     pub complete: bool,
 }
-impl PartialEq for CheckedPage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CheckedPage {}
-impl std::hash::Hash for CheckedPage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CheckedPage);
 
 /// An enumeration's own progress (Python's `_pending`, `_checked`, `last_committed`,
 /// `_frontier`, `_rows`, `_bytes`, `_pages`, `_complete`, `_failed`).
@@ -542,18 +509,7 @@ pub struct Enumeration {
     _reads: Vec<Vec<String>>,
     state: Mutex<Progress>,
 }
-impl PartialEq for Enumeration {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Enumeration {}
-impl std::hash::Hash for Enumeration {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Enumeration);
 
 /// A guarded enumeration's owner (`guards.context.owner`).
 fn guard_owner(owner: Option<&dyn GuardOwner>) -> Result<&dyn GuardOwner, Raised> {

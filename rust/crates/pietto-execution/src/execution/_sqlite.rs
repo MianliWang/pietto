@@ -314,18 +314,7 @@ pub struct SQLiteTemplate {
     /// `supported_compatibility()` of the composition root (crate-dag 4.2, context value).
     pub compatibility: Vec<CompiledValue>,
 }
-impl PartialEq for SQLiteTemplate {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLiteTemplate {}
-impl std::hash::Hash for SQLiteTemplate {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLiteTemplate);
 impl SQLiteTemplate {
     /// py: line 89
     pub fn __repr__(&self) -> String {
@@ -1109,18 +1098,7 @@ impl std::fmt::Debug for SQLiteAttempt {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for SQLiteAttempt {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLiteAttempt {}
-impl std::hash::Hash for SQLiteAttempt {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLiteAttempt);
 impl SQLiteAttempt {
     /// py: line 379
     #[must_use]

@@ -290,10 +290,7 @@ pub(crate) fn distribution_sign(value: &Realization, nullable: BoolOrStr) -> Opt
 #[test]
 fn rows_carrier_laws_match_the_oracle() {
     let _floats = pietto_syntax::forge_float_literals::read();
-    let data = match std::env::var("ROWS_CARRIERS_VECTORS") {
-        Ok(path) => std::fs::read_to_string(path).unwrap(),
-        Err(_) => include_str!("fixtures/rows_carriers.vectors").to_owned(),
-    };
+    let data = crate::vectors::oracle_text("ROWS_CARRIERS_VECTORS", "rows_carriers.vectors.zst");
     let read = |raw: &str| {
         pyvalue::json_read::loads(&PyStr::from(raw), &mut pyvalue::json_read::Hooks::default())
             .unwrap()

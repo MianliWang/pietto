@@ -251,18 +251,7 @@ impl std::fmt::Debug for StagedChunk {
         )
     }
 }
-impl PartialEq for StagedChunk {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for StagedChunk {}
-impl std::hash::Hash for StagedChunk {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(StagedChunk);
 impl StagedChunk {
     /// The file object facts `chunks.file_identity` rechecks (Python passes the staged chunk).
     fn facts(&self) -> chunks::FileFacts {
@@ -2128,18 +2117,7 @@ impl std::fmt::Debug for StoredOutput {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for StoredOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for StoredOutput {}
-impl std::hash::Hash for StoredOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(StoredOutput);
 
 /// py: `_project/project_job_capture.py:1334`
 /// Fresh caller trust -> S10 template and stored-vector binding; Arrow-free. `supported` is
@@ -2434,18 +2412,7 @@ pub struct CheckedChunk {
     pub schema: SchemaRef,
     pub coordinates: Option<Vec<Vec<chunks::Coordinate>>>,
 }
-impl PartialEq for CheckedChunk {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CheckedChunk {}
-impl std::hash::Hash for CheckedChunk {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CheckedChunk);
 
 /// py: `_project/project_job_capture.py:1547`
 /// Holds a member snapshot and its own read-only directory descriptor only.
@@ -2461,18 +2428,7 @@ pub struct SnapshotReader {
     _lease: Option<chunks::Lease>,
     _pid: rustix::process::Pid,
 }
-impl PartialEq for SnapshotReader {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SnapshotReader {}
-impl std::hash::Hash for SnapshotReader {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SnapshotReader);
 impl SnapshotReader {
     /// py: line 1557
     pub fn new(

@@ -495,18 +495,7 @@ impl std::fmt::Debug for PublicationAcceptance {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for PublicationAcceptance {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PublicationAcceptance {}
-impl std::hash::Hash for PublicationAcceptance {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PublicationAcceptance);
 impl PublicationAcceptance {
     /// py: line 304
     pub fn __reduce_ex__(&self, _protocol: i64) -> JobResult<()> {
@@ -704,18 +693,7 @@ impl std::fmt::Debug for PreparedPublication {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for PreparedPublication {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PreparedPublication {}
-impl std::hash::Hash for PreparedPublication {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PreparedPublication);
 impl PreparedPublication {
     /// py: line 470
     fn new(

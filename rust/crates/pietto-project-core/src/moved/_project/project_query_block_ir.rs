@@ -18,15 +18,4 @@ pub struct CompiledIRReference {
     pub kind: String,
     pub position: i64,
 }
-impl PartialEq for CompiledIRReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledIRReference {}
-impl std::hash::Hash for CompiledIRReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledIRReference);

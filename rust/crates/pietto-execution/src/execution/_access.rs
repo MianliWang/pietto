@@ -11,23 +11,7 @@ use pietto_exec::_project::project_execution::Verify;
 
 use crate::py::Value;
 
-/// `@dataclass(eq=False)`: equality and hash are identity.
-macro_rules! identity {
-    ($($name:ident),*) => {$(
-        impl PartialEq for $name {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $name {}
-        impl std::hash::Hash for $name {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        }
-    )*};
-}
-identity!(
+pyvalue::identity_eq!(
     PostgresAccess,
     PostgresDeploymentPremise,
     MySQLAccess,

@@ -33,6 +33,7 @@ pyvalue = { path = "../pyvalue" }
 
 
 [dev-dependencies]
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # Test builds name the server releases of 0.2.3 (`pietto_observe::release`).
 pietto-observe = { path = "../pietto-observe", features = ["forge-release"] }
 # The recorded compiled descriptions of the fixtures (`recorded_payload`).

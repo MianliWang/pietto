@@ -110,18 +110,7 @@ pub struct ProjectTableFunctionRelation {
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub schema: Option<Arc<ProjectRowSchema>>,
 }
-impl PartialEq for ProjectTableFunctionRelation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectTableFunctionRelation {}
-impl std::hash::Hash for ProjectTableFunctionRelation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectTableFunctionRelation);
 impl ProjectTableFunctionRelation {
     /// py: line 93 (with `__post_init__`, line 109)
     #[must_use]

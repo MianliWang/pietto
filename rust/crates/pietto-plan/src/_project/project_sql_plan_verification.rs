@@ -1113,18 +1113,7 @@ pub struct ProjectSQLBindingVerification {
     pub selected_owner: Arc<ProjectDeclarationOccurrence>,
     pub issues: Vec<ProjectSQLPlanVerificationIssue>,
 }
-impl PartialEq for ProjectSQLBindingVerification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLBindingVerification {}
-impl std::hash::Hash for ProjectSQLBindingVerification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLBindingVerification);
 impl ProjectSQLBindingVerification {
     /// py: lines 785-799 (the dataclass `__init__` and its `__post_init__`).
     pub fn new(
@@ -11728,18 +11717,7 @@ pub struct ProjectSQLPlanVerification {
     pub envelope: Option<Arc<ProjectSQLFixedEnvelope>>,
     pub issues: Vec<ProjectSQLPlanVerificationIssue>,
 }
-impl PartialEq for ProjectSQLPlanVerification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLPlanVerification {}
-impl std::hash::Hash for ProjectSQLPlanVerification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLPlanVerification);
 impl ProjectSQLPlanVerification {
     /// py: lines 7195-7225 (the dataclass `__init__` and its `__post_init__`). Every argument is
     /// part of the mark, so a changed input checks again; `ast` is not (Python's check reads it
@@ -11868,18 +11846,7 @@ pub struct CompiledSQLPlanVerification {
         pietto_project_core::_project::module_attribution::CompiledDeclarationOccurrence,
     >,
 }
-impl PartialEq for CompiledSQLPlanVerification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSQLPlanVerification {}
-impl std::hash::Hash for CompiledSQLPlanVerification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSQLPlanVerification);
 impl CompiledSQLPlanVerification {
     /// py: line 7258
     pub fn literal_policy(

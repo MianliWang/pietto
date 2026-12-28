@@ -265,17 +265,7 @@ pub struct ProjectIROutputValueClass {
     pub output: ProjectIRRelationalRowOutput,
     pub members: Vec<Arc<ProjectIROutputFieldOccurrence>>,
 }
-impl PartialEq for ProjectIROutputValueClass {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIROutputValueClass {}
-impl std::hash::Hash for ProjectIROutputValueClass {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIROutputValueClass);
 impl ProjectIROutputValueClass {
     pub fn new(
         output: &ProjectIRRelationalRowOutput,

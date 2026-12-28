@@ -54,18 +54,7 @@ pub struct ScopeDefinition {
     pub original: DefinitionObject,
     pub terminals: Vec<Terminal>,
 }
-impl PartialEq for ScopeDefinition {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ScopeDefinition {}
-impl std::hash::Hash for ScopeDefinition {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ScopeDefinition);
 
 /// py: `_project/project_sql_emission_scopes.py:28`
 pub struct TerminalBinding {
@@ -73,18 +62,7 @@ pub struct TerminalBinding {
     pub terminal: Terminal,
     pub input_port: PortOrCompiled,
 }
-impl PartialEq for TerminalBinding {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for TerminalBinding {}
-impl std::hash::Hash for TerminalBinding {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(TerminalBinding);
 
 /// py: `_project/project_sql_emission_scopes.py:35`
 pub struct ScopeUse {
@@ -94,18 +72,7 @@ pub struct ScopeUse {
     pub bindings:
         Vec<std::sync::Arc<crate::_project::project_sql_emission_scopes::TerminalBinding>>,
 }
-impl PartialEq for ScopeUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ScopeUse {}
-impl std::hash::Hash for ScopeUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ScopeUse);
 
 /// py: `_project/project_sql_emission_scopes.py:43`
 pub struct EmissionLayout {
@@ -114,18 +81,7 @@ pub struct EmissionLayout {
         Vec<std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeDefinition>>,
     pub uses: Vec<std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeUse>>,
 }
-impl PartialEq for EmissionLayout {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for EmissionLayout {}
-impl std::hash::Hash for EmissionLayout {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(EmissionLayout);
 
 /// `a is b` of two terminals.
 pub fn same_terminal(a: &Terminal, b: &Terminal) -> bool {

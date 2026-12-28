@@ -11,6 +11,9 @@
 #![allow(clippy::arc_with_non_send_sync, clippy::result_large_err)]
 
 /// Python's `clean` fixture: a test reruns without the ambient `PG*` names.
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
+
 #[path = "../../pietto-exec/tests/forge/clean.rs"]
 mod clean;
 #[path = "../../pietto-emit/tests/forge/recorded_orders.rs"]
@@ -901,14 +904,7 @@ fn execution_matches_the_oracle() {
         None,
         None,
     ];
-    let path = std::env::var("PIETTO_EXECUTION_VECTORS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/execution.vectors"
-        )
-        .to_owned()
-    });
-    let data = std::fs::read_to_string(path).unwrap();
+    let data = crate::vectors::oracle_text("PIETTO_EXECUTION_VECTORS", "execution.vectors.zst");
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     let parent = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let base = parent.join(format!("execution-ws-{}", std::process::id()));

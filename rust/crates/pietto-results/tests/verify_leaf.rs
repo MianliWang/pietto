@@ -174,14 +174,7 @@ fn expected(result: &Value) -> String {
 
 #[test]
 fn verify_leaf_matches_oracle() {
-    let path = std::env::var("PIETTO_VERIFY_LEAF").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/verify_leaf.jsonl"
-        )
-        .into()
-    });
-    let dump = std::fs::read_to_string(&path).expect("the dump");
+    let dump = crate::vectors::oracle_text("PIETTO_VERIFY_LEAF", "verify_leaf.jsonl.zst");
     let (mut equal, mut total) = (0, 0);
     let mut failures = Vec::new();
     for line in dump.lines() {

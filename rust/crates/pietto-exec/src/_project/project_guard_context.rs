@@ -93,18 +93,7 @@ pub struct GuardContext {
     pub transaction: Arc<crate::py::Object>,
     pub native_transaction: String,
 }
-impl PartialEq for GuardContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardContext {}
-impl std::hash::Hash for GuardContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardContext);
 impl GuardContextFace for GuardContext {}
 impl GuardContextFaceMethods for GuardContext {
     fn class(&self) -> &'static str {
@@ -380,18 +369,7 @@ pub struct ObservedGuardContext {
     pub admissions: Option<Arc<SourceAdmissions>>,
     pub transaction: Arc<crate::py::Object>,
 }
-impl PartialEq for ObservedGuardContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ObservedGuardContext {}
-impl std::hash::Hash for ObservedGuardContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ObservedGuardContext);
 
 /// Python `==` of two tuples of session facts.
 fn values_eq(left: &[PyValue], right: &[PyValue]) -> bool {
@@ -491,18 +469,7 @@ pub struct ObservedGuardOwner {
     pub context: Arc<ObservedGuardContext>,
     guards: OnceLock<GuardRun>,
 }
-impl PartialEq for ObservedGuardOwner {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ObservedGuardOwner {}
-impl std::hash::Hash for ObservedGuardOwner {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ObservedGuardOwner);
 impl ObservedGuardOwner {
     /// py: line 263
     ///

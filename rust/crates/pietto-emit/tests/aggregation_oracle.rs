@@ -959,7 +959,7 @@ fn a_decimal_sum_is_one_rule_on_both_databases() {
 
 #[test]
 fn aggregation_laws_match_the_oracle() {
-    let data = include_str!("fixtures/aggregation.vectors");
+    let data = crate::vectors::stored("aggregation.vectors.zst");
     let read = |raw: &str| {
         pyvalue::json_read::loads(&PyStr::from(raw), &mut pyvalue::json_read::Hooks::default())
             .unwrap()

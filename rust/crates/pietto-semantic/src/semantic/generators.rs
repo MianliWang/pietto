@@ -699,18 +699,7 @@ pub struct _Position {
     /// The FROM and JOIN binding names of the body.
     pub inputs: BTreeSet<String>,
 }
-impl PartialEq for _Position {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _Position {}
-impl std::hash::Hash for _Position {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_Position);
 impl _Position {
     /// py: line 295
     pub fn new(

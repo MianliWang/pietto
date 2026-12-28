@@ -203,18 +203,7 @@ pub struct NativeReply {
     pub rows: Vec<Vec<PyValue>>,
     pub terminal: String,
 }
-impl PartialEq for NativeReply {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for NativeReply {}
-impl std::hash::Hash for NativeReply {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(NativeReply);
 
 /// A driver cell as the carrier value a reply keeps (Python keeps the `as_py()` object).
 #[must_use]
@@ -315,18 +304,7 @@ pub struct NativeStatement {
     pub statement_close: &'static str,
     pub closed: bool,
 }
-impl PartialEq for NativeStatement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for NativeStatement {}
-impl std::hash::Hash for NativeStatement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(NativeStatement);
 impl NativeStatement {
     /// py: line 122
     #[must_use]

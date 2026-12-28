@@ -2,7 +2,6 @@
 //! `project_refinement_enumeration.atom` and `_size` against the oracle: the cases of
 //! `tools/exec2/dump_pg_reply.py` (oracle 191f0eed). `PIETTO_PG_REPLY=<file>` runs another dump.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_exec::_project::project_execution_postgres::PostgresCatalogReply;
@@ -125,11 +124,7 @@ fn rows(value: &Value) -> Vec<Vec<PyValue>> {
 
 #[test]
 fn native_replies_and_atoms_match_the_oracle() {
-    let path = std::env::var("PIETTO_PG_REPLY").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pg_reply.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_PG_REPLY", "pg_reply.jsonl.zst");
     let (mut replies, mut atoms, mut sizes) = (0, 0, 0);
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

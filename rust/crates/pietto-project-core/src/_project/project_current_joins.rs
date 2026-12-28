@@ -126,18 +126,7 @@ pub struct ProjectCurrentJoinGrainWitness {
     pub left: Arc<ProjectIRProvidedIntrinsicGrain>,
     pub right: Arc<ProjectIRProvidedIntrinsicGrain>,
 }
-impl PartialEq for ProjectCurrentJoinGrainWitness {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentJoinGrainWitness {}
-impl std::hash::Hash for ProjectCurrentJoinGrainWitness {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentJoinGrainWitness);
 
 /// py: `_project/project_current_joins.py:88`
 pub struct _CurrentPrefix {
@@ -147,18 +136,7 @@ pub struct _CurrentPrefix {
     pub origins: Vec<ProjectCurrentFieldInput>,
     pub allocation: Arc<ProjectIRAllocationState>,
 }
-impl PartialEq for _CurrentPrefix {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _CurrentPrefix {}
-impl std::hash::Hash for _CurrentPrefix {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_CurrentPrefix);
 impl _CurrentPrefix {
     /// py: line 95 (`__post_init__`)
     pub fn new(
@@ -232,18 +210,7 @@ pub struct ProjectCurrentBinaryJoin {
     pub properties: OnceLock<Weak<ProjectCurrentJoinProperties>>,
     pub ending_allocation: Arc<ProjectIRAllocationState>,
 }
-impl PartialEq for ProjectCurrentBinaryJoin {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentBinaryJoin {}
-impl std::hash::Hash for ProjectCurrentBinaryJoin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentBinaryJoin);
 impl ProjectCurrentBinaryJoin {
     /// py: line 153 (`__post_init__`)
     pub fn new(
@@ -534,18 +501,7 @@ pub struct ProjectCurrentJoinProperties {
     pub null_extension: ProjectIRProvidedNullExtensionOrProjectIRJoinUnavailableProperty,
     pub ordering: Arc<ProjectIRJoinUnavailableProperty>,
 }
-impl PartialEq for ProjectCurrentJoinProperties {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentJoinProperties {}
-impl std::hash::Hash for ProjectCurrentJoinProperties {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentJoinProperties);
 impl ProjectCurrentJoinProperties {
     /// The JOIN belonging to these properties in the same region.
     pub fn join(&self) -> Arc<ProjectCurrentBinaryJoin> {
@@ -1234,18 +1190,7 @@ pub struct ProjectCurrentJoinRegion {
     pub final_properties: Arc<ProjectCurrentJoinProperties>,
     pub binding_introductions: Vec<Arc<ProjectIRJoinInputUseOccurrence>>,
 }
-impl PartialEq for ProjectCurrentJoinRegion {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentJoinRegion {}
-impl std::hash::Hash for ProjectCurrentJoinRegion {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentJoinRegion);
 impl ProjectCurrentJoinRegion {
     /// py: line 833 (`__post_init__`)
     pub fn new(
@@ -1437,18 +1382,7 @@ impl ProjectCurrentJoinRegion {
 pub struct CompiledPropertyInputUse {
     pub r#ref: Arc<CompiledIRReference>,
 }
-impl PartialEq for CompiledPropertyInputUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledPropertyInputUse {}
-impl std::hash::Hash for CompiledPropertyInputUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledPropertyInputUse);
 
 /// py: `_project/project_current_joins.py:1017`
 ///

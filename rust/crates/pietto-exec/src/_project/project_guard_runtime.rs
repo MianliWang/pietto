@@ -56,18 +56,7 @@ pub struct GuardedExecutionRequest {
     /// It passed the complete check.
     pub proven: Proven,
 }
-impl PartialEq for GuardedExecutionRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardedExecutionRequest {}
-impl std::hash::Hash for GuardedExecutionRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardedExecutionRequest);
 
 /// py: `_project/project_guard_runtime.py:37`
 /// No native access or PG product authority; only explicit test transport. Python's defaults:
@@ -78,18 +67,7 @@ pub struct ObservedGuardRequest {
     pub isolation: String,
     pub allow_guard_sql: bool,
 }
-impl PartialEq for ObservedGuardRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ObservedGuardRequest {}
-impl std::hash::Hash for ObservedGuardRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ObservedGuardRequest);
 impl ObservedGuardRequest {
     /// py: line 46
     pub fn execution(&self) -> &Self {
@@ -135,18 +113,7 @@ pub struct GuardReceipt {
     pub states: Vec<&'static str>,
     pub terminal: String,
 }
-impl PartialEq for GuardReceipt {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardReceipt {}
-impl std::hash::Hash for GuardReceipt {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardReceipt);
 
 /// py: `_project/project_guard_runtime.py:59`
 ///
@@ -241,18 +208,7 @@ pub struct GuardRun {
     pub context: Arc<dyn GuardContextFace>,
     state: Mutex<RunState>,
 }
-impl PartialEq for GuardRun {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardRun {}
-impl std::hash::Hash for GuardRun {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardRun);
 
 /// `type(v) is int and v == n`.
 fn int_is(value: &Value, n: i64) -> bool {

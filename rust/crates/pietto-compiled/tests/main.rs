@@ -7,6 +7,8 @@
 mod common;
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 // pietto-emit's forge rebuilders (lane l5fx-emit): the emission graph rewrite of a captured
 // reference (`object.__setattr__` on it in Python).
 #[path = "../../pietto-emit/tests/forge/mod.rs"]

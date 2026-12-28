@@ -757,18 +757,7 @@ pub struct ProjectCurrentMultiplicityExposure {
     pub join: Arc<ProjectCurrentBinaryJoin>,
     pub factor_additions: Vec<Arc<ProjectJoinGrainFactorIdentity>>,
 }
-impl PartialEq for ProjectCurrentMultiplicityExposure {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentMultiplicityExposure {}
-impl std::hash::Hash for ProjectCurrentMultiplicityExposure {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentMultiplicityExposure);
 impl ProjectCurrentMultiplicityExposure {
     /// py: line 388
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1800,18 +1789,7 @@ pub struct ProjectCurrentGrainEvidence {
     pub grain_index: Arc<ProjectGrainDependencyIndex>,
     pub actual_candidates: Vec<Arc<ProjectActualGrainCandidate>>,
 }
-impl PartialEq for ProjectCurrentMultiFactRegion {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentMultiFactRegion {}
-impl std::hash::Hash for ProjectCurrentMultiFactRegion {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentMultiFactRegion);
 impl ProjectCurrentMultiFactRegion {
     pub fn new(region: Arc<ProjectCurrentJoinRegion>) -> Self {
         Self {
@@ -2370,18 +2348,7 @@ impl std::fmt::Debug for CompiledGrainUse {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for CompiledGrainUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledGrainUse {}
-impl std::hash::Hash for CompiledGrainUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledGrainUse);
 impl CompiledGrainUse {
     /// Construct and check (`__post_init__`).
     pub fn new(
@@ -2431,18 +2398,7 @@ pub struct CompiledMultiplicityExposure {
     pub join: Arc<dyn CompiledIrOperator>,
     pub factor_additions: Vec<Arc<CompiledGrainFactorIdentity>>,
 }
-impl PartialEq for CompiledMultiplicityExposure {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledMultiplicityExposure {}
-impl std::hash::Hash for CompiledMultiplicityExposure {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledMultiplicityExposure);
 impl CompiledMultiplicityExposure {
     /// py: line 1563
     pub fn __post_init__(&self) -> Result<(), CompiledError> {
@@ -2469,18 +2425,7 @@ pub struct CompiledMultiFactRegion {
     pub grain_index: Arc<ProjectGrainDependencyIndex>,
     pub actual_candidates: Vec<Arc<ProjectActualGrainCandidate>>,
 }
-impl PartialEq for CompiledMultiFactRegion {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledMultiFactRegion {}
-impl std::hash::Hash for CompiledMultiFactRegion {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledMultiFactRegion);
 
 /// Each JOIN of a compiled region with its `(use address, producer)` inputs.
 pub type CompiledRegionInputs = Vec<(

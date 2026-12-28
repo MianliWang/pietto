@@ -439,18 +439,7 @@ pub struct DuckDBArtifact {
     /// Set once `verify_artifact` passed.
     pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
-impl PartialEq for DuckDBArtifact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBArtifact {}
-impl std::hash::Hash for DuckDBArtifact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBArtifact);
 impl std::fmt::Debug for DuckDBArtifact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.__repr__())
@@ -477,18 +466,7 @@ pub struct DuckDBEmission {
     pub cli_errors: Vec<Arc<InputError>>,
     pub family: Option<String>,
 }
-impl PartialEq for DuckDBEmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBEmission {}
-impl std::hash::Hash for DuckDBEmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBEmission);
 impl DuckDBEmission {
     /// `DuckDBEmission(status, diagnostics)`: the defaults for the rest (family FAMILY).
     pub fn new(status: &str, diagnostics: &[Arc<Diagnostic>]) -> Self {
@@ -5141,18 +5119,7 @@ pub struct DuckDBTemplate {
     pub emission: Arc<DuckDBArtifact>,
     pub compatibility: Vec<CompiledValue>,
 }
-impl PartialEq for DuckDBTemplate {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBTemplate {}
-impl std::hash::Hash for DuckDBTemplate {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBTemplate);
 impl std::fmt::Debug for DuckDBTemplate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.__repr__())

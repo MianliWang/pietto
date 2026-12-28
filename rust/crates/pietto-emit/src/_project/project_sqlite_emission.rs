@@ -480,18 +480,7 @@ impl std::fmt::Debug for SQLiteArtifact {
         f.write_str(&self.__repr__())
     }
 }
-impl PartialEq for SQLiteArtifact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLiteArtifact {}
-impl std::hash::Hash for SQLiteArtifact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLiteArtifact);
 impl SQLiteArtifact {
     /// py: line 299
     pub fn __repr__(&self) -> String {
@@ -516,18 +505,7 @@ pub struct SQLiteEmission {
     pub cli_errors: Vec<Arc<InputError>>,
     pub family: Option<String>,
 }
-impl PartialEq for SQLiteEmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLiteEmission {}
-impl std::hash::Hash for SQLiteEmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLiteEmission);
 impl SQLiteEmission {
     /// py: line 314
     pub fn __repr__(&self) -> String {

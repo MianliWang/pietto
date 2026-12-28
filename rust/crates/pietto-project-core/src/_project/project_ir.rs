@@ -68,18 +68,7 @@ pub const _RELATION_KINDS: [ProjectSymbolKind; 3] = [
 /// py: `_project/project_ir.py:42`
 #[derive(Debug)]
 pub struct ProjectIRSnapshotScope {}
-impl PartialEq for ProjectIRSnapshotScope {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRSnapshotScope {}
-impl std::hash::Hash for ProjectIRSnapshotScope {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRSnapshotScope);
 impl ProjectIRSnapshotScope {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {})

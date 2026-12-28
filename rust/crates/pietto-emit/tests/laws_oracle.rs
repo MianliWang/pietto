@@ -37,7 +37,7 @@ fn boolean(value: &Value) -> bool {
 
 #[test]
 fn stage_and_tick_laws_match_the_oracle() {
-    let data = include_str!("fixtures/laws.vectors");
+    let data = crate::vectors::stored("laws.vectors.zst");
     let (mut cases, mut failures) = (0, Vec::new());
     for raw in data.lines() {
         let line =

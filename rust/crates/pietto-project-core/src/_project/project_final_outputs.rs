@@ -37,18 +37,7 @@ pub struct ProjectDistinctFullRowUniqueness {
     pub distinct: std::sync::Weak<crate::_project::project_final_outputs::ProjectDistinct>,
     pub nulls_equal: bool,
 }
-impl PartialEq for ProjectDistinctFullRowUniqueness {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectDistinctFullRowUniqueness {}
-impl std::hash::Hash for ProjectDistinctFullRowUniqueness {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectDistinctFullRowUniqueness);
 impl ProjectDistinctFullRowUniqueness {
     /// py: line 377
     pub fn fields(
@@ -177,18 +166,7 @@ impl ProjectDistinctOrderProof {
         }
     }
 }
-impl PartialEq for ProjectDistinct {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectDistinct {}
-impl std::hash::Hash for ProjectDistinct {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectDistinct);
 impl ProjectDistinct {
     /// py: line 386 (with the `__post_init__` of line 402)
     pub fn new(
@@ -287,18 +265,7 @@ pub struct ProjectDistinctUnsupported {
         std::sync::Arc<crate::_project::project_row_equivalence::ProjectRowEquivalence>,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectDistinctUnsupported {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectDistinctUnsupported {}
-impl std::hash::Hash for ProjectDistinctUnsupported {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectDistinctUnsupported);
 impl ProjectDistinctUnsupported {
     /// py: line 457 (with the `__post_init__` of line 463)
     pub fn new(ast: &Ast, equivalence: Arc<ProjectRowEquivalence>) -> Self {
@@ -448,18 +415,7 @@ pub struct ProjectCompletedRowDomain {
         Option<crate::_project::project_final_outputs::ProjectPreservedRowDomainAuthority>,
     pub grouped_basis: Vec<crate::_project::project_final_outputs::ProjectGroupedRowDomainBasis>,
 }
-impl PartialEq for ProjectCompletedRowDomain {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedRowDomain {}
-impl std::hash::Hash for ProjectCompletedRowDomain {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedRowDomain);
 impl ProjectCompletedRowDomain {
     /// py: line 529 (with the `__post_init__` of line 548)
     pub fn new(
@@ -568,18 +524,7 @@ pub struct ProjectNoJoinScalarExpression {
     pub existence_values: Vec<std::sync::Arc<crate::_project::existence_values::ProjectAnyValue>>,
     pub predicate_expression: Option<std::sync::Arc<crate::_project::project_relationship_predicates::ProjectRelationshipPredicateExpression>>,
 }
-impl PartialEq for ProjectNoJoinScalarExpression {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinScalarExpression {}
-impl std::hash::Hash for ProjectNoJoinScalarExpression {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinScalarExpression);
 impl ProjectNoJoinScalarExpression {
     /// The analysis of a SELECT item that is only None, with the types of `type_unread_none`.
     fn unread_none(&self, ast: &Ast) -> Arc<Self> {
@@ -724,18 +669,7 @@ pub struct ProjectConcreteNoJoinWhere {
         std::sync::Arc<crate::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>,
     >,
 }
-impl PartialEq for ProjectConcreteNoJoinWhere {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteNoJoinWhere {}
-impl std::hash::Hash for ProjectConcreteNoJoinWhere {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteNoJoinWhere);
 impl ProjectConcreteNoJoinWhere {
     /// py: line 719 (with the `__post_init__` of line 737)
     pub fn new(
@@ -798,18 +732,7 @@ pub struct ProjectNoJoinGroupedOutput {
         std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>,
     pub field: std::sync::Arc<crate::_project::model::ProjectRowField>,
 }
-impl PartialEq for ProjectNoJoinGroupedOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinGroupedOutput {}
-impl std::hash::Hash for ProjectNoJoinGroupedOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinGroupedOutput);
 impl ProjectNoJoinGroupedOutput {
     /// py: line 769 (with the `__post_init__` of line 784)
     pub fn new(
@@ -849,18 +772,7 @@ pub struct ProjectNoJoinWindowInput {
     pub base_schema: std::sync::Arc<crate::_project::model::ProjectRowSchema>,
     pub targets: Vec<crate::py::ProjectRowFieldOrLetBindingOrSelectItem>,
 }
-impl PartialEq for ProjectNoJoinWindowInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinWindowInput {}
-impl std::hash::Hash for ProjectNoJoinWindowInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinWindowInput);
 impl ProjectNoJoinWindowInput {
     /// py: line 803 (with the `__post_init__` of line 813)
     pub fn new(
@@ -939,18 +851,7 @@ pub struct ProjectNoJoinHiddenWindowInputUse {
     >,
     pub target: Option<crate::py::ProjectRowFieldOrLetBindingOrSelectItem>,
 }
-impl PartialEq for ProjectNoJoinHiddenWindowInputUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinHiddenWindowInputUse {}
-impl std::hash::Hash for ProjectNoJoinHiddenWindowInputUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinHiddenWindowInputUse);
 impl ProjectNoJoinHiddenWindowInputUse {
     /// py: line 840 (with the `__post_init__` of line 852)
     pub fn new(
@@ -1029,18 +930,7 @@ pub struct ProjectNoJoinHiddenWindowComputation {
         >,
     >,
 }
-impl PartialEq for ProjectNoJoinHiddenWindowComputation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinHiddenWindowComputation {}
-impl std::hash::Hash for ProjectNoJoinHiddenWindowComputation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinHiddenWindowComputation);
 impl ProjectNoJoinHiddenWindowComputation {
     /// py: line 896 (with the `__post_init__` of line 929); `construction`
     /// is the `InitVar` (context and uses).
@@ -1149,18 +1039,7 @@ pub struct ProjectNoJoinQualifyReferenceResolution {
         crate::_project::module_semantic_fact_preservation::ProjectModuleCandidateBucketStatus,
     pub target: Option<crate::_project::project_final_outputs::ProjectNoJoinQualifyCandidate>,
 }
-impl PartialEq for ProjectNoJoinQualifyReferenceResolution {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinQualifyReferenceResolution {}
-impl std::hash::Hash for ProjectNoJoinQualifyReferenceResolution {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinQualifyReferenceResolution);
 impl ProjectNoJoinQualifyReferenceResolution {
     /// py: line 997 (with the `__post_init__` of line 1020)
     pub fn new(
@@ -1254,18 +1133,7 @@ pub struct ProjectNoJoinQualify {
     pub input_context:
         Option<std::sync::Arc<crate::_project::project_final_outputs::ProjectNoJoinWindowInput>>,
 }
-impl PartialEq for ProjectNoJoinQualify {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinQualify {}
-impl std::hash::Hash for ProjectNoJoinQualify {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinQualify);
 impl ProjectNoJoinQualify {
     /// py: line 1066 (with the `__post_init__` of line 1093); `construction`
     /// is the `InitVar`.
@@ -1446,18 +1314,7 @@ pub struct ProjectCompletedOutputField {
     pub field: std::sync::Arc<crate::_project::model::ProjectRowField>,
     pub result_role: crate::_project::model::ProjectRowResultRole,
 }
-impl PartialEq for ProjectCompletedOutputField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedOutputField {}
-impl std::hash::Hash for ProjectCompletedOutputField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedOutputField);
 impl ProjectCompletedOutputField {
     /// py: line 1193 (with the `__post_init__` of line 1219)
     pub fn new(
@@ -1587,18 +1444,7 @@ pub struct ProjectRelationOrderItem {
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
     pub source: crate::_project::project_final_outputs::ProjectRelationOrderSource,
 }
-impl PartialEq for ProjectRelationOrderItem {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectRelationOrderItem {}
-impl std::hash::Hash for ProjectRelationOrderItem {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectRelationOrderItem);
 impl ProjectRelationOrderItem {
     /// py: line 1289 (with the `__post_init__` of line 1309)
     pub fn new(
@@ -1658,18 +1504,7 @@ pub struct ProjectRelationOrderInput {
     pub determination_target: ProjectRetainedTarget,
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
 }
-impl PartialEq for ProjectRelationOrderInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectRelationOrderInput {}
-impl std::hash::Hash for ProjectRelationOrderInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectRelationOrderInput);
 
 /// py: `_project/project_final_outputs.py:1363`
 pub struct ProjectRelationOrdering {
@@ -1681,18 +1516,7 @@ pub struct ProjectRelationOrdering {
         Vec<Vec<std::sync::Arc<crate::_project::project_final_outputs::ProjectRelationOrderInput>>>,
     >,
 }
-impl PartialEq for ProjectRelationOrdering {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectRelationOrdering {}
-impl std::hash::Hash for ProjectRelationOrdering {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectRelationOrdering);
 impl ProjectRelationOrdering {
     /// py: line 1363 (with the `__post_init__` of line 1380); `prepared_inputs`
     /// is the `InitVar`.
@@ -1793,18 +1617,7 @@ pub struct ProjectNonConcreteRelationOrdering {
     pub blocker: ProjectRelationOrderingBlocker,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectNonConcreteRelationOrdering {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteRelationOrdering {}
-impl std::hash::Hash for ProjectNonConcreteRelationOrdering {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteRelationOrdering);
 impl ProjectNonConcreteRelationOrdering {
     /// py: line 1437 (with the `__post_init__` of line 1450)
     pub fn new(
@@ -1883,18 +1696,7 @@ pub struct ProjectRelationLimit {
     pub value: Option<i64>,
     pub row_count_upper_bound: i64,
 }
-impl PartialEq for ProjectRelationLimit {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectRelationLimit {}
-impl std::hash::Hash for ProjectRelationLimit {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectRelationLimit);
 impl ProjectRelationLimit {
     /// py: line 1478 (with the `__post_init__` check of line 1491)
     pub fn new(
@@ -1927,18 +1729,7 @@ pub struct ProjectNonConcreteRelationLimit {
     pub clause: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LimitClause>,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectNonConcreteRelationLimit {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteRelationLimit {}
-impl std::hash::Hash for ProjectNonConcreteRelationLimit {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteRelationLimit);
 impl ProjectNonConcreteRelationLimit {
     /// py: line 1506 (with the `__post_init__` check of line 1517)
     pub fn new(
@@ -1984,18 +1775,7 @@ pub struct ProjectNoJoinReplayRoot {
     >,
     pub blocker: Option<ProjectCompletionBlocker>,
 }
-impl PartialEq for ProjectNoJoinReplayRoot {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNoJoinReplayRoot {}
-impl std::hash::Hash for ProjectNoJoinReplayRoot {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNoJoinReplayRoot);
 impl ProjectNoJoinReplayRoot {
     /// py: line 1532 (with the `__post_init__` of line 1557)
     pub fn new(
@@ -2059,18 +1839,7 @@ pub struct ProjectConcreteNoJoinReplay {
     pub qualify: std::sync::Arc<crate::_project::project_final_outputs::ProjectNoJoinQualify>,
     pub predicate_expressions: Vec<std::sync::Arc<crate::_project::project_relationship_predicates::ProjectRelationshipPredicateExpression>>,
 }
-impl PartialEq for ProjectConcreteNoJoinReplay {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteNoJoinReplay {}
-impl std::hash::Hash for ProjectConcreteNoJoinReplay {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteNoJoinReplay);
 impl ProjectConcreteNoJoinReplay {
     /// py: line 1584 (with the `__post_init__` of line 1629)
     pub fn new(ast: &Ast, replay: Self) -> Arc<Self> {
@@ -2240,18 +2009,7 @@ pub struct ProjectCompletedEffectiveOutput {
     pub dependencies:
         Vec<std::sync::Arc<crate::_project::project_completion::ProjectCompletionDependency>>,
 }
-impl PartialEq for ProjectCompletedEffectiveOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedEffectiveOutput {}
-impl std::hash::Hash for ProjectCompletedEffectiveOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedEffectiveOutput);
 impl ProjectCompletedEffectiveOutput {
     /// py: line 1759 (with the `__post_init__` of line 1780)
     pub fn new(ast: &Ast, output: Self) -> Arc<Self> {
@@ -2325,18 +2083,7 @@ pub struct ProjectCompletedSetOutputField {
     pub identity: std::sync::Arc<crate::_project::model::ProjectModuleRowFieldIdentity>,
     pub field: std::sync::Arc<crate::_project::model::ProjectRowField>,
 }
-impl PartialEq for ProjectCompletedSetOutputField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedSetOutputField {}
-impl std::hash::Hash for ProjectCompletedSetOutputField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedSetOutputField);
 impl ProjectCompletedSetOutputField {
     /// py: line 1828 (with the `__post_init__` of line 1839)
     pub fn new(
@@ -2394,18 +2141,7 @@ pub struct ProjectSetFullRowUniqueness {
     pub output: std::sync::Weak<crate::_project::project_final_outputs::ProjectCompletedSetOutput>,
     pub nulls_equal: bool,
 }
-impl PartialEq for ProjectSetFullRowUniqueness {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSetFullRowUniqueness {}
-impl std::hash::Hash for ProjectSetFullRowUniqueness {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSetFullRowUniqueness);
 impl ProjectSetFullRowUniqueness {
     /// py: line 1874 (with the `__post_init__` of line 1879); `root` is the
     /// output's root (the output is still being built).
@@ -2451,18 +2187,7 @@ pub struct ProjectCompletedSetOutput {
     pub ordering: (),
     pub limit: (),
 }
-impl PartialEq for ProjectCompletedSetOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedSetOutput {}
-impl std::hash::Hash for ProjectCompletedSetOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedSetOutput);
 impl ProjectCompletedSetOutput {
     /// py: line 1892 (with the `__post_init__` of line 1903)
     pub fn new(
@@ -2599,18 +2324,7 @@ pub struct ProjectCompletedValuesOutputField {
     pub identity: std::sync::Arc<crate::_project::model::ProjectModuleRowFieldIdentity>,
     pub field: std::sync::Arc<crate::_project::model::ProjectRowField>,
 }
-impl PartialEq for ProjectCompletedValuesOutputField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedValuesOutputField {}
-impl std::hash::Hash for ProjectCompletedValuesOutputField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedValuesOutputField);
 impl ProjectCompletedValuesOutputField {
     /// py: line 1990 (with the `__post_init__` of line 2000)
     pub fn new(
@@ -2721,18 +2435,7 @@ fn _values_root(
 pub struct ProjectValuesGrainOrigin {
     pub witness: crate::py::ProjectValuesRelationOrProjectTableFunctionRelationEtce9cafe,
 }
-impl PartialEq for ProjectValuesGrainOrigin {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectValuesGrainOrigin {}
-impl std::hash::Hash for ProjectValuesGrainOrigin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectValuesGrainOrigin);
 impl crate::_project::project_grain::ProjectGrainOriginAuthority for ProjectValuesGrainOrigin {}
 
 /// py: `_project/project_final_outputs.py:2033`: the zero-input typed variant
@@ -2752,18 +2455,7 @@ pub struct ProjectCompletedValuesOutput {
     pub ordering: (),
     pub limit: (),
 }
-impl PartialEq for ProjectCompletedValuesOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedValuesOutput {}
-impl std::hash::Hash for ProjectCompletedValuesOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedValuesOutput);
 impl ProjectCompletedValuesOutput {
     /// py: line 2033 (with the `__post_init__` of line 2058)
     pub fn new(
@@ -3118,18 +2810,7 @@ pub struct ProjectEffectiveOutputCompletionTerminal {
     pub twin: Option<Arc<ProjectEffectiveOutputCompletionTerminal>>,
     pub output: (),
 }
-impl PartialEq for ProjectEffectiveOutputCompletionTerminal {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectEffectiveOutputCompletionTerminal {}
-impl std::hash::Hash for ProjectEffectiveOutputCompletionTerminal {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectEffectiveOutputCompletionTerminal);
 impl ProjectEffectiveOutputCompletionTerminal {
     /// py: line 2138 (with the `__post_init__` of line 2179)
     pub fn new(
@@ -3374,18 +3055,7 @@ pub struct ProjectEffectiveJoinInputAuthority {
         >,
     >,
 }
-impl PartialEq for ProjectEffectiveJoinInputAuthority {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectEffectiveJoinInputAuthority {}
-impl std::hash::Hash for ProjectEffectiveJoinInputAuthority {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectEffectiveJoinInputAuthority);
 impl ProjectEffectiveJoinInputAuthority {
     /// py: line 2371 (with the `__post_init__` of line 2382): the authority's input fields
     /// hold it weakly (Python's reference cycle).
@@ -3574,18 +3244,7 @@ pub struct ProjectCurrentInputGroupedContext {
         std::sync::Arc<crate::_project::project_final_outputs::ProjectEffectiveJoinInputAuthority>,
     pub node: std::sync::Arc<crate::_project::project_ir::ProjectIRPlanNodeOccurrence>,
 }
-impl PartialEq for ProjectCurrentInputGroupedContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentInputGroupedContext {}
-impl std::hash::Hash for ProjectCurrentInputGroupedContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentInputGroupedContext);
 impl ProjectCurrentInputGroupedContext {
     /// py: line 2459 (with the `__post_init__` of line 2465)
     pub fn new(
@@ -3649,18 +3308,7 @@ pub struct ProjectCurrentInputGrainAuthority {
         std::sync::Arc<crate::_project::project_final_outputs::ProjectCurrentInputGroupedContext>,
     >,
 }
-impl PartialEq for ProjectCurrentInputGrainAuthority {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentInputGrainAuthority {}
-impl std::hash::Hash for ProjectCurrentInputGrainAuthority {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentInputGrainAuthority);
 impl crate::_project::project_grain::ProjectGrainOriginAuthority
     for ProjectCurrentInputGrainAuthority
 {
@@ -4202,18 +3850,7 @@ pub struct ProjectCurrentJoinAdmission {
     >,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectCurrentJoinAdmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCurrentJoinAdmission {}
-impl std::hash::Hash for ProjectCurrentJoinAdmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCurrentJoinAdmission);
 impl ProjectCurrentJoinAdmission {
     /// py: line 2781 (`__post_init__`). Exact owner-held temporary diagnostics retired by a
     /// successful JOIN region.
@@ -4301,18 +3938,7 @@ pub struct ProjectEffectiveOutputCompletion {
     pub join_admissions:
         Vec<std::sync::Arc<crate::_project::project_final_outputs::ProjectCurrentJoinAdmission>>,
 }
-impl PartialEq for ProjectEffectiveOutputCompletion {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectEffectiveOutputCompletion {}
-impl std::hash::Hash for ProjectEffectiveOutputCompletion {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectEffectiveOutputCompletion);
 impl ProjectEffectiveOutputCompletion {
     /// py: line 2863 (`__post_init__`). `owners`, `dependencies` and `schedule` are the
     /// base's own (Python requires the identical tuples).

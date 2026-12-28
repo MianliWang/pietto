@@ -1,11 +1,14 @@
 //! `_saved._checked_request` and `_collection_entry` against the oracle: the request checks
 //! save, save_recoverable, recover and relay_live share past their argument checks, over the
 //! exec baseline's compiled postgres and mysql queries. `tools/execution/dump_checked.py` wrote
-//! `tests/fixtures/checked.vectors` (or `PIETTO_CHECKED_VECTORS`); the inputs are read from the
+//! `tests/vectors/checked.vectors.zst` (or `PIETTO_CHECKED_VECTORS`); the inputs are read from the
 //! exec baseline (`tests/fixtures/projects`). A case that reaches pietto-exec's guarded or refined
 //! preparation and panics is counted as waiting, and a waiting case fails the test.
 #![cfg(unix)]
 #![allow(clippy::arc_with_non_send_sync)] // the public classes hold caller values (Python objects)
+
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 #[path = "common/projects.rs"]
 mod projects;
@@ -318,15 +321,8 @@ fn checked(result: &_saved::CheckedRequest) -> Json {
 
 #[test]
 fn checked_requests_match_the_oracle() {
-    let path = std::env::var("PIETTO_CHECKED_VECTORS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/checked.vectors"
-        )
-        .to_owned()
-    });
     let projects = projects::Projects::read();
-    let vectors = std::fs::read_to_string(&path).unwrap();
+    let vectors = crate::vectors::oracle_text("PIETTO_CHECKED_VECTORS", "checked.vectors.zst");
     // `supported_compatibility()`: the schema versions and a code identity of the right shape (the
     // identity is the build's own; R-W9-26).
     let supported: Vec<CompiledValue> = (VERSIONS.iter())

@@ -198,18 +198,7 @@ pub struct ProjectSingleMatchRequest {
         Option<std::sync::Arc<crate::_project::project_join_conditions::ProjectJoinCondition>>,
     pub input_pairs: Option<Vec<crate::_project::project_single_match::_InputPair>>,
 }
-impl PartialEq for ProjectSingleMatchRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSingleMatchRequest {}
-impl std::hash::Hash for ProjectSingleMatchRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSingleMatchRequest);
 
 /// One retained root of a single-match proof (Python `roots: tuple[object, ...]`, compared by
 /// `is`): every object type `_right_proofs` and `_single_boundary_proofs` retain.
@@ -251,18 +240,7 @@ pub struct ProjectSingleMatchProof {
     pub kind: crate::_project::project_single_match::ProjectSingleMatchProofKind,
     pub roots: Vec<ProjectSingleMatchRoot>,
 }
-impl PartialEq for ProjectSingleMatchProof {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSingleMatchProof {}
-impl std::hash::Hash for ProjectSingleMatchProof {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSingleMatchProof);
 impl ProjectSingleMatchProof {
     /// py: line 75 (with the `__post_init__` check of line 79)
     pub fn new(kind: ProjectSingleMatchProofKind, roots: Vec<ProjectSingleMatchRoot>) -> Arc<Self> {
@@ -550,18 +528,7 @@ pub struct ProjectSingleMatchAssessment {
     pub diagnostic: Option<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
     pub downstream_enforcement_required: bool,
 }
-impl PartialEq for ProjectSingleMatchAssessment {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSingleMatchAssessment {}
-impl std::hash::Hash for ProjectSingleMatchAssessment {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSingleMatchAssessment);
 impl ProjectSingleMatchAssessment {
     /// py: line 206 (the `__post_init__` of line 218 computes the `init=False` fields)
     pub fn new(
@@ -738,18 +705,7 @@ pub struct ProjectSingleMatchSet {
         Vec<std::sync::Arc<crate::_project::project_single_match::ProjectSingleMatchAssessment>>,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectSingleMatchSet {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSingleMatchSet {}
-impl std::hash::Hash for ProjectSingleMatchSet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSingleMatchSet);
 impl ProjectSingleMatchSet {
     /// py: line 328 (the `__post_init__` of line 335 computes the `init=False` fields)
     pub fn new(
@@ -824,18 +780,7 @@ pub struct CompiledSingleMatchRequest {
     /// `record.get("pairs")`: each boundary's `inputs` pair.
     pub input_pairs: Value,
 }
-impl PartialEq for CompiledSingleMatchRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSingleMatchRequest {}
-impl std::hash::Hash for CompiledSingleMatchRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSingleMatchRequest);
 
 /// A retained root of a [`CompiledSingleMatchProof`]: a compiled record or a candidate key of
 /// the right input (`==` is Python `is`).
@@ -871,18 +816,7 @@ pub struct CompiledSingleMatchProof {
     pub roots: Vec<CompiledSingleMatchRoot>,
     pub children: Vec<Arc<CompiledSingleMatchProof>>,
 }
-impl PartialEq for CompiledSingleMatchProof {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSingleMatchProof {}
-impl std::hash::Hash for CompiledSingleMatchProof {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSingleMatchProof);
 
 /// py: `_project/project_single_match.py:410`
 #[derive(Debug)]
@@ -894,18 +828,7 @@ pub struct CompiledSingleMatchAssessment {
     pub proofs: Vec<Arc<CompiledSingleMatchProof>>,
     pub state: ProjectSingleMatchState,
 }
-impl PartialEq for CompiledSingleMatchAssessment {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSingleMatchAssessment {}
-impl std::hash::Hash for CompiledSingleMatchAssessment {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSingleMatchAssessment);
 impl CompiledSingleMatchAssessment {
     /// py: line 418
     #[must_use]

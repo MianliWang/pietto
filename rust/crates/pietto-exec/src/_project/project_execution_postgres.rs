@@ -426,18 +426,7 @@ pub struct PostgresCatalogReply {
     pub status: Vec<u8>,
     pub terminal: String,
 }
-impl PartialEq for PostgresCatalogReply {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PostgresCatalogReply {}
-impl std::hash::Hash for PostgresCatalogReply {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PostgresCatalogReply);
 
 /// One profile read: `(index, name, type oid)` per column, the rows, the owned reply.
 pub type ProfileRead = (
@@ -713,18 +702,7 @@ pub struct PostgresExecution {
     _catalog_bytes: i64,
     pub requirements: Vec<Arc<RetainedSourceRequirement>>,
 }
-impl PartialEq for PostgresExecution {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PostgresExecution {}
-impl std::hash::Hash for PostgresExecution {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PostgresExecution);
 
 impl PostgresExecution {
     /// py: line 178

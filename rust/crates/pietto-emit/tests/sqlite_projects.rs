@@ -6,7 +6,7 @@
 //! A call whose Rust path reaches a `todo!()` (the project chain) is counted as pending,
 //! never as equal.
 //!
-//! The same replay runs `project_witnesses.jsonl` (`PIETTO_PROJECT_WITNESSES=<file>`): hand-made
+//! The same replay runs `project_witnesses.jsonl.zst` (`PIETTO_PROJECT_WITNESSES=<file>`): hand-made
 //! PostgreSQL and MySQL projects for paths no corpus cell reached, recorded from the 0.2.3 oracle
 //! by `stage2/prep/mutgap-core/dump_project_witnesses.py` (lane mutgap-core); none may be pending.
 //! Its 8th record, made by the same script, is an aggregate over a predicate of an unknown
@@ -65,9 +65,7 @@ fn project_witnesses_match_the_oracle() {
 #[test]
 fn a_completion_that_raises_is_rejected() {
     use pietto_project_core::_project::forge_hooks::patch;
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project_witnesses.jsonl");
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::stored("project_witnesses.jsonl.zst");
     let records: Vec<Value> = (data.lines())
         .map(|line| loads(&PyStr::from(line), &mut Hooks::default()).expect("record"))
         .collect();
@@ -118,16 +116,9 @@ fn materialize(record: &Value, root: &Path) -> Vec<String> {
     argv.iter().map(|a| s(a).replace("@ROOT@", at)).collect()
 }
 
-/// Replays one capture (`var`, else `tests/fixtures/<fixture>.jsonl`); returns the pending count.
+/// Replays one capture (`var`, else `tests/vectors/<fixture>.jsonl.zst`); returns the pending count.
 fn replay(var: &str, fixture: &str) -> usize {
-    let path = std::env::var(var).map_or_else(
-        |_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("tests/fixtures/{fixture}.jsonl"))
-        },
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(&path).expect("fixture");
+    let data = crate::vectors::oracle_text(var, &format!("{fixture}.jsonl.zst"));
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(fixture);
     let _ = std::fs::remove_dir_all(&base);
     // Where each pending case stops: the panic's location, by the silent hook.

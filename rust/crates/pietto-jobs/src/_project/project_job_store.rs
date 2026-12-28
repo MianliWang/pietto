@@ -307,18 +307,7 @@ pub struct Publisher {
     pub _pid: rustix::process::Pid,
     pub _closed: AtomicBool,
 }
-impl PartialEq for Publisher {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Publisher {}
-impl std::hash::Hash for Publisher {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Publisher);
 impl Publisher {
     /// py: line 142
     pub fn new(
@@ -410,18 +399,7 @@ impl std::fmt::Debug for AttemptHandle {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for AttemptHandle {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for AttemptHandle {}
-impl std::hash::Hash for AttemptHandle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(AttemptHandle);
 
 /// py: `_project/project_job_store.py:184`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

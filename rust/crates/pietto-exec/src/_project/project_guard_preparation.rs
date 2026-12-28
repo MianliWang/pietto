@@ -107,18 +107,7 @@ pub struct PendingGuardScope {
     pub obligations: Vec<Arc<ProjectSQLSingleMatch>>,
     pub enforcement: Vec<Arc<ProjectSQLSingleMatchReport>>,
 }
-impl PartialEq for PendingGuardScope {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PendingGuardScope {}
-impl std::hash::Hash for PendingGuardScope {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PendingGuardScope);
 
 /// The scope as emission verification's `guarded` (emit's `GuardPort`), over its own `Arc`.
 struct Port<'a>(&'a Arc<PendingGuardScope>);
@@ -139,18 +128,7 @@ pub struct GuardedArtifact {
     pub base: EmissionArtifactBase,
     pub guard_scope: Arc<PendingGuardScope>,
 }
-impl PartialEq for GuardedArtifact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardedArtifact {}
-impl std::hash::Hash for GuardedArtifact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardedArtifact);
 impl EmissionArtifact for GuardedArtifact {}
 impl EmissionArtifactMethods for GuardedArtifact {
     /// py: line 60
@@ -177,18 +155,7 @@ impl std::fmt::Debug for CompiledPendingGuardScope {
         f.write_str("CompiledPendingGuardScope()")
     }
 }
-impl PartialEq for CompiledPendingGuardScope {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledPendingGuardScope {}
-impl std::hash::Hash for CompiledPendingGuardScope {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledPendingGuardScope);
 
 /// py: `_project/project_guard_preparation.py:72`
 /// `base` holds the `CompiledEmissionArtifact` fields it inherits.
@@ -196,18 +163,7 @@ pub struct CompiledGuardedArtifact {
     pub base: Arc<CompiledEmissionArtifactBase>,
     pub guard_scope: Arc<CompiledPendingGuardScope>,
 }
-impl PartialEq for CompiledGuardedArtifact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledGuardedArtifact {}
-impl std::hash::Hash for CompiledGuardedArtifact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledGuardedArtifact);
 impl CompiledEmissionArtifact for CompiledGuardedArtifact {
     /// py: line 75
     fn __repr__(&self) -> String {
@@ -220,18 +176,7 @@ pub struct GuardedPreparation {
     pub scope: Scope,
     pub artifact: Artifact,
 }
-impl PartialEq for GuardedPreparation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GuardedPreparation {}
-impl std::hash::Hash for GuardedPreparation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GuardedPreparation);
 
 /// `a is b` of two tuples built from one: the same items, in order.
 fn same_items<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
@@ -565,18 +510,7 @@ pub struct PendingInspection {
     pub request: Request,
     pub columns: Vec<InspectionColumn>,
 }
-impl PartialEq for PendingInspection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PendingInspection {}
-impl std::hash::Hash for PendingInspection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PendingInspection);
 
 /// py: `_project/project_guard_preparation.py:293`
 pub fn inspect_pending(

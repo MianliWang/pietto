@@ -1095,6 +1095,7 @@ dependencies = [
  "pietto-semantic",
  "pietto-syntax",
  "pyvalue",
+ "ruzstd",
 ]
 
 [[package]]
@@ -1160,6 +1161,7 @@ dependencies = [
  "pietto-sql",
  "pietto-syntax",
  "pyvalue",
+ "ruzstd",
  "sha2",
 ]
 
@@ -1192,6 +1194,7 @@ dependencies = [
  "pyvalue",
  "regex",
  "rustls",
+ "ruzstd",
 ]
 
 [[package]]
@@ -1223,6 +1226,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "rustls",
+ "ruzstd",
  "sha2",
 ]
 
@@ -1500,6 +1504,7 @@ dependencies = [
  "pietto-syntax",
  "pyvalue",
  "regex",
+ "ruzstd",
 ]
 
 [[package]]

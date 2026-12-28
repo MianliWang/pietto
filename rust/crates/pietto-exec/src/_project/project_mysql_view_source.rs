@@ -73,18 +73,7 @@ impl Drop for Node {
     }
 }
 
-impl PartialEq for Node {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Node {}
-impl std::hash::Hash for Node {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Node);
 impl Node {
     #[must_use]
     pub fn new(rule: &str, start: i64, end: i64, children: Vec<Arc<Node>>) -> Arc<Self> {
@@ -109,18 +98,7 @@ pub struct ViewDefinition {
     pub sql_mode: String,
     pub quote_show_create: i64,
 }
-impl PartialEq for ViewDefinition {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ViewDefinition {}
-impl std::hash::Hash for ViewDefinition {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ViewDefinition);
 impl ViewDefinition {
     /// The dataclass defaults of `sql_mode` and `quote_show_create`.
     #[must_use]

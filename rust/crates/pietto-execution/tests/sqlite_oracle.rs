@@ -1,6 +1,6 @@
 //! The `sqlite_file` route's attempt (`_sqlite.prepare`, then the attempt read to its end and
 //! through its ResultHandle, with the lifecycle scenarios) against the oracle:
-//! `tools/execution/dump_sqlite.py` wrote `tests/fixtures/sqlite.vectors` (or
+//! `tools/execution/dump_sqlite.py` wrote `tests/vectors/sqlite.vectors.zst` (or
 //! `PIETTO_SQLITE_VECTORS`) over every exec baseline call that reaches prepare with a regular
 //! file, with each file in `tests/fixtures/sqlite-dbs/`; every prepare and run reads a fresh copy.
 //! The projects are read from the exec baseline (`tests/fixtures/projects`).
@@ -10,6 +10,9 @@
 //! the original file. The vectors distinguish batch limits and source failure details.
 // `Value` holds the skeleton's template types, which are not Send/Sync yet (as execution_oracle).
 #![allow(clippy::arc_with_non_send_sync)]
+
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 #[path = "common/projects.rs"]
 mod projects;
@@ -232,8 +235,6 @@ fn sqlite_attempts_match_the_oracle() {
         None,
     ];
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let path = std::env::var("PIETTO_SQLITE_VECTORS")
-        .map_or_else(|_| fixtures.join("sqlite.vectors"), Into::into);
     let projects = projects::Projects::read();
     let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("sqlite-oracle-{}", std::process::id()));
@@ -264,7 +265,7 @@ fn sqlite_attempts_match_the_oracle() {
             path: Value::Str(PyStr::from(directory.join(name).to_str().unwrap())),
         }
     };
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = crate::vectors::oracle_text("PIETTO_SQLITE_VECTORS", "sqlite.vectors.zst");
     let supported: Vec<CompiledValue> = (VERSIONS.iter())
         .map(|v| CompiledValue::Int(*v))
         .chain([CompiledValue::Str("0".repeat(64))])

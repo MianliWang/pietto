@@ -77,10 +77,7 @@ fn same(got: &Value, want: &Value) -> bool {
 
 #[test]
 fn paired_reader_matches_the_oracle() {
-    let data = match std::env::var("PAIRED_VECTORS") {
-        Ok(path) => std::fs::read_to_string(path).unwrap(),
-        Err(_) => include_str!("fixtures/paired.vectors").to_owned(),
-    };
+    let data = crate::vectors::oracle_text("PAIRED_VECTORS", "paired.vectors.zst");
     let read = |raw: &str| {
         pyvalue::json_read::loads(&PyStr::from(raw), &mut pyvalue::json_read::Hooks::default())
             .unwrap()
@@ -176,7 +173,7 @@ fn member<'a>(value: &'a Value, key: &str) -> &'a Value {
 #[test]
 fn paired_forms_of_the_pack_match_the_oracle() {
     use pietto_project_base::_project::project_compiled_schema::{self as schema, Address, Record};
-    let data = include_str!("fixtures/paired_pipeline.vectors");
+    let data = crate::vectors::stored("paired_pipeline.vectors.zst");
     let read = |raw: &str| {
         pyvalue::json_read::loads(&PyStr::from(raw), &mut pyvalue::json_read::Hooks::default())
             .unwrap()

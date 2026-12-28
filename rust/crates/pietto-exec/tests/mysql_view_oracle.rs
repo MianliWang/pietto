@@ -4,7 +4,6 @@
 //! `verify_closure` + `security_paths` over generated closures. `PIETTO_MYSQL_VIEW=<file>` runs
 //! another dump.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_exec::_project::project_mysql_view_source::{
@@ -292,11 +291,7 @@ fn verification(record: &Value, view: &ViewDefinition, lim: &ViewLimits) -> Valu
 
 #[test]
 fn mysql_view_source_matches_the_oracle() {
-    let path = std::env::var("PIETTO_MYSQL_VIEW").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mysql_view.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_MYSQL_VIEW", "mysql_view.jsonl.zst");
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     let mut unnamed = 0;
     for line in data.lines() {

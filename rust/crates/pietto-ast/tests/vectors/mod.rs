@@ -29,11 +29,16 @@ pub fn oracle_text(var: &str, name: &str) -> String {
         Some(path) => {
             std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{var}: {error}"))
         }
-        None => unzstd(&format!(
-            "{}/tests/vectors/{name}",
-            env!("CARGO_MANIFEST_DIR")
-        )),
+        None => stored(name),
     }
+}
+
+/// The in-tree recording, also used when a test has no external override.
+pub fn stored(name: &str) -> String {
+    unzstd(&format!(
+        "{}/tests/vectors/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
 }
 
 /// The file `name` of the directory `var` names, else of the in-tree pack `tests/vectors/<pack>`

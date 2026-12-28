@@ -283,8 +283,7 @@ fn source_observations_match_the_oracle() {
             .collect::<Vec<_>>()
     })
     .collect();
-    let data = std::fs::read_to_string(manifest.join("tests/fixtures/source_observations.jsonl"))
-        .expect("fixture");
+    let data = crate::vectors::stored("source_observations.jsonl.zst");
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("source_observations");
     let _ = std::fs::remove_dir_all(&base);
     let (mut cases, mut failures) = (0, Vec::new());

@@ -9,6 +9,8 @@ mod forge;
 mod recorded_orders;
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 #[path = "arrow_values.rs"]
 mod arrow_values;

@@ -222,18 +222,7 @@ pub struct WindowComputationInput {
     pub project_schema: Option<std::sync::Arc<crate::_project::model::ProjectRowSchema>>,
     pub project_targets: Vec<crate::py::ProjectRowFieldOrLetBindingOrSelectItem>,
 }
-impl PartialEq for WindowComputationInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for WindowComputationInput {}
-impl std::hash::Hash for WindowComputationInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(WindowComputationInput);
 impl WindowComputationInput {
     /// py: line 120 (its value checks; the exact-type `TypeError`s are the Rust types).
     ///

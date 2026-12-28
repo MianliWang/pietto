@@ -3868,18 +3868,7 @@ pub struct CompiledDeclarationOccurrence {
     pub name: String,
     pub let_position: Option<i64>,
 }
-impl PartialEq for CompiledDeclarationOccurrence {
-    /// Python identity (`eq=False`).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledDeclarationOccurrence {}
-impl std::hash::Hash for CompiledDeclarationOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledDeclarationOccurrence);
 impl CompiledDeclarationOccurrence {
     /// py: line 3517
     pub fn __post_init__(&self) -> Result<(), CompiledError> {

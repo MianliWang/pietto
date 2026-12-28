@@ -565,18 +565,7 @@ impl ProjectSQLLiteralPosition {
         }
     }
 }
-impl PartialEq for ProjectSQLLiteralPosition {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLLiteralPosition {}
-impl std::hash::Hash for ProjectSQLLiteralPosition {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLLiteralPosition);
 
 /// py: `_project/project_sql_plan_literals.py:134`
 pub struct ProjectSQLLiteralSite {
@@ -587,18 +576,7 @@ pub struct ProjectSQLLiteralSite {
     pub disposition: crate::_project::project_sql_plan_literals::ProjectSQLLiteralDisposition,
     pub reason: Option<crate::_project::project_sql_plan_literals::ProjectSQLLiteralReason>,
 }
-impl PartialEq for ProjectSQLLiteralSite {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLLiteralSite {}
-impl std::hash::Hash for ProjectSQLLiteralSite {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLLiteralSite);
 
 /// py: `_project/project_sql_plan_literals.py:143`
 pub struct ProjectSQLLiteralSlot {
@@ -610,18 +588,7 @@ pub struct ProjectSQLLiteralSlot {
     /// and for another tag.
     pub decimal: Option<(i64, i64)>,
 }
-impl PartialEq for ProjectSQLLiteralSlot {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLLiteralSlot {}
-impl std::hash::Hash for ProjectSQLLiteralSlot {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLLiteralSlot);
 
 /// py: `_project/project_sql_plan_literals.py:151`
 pub struct ProjectSQLFixedLiteralValue {
@@ -631,18 +598,7 @@ pub struct ProjectSQLFixedLiteralValue {
     /// `bool | int | str | float`, or a `float`'s written digits (never `None` or a date).
     pub value: LiteralValue,
 }
-impl PartialEq for ProjectSQLFixedLiteralValue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLFixedLiteralValue {}
-impl std::hash::Hash for ProjectSQLFixedLiteralValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLFixedLiteralValue);
 
 /// py: `_project/project_sql_plan_literals.py:159`
 pub struct ProjectSQLBindUse {
@@ -650,18 +606,7 @@ pub struct ProjectSQLBindUse {
     pub slot: std::sync::Arc<crate::_project::project_sql_plan_literals::ProjectSQLLiteralSlot>,
     pub expression: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLBindUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLBindUse {}
-impl std::hash::Hash for ProjectSQLBindUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLBindUse);
 
 /// py: `_project/project_sql_plan_literals.py:166`
 pub struct ProjectSQLFixedEnvelope {
@@ -673,18 +618,7 @@ pub struct ProjectSQLFixedEnvelope {
         std::sync::Arc<crate::_project::project_sql_plan_literals::ProjectSQLFixedLiteralValue>,
     >,
 }
-impl PartialEq for ProjectSQLFixedEnvelope {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLFixedEnvelope {}
-impl std::hash::Hash for ProjectSQLFixedEnvelope {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLFixedEnvelope);
 
 /// py: `_project/project_sql_plan_literals.py:173`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -743,18 +677,7 @@ pub struct ProjectSQLLiteralDemand {
     pub requirements: Vec<crate::_project::project_sql_plan_literals::ProjectSQLLiteralRequirement>,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLLiteralDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLLiteralDemand {}
-impl std::hash::Hash for ProjectSQLLiteralDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLLiteralDemand);
 
 /// py: `_project/project_sql_plan_literals.py:193`
 #[derive(Clone, PartialEq, Eq, Hash)]

@@ -124,18 +124,7 @@ pub struct SetOperandBody {
     pub columns: Vec<std::sync::Arc<crate::_project::project_sql_emission_rows::StageColumn>>,
     pub inputs: Vec<OrCompiled<ProjectSQLSetInput, CompiledSQLPort>>,
 }
-impl PartialEq for SetOperandBody {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SetOperandBody {}
-impl std::hash::Hash for SetOperandBody {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SetOperandBody);
 impl SetOperandBody {
     /// py: line 73
     pub fn __repr__(&self) -> String {
@@ -160,18 +149,7 @@ pub struct SetColumn {
     pub label: String,
     pub column: std::sync::Arc<crate::_project::project_sql_emission_rows::StageColumn>,
 }
-impl PartialEq for SetColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SetColumn {}
-impl std::hash::Hash for SetColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SetColumn);
 impl SetColumn {
     /// py: line 95
     pub fn __repr__(&self) -> String {
@@ -202,18 +180,7 @@ pub struct SetBody {
     pub aggregation: (),
     pub window: (),
 }
-impl PartialEq for SetBody {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SetBody {}
-impl std::hash::Hash for SetBody {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SetBody);
 name_debug!(SetOperandBody, SetColumn, SetBody);
 impl SetBody {
     /// py: line 122
@@ -1114,18 +1081,7 @@ pub fn requirement_evidence(
 pub struct CompiledSetSubject {
     pub r#ref: Arc<CompiledIRReference>,
 }
-impl PartialEq for CompiledSetSubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSetSubject {}
-impl std::hash::Hash for CompiledSetSubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSetSubject);
 
 /// py: `_project/project_sql_emission_sets.py:558`
 #[derive(Debug)]
@@ -1135,18 +1091,7 @@ pub struct CompiledSetBodySubject {
     pub quantifier: pietto_ast::ast_nodes::SetOperationQuantifier,
     pub fold: String,
 }
-impl PartialEq for CompiledSetBodySubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSetBodySubject {}
-impl std::hash::Hash for CompiledSetBodySubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSetBodySubject);
 impl CompiledSetBodySubject {
     /// py: line 565
     pub fn requires_equivalence(&self) -> bool {

@@ -102,18 +102,7 @@ pub struct CompiledQuery {
     /// to hold it.
     pub _bundle: OnceLock<Arc<QueryBundle>>,
 }
-impl PartialEq for CompiledQuery {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledQuery {}
-impl std::hash::Hash for CompiledQuery {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledQuery);
 impl CompiledQuery {
     /// py: line 80: `CompiledQuery(...)` always raises this `TypeError`.
     pub const NEW_REFUSAL: &str =

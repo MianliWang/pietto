@@ -1,12 +1,15 @@
 //! `compile_query` (and the `sqlite_file` route's `execution_facts`) against the oracle over every
 //! exec baseline input that compiles a query: `tools/execution/dump_compile.py` wrote
-//! `tests/fixtures/compile.vectors` (or `PIETTO_COMPILE_VECTORS`); the inputs are read from the
+//! `tests/vectors/compile.vectors.zst` (or `PIETTO_COMPILE_VECTORS`); the inputs are read from the
 //! exec baseline (`tests/fixtures/projects`). A compiled query is also exported, and its bundle
 //! loaded under its own records, a wrong pin, a wrong compatibility and less its last byte. A
 //! recorded export holds the compiled description, so the text of the live one is compared with it.
 //! 0.2.3 refused the bundle of a DuckDB or SQLite query, so its load is compared with the query.
 //! The fixtures' MySQL facts hold the statement's optimizer hint, added by hand; an emission that
 //! states a place of None is recorded from today's build.
+
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 #[path = "common/projects.rs"]
 mod projects;
@@ -407,15 +410,8 @@ fn sqlite_expectations(input: &str, want: &mut Vec<(&str, Json)>) {
 
 #[test]
 fn compile_query_matches_the_oracle() {
-    let path = std::env::var("PIETTO_COMPILE_VECTORS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/compile.vectors"
-        )
-        .to_owned()
-    });
     let projects = projects::Projects::read();
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = crate::vectors::oracle_text("PIETTO_COMPILE_VECTORS", "compile.vectors.zst");
     // `supported_compatibility()`: the schema versions and a code identity of the right shape (the
     // identity is the build's own; R-W9-26 masks it where it is printed).
     let supported: Vec<CompiledValue> = (VERSIONS.iter())

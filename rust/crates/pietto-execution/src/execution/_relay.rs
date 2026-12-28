@@ -45,18 +45,7 @@ pub struct RelayCloseHandle {
     _pending: PendingClose,
     _closed: std::sync::Mutex<bool>,
 }
-impl PartialEq for RelayCloseHandle {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RelayCloseHandle {}
-impl std::hash::Hash for RelayCloseHandle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RelayCloseHandle);
 impl RelayCloseHandle {
     /// py: line 30
     pub fn new(pending: PendingClose) -> Self {

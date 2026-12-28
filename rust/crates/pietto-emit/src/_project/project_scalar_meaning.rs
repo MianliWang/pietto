@@ -147,18 +147,7 @@ pub struct ScalarMeaningEntry {
     pub resolution: Resolution,
     pub law: Law,
 }
-impl PartialEq for ScalarMeaningEntry {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ScalarMeaningEntry {}
-impl std::hash::Hash for ScalarMeaningEntry {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ScalarMeaningEntry);
 impl std::fmt::Debug for ScalarMeaningEntry {
     /// The dataclass repr: `source_port`, `declared`, `canonical`, `resolution` are `repr=False`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,36 +163,14 @@ pub struct ScalarMeaningBundle {
     pub verification: Verification,
     pub entries: Vec<Arc<ScalarMeaningEntry>>,
 }
-impl PartialEq for ScalarMeaningBundle {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ScalarMeaningBundle {}
-impl std::hash::Hash for ScalarMeaningBundle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ScalarMeaningBundle);
 
 /// py: `_project/project_scalar_meaning.py:66`
 #[derive(Debug)]
 pub struct StatementClockMeaning {
     pub law: Arc<TimestampMeaning>,
 }
-impl PartialEq for StatementClockMeaning {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for StatementClockMeaning {}
-impl std::hash::Hash for StatementClockMeaning {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(StatementClockMeaning);
 
 /// py: `_project/project_scalar_meaning.py:74`
 pub static STATEMENT_CLOCK: LazyLock<Arc<StatementClockMeaning>> = LazyLock::new(|| {

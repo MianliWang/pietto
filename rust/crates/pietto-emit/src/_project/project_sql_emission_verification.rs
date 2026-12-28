@@ -948,18 +948,7 @@ impl std::fmt::Debug for _BlockScope {
         write!(f, "_BlockScope({})", self.r#use.r#ref.position)
     }
 }
-impl PartialEq for _BlockScope {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _BlockScope {}
-impl std::hash::Hash for _BlockScope {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_BlockScope);
 
 /// py: `_project/project_sql_emission_verification.py:3622`: an inline let body: a stage or
 /// result body with no unit name that is not final.
@@ -1010,18 +999,7 @@ impl std::fmt::Debug for _CaptureImage {
         write!(f, "_CaptureImage({})", self.capture.r#ref.position)
     }
 }
-impl PartialEq for _CaptureImage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _CaptureImage {}
-impl std::hash::Hash for _CaptureImage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_CaptureImage);
 
 /// `len(unit.columns)`.
 fn unit_len(unit: &Unit) -> usize {

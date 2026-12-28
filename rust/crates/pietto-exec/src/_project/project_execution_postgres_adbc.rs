@@ -273,18 +273,7 @@ pub struct PostgresADBCExecution {
     _internal_bytes: Cell<i64>,
     pub(crate) _guard_bytes: AtomicI64,
 }
-impl PartialEq for PostgresADBCExecution {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PostgresADBCExecution {}
-impl std::hash::Hash for PostgresADBCExecution {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PostgresADBCExecution);
 
 /// `tuple(map(atom, a)) == tuple(map(atom, b))` (an unconvertible value raises).
 fn atoms_equal(a: &[PyValue], b: &[PyValue]) -> Result<bool, OwnerError> {

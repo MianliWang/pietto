@@ -161,18 +161,7 @@ pub struct ProjectValuesRelation {
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub schema: Option<Arc<ProjectRowSchema>>,
 }
-impl PartialEq for ProjectValuesRelation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectValuesRelation {}
-impl std::hash::Hash for ProjectValuesRelation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectValuesRelation);
 impl ProjectValuesRelation {
     /// py: line 90 (with `__post_init__`, line 103)
     #[must_use]

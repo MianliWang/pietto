@@ -67,18 +67,7 @@ pub struct ProjectIRJoinInputCorrespondence {
     pub source_properties: Arc<ProjectIROutputRelationalProperties>,
     pub producer: Option<Arc<ProjectDeclarationOccurrence>>,
 }
-impl PartialEq for ProjectIRJoinInputCorrespondence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRJoinInputCorrespondence {}
-impl std::hash::Hash for ProjectIRJoinInputCorrespondence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRJoinInputCorrespondence);
 
 /// py: `_project/project_query_block_ir_algebra.py:76`
 pub struct ProjectIRComposedJoin {
@@ -89,18 +78,7 @@ pub struct ProjectIRComposedJoin {
     pub inputs: Vec<Arc<ProjectIRJoinInputCorrespondence>>,
     pub output: Arc<ProjectIRJoinRowOutput>,
 }
-impl PartialEq for ProjectIRComposedJoin {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRComposedJoin {}
-impl std::hash::Hash for ProjectIRComposedJoin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRComposedJoin);
 impl ProjectIRComposedJoin {
     /// py: line 85
     pub fn input_uses(&self) -> Vec<Arc<ProjectIRJoinInputUseOccurrence>> {
@@ -118,18 +96,7 @@ pub struct ProjectIRComposedJoinPrefix {
     pub final_join: Arc<ProjectIRComposedJoin>,
     pub ref_images: Vec<(IrRef, IrRef)>,
 }
-impl PartialEq for ProjectIRComposedJoinPrefix {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRComposedJoinPrefix {}
-impl std::hash::Hash for ProjectIRComposedJoinPrefix {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRComposedJoinPrefix);
 impl ProjectIRComposedJoinPrefix {
     /// py: line 100
     pub fn nodes(&self) -> Vec<Arc<ProjectIRPlanNodeOccurrence>> {

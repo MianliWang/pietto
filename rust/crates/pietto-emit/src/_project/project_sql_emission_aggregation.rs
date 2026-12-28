@@ -263,23 +263,6 @@ pub fn _present<T>(value: Option<&T>) -> &'static str {
     if value.is_none() { "none" } else { "present" }
 }
 
-/// Python identity (`eq=False`) for the stage nodes.
-macro_rules! identity {
-    ($($t:ident),*) => {$(
-        impl PartialEq for $t {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $t {}
-        impl std::hash::Hash for $t {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        }
-    )*};
-}
-
 /// A stage's plan aggregation, or on the compiled path its `CompiledAggregateSubject`.
 pub type AggregationObject = OrCompiled<ProjectSQLAggregation, CompiledAggregateSubject>;
 /// A key column's plan group key, or on the compiled path its `CompiledAggregateSubject`.
@@ -506,7 +489,7 @@ impl AggregateStage {
     }
 }
 
-identity!(
+pyvalue::identity_eq!(
     AggregateOrigin,
     AggregateKeyColumn,
     AggregateValueColumn,
@@ -2684,18 +2667,7 @@ pub fn build_projections(
 pub struct CompiledAggregateSubject {
     pub r#ref: Arc<CompiledIRReference>,
 }
-impl PartialEq for CompiledAggregateSubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledAggregateSubject {}
-impl std::hash::Hash for CompiledAggregateSubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledAggregateSubject);
 
 /// py: `_project/project_sql_emission_aggregation.py:2407`
 pub const _RANKED_UNIT_RECORDS: &[&str] = &[

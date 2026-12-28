@@ -1056,18 +1056,7 @@ pub struct ResultBatch {
     pub _rows: i64,
     pub _closed: AtomicBool,
 }
-impl PartialEq for ResultBatch {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ResultBatch {}
-impl std::hash::Hash for ResultBatch {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ResultBatch);
 impl ResultBatch {
     /// py: line 195: the public constructor refuses (`TypeError` with this text).
     ///
@@ -1166,18 +1155,7 @@ pub struct ResultHandle {
     pub _finalizer: Mutex<bool>,
     pub _recorded: Mutex<Option<Failure>>,
 }
-impl PartialEq for ResultHandle {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ResultHandle {}
-impl std::hash::Hash for ResultHandle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ResultHandle);
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

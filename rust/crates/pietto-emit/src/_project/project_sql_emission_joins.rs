@@ -114,18 +114,7 @@ pub struct JoinInput {
     /// Whether the statement leaves out a field of this input that is None in none of its rows.
     pub lost_field: bool,
 }
-impl PartialEq for JoinInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for JoinInput {}
-impl std::hash::Hash for JoinInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(JoinInput);
 
 /// py: `_project/project_sql_emission_joins.py:75`
 pub struct JoinEquality {
@@ -137,18 +126,7 @@ pub struct JoinEquality {
     pub left_scope: Option<Arc<SQLSymbol>>,
     pub right_scope: Option<Arc<SQLSymbol>>,
 }
-impl PartialEq for JoinEquality {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for JoinEquality {}
-impl std::hash::Hash for JoinEquality {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(JoinEquality);
 
 /// py: `_project/project_sql_emission_joins.py:88`
 pub struct JoinColumn {
@@ -161,18 +139,7 @@ pub struct JoinColumn {
     pub scope: Option<Arc<SQLSymbol>>,
     pub read: std::sync::Arc<crate::_project::project_sql_emission_rows::StageColumn>,
 }
-impl PartialEq for JoinColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for JoinColumn {}
-impl std::hash::Hash for JoinColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(JoinColumn);
 
 /// py: `_project/project_sql_emission_joins.py:102`
 #[derive(Clone)]
@@ -347,18 +314,7 @@ impl JoinOutput {
 }
 
 name_debug!(JoinInput, JoinEquality, JoinColumn, JoinBody);
-impl PartialEq for JoinBody {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for JoinBody {}
-impl std::hash::Hash for JoinBody {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(JoinBody);
 
 /// py: `_project/project_sql_emission_joins.py:117`
 /// Ordered JOIN occurrences per definition, exactly as the plan retained them.
@@ -1025,36 +981,14 @@ pub struct CompiledJoinSubject {
     pub kind: pietto_ast::ast_nodes::AuthoredJoinKind,
     pub on: Option<Arc<CompiledIRReference>>,
 }
-impl PartialEq for CompiledJoinSubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledJoinSubject {}
-impl std::hash::Hash for CompiledJoinSubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledJoinSubject);
 
 /// py: `_project/project_sql_emission_joins.py:546`
 #[derive(Debug)]
 pub struct CompiledJoinPart {
     pub r#ref: Arc<CompiledIRReference>,
 }
-impl PartialEq for CompiledJoinPart {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledJoinPart {}
-impl std::hash::Hash for CompiledJoinPart {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledJoinPart);
 
 /// One input's image to `build_compiled_unit`: `(producer, source, symbol, columns, use)` as
 /// `_emit_compiled` gathers them (the producer, the compiled source's reference when it is

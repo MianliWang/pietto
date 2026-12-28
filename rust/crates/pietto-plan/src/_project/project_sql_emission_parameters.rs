@@ -359,18 +359,7 @@ pub struct NativeUse {
     pub server_index: i64,
     pub parameter: Option<Parameter>,
 }
-impl PartialEq for NativeUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for NativeUse {}
-impl std::hash::Hash for NativeUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(NativeUse);
 
 /// py: `_project/project_sql_emission_parameters.py:92`
 #[derive(Debug)]
@@ -379,18 +368,7 @@ pub struct SQLLiteral {
     pub site: Site,
     pub value: PyValue,
 }
-impl PartialEq for SQLLiteral {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLLiteral {}
-impl std::hash::Hash for SQLLiteral {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLLiteral);
 
 /// py: `_project/project_sql_emission_parameters.py:99`
 /// One contextual typed NULL that never becomes a bound native value.
@@ -399,18 +377,7 @@ pub struct SQLNull {
     pub original: Original,
     pub site: Site,
 }
-impl PartialEq for SQLNull {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLNull {}
-impl std::hash::Hash for SQLNull {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLNull);
 
 /// py: `_project/project_sql_emission_parameters.py:107`
 #[derive(Debug)]
@@ -420,18 +387,7 @@ pub struct SQLParameter {
     pub fixed: Fixed,
     pub r#use: Arc<NativeUse>,
 }
-impl PartialEq for SQLParameter {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLParameter {}
-impl std::hash::Hash for SQLParameter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLParameter);
 
 /// py: `_project/project_sql_emission_parameters.py:115`
 #[derive(Debug)]
@@ -458,18 +414,7 @@ pub fn enum_type(storage: &RealizationDict) -> Option<String> {
     };
     Some(format!("\"{}\".\"{}\"", name("schema")?, name("name")?))
 }
-impl PartialEq for SQLAnchor {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLAnchor {}
-impl std::hash::Hash for SQLAnchor {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLAnchor);
 
 /// py: `_project/project_sql_emission_parameters.py:122`
 #[derive(Debug)]
@@ -477,18 +422,7 @@ pub struct SQLUnary {
     pub original: Original,
     pub operand: SQLAnchorOrSQLUnary,
 }
-impl PartialEq for SQLUnary {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLUnary {}
-impl std::hash::Hash for SQLUnary {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLUnary);
 
 /// py: `_project/project_sql_emission_parameters.py:128`
 #[derive(Debug)]
@@ -497,18 +431,7 @@ pub struct LiteralOrigin {
     pub export: OriginPort,
     pub terminal: OriginPort,
 }
-impl PartialEq for LiteralOrigin {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for LiteralOrigin {}
-impl std::hash::Hash for LiteralOrigin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(LiteralOrigin);
 
 /// `(signs, leaf)`: the `+`/`-` unaries outermost first, then the literal they sign.
 pub type Chain = (Vec<Original>, Original);

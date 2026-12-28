@@ -1,7 +1,7 @@
 //! Differential test of `build_compiled_result_body` (py `project_sql_emission_results.py:1083`)
 //! against the oracle.
 //!
-//! `tests/fixtures/compiled_result_body.jsonl` (`tools/emit/dump_compiled_result_body.py`, cut to
+//! `tests/vectors/compiled_result_body.jsonl.zst` (`tools/emit/dump_compiled_result_body.py`, cut to
 //! its first payloads) holds golden bundle payloads and every oracle call over them, plus each
 //! call under the dump's mutations (DISTINCT, LIMIT, ordering, outputs, order reads, family);
 //! `PIETTO_COMPILED_RESULT_BODY=<file>` runs a full dump instead. Each call rebuilds the
@@ -491,10 +491,10 @@ fn cell(
 
 #[test]
 fn compiled_result_body_matches_the_oracle() {
-    let fixture = match std::env::var("PIETTO_COMPILED_RESULT_BODY") {
-        Ok(path) => std::fs::read_to_string(path).expect("dump"),
-        Err(_) => include_str!("fixtures/compiled_result_body.jsonl").to_owned(),
-    };
+    let fixture = crate::vectors::oracle_text(
+        "PIETTO_COMPILED_RESULT_BODY",
+        "compiled_result_body.jsonl.zst",
+    );
     let mut plans = HashMap::new();
     let (mut checked, mut mismatched) = (0, Vec::new());
     for (index, line) in fixture.lines().enumerate() {

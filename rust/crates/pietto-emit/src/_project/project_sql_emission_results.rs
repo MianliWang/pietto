@@ -623,23 +623,7 @@ impl ResultLimit {
     }
 }
 
-/// Python identity (`eq=False`) equality and hash.
-macro_rules! identity {
-    ($($t:ty),* $(,)?) => {
-        $(impl PartialEq for $t {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $t {}
-        impl std::hash::Hash for $t {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        })*
-    };
-}
-identity!(
+pyvalue::identity_eq!(
     RowResultUse,
     ResultStage,
     ResultColumn,
@@ -1844,18 +1828,7 @@ pub struct CompiledResultBoundary {
     pub r#ref: Arc<CompiledIRReference>,
     pub value: Option<i64>,
 }
-impl PartialEq for CompiledResultBoundary {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledResultBoundary {}
-impl std::hash::Hash for CompiledResultBoundary {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledResultBoundary);
 
 /// py: `_project/project_sql_emission_results.py:1077`
 #[derive(Debug)]
@@ -1865,18 +1838,7 @@ pub struct CompiledResultPort {
     pub source: PortObject,
     pub ordinal: i64,
 }
-impl PartialEq for CompiledResultPort {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledResultPort {}
-impl std::hash::Hash for CompiledResultPort {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledResultPort);
 
 /// A compiled result unit's input column (`_emit_compiled` hands carried, value and nested
 /// group columns): `(ordinal, export, read, symbol, label, column)`; `read` is None for a value

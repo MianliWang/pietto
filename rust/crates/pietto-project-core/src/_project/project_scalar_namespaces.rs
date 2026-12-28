@@ -133,18 +133,7 @@ pub struct ProjectJoinedLetOccurrence {
     pub owner: Arc<crate::_project::module_catalog::ProjectDeclarationOccurrence>,
     pub expression: Expr,
 }
-impl PartialEq for ProjectJoinedLetOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedLetOccurrence {}
-impl std::hash::Hash for ProjectJoinedLetOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedLetOccurrence);
 impl ProjectJoinedLetOccurrence {
     /// py: line 120 (`__post_init__`)
     pub fn new(
@@ -227,18 +216,7 @@ pub struct ProjectJoinedScalarNamespace {
     pub unadmitted_types: NameTypes,
     pub projection_aliases: Vec<crate::py::Object>,
 }
-impl PartialEq for ProjectJoinedScalarNamespace {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedScalarNamespace {}
-impl std::hash::Hash for ProjectJoinedScalarNamespace {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedScalarNamespace);
 impl ProjectJoinedScalarNamespace {
     /// py: line 167 (`__post_init__`)
     pub fn new(
@@ -454,18 +432,7 @@ pub struct ProjectJoinedLetValue {
     pub existence_values: Vec<Arc<ProjectAnyValue>>,
     pub predicate_expression: Option<Record>,
 }
-impl PartialEq for ProjectJoinedLetValue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedLetValue {}
-impl std::hash::Hash for ProjectJoinedLetValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedLetValue);
 impl ProjectJoinedLetValue {
     /// py: line 260
     pub fn normalized_expression(&self) -> Expr {
@@ -586,18 +553,7 @@ pub struct ProjectJoinedLetReferenceResolution {
     pub reference: Arc<ProjectScalarReferenceOccurrence>,
     pub target: Arc<ProjectJoinedLetValue>,
 }
-impl PartialEq for ProjectJoinedLetReferenceResolution {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedLetReferenceResolution {}
-impl std::hash::Hash for ProjectJoinedLetReferenceResolution {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedLetReferenceResolution);
 impl ProjectJoinedLetReferenceResolution {
     /// py: line 346 (`__post_init__`)
     pub fn new(
@@ -923,18 +879,7 @@ pub struct ProjectConcreteJoinedNamespaceExpression {
     pub existence_values: Vec<Arc<ProjectAnyValue>>,
     pub predicate_expression: Option<Record>,
 }
-impl PartialEq for ProjectConcreteJoinedNamespaceExpression {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteJoinedNamespaceExpression {}
-impl std::hash::Hash for ProjectConcreteJoinedNamespaceExpression {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteJoinedNamespaceExpression);
 impl ProjectConcreteJoinedNamespaceExpression {
     /// py: line 507
     pub fn normalized_expression(&self) -> Expr {
@@ -991,18 +936,7 @@ pub struct ProjectNonConcreteJoinedNamespaceExpression {
     pub predicate_expression: Option<Record>,
     pub value_type: (),
 }
-impl PartialEq for ProjectNonConcreteJoinedNamespaceExpression {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteJoinedNamespaceExpression {}
-impl std::hash::Hash for ProjectNonConcreteJoinedNamespaceExpression {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteJoinedNamespaceExpression);
 impl ProjectNonConcreteJoinedNamespaceExpression {
     /// The analysis of a SELECT item that is only None, with the types of `type_unread_none`.
     #[must_use]
@@ -1622,18 +1556,7 @@ pub struct ProjectConcreteJoinedLetNamespaces {
     pub post_let: Arc<ProjectJoinedScalarNamespace>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
-impl PartialEq for ProjectConcreteJoinedLetNamespaces {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteJoinedLetNamespaces {}
-impl std::hash::Hash for ProjectConcreteJoinedLetNamespaces {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteJoinedLetNamespaces);
 impl ProjectConcreteJoinedLetNamespaces {
     /// py: line 1048
     pub fn __post_init__(&self) {
@@ -1685,18 +1608,7 @@ pub struct ProjectNonConcreteJoinedLetNamespaces {
     pub unadmitted_value_types: NameTypes,
     pub post_let: (),
 }
-impl PartialEq for ProjectNonConcreteJoinedLetNamespaces {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteJoinedLetNamespaces {}
-impl std::hash::Hash for ProjectNonConcreteJoinedLetNamespaces {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteJoinedLetNamespaces);
 impl ProjectNonConcreteJoinedLetNamespaces {
     /// py: line 1109
     pub fn __post_init__(&self) {

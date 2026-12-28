@@ -66,18 +66,7 @@ pub struct ExecutionSlot {
     pub tag: String,
     pub original: Slot,
 }
-impl PartialEq for ExecutionSlot {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionSlot {}
-impl std::hash::Hash for ExecutionSlot {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionSlot);
 
 /// py: `_project/project_execution_template.py:47`
 /// One header parameter of a template; a binding gives every one a value.
@@ -90,18 +79,7 @@ pub struct ExecutionParameter {
     /// The declared (precision, scale) of a Decimal(p, s) parameter.
     pub decimal: Option<(i64, i64)>,
 }
-impl PartialEq for ExecutionParameter {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionParameter {}
-impl std::hash::Hash for ExecutionParameter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionParameter);
 
 /// py: `_project/project_execution_template.py:60`
 #[derive(Clone)]
@@ -122,18 +100,7 @@ impl std::fmt::Debug for ExecutionTemplate {
         f.write_str("ExecutionTemplate")
     }
 }
-impl PartialEq for ExecutionTemplate {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionTemplate {}
-impl std::hash::Hash for ExecutionTemplate {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionTemplate);
 
 /// py: `_project/project_execution_template.py:69`
 pub struct ExecutionBinding {
@@ -147,18 +114,7 @@ pub struct ExecutionBinding {
     /// Header parameter values in header order (empty without a header).
     pub parameters: Vec<PyValue>,
 }
-impl PartialEq for ExecutionBinding {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionBinding {}
-impl std::hash::Hash for ExecutionBinding {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionBinding);
 
 use pyvalue::decimal::PyDecimal;
 use pyvalue::uuid::uuid4_hex;

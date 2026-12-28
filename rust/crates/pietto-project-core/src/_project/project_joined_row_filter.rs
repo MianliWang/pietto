@@ -183,18 +183,7 @@ pub struct ProjectJoinedRowFilterPreservationWitness {
     pub input_property_bridge: Arc<ProjectJoinedRowPropertyBridge>,
     pub multiplicity: ProjectJoinedRowMultiplicity,
 }
-impl PartialEq for ProjectJoinedRowFilterPreservationWitness {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedRowFilterPreservationWitness {}
-impl std::hash::Hash for ProjectJoinedRowFilterPreservationWitness {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedRowFilterPreservationWitness);
 impl ProjectJoinedRowFilterPreservationWitness {
     /// py: line 109 (`__post_init__`)
     pub fn new(joined_semantics: Joined) -> Arc<Self> {
@@ -328,18 +317,7 @@ pub struct ProjectConcreteJoinedRowFilter {
     /// What its WHERE can be, by the inputs that are NULL-extended and those that may be.
     pub(crate) where_answers: Mutex<HashMap<(UseSet, UseSet), Arc<Answer>>>,
 }
-impl PartialEq for ProjectConcreteJoinedRowFilter {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteJoinedRowFilter {}
-impl std::hash::Hash for ProjectConcreteJoinedRowFilter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteJoinedRowFilter);
 impl ProjectConcreteJoinedRowFilter {
     /// py: line 211 (`__post_init__`)
     pub fn new(
@@ -510,18 +488,7 @@ pub struct ProjectNonConcreteJoinedRowFilter {
     pub preservation: (),
     pub fields: Vec<Arc<ProjectJoinedRowFieldSemantics>>,
 }
-impl PartialEq for ProjectNonConcreteJoinedRowFilter {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteJoinedRowFilter {}
-impl std::hash::Hash for ProjectNonConcreteJoinedRowFilter {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteJoinedRowFilter);
 impl ProjectNonConcreteJoinedRowFilter {
     /// py: line 311 (`__post_init__`). The reason/diagnostics re-derivation
     /// (aggregate and Bool checks rebuilt and compared) is not ported: the
@@ -736,18 +703,7 @@ pub struct ProjectJoinedRowFilterSet {
     pub results: Vec<ProjectJoinedRowFilterResult>,
     pub current_semantics: Option<Joined>,
 }
-impl PartialEq for ProjectJoinedRowFilterSet {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedRowFilterSet {}
-impl std::hash::Hash for ProjectJoinedRowFilterSet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedRowFilterSet);
 impl ProjectJoinedRowFilterSet {
     /// py: line 488 (`__post_init__`)
     pub fn new(

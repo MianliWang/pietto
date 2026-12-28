@@ -5402,18 +5402,7 @@ impl std::fmt::Debug for CompiledProjectInput {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for CompiledProjectInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledProjectInput {}
-impl std::hash::Hash for CompiledProjectInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledProjectInput);
 impl CompiledProjectInput {
     /// py: line 4237 (the dataclass and its `__post_init__`). Python's exact-type
     /// `COMPILED_INPUT` refusal has no Rust image (`description` is typed).

@@ -3,7 +3,6 @@
 //! catalog and its captured PG18 nested-view qualification, as ADBC or Psycopg evidence, and
 //! their damages. `PIETTO_PG_CATALOG=<file>` runs another dump.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_exec::_project::project_execution_postgres::PostgresCatalogReply;
@@ -176,11 +175,7 @@ fn tagged(value: &PyValue) -> Value {
 
 #[test]
 fn verify_catalog_matches_the_oracle() {
-    let path = std::env::var("PIETTO_PG_CATALOG").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pg_catalog.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_PG_CATALOG", "pg_catalog.jsonl.zst");
     let (mut accepted, mut refused) = (0, 0);
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

@@ -324,18 +324,7 @@ pub struct MySQLExecution {
     /// The attempt runs a second time ([`SECOND_RUN`]).
     _second_run: bool,
 }
-impl PartialEq for MySQLExecution {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for MySQLExecution {}
-impl std::hash::Hash for MySQLExecution {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(MySQLExecution);
 
 fn result_row(row: Row) -> Vec<Value> {
     row.into_iter().map(result_value).collect()

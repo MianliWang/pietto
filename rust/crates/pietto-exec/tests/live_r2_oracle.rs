@@ -24,6 +24,9 @@
 //! The fixtures' MySQL texts carry the statement's optimizer hint, added by hand.
 #![recursion_limit = "1024"]
 
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -735,12 +738,7 @@ fn enter_inputs() {
 #[test]
 fn live_r2_refinements_match_the_oracle() {
     let _floats = pietto_syntax::forge_float_literals::read();
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let path = std::env::var("PIETTO_LIVE_R2").map_or_else(
-        |_| manifest.join("tests/fixtures/live_r2.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(&path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_LIVE_R2", "live_r2.jsonl.zst");
     enter_inputs();
     let (mut lines, mut facts, mut pending, mut failures) = (0, 0, 0, Vec::new());
     for raw in data.lines() {
@@ -820,9 +818,7 @@ fn live_r2_refinements_match_the_oracle() {
 /// facts and another bundle, and none when either has no bundle.
 #[test]
 fn a_stored_attempt_takes_only_its_own_bundle() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data =
-        std::fs::read_to_string(manifest.join("tests/fixtures/live_r2.jsonl")).expect("data");
+    let data = crate::vectors::stored("live_r2.jsonl.zst");
     enter_inputs();
     let mut checked = 0;
     for raw in data.lines() {
@@ -916,9 +912,7 @@ impl CompiledOwner for Owner {
 /// of a checked owner, then each refusal the owner's attributes reach.
 #[test]
 fn compiled_owner_facts() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data =
-        std::fs::read_to_string(manifest.join("tests/fixtures/live_r2.jsonl")).expect("fixture");
+    let data = crate::vectors::stored("live_r2.jsonl.zst");
     enter_inputs();
     // The first input whose live R2 refinement prepares (a compiled window's lowering is
     // pending: exec2's shortcut).

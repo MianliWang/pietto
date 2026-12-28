@@ -422,24 +422,7 @@ pub const GENERATED_ROLES: &[ProjectSQLOriginRole] = &[
     R::BindUse,
 ];
 
-/// Python identity (`eq=False`): equal only to itself.
-macro_rules! identity {
-    ($($ty:ident),+ $(,)?) => {$(
-        impl PartialEq for $ty {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $ty {}
-        impl Hash for $ty {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        }
-    )+};
-}
-
-identity!(
+pyvalue::identity_eq!(
     ProjectSQLSourcePosition,
     ProjectSQLMappedSource,
     ProjectSQLSourceSite,

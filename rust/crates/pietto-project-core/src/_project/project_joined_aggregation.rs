@@ -433,18 +433,7 @@ pub struct ProjectJoinedGroupKeyOccurrence {
     pub field_semantics: Arc<ProjectJoinedRowFieldSemantics>,
     pub value_type: Arc<ValueType>,
 }
-impl PartialEq for ProjectJoinedGroupKeyOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedGroupKeyOccurrence {}
-impl std::hash::Hash for ProjectJoinedGroupKeyOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedGroupKeyOccurrence);
 impl ProjectJoinedGroupKeyOccurrence {
     /// py: line 275
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -490,18 +479,7 @@ pub struct ProjectJoinedComputedGroupKeyOccurrence {
     pub field_dependencies: Vec<Arc<ProjectJoinedRowFieldSemantics>>,
     pub value_type: Arc<ValueType>,
 }
-impl PartialEq for ProjectJoinedComputedGroupKeyOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedComputedGroupKeyOccurrence {}
-impl std::hash::Hash for ProjectJoinedComputedGroupKeyOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedComputedGroupKeyOccurrence);
 impl ProjectJoinedComputedGroupKeyOccurrence {
     /// py: line 327
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -575,18 +553,7 @@ pub struct ProjectJoinedGroupKeyIssue {
     pub duplicate_of: Option<ProjectJoinedAnyGroupKey>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
-impl PartialEq for ProjectJoinedGroupKeyIssue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedGroupKeyIssue {}
-impl std::hash::Hash for ProjectJoinedGroupKeyIssue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedGroupKeyIssue);
 impl ProjectJoinedGroupKeyIssue {
     /// py: line 412
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -698,18 +665,7 @@ pub struct ProjectJoinedAggregateFieldDependency {
     pub let_path: Vec<Arc<ProjectJoinedLetValue>>,
     pub field_semantics: Arc<ProjectJoinedRowFieldSemantics>,
 }
-impl PartialEq for ProjectJoinedAggregateFieldDependency {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedAggregateFieldDependency {}
-impl std::hash::Hash for ProjectJoinedAggregateFieldDependency {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedAggregateFieldDependency);
 impl ProjectJoinedAggregateFieldDependency {
     /// py: line 485
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -749,18 +705,7 @@ pub struct ProjectJoinedAggregateOccurrence {
     pub extra_argument_analyses: Vec<ProjectJoinedNamespaceExpressionResult>,
     pub result_value_type: Arc<ValueType>,
 }
-impl PartialEq for ProjectJoinedAggregateOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedAggregateOccurrence {}
-impl std::hash::Hash for ProjectJoinedAggregateOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedAggregateOccurrence);
 use crate::_project::model::{type_error, value_error};
 
 type Checked<T> = Result<T, pyvalue::PyError>;
@@ -938,18 +883,7 @@ pub struct ProjectJoinedAggregateIssue {
     pub argument_analysis: Option<ProjectJoinedNamespaceExpressionResult>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
-impl PartialEq for ProjectJoinedAggregateIssue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedAggregateIssue {}
-impl std::hash::Hash for ProjectJoinedAggregateIssue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedAggregateIssue);
 impl ProjectJoinedAggregateIssue {
     /// py: line 634
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -2320,18 +2254,7 @@ pub struct ProjectJoinedStageOutputOccurrence {
     pub composition_aggregates: Vec<Arc<ProjectJoinedAggregateOccurrence>>,
     pub composition_group_keys: IndexMap<Expr, ProjectJoinedAnyGroupKey>,
 }
-impl PartialEq for ProjectJoinedStageOutputOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedStageOutputOccurrence {}
-impl std::hash::Hash for ProjectJoinedStageOutputOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedStageOutputOccurrence);
 #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 impl ProjectJoinedStageOutputOccurrence {
     /// # Errors
@@ -2650,18 +2573,7 @@ pub struct ProjectJoinedSelectedOutputIssue {
     pub kind: ProjectJoinedSelectedOutputIssueKind,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
-impl PartialEq for ProjectJoinedSelectedOutputIssue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedSelectedOutputIssue {}
-impl std::hash::Hash for ProjectJoinedSelectedOutputIssue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedSelectedOutputIssue);
 impl ProjectJoinedSelectedOutputIssue {
     /// py: line 1588
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -3374,18 +3286,7 @@ pub struct ProjectJoinedGroupProtection {
     pub determinations: Vec<Arc<ProjectIROutputDeterminationResult>>,
     pub protected_factors: Vec<ProjectGrainFactorIdentity>,
 }
-impl PartialEq for ProjectJoinedGroupProtection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedGroupProtection {}
-impl std::hash::Hash for ProjectJoinedGroupProtection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedGroupProtection);
 impl ProjectJoinedGroupProtection {
     /// py: line 2042
     pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
@@ -4895,18 +4796,7 @@ pub struct ProjectJoinedAggregateGrainLinkage {
     pub multiplicity_risks: Vec<ProjectMultiFactMultiplicityRisk>,
     pub requirements: Vec<ProjectMultiFactRequirement>,
 }
-impl PartialEq for ProjectJoinedAggregateGrainLinkage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedAggregateGrainLinkage {}
-impl std::hash::Hash for ProjectJoinedAggregateGrainLinkage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedAggregateGrainLinkage);
 
 fn _risks_and_requirements(
     fanout: bool,
@@ -5298,18 +5188,7 @@ pub struct ProjectJoinedAggregatePairLinkage {
     pub multiplicity_risks: Vec<ProjectMultiFactMultiplicityRisk>,
     pub requirements: Vec<ProjectMultiFactRequirement>,
 }
-impl PartialEq for ProjectJoinedAggregatePairLinkage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedAggregatePairLinkage {}
-impl std::hash::Hash for ProjectJoinedAggregatePairLinkage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedAggregatePairLinkage);
 impl ProjectJoinedAggregatePairLinkage {
     /// py: line 3530
     pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
@@ -5425,18 +5304,7 @@ pub struct ProjectJoinedSatisfyingOutputReference {
     pub expression: Id<NameExpr>,
     pub output: Arc<ProjectJoinedStageOutputOccurrence>,
 }
-impl PartialEq for ProjectJoinedSatisfyingOutputReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedSatisfyingOutputReference {}
-impl std::hash::Hash for ProjectJoinedSatisfyingOutputReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedSatisfyingOutputReference);
 impl ProjectJoinedSatisfyingOutputReference {
     /// py: line 3650
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -5456,18 +5324,7 @@ pub struct ProjectJoinedSatisfyingAggregateReference {
     pub expression: Id<CallExpr>,
     pub aggregate: Arc<ProjectJoinedAggregateOccurrence>,
 }
-impl PartialEq for ProjectJoinedSatisfyingAggregateReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedSatisfyingAggregateReference {}
-impl std::hash::Hash for ProjectJoinedSatisfyingAggregateReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedSatisfyingAggregateReference);
 impl ProjectJoinedSatisfyingAggregateReference {
     /// py: line 3664
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -5585,18 +5442,7 @@ pub struct ProjectJoinedSatisfyingAnalysis {
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub retention_effects: Vec<Arc<ProjectJoinedRowRetentionEffect>>,
 }
-impl PartialEq for ProjectJoinedSatisfyingAnalysis {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedSatisfyingAnalysis {}
-impl std::hash::Hash for ProjectJoinedSatisfyingAnalysis {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedSatisfyingAnalysis);
 impl ProjectJoinedSatisfyingAnalysis {
     /// py: line 3734
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -6396,18 +6242,7 @@ pub struct ProjectJoinedPostAggregateNamespace {
     pub outputs: Vec<Arc<ProjectJoinedStageOutputOccurrence>>,
     pub input_namespace: Option<Arc<ProjectJoinedScalarNamespace>>,
 }
-impl PartialEq for ProjectJoinedPostAggregateNamespace {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedPostAggregateNamespace {}
-impl std::hash::Hash for ProjectJoinedPostAggregateNamespace {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedPostAggregateNamespace);
 impl ProjectJoinedPostAggregateNamespace {
     /// py: line 4343 (`__post_init__` sets the `init=False` `input_namespace`)
     pub fn new(
@@ -6481,18 +6316,7 @@ pub struct ProjectConcreteJoinedAggregation {
     pub post_aggregate: Arc<ProjectJoinedPostAggregateNamespace>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
-impl PartialEq for ProjectConcreteJoinedAggregation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteJoinedAggregation {}
-impl std::hash::Hash for ProjectConcreteJoinedAggregation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteJoinedAggregation);
 impl ProjectConcreteJoinedAggregation {
     /// py: line 4397
     pub fn __post_init__(&self, ast: &Ast) -> Result<(), pyvalue::PyError> {
@@ -6643,18 +6467,7 @@ pub struct ProjectNonConcreteJoinedAggregation {
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub post_aggregate: (),
 }
-impl PartialEq for ProjectNonConcreteJoinedAggregation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteJoinedAggregation {}
-impl std::hash::Hash for ProjectNonConcreteJoinedAggregation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteJoinedAggregation);
 impl ProjectNonConcreteJoinedAggregation {
     /// A terminal with every stage field empty (the Python defaults).
     fn empty(
@@ -7136,18 +6949,7 @@ pub struct ProjectJoinedAggregationSet {
     pub filter_set: Arc<ProjectJoinedRowFilterSet>,
     pub results: Vec<ProjectJoinedAggregationResult>,
 }
-impl PartialEq for ProjectJoinedAggregationSet {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectJoinedAggregationSet {}
-impl std::hash::Hash for ProjectJoinedAggregationSet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectJoinedAggregationSet);
 impl ProjectJoinedAggregationSet {
     /// py: line 4853
     pub fn __post_init__(&self) -> Result<(), pyvalue::PyError> {
@@ -7404,18 +7206,7 @@ pub struct CompiledAggregateFieldDependency {
     pub introduction_use: Arc<CompiledGrainUse>,
     pub input_field: Arc<ProjectIROutputFieldOccurrence>,
 }
-impl PartialEq for CompiledAggregateFieldDependency {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledAggregateFieldDependency {}
-impl std::hash::Hash for CompiledAggregateFieldDependency {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledAggregateFieldDependency);
 
 /// py: `_project/project_joined_aggregation.py:4970` (`eq=False`: identity)
 pub struct CompiledAggregateOccurrence {
@@ -7425,18 +7216,7 @@ pub struct CompiledAggregateOccurrence {
     pub arguments: Vec<Arc<CompiledIRReference>>,
     pub field_dependencies: Vec<Arc<CompiledAggregateFieldDependency>>,
 }
-impl PartialEq for CompiledAggregateOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledAggregateOccurrence {}
-impl std::hash::Hash for CompiledAggregateOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledAggregateOccurrence);
 
 /// py: `_project/project_joined_aggregation.py:4979` (`eq=False`: identity)
 pub struct CompiledGroupProtection {
@@ -7450,18 +7230,7 @@ pub struct CompiledGroupProtection {
     pub determinations: Vec<Arc<ProjectIROutputDeterminationResult>>,
     pub protected_factors: Vec<ProjectGrainFactorIdentity>,
 }
-impl PartialEq for CompiledGroupProtection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledGroupProtection {}
-impl std::hash::Hash for CompiledGroupProtection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledGroupProtection);
 
 /// py: `_project/project_joined_aggregation.py:4992` (`eq=False`: identity)
 pub struct CompiledAggregateGrainLinkage {
@@ -7479,18 +7248,7 @@ pub struct CompiledAggregateGrainLinkage {
     pub multiplicity_risks: Vec<ProjectMultiFactMultiplicityRisk>,
     pub requirements: Vec<ProjectMultiFactRequirement>,
 }
-impl PartialEq for CompiledAggregateGrainLinkage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledAggregateGrainLinkage {}
-impl std::hash::Hash for CompiledAggregateGrainLinkage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledAggregateGrainLinkage);
 
 /// py: `_project/project_joined_aggregation.py:5009` (`eq=False`: identity)
 pub struct CompiledAggregatePairLinkage {
@@ -7504,18 +7262,7 @@ pub struct CompiledAggregatePairLinkage {
     pub multiplicity_risks: Vec<ProjectMultiFactMultiplicityRisk>,
     pub requirements: Vec<ProjectMultiFactRequirement>,
 }
-impl PartialEq for CompiledAggregatePairLinkage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledAggregatePairLinkage {}
-impl std::hash::Hash for CompiledAggregatePairLinkage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledAggregatePairLinkage);
 
 /// One item of `CompiledAggregateEvidence.risks`: a protection, a grain linkage or a pair.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -7534,18 +7281,7 @@ pub struct CompiledAggregateEvidence {
     pub grain_linkages: Vec<Arc<CompiledAggregateGrainLinkage>>,
     pub pair_linkages: Vec<Arc<CompiledAggregatePairLinkage>>,
 }
-impl PartialEq for CompiledAggregateEvidence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledAggregateEvidence {}
-impl std::hash::Hash for CompiledAggregateEvidence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledAggregateEvidence);
 impl CompiledAggregateEvidence {
     /// py: line 5031
     pub fn risks(&self) -> Vec<CompiledAggregateRisk> {

@@ -407,23 +407,6 @@ fn _bool(value: bool) -> &'static str {
     if value { "True" } else { "False" }
 }
 
-/// Python identity (`eq=False`) for the stage nodes.
-macro_rules! identity {
-    ($($t:ident),*) => {$(
-        impl PartialEq for $t {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $t {}
-        impl std::hash::Hash for $t {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        }
-    )*};
-}
-
 /// A column's plan window, or on the compiled path its `CompiledWindowSubject`.
 pub type WindowObject = OrCompiled<ProjectSQLWindow, CompiledWindowSubject>;
 
@@ -666,7 +649,7 @@ impl WindowStage {
     }
 }
 
-identity!(
+pyvalue::identity_eq!(
     WindowOrigin,
     WindowArgument,
     WindowFrameSpec,
@@ -2931,18 +2914,7 @@ pub struct CompiledWindowSubject {
     pub r#ref: Arc<CompiledIRReference>,
     pub policy: Option<Arc<CompiledIRReference>>,
 }
-impl PartialEq for CompiledWindowSubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledWindowSubject {}
-impl std::hash::Hash for CompiledWindowSubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledWindowSubject);
 
 /// The lowering's pre-window reads, by read record address.
 pub type CompiledReads = IndexMap<Address, Arc<rows::StageColumn>>;

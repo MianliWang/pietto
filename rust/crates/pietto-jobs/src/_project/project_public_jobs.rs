@@ -135,18 +135,7 @@ pub struct PendingClose {
     pub runtime: Mutex<Option<Arc<Runtime>>>,
     pub handle: String,
 }
-impl PartialEq for PendingClose {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PendingClose {}
-impl std::hash::Hash for PendingClose {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PendingClose);
 impl PendingClose {
     /// py: line 89
     pub fn new(opened: Arc<Runtime>, handle: &str) -> Self {

@@ -56,7 +56,7 @@ fn problems(list: Vec<(String, String)>) -> Value {
 
 #[test]
 fn representation_and_premise_laws_match_the_oracle() {
-    let data = include_str!("fixtures/premises.vectors");
+    let data = crate::vectors::stored("premises.vectors.zst");
     let mut cases = 0;
     for raw in data.lines() {
         let line = loads(raw);

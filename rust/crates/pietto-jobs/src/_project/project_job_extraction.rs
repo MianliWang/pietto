@@ -332,18 +332,7 @@ impl std::fmt::Debug for RecoveryAcceptance {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for RecoveryAcceptance {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RecoveryAcceptance {}
-impl std::hash::Hash for RecoveryAcceptance {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RecoveryAcceptance);
 impl RecoveryAcceptance {
     /// py: line 226
     pub fn __reduce_ex__(&self, _protocol: i64) -> JobResult<()> {

@@ -357,14 +357,10 @@ fn expected(outcome: &Json) -> String {
 
 #[test]
 fn verify_description_matches_the_oracle() {
-    let path = std::env::var("PIETTO_COMPILED_DESCRIPTION_VECTORS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/description.vectors"
-        )
-        .to_owned()
-    });
-    let data = std::fs::read_to_string(&path).expect("vectors");
+    let data = crate::vectors::oracle_text(
+        "PIETTO_COMPILED_DESCRIPTION_VECTORS",
+        "description.vectors.zst",
+    );
     let mut payloads: Vec<Description> = Vec::new();
     let (mut cells, mut equal, mut failures) = (0, 0, Vec::new());
     for (number, line) in data.lines().enumerate() {
@@ -422,11 +418,7 @@ fn verify_description_matches_the_oracle() {
 /// 0.2.3 recorded an order without the place of None, which today's reader does not guess.
 #[test]
 fn an_order_without_the_place_of_none_is_refused() {
-    let data = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/description.vectors"
-    ))
-    .expect("vectors");
+    let data = crate::vectors::stored("description.vectors.zst");
     let mut refusals = std::collections::BTreeSet::new();
     for line in data.lines() {
         let line = pyvalue::json_read::loads(

@@ -137,18 +137,7 @@ pub struct ADBCSourceAdmission {
     pub session_id: i64,
     pub state: RequirementState,
 }
-impl PartialEq for ADBCSourceAdmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ADBCSourceAdmission {}
-impl std::hash::Hash for ADBCSourceAdmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ADBCSourceAdmission);
 impl ADBCSourceAdmission {
     /// py: line 64
     /// `owner` is the admitting owner, verified against its own connection (the admission
@@ -440,18 +429,7 @@ pub struct ADBCGuardContext {
     pub sources: GuardSources,
     pub route: String,
 }
-impl PartialEq for ADBCGuardContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ADBCGuardContext {}
-impl std::hash::Hash for ADBCGuardContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ADBCGuardContext);
 
 /// An owner error where the guard face raises Pietto's `Raised` (a driver error keeps its class).
 fn raised(error: OwnerError) -> Raised {

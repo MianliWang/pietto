@@ -760,18 +760,7 @@ pub struct ProjectModuleSelectExpressionFact {
     >,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectModuleSelectExpressionFact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectModuleSelectExpressionFact {}
-impl std::hash::Hash for ProjectModuleSelectExpressionFact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectModuleSelectExpressionFact);
 impl ProjectModuleSelectExpressionFact {
     /// py: line 847
     pub fn owner(&self) -> Arc<Occ> {
@@ -1377,18 +1366,7 @@ pub struct ProjectModuleScalarReadFact {
     pub value_type: Option<std::sync::Arc<pietto_semantic::semantic::model::ValueType>>,
     pub diagnostic: Option<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectModuleScalarReadFact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectModuleScalarReadFact {}
-impl std::hash::Hash for ProjectModuleScalarReadFact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectModuleScalarReadFact);
 impl ProjectModuleScalarReadFact {
     /// py: line 1479
     pub fn expression(&self) -> RelationScalarExprOrRelationMembershipExpr {
@@ -1443,18 +1421,7 @@ pub struct ProjectModuleCollectReadFact {
     pub limit_clause: Option<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LimitClause>>,
     pub diagnostic: Option<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for ProjectModuleCollectReadFact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectModuleCollectReadFact {}
-impl std::hash::Hash for ProjectModuleCollectReadFact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectModuleCollectReadFact);
 impl ProjectModuleCollectReadFact {
     /// py: line 1519 (`__post_init__`), its diagnostic half (py 1547-1561).
     ///
@@ -1515,18 +1482,7 @@ pub struct ProjectModuleNestedCarryFact {
     >,
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
 }
-impl PartialEq for ProjectModuleNestedCarryFact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectModuleNestedCarryFact {}
-impl std::hash::Hash for ProjectModuleNestedCarryFact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectModuleNestedCarryFact);
 impl ProjectModuleNestedCarryFact {
     /// py: line 1611 (with the `__post_init__` of line 1626, which computes `value_type`)
     pub fn new(

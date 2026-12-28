@@ -10,6 +10,8 @@ use forge::recorded_orders;
 
 #[path = "../../pietto-ast/tests/thread_hook.rs"]
 mod thread_hook;
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 #[path = "aggregation_oracle.rs"]
 mod aggregation_oracle;

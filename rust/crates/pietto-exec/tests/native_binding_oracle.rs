@@ -1506,8 +1506,7 @@ fn native_decoding_matches_the_oracle() {
             .collect::<Vec<_>>()
     })
     .collect();
-    let data = std::fs::read_to_string(manifest.join("tests/fixtures/native_decode.jsonl"))
-        .expect("fixture");
+    let data = crate::vectors::stored("native_decode.jsonl.zst");
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("native_decode");
     let _ = std::fs::remove_dir_all(&base);
     let (mut cases, mut failures) = (0, Vec::new());

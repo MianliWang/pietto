@@ -73,18 +73,7 @@ pub struct ProjectSQLPlanInspection {
     pub _matches: IndexMap<Ref, Arc<joining::ProjectSQLMatchContext>>,
     pub _terminals: IndexMap<Ref, ProjectSQLPortOrProjectSQLResultPort>,
 }
-impl PartialEq for ProjectSQLPlanInspection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLPlanInspection {}
-impl std::hash::Hash for ProjectSQLPlanInspection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLPlanInspection);
 impl ProjectSQLPlanInspection {
     /// py: lines 49-185 (the dataclass `__init__` and its `__post_init__`).
     pub fn new(ast: &Ast, verification: Arc<ProjectSQLPlanVerification>) -> Result<Self, Raised> {
@@ -1104,18 +1093,7 @@ pub struct ProjectSQLBindingInspection {
     pub bindings: Arc<ProjectSQLBindings>,
     pub _contexts: IndexMap<Ref, Arc<ProjectSQLBlockContext>>,
 }
-impl PartialEq for ProjectSQLBindingInspection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLBindingInspection {}
-impl std::hash::Hash for ProjectSQLBindingInspection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLBindingInspection);
 impl ProjectSQLBindingInspection {
     /// py: lines 767-788 (the dataclass `__init__` and its `__post_init__`).
     pub fn new(

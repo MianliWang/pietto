@@ -194,9 +194,7 @@ fn flag(value: &Value, key: &str) -> bool {
 }
 
 fn run(variable: &str, name: &str) {
-    let path = std::env::var(variable)
-        .unwrap_or_else(|_| format!("{}/tests/fixtures/{name}.jsonl", env!("CARGO_MANIFEST_DIR")));
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text(variable, &format!("{name}.jsonl.zst"));
     let mut lines = data.lines();
     let parse = |line: &str| loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");
     let catalog: Vec<Realization> = items(&parse(lines.next().unwrap()))

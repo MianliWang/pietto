@@ -125,18 +125,7 @@ pub struct ProjectSQLWindowAuthority {
     >,
     pub qualify: Option<crate::_project::project_sql_plan_windows::Qualify>,
 }
-impl PartialEq for ProjectSQLWindowAuthority {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindowAuthority {}
-impl std::hash::Hash for ProjectSQLWindowAuthority {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindowAuthority);
 
 /// py: `_project/project_sql_plan_windows.py:150`
 pub fn authority(
@@ -1612,18 +1601,7 @@ pub struct ProjectSQLWindow {
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
     pub policy: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLWindow {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindow {}
-impl std::hash::Hash for ProjectSQLWindow {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindow);
 
 /// py: `_project/project_sql_plan_windows.py:771`
 pub struct ProjectSQLWindowUse {
@@ -1638,18 +1616,7 @@ pub struct ProjectSQLWindowUse {
     pub binding: Option<crate::py::WindowInputBindingOrProjectJoinedWindowInputBinding>,
     pub value_type: Option<std::sync::Arc<pietto_semantic::semantic::model::ValueType>>,
 }
-impl PartialEq for ProjectSQLWindowUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindowUse {}
-impl std::hash::Hash for ProjectSQLWindowUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindowUse);
 
 /// py: `_project/project_sql_plan_windows.py:784`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1758,18 +1725,7 @@ pub struct ProjectSQLWindowArgument {
         std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLQueryParameter>,
     >,
 }
-impl PartialEq for ProjectSQLWindowArgument {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindowArgument {}
-impl std::hash::Hash for ProjectSQLWindowArgument {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindowArgument);
 
 /// The offsets of a frame's finite bounds, the start's first.
 pub fn frame_offsets(
@@ -1810,18 +1766,7 @@ pub struct ProjectSQLWindowPolicy {
     pub frame_parameters:
         Vec<std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLCountRead>>,
 }
-impl PartialEq for ProjectSQLWindowPolicy {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindowPolicy {}
-impl std::hash::Hash for ProjectSQLWindowPolicy {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindowPolicy);
 
 /// py: `_project/project_sql_plan_windows.py:865`
 pub struct ProjectSQLQualifySite {
@@ -1840,18 +1785,7 @@ pub struct ProjectSQLQualifySite {
     >,
     pub references: Vec<crate::_project::project_sql_plan_windows::Reference>,
 }
-impl PartialEq for ProjectSQLQualifySite {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLQualifySite {}
-impl std::hash::Hash for ProjectSQLQualifySite {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLQualifySite);
 
 /// py: `_project/project_sql_plan_windows.py:878`
 pub struct ProjectSQLWindowReference {
@@ -1863,18 +1797,7 @@ pub struct ProjectSQLWindowReference {
     pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
-impl PartialEq for ProjectSQLWindowReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindowReference {}
-impl std::hash::Hash for ProjectSQLWindowReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindowReference);
 
 /// py: `_project/project_sql_plan_windows.py:889`
 pub struct ProjectSQLWindowProjection {
@@ -1888,18 +1811,7 @@ pub struct ProjectSQLWindowProjection {
     pub input: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub export: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLWindowProjection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindowProjection {}
-impl std::hash::Hash for ProjectSQLWindowProjection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindowProjection);
 
 /// py: `_project/project_sql_plan_windows.py:899`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1971,18 +1883,7 @@ pub struct ProjectSQLWindowDemand {
     pub witness: crate::_project::project_sql_plan_windows::Witness,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLWindowDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLWindowDemand {}
-impl std::hash::Hash for ProjectSQLWindowDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLWindowDemand);
 
 /// Moved down to `pietto-project-core` (its compiled route passes it between two port calls).
 pub use pietto_project_core::ports::WindowStatic;
@@ -2153,18 +2054,7 @@ pub struct CompiledFrameBound {
     pub offset:
         Option<Arc<crate::_project::project_sql_plan_expressions::CompiledExpressionPrimitive>>,
 }
-impl PartialEq for CompiledFrameBound {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledFrameBound {}
-impl std::hash::Hash for CompiledFrameBound {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledFrameBound);
 
 /// py: `_project/project_sql_plan_windows.py:1048`
 #[derive(Debug)]
@@ -2174,18 +2064,7 @@ pub struct CompiledWindowFrame {
     pub end: Arc<CompiledFrameBound>,
     pub exclusion: Option<pietto_semantic::semantic::window_semantics::WindowFrameExclusion>,
 }
-impl PartialEq for CompiledWindowFrame {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledWindowFrame {}
-impl std::hash::Hash for CompiledWindowFrame {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledWindowFrame);
 impl CompiledWindowFrame {
     /// py: line 1055
     pub fn resolved(&self) -> &Self {
@@ -2199,18 +2078,7 @@ pub struct CompiledWindowSpecification {
     pub r#ref: Arc<CompiledIRReference>,
     pub frame: Option<Arc<CompiledWindowFrame>>,
 }
-impl PartialEq for CompiledWindowSpecification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledWindowSpecification {}
-impl std::hash::Hash for CompiledWindowSpecification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledWindowSpecification);
 
 /// py: `_project/project_sql_plan_windows.py:1066`
 #[derive(Debug)]
@@ -2219,18 +2087,7 @@ pub struct CompiledWindowPolicy {
     pub window: Arc<CompiledIRReference>,
     pub specification: Arc<CompiledWindowSpecification>,
 }
-impl PartialEq for CompiledWindowPolicy {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledWindowPolicy {}
-impl std::hash::Hash for CompiledWindowPolicy {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledWindowPolicy);
 
 use pietto_project_base::_project::project_compiled_schema::{Address, Record, SchemaError, Value};
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;

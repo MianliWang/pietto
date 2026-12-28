@@ -41,18 +41,7 @@ impl std::fmt::Debug for OriginalFragment {
         write!(f, "OriginalFragment(position={})", self.position)
     }
 }
-impl PartialEq for OriginalFragment {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for OriginalFragment {}
-impl std::hash::Hash for OriginalFragment {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(OriginalFragment);
 
 /// An extra ORDER BY read of the final unit: `(name, alias, read, item)`.
 pub type OrderRead = (String, String, String, Arc<ResultOrderItem>);

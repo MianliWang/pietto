@@ -200,18 +200,7 @@ pub struct MySQLDeploymentPremise {
     /// How the statement's premises are verified as it opens.
     pub verify: Verify,
 }
-impl PartialEq for MySQLDeploymentPremise {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for MySQLDeploymentPremise {}
-impl std::hash::Hash for MySQLDeploymentPremise {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(MySQLDeploymentPremise);
 
 /// py: `_project/project_execution.py:139`
 #[derive(Debug)]
@@ -226,18 +215,7 @@ pub struct PostgresDeploymentPremise {
     /// How the statement's premises are verified as it opens.
     pub verify: Verify,
 }
-impl PartialEq for PostgresDeploymentPremise {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PostgresDeploymentPremise {}
-impl std::hash::Hash for PostgresDeploymentPremise {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PostgresDeploymentPremise);
 
 /// py: `_project/project_execution.py:156`
 /// The premise snapshot: an immutable `Arc` is its own state (Python's tuple of the premise and
@@ -347,18 +325,7 @@ pub struct PostgresADBCDeploymentPremise {
     /// How the statement's premises are verified as it opens.
     pub verify: Verify,
 }
-impl PartialEq for PostgresADBCDeploymentPremise {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for PostgresADBCDeploymentPremise {}
-impl std::hash::Hash for PostgresADBCDeploymentPremise {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(PostgresADBCDeploymentPremise);
 
 /// py: `_project/project_execution.py:228` (see `postgres_deployment_state`)
 pub fn postgres_adbc_deployment_state(
@@ -491,18 +458,7 @@ impl ExecutionRequest {
             .expect("a prepared request has a contract")
     }
 }
-impl PartialEq for ExecutionRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionRequest {}
-impl std::hash::Hash for ExecutionRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionRequest);
 
 /// A results function's exception as raised (`ResultError`, `ScalarMeaningError`, or the
 /// upstream class unchanged).

@@ -132,18 +132,7 @@ pub struct ProjectSQLResultBoundary {
     pub outputs: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub properties: crate::py::ProjectIRQueryBlockResultPropertiesOrProjectIRPropertyStage,
 }
-impl PartialEq for ProjectSQLResultBoundary {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLResultBoundary {}
-impl std::hash::Hash for ProjectSQLResultBoundary {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLResultBoundary);
 
 /// `ProjectSQLResultPort.key` (Python `object`, matched by identity): a carried export, the
 /// stage key an ORDER reads, the computed ORDER BY key the projection holds for it, or a
@@ -198,18 +187,7 @@ pub struct ProjectSQLResultPort {
     pub key: ProjectSQLResultPortKey,
     pub type_evidence: crate::py::ProjectRowFieldOrValueType,
 }
-impl PartialEq for ProjectSQLResultPort {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLResultPort {}
-impl std::hash::Hash for ProjectSQLResultPort {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLResultPort);
 
 /// py: `_project/project_sql_plan_results.py:160`
 pub struct ProjectSQLDistinct {
@@ -230,18 +208,7 @@ pub struct ProjectSQLDistinct {
         std::sync::Arc<pietto_project_core::_project::project_grain::ProjectDistinctGrainOrigin>,
     pub global_input: bool,
 }
-impl PartialEq for ProjectSQLDistinct {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLDistinct {}
-impl std::hash::Hash for ProjectSQLDistinct {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLDistinct);
 
 /// py: `_project/project_sql_plan_results.py:173`
 pub struct ProjectSQLQuotientField {
@@ -255,18 +222,7 @@ pub struct ProjectSQLQuotientField {
         pietto_project_core::_project::project_row_equivalence::ProjectRowEquivalenceField,
     >,
 }
-impl PartialEq for ProjectSQLQuotientField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLQuotientField {}
-impl std::hash::Hash for ProjectSQLQuotientField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLQuotientField);
 
 /// py: `_project/project_sql_plan_results.py:184`
 pub struct ProjectSQLOrder {
@@ -277,18 +233,7 @@ pub struct ProjectSQLOrder {
     >,
     pub items: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLOrder {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLOrder {}
-impl std::hash::Hash for ProjectSQLOrder {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLOrder);
 
 /// py: `_project/project_sql_plan_results.py:192`
 pub struct ProjectSQLOrderItem {
@@ -311,18 +256,7 @@ impl ProjectSQLOrderItem {
         self.value.kind == crate::_project::project_sql_plan::ProjectSQLPlanRefKind::ResultPort
     }
 }
-impl PartialEq for ProjectSQLOrderItem {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLOrderItem {}
-impl std::hash::Hash for ProjectSQLOrderItem {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLOrderItem);
 
 /// py: `_project/project_sql_plan_results.py:205`
 pub struct ProjectSQLOrderExpression {
@@ -334,18 +268,7 @@ pub struct ProjectSQLOrderExpression {
     pub operands: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub r#use: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLOrderExpression {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLOrderExpression {}
-impl std::hash::Hash for ProjectSQLOrderExpression {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLOrderExpression);
 
 /// py: `_project/project_sql_plan_results.py:216`
 pub struct ProjectSQLOrderUse {
@@ -359,18 +282,7 @@ pub struct ProjectSQLOrderUse {
     pub ports: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub requirement: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLOrderUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLOrderUse {}
-impl std::hash::Hash for ProjectSQLOrderUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLOrderUse);
 
 /// py: `_project/project_sql_plan_results.py:227`
 pub struct ProjectSQLHiddenOrderRequirement {
@@ -385,18 +297,7 @@ pub struct ProjectSQLHiddenOrderRequirement {
     pub input_images: Vec<(std::sync::Arc<pietto_project_core::_project::project_final_outputs::ProjectRelationOrderInput>, std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>)>,
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
 }
-impl PartialEq for ProjectSQLHiddenOrderRequirement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLHiddenOrderRequirement {}
-impl std::hash::Hash for ProjectSQLHiddenOrderRequirement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLHiddenOrderRequirement);
 
 /// py: `_project/project_sql_plan_results.py:246`
 pub struct ProjectSQLResultLimit {
@@ -442,18 +343,7 @@ pub struct ProjectSQLResultExport {
     pub canonical: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPort>,
     pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLResultExport {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLResultExport {}
-impl std::hash::Hash for ProjectSQLResultExport {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLResultExport);
 
 /// py: `_project/project_sql_plan_results.py:265`
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -567,18 +457,7 @@ pub struct ProjectSQLResultDemand {
     pub witness: crate::_project::project_sql_plan_results::Witness,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLResultDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLResultDemand {}
-impl std::hash::Hash for ProjectSQLResultDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLResultDemand);
 
 /// `order_index(completed)`: each ORDER fact by `id(fact.entry)`.
 pub type OrderIndex = std::collections::HashMap<

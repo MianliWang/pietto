@@ -211,18 +211,7 @@ pub struct RuntimeOwner {
     _fd: Mutex<Option<OwnedFd>>,
     _pid: rustix::process::Pid,
 }
-impl PartialEq for RuntimeOwner {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RuntimeOwner {}
-impl std::hash::Hash for RuntimeOwner {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RuntimeOwner);
 impl RuntimeOwner {
     /// py: line 153
     pub fn __repr__(&self) -> String {
@@ -352,18 +341,7 @@ pub struct Admission {
     pub _pid: rustix::process::Pid,
     _admitted: AtomicBool,
 }
-impl PartialEq for Admission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Admission {}
-impl std::hash::Hash for Admission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Admission);
 impl Admission {
     /// A new admission of this process, added to `_ADMITTED`.
     fn new(
@@ -670,18 +648,7 @@ impl std::fmt::Debug for NativeSource {
             .finish()
     }
 }
-impl PartialEq for NativeSource {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for NativeSource {}
-impl std::hash::Hash for NativeSource {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(NativeSource);
 impl NativeSource {
     /// py: line 423
     pub fn __reduce_ex__(&self) -> JobResult<()> {
@@ -700,18 +667,7 @@ pub struct SinkTarget {
     pub busy_seconds: f64,
     pub budget_bytes: Option<i64>,
 }
-impl PartialEq for SinkTarget {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SinkTarget {}
-impl std::hash::Hash for SinkTarget {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SinkTarget);
 
 /// The caller's fresh `trust` triple (pin, producer, compatibility), with the
 /// `supported_compatibility()` that `load_job` compares it against (Python reads that at the call).
@@ -812,18 +768,7 @@ impl std::fmt::Debug for Unit {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for Unit {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Unit {}
-impl std::hash::Hash for Unit {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Unit);
 impl Unit {
     /// The dataclass with its defaults for every field after `trust`.
     pub fn new(
@@ -990,18 +935,7 @@ pub struct _Record {
     pub counters: BTreeMap<String, i64>,
     pub events: VecDeque<(i64, String)>,
 }
-impl PartialEq for _Record {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _Record {}
-impl std::hash::Hash for _Record {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_Record);
 impl _Record {
     /// py: line 558
     pub fn new(unit: Arc<Unit>, handle: &str, vector: Vector, deadline: f64) -> Self {
@@ -1246,18 +1180,7 @@ pub struct Runtime {
     _pid: rustix::process::Pid,
     _control: OnceLock<JoinHandle<()>>,
 }
-impl PartialEq for Runtime {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Runtime {}
-impl std::hash::Hash for Runtime {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Runtime);
 impl Runtime {
     /// py: line 605
     pub fn new(

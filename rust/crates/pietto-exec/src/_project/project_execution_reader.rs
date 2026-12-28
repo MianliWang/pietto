@@ -1103,18 +1103,7 @@ pub struct ExecutionPayloads {
     /// A row that did not go into the last batch any more.
     pub next: Option<Row>,
 }
-impl PartialEq for ExecutionPayloads {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ExecutionPayloads {}
-impl std::hash::Hash for ExecutionPayloads {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ExecutionPayloads);
 impl ExecutionPayloads {
     /// py: line 567
     ///

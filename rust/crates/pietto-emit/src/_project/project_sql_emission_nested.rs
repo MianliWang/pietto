@@ -111,23 +111,7 @@ pub struct CollectColumn {
     pub column: Arc<StageColumn>,
 }
 
-/// Python identity (`eq=False`) equality and hash.
-macro_rules! identity {
-    ($($t:ty),* $(,)?) => {
-        $(impl PartialEq for $t {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $t {}
-        impl std::hash::Hash for $t {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        })*
-    };
-}
-identity!(CollectOrdinal, CollectLateral, CollectColumn);
+pyvalue::identity_eq!(CollectOrdinal, CollectLateral, CollectColumn);
 name_debug!(CollectOrdinal, CollectLateral, CollectColumn);
 
 /// py: `_project/project_sql_emission_nested.py:95`

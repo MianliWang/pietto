@@ -264,18 +264,7 @@ pub struct ProjectIRQueryBlockVerificationResult {
     pub status: crate::_project::project_query_block_ir_verification::ProjectIRQueryBlockVerificationStatus,
     pub issues: Vec<std::sync::Arc<crate::_project::project_query_block_ir_verification::ProjectIRQueryBlockVerificationIssue>>,
 }
-impl PartialEq for ProjectIRQueryBlockVerificationResult {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockVerificationResult {}
-impl std::hash::Hash for ProjectIRQueryBlockVerificationResult {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockVerificationResult);
 impl ProjectIRQueryBlockVerificationResult {
     /// py: line 280
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -6698,18 +6687,7 @@ pub struct ProjectIRQueryBlockReverseUseEntry {
     pub uses:
         Vec<crate::_project::project_query_block_ir_verification::ProjectIRQueryBlockCombinedUse>,
 }
-impl PartialEq for ProjectIRQueryBlockReverseUseEntry {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockReverseUseEntry {}
-impl std::hash::Hash for ProjectIRQueryBlockReverseUseEntry {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockReverseUseEntry);
 impl ProjectIRQueryBlockReverseUseEntry {
     /// py: line 4143
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -6794,18 +6772,7 @@ pub struct ProjectIRQueryBlockAnalysisBundle {
     pub combined_topological_order: Vec<std::sync::Arc<pietto_project_core::_project::project_ir::ProjectIRPlanNodeOccurrence>>,
     pub combined_reachability: Vec<std::sync::Arc<pietto_project_core::_project::project_ir_verification::ProjectIRReachabilityEntry>>,
 }
-impl PartialEq for ProjectIRQueryBlockAnalysisBundle {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockAnalysisBundle {}
-impl std::hash::Hash for ProjectIRQueryBlockAnalysisBundle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockAnalysisBundle);
 impl ProjectIRQueryBlockAnalysisBundle {
     /// py: line 4211
     pub fn __post_init__(&self) -> Result<(), PyError> {

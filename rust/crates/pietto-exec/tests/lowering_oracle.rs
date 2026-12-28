@@ -205,11 +205,7 @@ fn lowering_matches_the_oracle() {
     let _floats = pietto_syntax::forge_float_literals::read();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let corpus = recorded_orders::tree(&manifest.join("tests/fixtures/corpus/project"));
-    let path = std::env::var("PIETTO_LOWERING").map_or_else(
-        |_| manifest.join("tests/fixtures/lowering.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_LOWERING", "lowering.jsonl.zst");
     let (mut cells, mut failures) = (0, Vec::new());
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("record");

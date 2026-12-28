@@ -152,17 +152,7 @@ pub struct AnyValueTrace {
 }
 
 // A plain class: equality and hash are identity, as Python's `object`.
-impl PartialEq for AnyValueTrace {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for AnyValueTrace {}
-impl std::hash::Hash for AnyValueTrace {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(AnyValueTrace);
 
 impl AnyValueTrace {
     /// py: line 93

@@ -25,18 +25,7 @@ pub struct MySQLControl {
     /// Disconnects when the thread ends (`MySQLExecution::take_timer`).
     pub ended: Option<mpsc::Receiver<()>>,
 }
-impl PartialEq for MySQLControl {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for MySQLControl {}
-impl std::hash::Hash for MySQLControl {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(MySQLControl);
 impl MySQLControl {
     /// py: line 13
     #[must_use]

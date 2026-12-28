@@ -29,18 +29,7 @@ pub struct ProjectUnnestColumn {
     pub name: String,
     pub field: Arc<ProjectRowField>,
 }
-impl PartialEq for ProjectUnnestColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectUnnestColumn {}
-impl std::hash::Hash for ProjectUnnestColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectUnnestColumn);
 impl ProjectUnnestColumn {
     /// py: line 32
     ///
@@ -76,18 +65,7 @@ pub struct ProjectUnnestRelation {
     pub diagnostics: Vec<Arc<Diagnostic>>,
     pub schema: Option<Arc<ProjectRowSchema>>,
 }
-impl PartialEq for ProjectUnnestRelation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectUnnestRelation {}
-impl std::hash::Hash for ProjectUnnestRelation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectUnnestRelation);
 impl ProjectUnnestRelation {
     /// py: line 59
     ///

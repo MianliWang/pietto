@@ -47,18 +47,7 @@ pub struct SaveCloseHandle {
     _pending: PendingClose,
     _closed: std::sync::Mutex<bool>,
 }
-impl PartialEq for SaveCloseHandle {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SaveCloseHandle {}
-impl std::hash::Hash for SaveCloseHandle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SaveCloseHandle);
 impl SaveCloseHandle {
     /// py: line 42
     pub fn new(pending: PendingClose) -> Self {

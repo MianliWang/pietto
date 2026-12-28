@@ -49,18 +49,7 @@ pub struct SQLiteField {
     pub column: String,
     pub representation: Value,
 }
-impl PartialEq for SQLiteField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLiteField {}
-impl std::hash::Hash for SQLiteField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLiteField);
 
 /// py: `_project/project_sqlite_contract.py:59`
 pub struct SQLiteSource {
@@ -70,18 +59,7 @@ pub struct SQLiteSource {
     pub name: String,
     pub fields: Vec<std::sync::Arc<crate::_project::project_sqlite_contract::SQLiteField>>,
 }
-impl PartialEq for SQLiteSource {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLiteSource {}
-impl std::hash::Hash for SQLiteSource {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLiteSource);
 impl std::fmt::Debug for SQLiteSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SQLiteSource")
@@ -101,18 +79,7 @@ pub struct SQLiteContract {
     pub sources: Vec<std::sync::Arc<crate::_project::project_sqlite_contract::SQLiteSource>>,
     pub premises: Vec<std::sync::Arc<crate::_project::project_sql_emission_contract::Premise>>,
 }
-impl PartialEq for SQLiteContract {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLiteContract {}
-impl std::hash::Hash for SQLiteContract {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLiteContract);
 
 /// py: `_project/project_sqlite_contract.py:78`: the JSON value, or the InputError the project
 /// emission reader gives (its JSON step is the same).

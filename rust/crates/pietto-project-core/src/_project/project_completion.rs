@@ -81,18 +81,7 @@ pub struct ProjectCompletionDependency {
     pub dependency_ordinal: i64,
     pub evidence: Evidence,
 }
-impl PartialEq for ProjectCompletionDependency {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletionDependency {}
-impl std::hash::Hash for ProjectCompletionDependency {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletionDependency);
 impl ProjectCompletionDependency {
     /// Construct and check (`__post_init__`).
     pub fn new(
@@ -180,18 +169,7 @@ pub struct ProjectExpressionBlockUse {
     pub ordinal: i64,
     pub evidence: Arc<ProjectResolvedExpressionBlockRead>,
 }
-impl PartialEq for ProjectExpressionBlockUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectExpressionBlockUse {}
-impl std::hash::Hash for ProjectExpressionBlockUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectExpressionBlockUse);
 impl ProjectExpressionBlockUse {
     /// py: line 166
     pub fn __post_init__(&self) {
@@ -225,18 +203,7 @@ pub struct ProjectCaptureUse {
     pub ordinal: i64,
     pub dependency: Arc<ProjectCompletionDependency>,
 }
-impl PartialEq for ProjectCaptureUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCaptureUse {}
-impl std::hash::Hash for ProjectCaptureUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCaptureUse);
 impl ProjectCaptureUse {
     /// py: line 207
     pub fn __post_init__(&self, ast: &Ast) {
@@ -288,18 +255,7 @@ pub struct ProjectExistingEffectiveOutput {
     pub properties: Arc<ProjectIROutputRelationalProperties>,
     pub dependencies: Vec<Arc<ProjectCompletionDependency>>,
 }
-impl PartialEq for ProjectExistingEffectiveOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectExistingEffectiveOutput {}
-impl std::hash::Hash for ProjectExistingEffectiveOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectExistingEffectiveOutput);
 impl ProjectExistingEffectiveOutput {
     /// py: line 255
     pub fn __post_init__(&self) {
@@ -418,18 +374,7 @@ pub struct ProjectCompletionCycle {
     pub witness: Vec<Arc<ProjectCompletionDependency>>,
     pub diagnostics: Vec<Arc<Diagnostic>>,
 }
-impl PartialEq for ProjectCompletionCycle {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletionCycle {}
-impl std::hash::Hash for ProjectCompletionCycle {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletionCycle);
 
 type Dependency = Arc<ProjectCompletionDependency>;
 
@@ -650,18 +595,7 @@ pub struct ProjectCompletionTopology {
     pub cycles: Vec<Arc<ProjectCompletionCycle>>,
     pub blocked_owners: Vec<Occurrence>,
 }
-impl PartialEq for ProjectCompletionTopology {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletionTopology {}
-impl std::hash::Hash for ProjectCompletionTopology {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletionTopology);
 impl ProjectCompletionTopology {
     /// py: line 474 (`__post_init__` derives every field from `verification`).
     pub fn new(ast: &Ast, verification: Arc<ProjectPhase62VerificationResult>) -> Self {
@@ -883,18 +817,7 @@ pub struct ProjectCompletionCycleBlocker {
     pub dependencies: Vec<Dependency>,
     pub is_cycle_member: bool,
 }
-impl PartialEq for ProjectCompletionCycleBlocker {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletionCycleBlocker {}
-impl std::hash::Hash for ProjectCompletionCycleBlocker {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletionCycleBlocker);
 fn _is_member(owner: &Occurrence, cycles: &[Arc<ProjectCompletionCycle>]) -> bool {
     cycles.iter().any(|cycle| {
         cycle
@@ -942,18 +865,7 @@ pub struct ProjectEffectiveOutputTerminal {
     pub cycle_blocker: Option<Arc<ProjectCompletionCycleBlocker>>,
     pub output: (),
 }
-impl PartialEq for ProjectEffectiveOutputTerminal {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectEffectiveOutputTerminal {}
-impl std::hash::Hash for ProjectEffectiveOutputTerminal {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectEffectiveOutputTerminal);
 impl ProjectEffectiveOutputTerminal {
     /// A terminal with the Python defaults for every optional field.
     pub fn base(
@@ -1126,18 +1038,7 @@ pub struct ProjectCompletion {
     /// What the project's aggregates have asked of its relations.
     pub reads: Arc<Mutex<ProjectReads>>,
 }
-impl PartialEq for ProjectCompletion {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletion {}
-impl std::hash::Hash for ProjectCompletion {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletion);
 impl ProjectCompletion {
     /// What the project's aggregates have asked of its relations.
     pub fn reads(&self) -> MutexGuard<'_, ProjectReads> {

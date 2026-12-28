@@ -2,8 +2,6 @@
 //! the cases of `tools/exec2/dump_pg_native.py` (oracle 191f0eed) over captured PG18 view trees,
 //! their mutations and synthetic token soups. `PIETTO_PG_NATIVE=<file>` runs another dump.
 
-use std::path::PathBuf;
-
 use pietto_exec::_project::project_postgres_source_assurance::{Native, Step, nodes, parse_native};
 use pyvalue::json::{Key, Value};
 use pyvalue::json_read::{Hooks, loads};
@@ -56,11 +54,7 @@ fn value(native: &Native) -> Value {
 
 #[test]
 fn parse_native_matches_the_oracle() {
-    let path = std::env::var("PIETTO_PG_NATIVE").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pg_native.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_PG_NATIVE", "pg_native.jsonl.zst");
     let (mut parsed, mut refused) = (0, 0);
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

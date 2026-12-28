@@ -55,23 +55,7 @@ use crate::_project::project_scalar_references::{
 use crate::_project::row_expression_type_facts::project_row_field_to_semantic_value_type;
 use crate::py::ProjectIRProvidedNullExtensionOrProjectIRJoinUnavailableProperty as NullExtension;
 
-/// Python identity (`eq=False`) for the classes below.
-macro_rules! identity_eq {
-    ($($name:ident),*) => {$(
-        impl PartialEq for $name {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $name {}
-        impl std::hash::Hash for $name {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        }
-    )*};
-}
-identity_eq!(
+pyvalue::identity_eq!(
     ProjectJoinedRowPropertyBridge,
     ProjectJoinedRowFieldSemantics,
     ProjectJoinedRowLineageIssue,

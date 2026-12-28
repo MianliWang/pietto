@@ -1166,18 +1166,7 @@ impl std::fmt::Debug for DuckDBAttempt {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for DuckDBAttempt {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBAttempt {}
-impl std::hash::Hash for DuckDBAttempt {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBAttempt);
 impl DuckDBAttempt {
     /// py: line 358
     #[must_use]

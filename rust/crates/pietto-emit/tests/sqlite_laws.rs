@@ -3,7 +3,6 @@
 //! document of `serialize_sqlite_emission`. `PIETTO_SQLITE_LAWS=<file>` runs another dump.
 #![allow(clippy::arc_with_non_send_sync)] // plan objects hold non-Sync values; the test is single-threaded
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::Span;
@@ -139,11 +138,7 @@ fn failure(record: &Value) -> (String, Vec<u8>) {
 
 #[test]
 fn sqlite_laws_match_the_oracle() {
-    let path = std::env::var("PIETTO_SQLITE_LAWS").map_or_else(
-        |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sqlite_laws.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_SQLITE_LAWS", "sqlite_laws.jsonl.zst");
     let (mut fits, mut domains, mut failures) = (0, 0, 0);
     for line in data.lines() {
         let record = parse(line);

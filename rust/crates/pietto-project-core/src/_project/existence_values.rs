@@ -119,18 +119,7 @@ pub struct ProjectAnyRowBinding {
     /// `expression.binding_name`, read once at construction (the property needs the arena).
     pub binding_name: String,
 }
-impl PartialEq for ProjectAnyRowBinding {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectAnyRowBinding {}
-impl std::hash::Hash for ProjectAnyRowBinding {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectAnyRowBinding);
 impl ProjectAnyRowBinding {
     /// py: line 105
     pub fn expression(
@@ -266,36 +255,14 @@ pub struct ProjectAnyInput {
     >,
     pub entry: Option<crate::_project::project_final_outputs::ProjectConcreteEffectiveOutputEntry>,
 }
-impl PartialEq for ProjectAnyInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectAnyInput {}
-impl std::hash::Hash for ProjectAnyInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectAnyInput);
 
 /// py: `_project/existence_values.py:220`
 pub struct ProjectAnyField {
     pub binding: crate::py::ProjectAnyRowBindingOrProjectRelationBindingOccurrenceEtc091b0c,
     pub source_field: crate::py::ProjectRowFieldOrProjectJoinConditionFieldEtc1f7dc7,
 }
-impl PartialEq for ProjectAnyField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectAnyField {}
-impl std::hash::Hash for ProjectAnyField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectAnyField);
 impl ProjectAnyField {
     /// py: line 230 (the `TypeError`s are Rust types)
     pub fn __post_init__(&self) {
@@ -357,18 +324,7 @@ pub struct ProjectAnyLetValue {
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
     pub authority: crate::py::ProjectJoinedLetValueOrProjectRelationLetScopeFacts,
 }
-impl PartialEq for ProjectAnyLetValue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectAnyLetValue {}
-impl std::hash::Hash for ProjectAnyLetValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectAnyLetValue);
 impl ProjectAnyLetValue {
     /// py: line 336
     pub fn existence_values(
@@ -405,18 +361,7 @@ pub struct ProjectAnyReference {
     pub expression: crate::py::NameExprOrDottedNameExpr,
     pub candidates: Vec<crate::py::ProjectAnyFieldOrProjectAnyLetValue>,
 }
-impl PartialEq for ProjectAnyReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectAnyReference {}
-impl std::hash::Hash for ProjectAnyReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectAnyReference);
 impl ProjectAnyReference {
     /// py: line 366
     pub fn target(&self) -> Option<crate::py::ProjectAnyFieldOrProjectAnyLetValue> {
@@ -482,18 +427,7 @@ pub struct ProjectAnyValue {
     >,
     pub predicate_typed: bool,
 }
-impl PartialEq for ProjectAnyValue {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectAnyValue {}
-impl std::hash::Hash for ProjectAnyValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectAnyValue);
 impl ProjectAnyValue {
     /// py: line 494
     pub fn authored_expression(

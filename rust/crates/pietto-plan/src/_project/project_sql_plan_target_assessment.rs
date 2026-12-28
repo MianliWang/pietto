@@ -247,18 +247,7 @@ pub struct TargetCatalogResidual {
     pub selection: Arc<ExtensionSignatureProviderSelectionOccurrence>,
     pub issues: Vec<TargetInputIssue>,
 }
-impl PartialEq for TargetCatalogResidual {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for TargetCatalogResidual {}
-impl std::hash::Hash for TargetCatalogResidual {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(TargetCatalogResidual);
 
 /// py: `_project/project_sql_plan_target_assessment.py:75`
 /// `__init__` raises TypeError: `prepare_project_sql_target_request` is the one
@@ -274,18 +263,7 @@ pub struct ProjectSQLTargetRequest {
     pub catalog_residuals: Vec<Arc<TargetCatalogResidual>>,
     pub issues: Vec<TargetInputIssue>,
 }
-impl PartialEq for ProjectSQLTargetRequest {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetRequest {}
-impl std::hash::Hash for ProjectSQLTargetRequest {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetRequest);
 
 /// `zip(a, b, strict=True)`'s ValueError when the lengths differ.
 fn _zip_strict(left: usize, right: usize) -> Result<(), Raised> {
@@ -587,18 +565,7 @@ pub struct ProjectSQLTargetLookup {
     /// Declared compiler-proposition scope only; not database conformance.
     pub profile_applicable: bool,
 }
-impl PartialEq for ProjectSQLTargetLookup {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetLookup {}
-impl std::hash::Hash for ProjectSQLTargetLookup {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetLookup);
 
 /// py: `_project/project_sql_plan_target_assessment.py:385`
 pub struct ProjectSQLTargetAspect {
@@ -609,18 +576,7 @@ pub struct ProjectSQLTargetAspect {
     pub lookup: Option<Arc<ProjectSQLTargetLookup>>,
     pub outcomes: Vec<AspectOutcome>,
 }
-impl PartialEq for ProjectSQLTargetAspect {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetAspect {}
-impl std::hash::Hash for ProjectSQLTargetAspect {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetAspect);
 
 /// py: `_project/project_sql_plan_target_assessment.py:395`
 pub struct ProjectSQLTargetDemand {
@@ -629,18 +585,7 @@ pub struct ProjectSQLTargetDemand {
     pub aspects: Vec<Arc<ProjectSQLTargetAspect>>,
     pub posture: AssessmentPosture,
 }
-impl PartialEq for ProjectSQLTargetDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetDemand {}
-impl std::hash::Hash for ProjectSQLTargetDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetDemand);
 
 /// py: `_project/project_sql_plan_target_assessment.py:403`
 pub struct ProjectSQLTargetSummary {
@@ -654,18 +599,7 @@ pub struct ProjectSQLTargetSummary {
     pub input_issues: Vec<TargetInputIssue>,
     pub catalog_residuals: Vec<Arc<TargetCatalogResidual>>,
 }
-impl PartialEq for ProjectSQLTargetSummary {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetSummary {}
-impl std::hash::Hash for ProjectSQLTargetSummary {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetSummary);
 
 /// py: `_project/project_sql_plan_target_assessment.py:416`
 /// `__init__` raises TypeError: `build_project_sql_target_assessment` is the
@@ -684,18 +618,7 @@ pub struct ProjectSQLTargetAssessment {
     /// Set once its complete check passed against its own `source_verification` and `request`.
     pub proven: pietto_project_base::_project::project_verification_scope::Proven,
 }
-impl PartialEq for ProjectSQLTargetAssessment {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetAssessment {}
-impl std::hash::Hash for ProjectSQLTargetAssessment {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetAssessment);
 
 /// py: `_project/project_sql_plan_target_assessment.py:435`
 /// The profile-free request of one exact database target, as the project
@@ -1412,18 +1335,7 @@ pub struct ProjectSQLTargetAssessmentVerification {
     pub request: Arc<ProjectSQLTargetRequest>,
     pub issues: Vec<TargetAssessmentIssue>,
 }
-impl PartialEq for ProjectSQLTargetAssessmentVerification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetAssessmentVerification {}
-impl std::hash::Hash for ProjectSQLTargetAssessmentVerification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetAssessmentVerification);
 impl ProjectSQLTargetAssessmentVerification {
     /// py: line 1056
     pub fn verified(&self) -> bool {
@@ -1462,18 +1374,7 @@ pub struct ProjectSQLTargetAssessmentInspection {
     pub verification: Arc<ProjectSQLTargetAssessmentVerification>,
     pub assessment: Arc<ProjectSQLTargetAssessment>,
 }
-impl PartialEq for ProjectSQLTargetAssessmentInspection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLTargetAssessmentInspection {}
-impl std::hash::Hash for ProjectSQLTargetAssessmentInspection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLTargetAssessmentInspection);
 impl ProjectSQLTargetAssessmentInspection {
     /// py: line 1082 (`__post_init__`)
     pub fn new(

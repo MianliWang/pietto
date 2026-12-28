@@ -1,11 +1,14 @@
 //! The `duckdb_arrow` route's checks 7 to 13 (`_duckdb.prepare`: binding, compatibility, access,
 //! names, isolation, limits, the capture) against the oracle: `tools/execution/dump_duckdb.py`
-//! wrote `tests/fixtures/duckdb.vectors` (or `PIETTO_DUCKDB_VECTORS`) over every exec baseline
+//! wrote `tests/vectors/duckdb.vectors.zst` (or `PIETTO_DUCKDB_VECTORS`) over every exec baseline
 //! call that reaches them, with each table an IPC file in `tests/fixtures/duckdb/`. A table past
 //! 1 MiB lives in `PIETTO_DUCKDB_BIG` (the dump's `--big`): its lines run only in the ignored
 //! `duckdb_big_tables_match_the_oracle`, which needs that directory. The inputs are read from the exec baseline (`tests/fixtures/projects`).
 // `Value` holds the skeleton's template types, which are not Send/Sync yet (as execution_oracle).
 #![allow(clippy::arc_with_non_send_sync)]
+
+#[path = "../../pietto-ast/tests/vectors/mod.rs"]
+mod vectors;
 
 #[path = "common/projects.rs"]
 mod projects;
@@ -796,11 +799,9 @@ fn duckdb_prepare(big: Option<std::path::PathBuf>) {
     let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
     let _ = _duckdb::PYARROW_CHECK.set(|| None);
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let path = std::env::var("PIETTO_DUCKDB_VECTORS")
-        .map_or_else(|_| fixtures.join("duckdb.vectors"), Into::into);
     let projects = projects::Projects::read();
     let spelled = recorded_orders::tree(&fixtures.join("projects"));
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = crate::vectors::oracle_text("PIETTO_DUCKDB_VECTORS", "duckdb.vectors.zst");
     let supported: Vec<CompiledValue> = (VERSIONS.iter())
         .map(|v| CompiledValue::Int(*v))
         .chain([CompiledValue::Str("0".repeat(64))])
@@ -1387,7 +1388,7 @@ mod runs {
     /// handle with another flag after it, are what `pietto-drivers`' differences would let pass.
     #[test]
     fn a_stated_call_has_no_other_run() {
-        let vectors = include_str!("fixtures/duckdb.vectors");
+        let vectors = crate::vectors::stored("duckdb.vectors.zst");
         let input = "C19/grouped-forward";
         let line = (vectors.lines())
             .find(|line| line.contains(&format!("/{input}\"")))

@@ -745,18 +745,7 @@ pub struct SourceObject {
     pub context: Vec<PyValue>,
     pub native_definition: String,
 }
-impl PartialEq for SourceObject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SourceObject {}
-impl std::hash::Hash for SourceObject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SourceObject);
 
 /// A driver cell's `str` (None for any other value).
 fn text(value: &PyValue) -> Option<&str> {

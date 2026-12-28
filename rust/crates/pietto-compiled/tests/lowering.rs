@@ -248,17 +248,13 @@ fn type_name(column: &InspectionColumn) -> &'static str {
 #[test]
 fn emit_compiled_matches_the_oracle() {
     // The golden payloads and the nested-relation and JOIN builds of tests/nested.rs.
-    let paths = std::env::var("PIETTO_COMPILED_LOWERING").map_or_else(
-        |_| {
-            ["lowering.jsonl", "nested.jsonl", "joins.jsonl"]
-                .map(|name| format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR")))
-                .to_vec()
-        },
-        |path| vec![path],
-    );
-    let data: String = (paths.iter())
-        .map(|path| std::fs::read_to_string(path).expect("vectors"))
-        .collect();
+    let data: String = match std::env::var("PIETTO_COMPILED_LOWERING") {
+        Ok(path) => std::fs::read_to_string(path).expect("vectors"),
+        Err(_) => ["lowering.jsonl.zst", "nested.jsonl.zst", "joins.jsonl.zst"]
+            .into_iter()
+            .map(crate::vectors::stored)
+            .collect(),
+    };
     let hook = crate::thread_hook::thread_panic_hook(|info| {
         let at = info
             .location()
@@ -326,8 +322,7 @@ fn a_compiled_inspection_refuses_a_project_plan_scope() {
     use pietto_emit::_project::project_sql_emission_rendering::Subject;
     use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
     let manifest = env!("CARGO_MANIFEST_DIR");
-    let data = std::fs::read_to_string(format!("{manifest}/tests/fixtures/lowering.jsonl"))
-        .expect("vectors");
+    let data = crate::vectors::stored("lowering.jsonl.zst");
     let line = (data.lines())
         .map(|raw| loads(&PyStr::from(raw), &mut Hooks::default()).expect("line"))
         .find(|line| text(get(line, "outcome").expect("outcome")) == "ok")

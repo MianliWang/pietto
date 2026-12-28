@@ -68,7 +68,7 @@ fn record(at: Address, values: Vec<Value>) -> Arc<Record> {
 
 #[test]
 fn ranked_and_spread_readers_match_the_oracle() {
-    let data = include_str!("fixtures/ranked.vectors");
+    let data = crate::vectors::stored("ranked.vectors.zst");
     let (mut base, mut query) = (_CompiledRecords::new(), None);
     let (mut cases, mut ranked) = (0, 0);
     for raw in data.lines() {
@@ -153,11 +153,7 @@ fn mysql_first_and_last_keep_distinct_ranks_for_the_same_input() {
     use crate::forge::{Record as Project, assert_bytes_unverified, build_case};
     use pyvalue::json_read::{Hooks, loads};
 
-    let records = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/project_witnesses.jsonl"),
-    )
-    .expect("project witnesses");
+    let records = crate::vectors::stored("project_witnesses.jsonl.zst");
     let record = records
         .lines()
         .map(|line| loads(&pyvalue::PyStr::from(line), &mut Hooks::default()).expect("project"))

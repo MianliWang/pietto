@@ -262,18 +262,7 @@ pub struct ProjectSQLJoinInput {
     pub binding_use: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub ports: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLJoinInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoinInput {}
-impl std::hash::Hash for ProjectSQLJoinInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoinInput);
 
 /// py: `_project/project_sql_plan_joins.py:156`
 pub struct ProjectSQLJoinPort {
@@ -289,18 +278,7 @@ pub struct ProjectSQLJoinPort {
     pub nulling:
         Vec<std::sync::Arc<pietto_project_core::_project::project_ir::ProjectIRPlanNodeRef>>,
 }
-impl PartialEq for ProjectSQLJoinPort {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoinPort {}
-impl std::hash::Hash for ProjectSQLJoinPort {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoinPort);
 
 /// py: `_project/project_sql_plan_joins.py:174`
 pub struct ProjectSQLRelationshipMatch {
@@ -313,18 +291,7 @@ pub struct ProjectSQLRelationshipMatch {
         std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     ),
 }
-impl PartialEq for ProjectSQLRelationshipMatch {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLRelationshipMatch {}
-impl std::hash::Hash for ProjectSQLRelationshipMatch {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLRelationshipMatch);
 
 /// py: `_project/project_sql_plan_joins.py:183`
 pub struct ProjectSQLJoin {
@@ -341,18 +308,7 @@ pub struct ProjectSQLJoin {
     pub site: Option<std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLMatchSite>>,
     pub properties: std::sync::Arc<pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties>,
 }
-impl PartialEq for ProjectSQLJoin {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoin {}
-impl std::hash::Hash for ProjectSQLJoin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoin);
 
 /// py: `_project/project_sql_plan_joins.py:199`
 pub struct ProjectSQLJoinTail {
@@ -369,18 +325,7 @@ pub struct ProjectSQLJoinTail {
     >,
     pub ports: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLJoinTail {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoinTail {}
-impl std::hash::Hash for ProjectSQLJoinTail {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoinTail);
 
 /// py: `_project/project_sql_plan_joins.py:209`
 pub struct ProjectSQLMatchContext {
@@ -396,18 +341,7 @@ pub struct ProjectSQLMatchContext {
         std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
     >,
 }
-impl PartialEq for ProjectSQLMatchContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLMatchContext {}
-impl std::hash::Hash for ProjectSQLMatchContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLMatchContext);
 impl ProjectSQLMatchContext {
     /// py: lines 209-238 (the dataclass `__init__` and its `__post_init__` check).
     pub fn new(
@@ -486,18 +420,7 @@ pub struct ProjectSQLSingleMatch {
     pub diagnostic: Option<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
     pub downstream_enforcement_required: bool,
 }
-impl PartialEq for ProjectSQLSingleMatch {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLSingleMatch {}
-impl std::hash::Hash for ProjectSQLSingleMatch {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLSingleMatch);
 
 /// py: `_project/project_sql_plan_joins.py:266`
 pub struct ProjectSQLSingleMatchProof {
@@ -511,18 +434,7 @@ pub struct ProjectSQLSingleMatchProof {
     pub producers: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
     pub children: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLSingleMatchProof {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLSingleMatchProof {}
-impl std::hash::Hash for ProjectSQLSingleMatchProof {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLSingleMatchProof);
 
 /// py: `_project/project_sql_plan_joins.py:276`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -608,18 +520,7 @@ pub struct ProjectSQLJoinDemand {
     pub witness: crate::_project::project_sql_plan_joins::ProjectSQLJoinWitness,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLJoinDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLJoinDemand {}
-impl std::hash::Hash for ProjectSQLJoinDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLJoinDemand);
 
 /// A read node's `(use, port)` values: the key the ON proof publishes.
 pub type ReadPort = (

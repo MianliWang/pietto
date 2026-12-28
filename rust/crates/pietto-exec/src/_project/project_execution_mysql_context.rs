@@ -425,18 +425,7 @@ pub struct MySQLSourceQualification {
     pub native_lifetime_protection: String,
     pub premise_compliance: String,
 }
-impl PartialEq for MySQLSourceQualification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for MySQLSourceQualification {}
-impl std::hash::Hash for MySQLSourceQualification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(MySQLSourceQualification);
 impl MySQLSourceQualification {
     /// py: line 214
     ///
@@ -1257,18 +1246,7 @@ pub struct MySQLSourceAdmission {
     pub epoch: Vec<Native>,
     pub state: RequirementState,
 }
-impl PartialEq for MySQLSourceAdmission {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for MySQLSourceAdmission {}
-impl std::hash::Hash for MySQLSourceAdmission {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(MySQLSourceAdmission);
 impl MySQLSourceAdmission {
     /// py: line 425
     /// `connection` is the owner's own (Python's `self.owner`); the caller passes the owner.
@@ -1441,18 +1419,7 @@ pub struct MySQLGuardContext {
     pub sources: Arc<Vec<Arc<SourceObject>>>,
     pub route: String,
 }
-impl PartialEq for MySQLGuardContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for MySQLGuardContext {}
-impl std::hash::Hash for MySQLGuardContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(MySQLGuardContext);
 impl MySQLGuardContext {
     /// py: line 552
     #[must_use]

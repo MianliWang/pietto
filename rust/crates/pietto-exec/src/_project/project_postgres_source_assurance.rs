@@ -1129,18 +1129,7 @@ pub struct SourceQualification {
     pub function_identity: String,
     pub function_catalog: String,
 }
-impl PartialEq for SourceQualification {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SourceQualification {}
-impl std::hash::Hash for SourceQualification {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SourceQualification);
 impl SourceQualification {
     /// The constructor with Python's `__post_init__` (line 204).
     #[must_use]

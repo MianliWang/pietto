@@ -128,18 +128,7 @@ pub struct EmissionInspection {
     pub columns: Vec<InspectionColumn>,
     pub parameter_uses: Vec<(Arc<NativeUse>, Arc<SQLRange>)>,
 }
-impl PartialEq for EmissionInspection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for EmissionInspection {}
-impl std::hash::Hash for EmissionInspection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(EmissionInspection);
 impl std::fmt::Debug for EmissionInspection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.__repr__())

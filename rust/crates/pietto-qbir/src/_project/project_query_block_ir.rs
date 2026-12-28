@@ -233,18 +233,7 @@ pub struct ProjectIRQueryBlockWindowEvidence {
     pub hidden:
         Vec<crate::_project::project_query_block_ir::ProjectIRQueryBlockWindowHiddenEvidence>,
 }
-impl PartialEq for ProjectIRQueryBlockWindowEvidence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockWindowEvidence {}
-impl std::hash::Hash for ProjectIRQueryBlockWindowEvidence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockWindowEvidence);
 impl ProjectIRQueryBlockWindowEvidence {
     /// py: line 269
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -274,18 +263,7 @@ pub struct ProjectIRDistinctComparison {
     pub input_output:
         std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockRowOutput>,
 }
-impl PartialEq for ProjectIRDistinctComparison {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRDistinctComparison {}
-impl std::hash::Hash for ProjectIRDistinctComparison {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRDistinctComparison);
 impl ProjectIRDistinctComparison {
     /// py: line 296
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -344,18 +322,7 @@ pub struct ProjectIRQueryBlockOperatorOccurrence {
     pub kind: crate::_project::project_query_block_ir::ProjectIRQueryBlockOperatorKind,
     pub evidence: crate::_project::project_query_block_ir::ProjectIRQueryBlockOperatorEvidence,
 }
-impl PartialEq for ProjectIRQueryBlockOperatorOccurrence {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockOperatorOccurrence {}
-impl std::hash::Hash for ProjectIRQueryBlockOperatorOccurrence {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockOperatorOccurrence);
 impl ProjectIRQueryBlockOperatorOccurrence {
     /// py: line 352
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -532,18 +499,7 @@ impl ProjectIRAggregateOutput {
         }
     }
 }
-impl PartialEq for ProjectIRQueryBlockAggregateEvaluationContext {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockAggregateEvaluationContext {}
-impl std::hash::Hash for ProjectIRQueryBlockAggregateEvaluationContext {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockAggregateEvaluationContext);
 impl ProjectIRQueryBlockAggregateEvaluationContext {
     /// py: line 449
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -735,18 +691,7 @@ pub struct ProjectIRQueryBlockGrainOrigin {
         >,
     >,
 }
-impl PartialEq for ProjectIRQueryBlockGrainOrigin {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockGrainOrigin {}
-impl std::hash::Hash for ProjectIRQueryBlockGrainOrigin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockGrainOrigin);
 impl ProjectIRQueryBlockGrainOrigin {
     /// py: line 558
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -787,18 +732,7 @@ pub struct ProjectIRQueryBlockRowDomainOrigin {
     >,
     pub origin: crate::py::ProjectDistinctGrainOriginOrProjectSetGrainOrigin,
 }
-impl PartialEq for ProjectIRQueryBlockRowDomainOrigin {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockRowDomainOrigin {}
-impl std::hash::Hash for ProjectIRQueryBlockRowDomainOrigin {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockRowDomainOrigin);
 impl ProjectIRQueryBlockRowDomainOrigin {
     /// py: line 592
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -866,18 +800,7 @@ pub struct ProjectIRQueryBlockGrainOriginExtension {
     pub origins:
         Vec<crate::py::ProjectIRQueryBlockGrainOriginOrProjectIRQueryBlockRowDomainOriginEtc483671>,
 }
-impl PartialEq for ProjectIRQueryBlockGrainOriginExtension {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockGrainOriginExtension {}
-impl std::hash::Hash for ProjectIRQueryBlockGrainOriginExtension {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockGrainOriginExtension);
 impl ProjectIRQueryBlockGrainOriginExtension {
     /// py: line 632
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -933,18 +856,7 @@ pub struct ProjectIRQueryBlockRowField {
     pub final_identity:
         Option<std::sync::Arc<pietto_project_core::_project::model::ProjectModuleRowFieldIdentity>>,
 }
-impl PartialEq for ProjectIRQueryBlockRowField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockRowField {}
-impl std::hash::Hash for ProjectIRQueryBlockRowField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockRowField);
 impl ProjectIRQueryBlockRowField {
     /// py: line 682
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -976,18 +888,7 @@ pub struct ProjectIRQueryBlockRowShape {
     pub fields:
         Vec<std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockRowField>>,
 }
-impl PartialEq for ProjectIRQueryBlockRowShape {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockRowShape {}
-impl std::hash::Hash for ProjectIRQueryBlockRowShape {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockRowShape);
 impl ProjectIRQueryBlockRowShape {
     /// py: line 733
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1051,18 +952,7 @@ pub struct ProjectIRQueryBlockRowOutput {
     pub row_shape:
         std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockRowShape>,
 }
-impl PartialEq for ProjectIRQueryBlockRowOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockRowOutput {}
-impl std::hash::Hash for ProjectIRQueryBlockRowOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockRowOutput);
 impl ProjectIRQueryBlockRowOutput {
     /// py: line 779
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1136,18 +1026,7 @@ pub struct ProjectIRQueryBlockScalarOutput {
     pub final_identity:
         Option<std::sync::Arc<pietto_project_core::_project::model::ProjectModuleRowFieldIdentity>>,
 }
-impl PartialEq for ProjectIRQueryBlockScalarOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockScalarOutput {}
-impl std::hash::Hash for ProjectIRQueryBlockScalarOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockScalarOutput);
 impl ProjectIRQueryBlockScalarOutput {
     /// py: line 815
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1245,18 +1124,7 @@ pub struct ProjectIRQueryBlockWindowPolicy {
         crate::_project::project_query_block_ir::ProjectIRQueryBlockWindowSelectedEvidence,
     pub policy: Arc<pietto_semantic::semantic::window_semantics::WindowFunctionFramePolicy>,
 }
-impl PartialEq for ProjectIRQueryBlockWindowPolicy {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockWindowPolicy {}
-impl std::hash::Hash for ProjectIRQueryBlockWindowPolicy {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockWindowPolicy);
 impl ProjectIRQueryBlockWindowPolicy {
     /// py: line 893 (`__post_init__` derives the `init=False` `policy`).
     pub fn new(
@@ -1352,18 +1220,7 @@ pub struct ProjectIRQueryBlockResultProperties {
     pub cardinality: Option<crate::_project::project_query_block_ir::ProjectIRQueryBlockCardinality>,
     pub effect: crate::_project::project_query_block_ir::ProjectIRQueryBlockOutputEffect,
 }
-impl PartialEq for ProjectIRQueryBlockResultProperties {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockResultProperties {}
-impl std::hash::Hash for ProjectIRQueryBlockResultProperties {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockResultProperties);
 impl ProjectIRQueryBlockResultProperties {
     /// py: line 943
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1460,18 +1317,7 @@ pub struct ProjectIRQueryBlockRowCompatibility {
     pub required_fields: Vec<std::sync::Arc<pietto_project_core::_project::model::ProjectRowField>>,
     pub status: crate::_project::project_query_block_ir::ProjectIRQueryBlockRowCompatibilityStatus,
 }
-impl PartialEq for ProjectIRQueryBlockRowCompatibility {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockRowCompatibility {}
-impl std::hash::Hash for ProjectIRQueryBlockRowCompatibility {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockRowCompatibility);
 impl ProjectIRQueryBlockRowCompatibility {
     /// py: line 1008
     /// `__post_init__` derives `status` (an `init=False` field).
@@ -1594,18 +1440,7 @@ pub struct ProjectIRQueryBlockRelationInputEdge {
         crate::_project::project_query_block_ir::ProjectIRQueryBlockRowCompatibility,
     >,
 }
-impl PartialEq for ProjectIRQueryBlockRelationInputEdge {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockRelationInputEdge {}
-impl std::hash::Hash for ProjectIRQueryBlockRelationInputEdge {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockRelationInputEdge);
 impl ProjectIRQueryBlockRelationInputEdge {
     /// py: line 1108
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1739,18 +1574,7 @@ pub struct ProjectIRReusedEffectiveOutput {
         crate::_project::project_query_block_ir::ProjectIRQueryBlockResultProperties,
     >,
 }
-impl PartialEq for ProjectIRReusedEffectiveOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRReusedEffectiveOutput {}
-impl std::hash::Hash for ProjectIRReusedEffectiveOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRReusedEffectiveOutput);
 impl ProjectIRReusedEffectiveOutput {
     /// py: line 1178
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1795,18 +1619,7 @@ pub struct ProjectIRReboundExistingOutput {
     pub active_output: std::sync::Arc<pietto_project_core::_project::project_ir_properties::ProjectIRRelationRowOutput>,
     pub active_properties: std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockResultProperties>,
 }
-impl PartialEq for ProjectIRReboundExistingOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRReboundExistingOutput {}
-impl std::hash::Hash for ProjectIRReboundExistingOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRReboundExistingOutput);
 impl ProjectIRReboundExistingOutput {
     /// py: line 1226
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -1927,18 +1740,7 @@ pub struct ProjectIRCompletedQueryBlockOutput {
     pub join_prefix: Option<std::sync::Arc<crate::_project::project_query_block_ir_algebra::ProjectIRComposedJoinPrefix>>,
     pub join_properties: Vec<std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockResultProperties>>,
 }
-impl PartialEq for ProjectIRCompletedQueryBlockOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRCompletedQueryBlockOutput {}
-impl std::hash::Hash for ProjectIRCompletedQueryBlockOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRCompletedQueryBlockOutput);
 impl ProjectIRCompletedQueryBlockOutput {
     /// py: line 1335
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -2155,18 +1957,7 @@ pub struct ProjectIRSetOperandInput {
     pub r#use:
         std::sync::Arc<pietto_project_core::_project::project_ir::ProjectIRSetInputUseOccurrence>,
 }
-impl PartialEq for ProjectIRSetOperandInput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRSetOperandInput {}
-impl std::hash::Hash for ProjectIRSetOperandInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRSetOperandInput);
 impl ProjectIRSetOperandInput {
     /// py: line 1487
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -2208,18 +1999,7 @@ pub struct ProjectIRCompletedSetOperationOutput {
         crate::_project::project_query_block_ir::ProjectIRQueryBlockResultProperties,
     >,
 }
-impl PartialEq for ProjectIRCompletedSetOperationOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRCompletedSetOperationOutput {}
-impl std::hash::Hash for ProjectIRCompletedSetOperationOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRCompletedSetOperationOutput);
 impl ProjectIRCompletedSetOperationOutput {
     /// py: line 1510
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -2316,18 +2096,7 @@ pub struct ProjectIRCompletedValuesOutput {
         crate::_project::project_query_block_ir::ProjectIRQueryBlockResultProperties,
     >,
 }
-impl PartialEq for ProjectIRCompletedValuesOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRCompletedValuesOutput {}
-impl std::hash::Hash for ProjectIRCompletedValuesOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRCompletedValuesOutput);
 impl ProjectIRCompletedValuesOutput {
     /// py: line 1583
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -2425,18 +2194,7 @@ pub struct ProjectIRQueryBlockTerminal {
     pub output: (),
     pub result_properties: (),
 }
-impl PartialEq for ProjectIRQueryBlockTerminal {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockTerminal {}
-impl std::hash::Hash for ProjectIRQueryBlockTerminal {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockTerminal);
 impl ProjectIRQueryBlockTerminal {
     /// py: line 1651
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -2698,18 +2456,7 @@ pub struct ProjectIRQueryBlockStructuralExtension {
     >,
     pub uses: Vec<crate::py::ProjectIRUseOccurrenceOrProjectIROperatorFlowUseOccurrenceEtc55a1aa>,
 }
-impl PartialEq for ProjectIRQueryBlockStructuralExtension {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockStructuralExtension {}
-impl std::hash::Hash for ProjectIRQueryBlockStructuralExtension {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockStructuralExtension);
 impl ProjectIRQueryBlockStructuralExtension {
     /// py: line 1780
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -2843,18 +2590,7 @@ pub struct ProjectIRSingleMatchProofImage {
         std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRSingleMatchProofImage>,
     >,
 }
-impl PartialEq for ProjectIRSingleMatchProofImage {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRSingleMatchProofImage {}
-impl std::hash::Hash for ProjectIRSingleMatchProofImage {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRSingleMatchProofImage);
 
 /// py: `_project/project_query_block_ir.py:1860`
 pub struct ProjectIRSingleMatchRetention {
@@ -2869,18 +2605,7 @@ pub struct ProjectIRSingleMatchRetention {
         std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRSingleMatchProofImage>,
     >,
 }
-impl PartialEq for ProjectIRSingleMatchRetention {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRSingleMatchRetention {}
-impl std::hash::Hash for ProjectIRSingleMatchRetention {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRSingleMatchRetention);
 impl ProjectIRSingleMatchRetention {
     /// py: line 1868
     pub fn input_pairs(
@@ -2906,18 +2631,7 @@ pub struct ProjectIRExpressionBlockUse {
     pub output: Option<crate::_project::project_query_block_ir::ProjectIRActiveRowOutput>,
     pub column: Option<i64>,
 }
-impl PartialEq for ProjectIRExpressionBlockUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRExpressionBlockUse {}
-impl std::hash::Hash for ProjectIRExpressionBlockUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRExpressionBlockUse);
 impl ProjectIRExpressionBlockUse {
     /// py: line 1896
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -2998,18 +2712,7 @@ pub struct ProjectIRCaptureCheckpoint {
     pub output: crate::_project::project_query_block_ir::ProjectIRQueryBlockInputRowOutput,
     pub bindings: Vec<(i64, Vec<i64>)>,
 }
-impl PartialEq for ProjectIRCaptureCheckpoint {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRCaptureCheckpoint {}
-impl std::hash::Hash for ProjectIRCaptureCheckpoint {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRCaptureCheckpoint);
 impl ProjectIRCaptureCheckpoint {
     /// py: line 1959
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -3058,18 +2761,7 @@ pub struct ProjectIRCaptureUse {
         std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRCaptureCheckpoint>,
     pub fields: Vec<i64>,
 }
-impl PartialEq for ProjectIRCaptureUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRCaptureUse {}
-impl std::hash::Hash for ProjectIRCaptureUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRCaptureUse);
 impl ProjectIRCaptureUse {
     /// py: line 1999
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -3103,18 +2795,7 @@ pub struct ProjectIRCapturedField {
     pub capture: std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRCaptureUse>,
     pub position: i64,
 }
-impl PartialEq for ProjectIRCapturedField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRCapturedField {}
-impl std::hash::Hash for ProjectIRCapturedField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRCapturedField);
 impl ProjectIRCapturedField {
     /// py: line 2022
     pub fn __post_init__(&self, ast: &pietto_ast::ast_nodes::Ast) -> Result<(), PyError> {
@@ -3361,18 +3042,7 @@ pub struct ProjectIRQueryBlockSnapshot {
     pub capture_uses: Vec<std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRCaptureUse>>,
     pub captured_fields: Vec<std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRCapturedField>>,
 }
-impl PartialEq for ProjectIRQueryBlockSnapshot {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectIRQueryBlockSnapshot {}
-impl std::hash::Hash for ProjectIRQueryBlockSnapshot {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectIRQueryBlockSnapshot);
 impl ProjectIRQueryBlockSnapshot {
     /// py: line 2201 (the roots' tuple identities are element identities here: Rust keeps no
     /// shared tuple object).
@@ -3592,18 +3262,7 @@ pub struct _PendingReuse {
         pietto_project_core::_project::project_ir_properties::ProjectIRRelationRowOutput,
     >,
 }
-impl PartialEq for _PendingReuse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _PendingReuse {}
-impl std::hash::Hash for _PendingReuse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_PendingReuse);
 impl _PendingReuse {
     /// py: line 2344
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -3631,18 +3290,7 @@ pub struct _PendingRebound {
     pub aggregate_contexts: Vec<std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockAggregateEvaluationContext>>,
     pub active_output: std::sync::Arc<pietto_project_core::_project::project_ir_properties::ProjectIRRelationRowOutput>,
 }
-impl PartialEq for _PendingRebound {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _PendingRebound {}
-impl std::hash::Hash for _PendingRebound {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_PendingRebound);
 impl _PendingRebound {
     /// py: line 2364
     pub fn __post_init__(&self) -> Result<(), PyError> {
@@ -3677,18 +3325,7 @@ pub struct _PendingCompleted {
     pub active_output: std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockRowOutput>,
     pub join_prefix: Option<std::sync::Arc<crate::_project::project_query_block_ir_algebra::ProjectIRComposedJoinPrefix>>,
 }
-impl PartialEq for _PendingCompleted {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _PendingCompleted {}
-impl std::hash::Hash for _PendingCompleted {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_PendingCompleted);
 
 /// py: `_project/project_query_block_ir.py:2392`
 pub struct _PendingSet {
@@ -3710,18 +3347,7 @@ pub struct _PendingSet {
         std::sync::Arc<pietto_project_core::_project::project_ir::ProjectIRSetInputUseOccurrence>,
     >,
 }
-impl PartialEq for _PendingSet {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _PendingSet {}
-impl std::hash::Hash for _PendingSet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_PendingSet);
 
 /// py: `_project/project_query_block_ir.py:2402`
 pub struct _PendingTerminal {
@@ -3732,18 +3358,7 @@ pub struct _PendingTerminal {
         pietto_project_core::_project::project_ir_construction::ProjectIRAllocationState,
     >,
 }
-impl PartialEq for _PendingTerminal {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _PendingTerminal {}
-impl std::hash::Hash for _PendingTerminal {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_PendingTerminal);
 impl _PendingTerminal {
     /// py: line 2409
     pub fn output(&self) -> Option<ProjectIRActiveRowOutput> {
@@ -3768,18 +3383,7 @@ pub struct _PendingValues {
     pub active_output:
         std::sync::Arc<crate::_project::project_query_block_ir::ProjectIRQueryBlockRowOutput>,
 }
-impl PartialEq for _PendingValues {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _PendingValues {}
-impl std::hash::Hash for _PendingValues {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_PendingValues);
 
 /// py: `_project/project_query_block_ir.py:2422`
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -8217,18 +7821,7 @@ pub struct CompiledIRField {
         pietto_project_core::_project::project_completed_semantics::CompiledScalarFact,
     >,
 }
-impl PartialEq for CompiledIRField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledIRField {}
-impl std::hash::Hash for CompiledIRField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledIRField);
 impl CompiledIRField {
     /// py: line 5216
     pub fn effective_nullability(
@@ -8249,18 +7842,7 @@ pub struct CompiledIRRowOutput {
     >,
     pub fields: Vec<std::sync::Arc<crate::_project::project_query_block_ir::CompiledIRField>>,
 }
-impl PartialEq for CompiledIRRowOutput {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledIRRowOutput {}
-impl std::hash::Hash for CompiledIRRowOutput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledIRRowOutput);
 impl CompiledIRRowOutput {
     /// py: line 5227 (the output is its own occurrence)
     pub fn occurrence(&self) -> &Self {
@@ -8301,18 +7883,7 @@ pub struct CompiledIRProperty {
     /// The property tuple (`("bag",)`, a result's `ordering`, `(limit,)`) as a record value.
     pub value: pietto_project_base::_project::project_compiled_schema::Value,
 }
-impl PartialEq for CompiledIRProperty {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledIRProperty {}
-impl std::hash::Hash for CompiledIRProperty {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledIRProperty);
 
 /// py: `_project/project_query_block_ir.py:5243`
 pub struct CompiledIRProperties {
@@ -8321,18 +7892,7 @@ pub struct CompiledIRProperties {
     pub relational: std::sync::Arc<pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputRelationalProperties>,
     pub cardinality: Option<std::sync::Arc<crate::_project::project_query_block_ir::CompiledIRProperty>>,
 }
-impl PartialEq for CompiledIRProperties {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledIRProperties {}
-impl std::hash::Hash for CompiledIRProperties {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledIRProperties);
 
 /// py: `_project/project_query_block_ir.py:5251`
 pub struct CompiledIROperator {
@@ -8353,18 +7913,7 @@ pub struct CompiledIROperator {
     pub properties: std::sync::Arc<crate::_project::project_query_block_ir::CompiledIRProperties>,
     pub output: std::sync::Arc<crate::_project::project_query_block_ir::CompiledIRRowOutput>,
 }
-impl PartialEq for CompiledIROperator {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledIROperator {}
-impl std::hash::Hash for CompiledIROperator {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledIROperator);
 impl CompiledIROperator {
     /// py: line 5263
     pub fn active_output(&self) -> &Arc<CompiledIRRowOutput> {
@@ -8392,18 +7941,7 @@ pub struct CompiledQueryBlockIR {
     pub selected: std::sync::Arc<crate::_project::project_query_block_ir::CompiledIROperator>,
     pub grain_origin: Arc<pietto_project_core::_project::project_grain::CompiledGrainOrigin>,
 }
-impl PartialEq for CompiledQueryBlockIR {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledQueryBlockIR {}
-impl std::hash::Hash for CompiledQueryBlockIR {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledQueryBlockIR);
 
 /// py: `_project/project_query_block_ir.py:5281`
 ///

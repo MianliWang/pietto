@@ -386,14 +386,7 @@ fn joined_windows(
 
 #[test]
 fn sqlite_sql_matches_oracle() {
-    let path = std::env::var("PIETTO_SQLITE_SQL").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/sqlite_sql.jsonl"
-        )
-        .into()
-    });
-    let text = std::fs::read_to_string(&path).expect("the dump");
+    let text = crate::vectors::oracle_text("PIETTO_SQLITE_SQL", "sqlite_sql.jsonl.zst");
     let (mut cases, mut rendered, mut held) = (0, 0, 0);
     for (number, line) in text.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

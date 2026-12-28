@@ -407,18 +407,7 @@ impl std::fmt::Debug for WindowAcceptance {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for WindowAcceptance {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for WindowAcceptance {}
-impl std::hash::Hash for WindowAcceptance {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(WindowAcceptance);
 impl WindowAcceptance {
     /// py: line 208
     pub fn __reduce_ex__(&self, _protocol: i64) -> JobResult<()> {
@@ -457,18 +446,7 @@ impl std::fmt::Debug for SinkAcceptance {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for SinkAcceptance {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SinkAcceptance {}
-impl std::hash::Hash for SinkAcceptance {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SinkAcceptance);
 impl SinkAcceptance {
     /// py: line 231
     pub fn __reduce_ex__(&self, _protocol: i64) -> JobResult<()> {
@@ -1050,18 +1028,7 @@ impl std::fmt::Debug for Issued {
         f.write_str(&self.__repr__())
     }
 }
-impl PartialEq for Issued {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Issued {}
-impl std::hash::Hash for Issued {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Issued);
 impl Issued {
     /// py: line 661
     pub fn new(
@@ -1417,18 +1384,7 @@ impl std::fmt::Debug for StreamSession {
         f.write_str(&self.__repr__())
     }
 }
-impl PartialEq for StreamSession {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for StreamSession {}
-impl std::hash::Hash for StreamSession {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(StreamSession);
 impl StreamSession {
     /// py: line 918
     pub fn new(

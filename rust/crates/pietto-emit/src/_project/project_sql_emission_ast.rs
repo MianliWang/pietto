@@ -696,18 +696,7 @@ impl std::fmt::Debug for ValueItem {
     }
 }
 
-impl PartialEq for SQLSymbol {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLSymbol {}
-impl std::hash::Hash for SQLSymbol {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLSymbol);
 
 /// py: `_project/project_sql_emission_ast.py:58`
 pub struct SQLScan {
@@ -724,18 +713,7 @@ impl std::fmt::Debug for SQLScan {
             .finish_non_exhaustive()
     }
 }
-impl PartialEq for SQLScan {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLScan {}
-impl std::hash::Hash for SQLScan {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLScan);
 
 /// py: `_project/project_sql_emission_ast.py:67`
 pub struct SQLNamedUse {
@@ -744,18 +722,7 @@ pub struct SQLNamedUse {
     pub symbol: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>,
     pub binding: std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeUse>,
 }
-impl PartialEq for SQLNamedUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLNamedUse {}
-impl std::hash::Hash for SQLNamedUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLNamedUse);
 
 /// py: `_project/project_sql_emission_ast.py:75`
 pub struct SQLColumn {
@@ -771,18 +738,7 @@ pub struct SQLColumn {
     pub producer: std::sync::Arc<crate::_project::project_sql_emission_scopes::TerminalBinding>,
     pub origin: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLScan>,
 }
-impl PartialEq for SQLColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLColumn {}
-impl std::hash::Hash for SQLColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLColumn);
 
 /// py: `_project/project_sql_emission_ast.py:90`
 pub struct SQLLiteralColumn {
@@ -798,18 +754,7 @@ pub struct SQLLiteralColumn {
     pub producer:
         Option<std::sync::Arc<crate::_project::project_sql_emission_scopes::TerminalBinding>>,
 }
-impl PartialEq for SQLLiteralColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLLiteralColumn {}
-impl std::hash::Hash for SQLLiteralColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLLiteralColumn);
 
 /// py: `_project/project_sql_emission_ast.py:103`
 pub struct SQLSelect {
@@ -827,18 +772,7 @@ impl SQLSelect {
         (select.written).get_or_init(|| super::project_sql_emission_unread::written_select(select))
     }
 }
-impl PartialEq for SQLSelect {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLSelect {}
-impl std::hash::Hash for SQLSelect {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLSelect);
 
 /// py: `_project/project_sql_emission_ast.py:112`
 pub struct SQLCTE {
@@ -847,18 +781,7 @@ pub struct SQLCTE {
     pub columns: Vec<std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>>,
     pub body: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSelect>,
 }
-impl PartialEq for SQLCTE {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLCTE {}
-impl std::hash::Hash for SQLCTE {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLCTE);
 
 /// py: `_project/project_sql_emission_ast.py:120`
 pub struct OriginalRequirement {
@@ -883,18 +806,7 @@ impl std::fmt::Debug for OriginalRequirement {
             .finish()
     }
 }
-impl PartialEq for OriginalRequirement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for OriginalRequirement {}
-impl std::hash::Hash for OriginalRequirement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(OriginalRequirement);
 
 /// py: `_project/project_sql_emission_ast.py:126`
 #[derive(Debug)]
@@ -1023,18 +935,7 @@ impl From<Option<&Arc<Ref>>> for Subject {
         r.map_or(Self::None, Self::from)
     }
 }
-impl PartialEq for GeneratedRequirement {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for GeneratedRequirement {}
-impl std::hash::Hash for GeneratedRequirement {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(GeneratedRequirement);
 
 /// py: `_project/project_sql_emission_ast.py:137`
 pub fn projection_chain_shape(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
@@ -3026,18 +2927,7 @@ pub struct RowScan {
     pub symbol: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>,
     pub binding: std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeUse>,
 }
-impl PartialEq for RowScan {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowScan {}
-impl std::hash::Hash for RowScan {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowScan);
 
 /// py: `_project/project_sql_emission_ast.py:1253`
 #[derive(Clone)]
@@ -3048,18 +2938,7 @@ pub struct RowNamedUse {
     pub symbol: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>,
     pub binding: std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeUse>,
 }
-impl PartialEq for RowNamedUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowNamedUse {}
-impl std::hash::Hash for RowNamedUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowNamedUse);
 
 /// py: `_project/project_sql_emission_ast.py:1261`
 #[derive(Clone)]
@@ -3068,18 +2947,7 @@ pub struct RowStageUse {
     pub block: RowBlock,
     pub symbol: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>,
 }
-impl PartialEq for RowStageUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowStageUse {}
-impl std::hash::Hash for RowStageUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowStageUse);
 
 /// py: `_project/project_sql_emission_ast.py:1268`
 pub struct RowCarryColumn {
@@ -3092,18 +2960,7 @@ pub struct RowCarryColumn {
     pub label: String,
     pub column: std::sync::Arc<crate::_project::project_sql_emission_rows::StageColumn>,
 }
-impl PartialEq for RowCarryColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowCarryColumn {}
-impl std::hash::Hash for RowCarryColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowCarryColumn);
 
 /// py: `_project/project_sql_emission_ast.py:1279`
 #[derive(Clone)]
@@ -3122,18 +2979,7 @@ pub struct RowValueColumn {
     pub column: std::sync::Arc<crate::_project::project_sql_emission_rows::StageColumn>,
     pub link: Option<std::sync::Arc<crate::_project::project_sql_emission_scopes::TerminalBinding>>,
 }
-impl PartialEq for RowValueColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowValueColumn {}
-impl std::hash::Hash for RowValueColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowValueColumn);
 
 /// py: `_project/project_sql_emission_ast.py:1293`
 #[derive(Clone)]
@@ -3144,18 +2990,7 @@ pub struct RowPredicate {
     /// A copy that keeps exceptional inputs for the original conditions to decide.
     pub guard_copy: bool,
 }
-impl PartialEq for RowPredicate {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowPredicate {}
-impl std::hash::Hash for RowPredicate {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowPredicate);
 
 /// py: `_project/project_sql_emission_ast.py:1300`
 #[derive(Clone)]
@@ -3189,18 +3024,7 @@ pub enum Lost {
     /// A value that a JOIN reads from a missing row, where nothing tells such a row.
     Value,
 }
-impl PartialEq for RowBody {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowBody {}
-impl std::hash::Hash for RowBody {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowBody);
 
 name_debug!(
     RowScan,
@@ -3255,18 +3079,7 @@ pub struct RowJoinUse {
     pub tail: OrCompiled<ProjectSQLJoinTail>,
     pub symbol: std::sync::Arc<crate::_project::project_sql_emission_ast::SQLSymbol>,
 }
-impl PartialEq for RowJoinUse {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowJoinUse {}
-impl std::hash::Hash for RowJoinUse {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowJoinUse);
 
 /// py: `_project/project_sql_emission_ast.py:1357`
 pub struct SQLRowQuery {
@@ -3277,18 +3090,7 @@ pub struct SQLRowQuery {
     /// `written_units` of the bodies, which the statement writes.
     pub written: std::sync::OnceLock<Vec<Unit>>,
 }
-impl PartialEq for SQLRowQuery {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLRowQuery {}
-impl std::hash::Hash for SQLRowQuery {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLRowQuery);
 
 /// py: `_project/project_sql_emission_ast.py:1364`
 pub struct SQLJoinQuery {
@@ -3298,18 +3100,7 @@ pub struct SQLJoinQuery {
     /// `written_units` of the units, which the statement writes.
     pub written: std::sync::OnceLock<Vec<Unit>>,
 }
-impl PartialEq for SQLJoinQuery {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for SQLJoinQuery {}
-impl std::hash::Hash for SQLJoinQuery {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(SQLJoinQuery);
 impl SQLJoinQuery {
     /// py: line 1372
     pub fn bodies(&self) -> Vec<Unit> {
@@ -3327,18 +3118,7 @@ pub struct JoinRealization {
     pub query: Option<std::sync::Arc<crate::_project::project_sql_emission_ast::SQLJoinQuery>>,
     pub fieldless: Vec<std::sync::Arc<crate::_project::project_sql_emission_contract::Blocker>>,
 }
-impl PartialEq for JoinRealization {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for JoinRealization {}
-impl std::hash::Hash for JoinRealization {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(JoinRealization);
 
 /// py: `_project/project_sql_emission_ast.py:1388`
 pub struct RowRealization {
@@ -3346,18 +3126,7 @@ pub struct RowRealization {
     pub query: Option<std::sync::Arc<crate::_project::project_sql_emission_ast::SQLRowQuery>>,
     pub fieldless: Vec<std::sync::Arc<crate::_project::project_sql_emission_contract::Blocker>>,
 }
-impl PartialEq for RowRealization {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for RowRealization {}
-impl std::hash::Hash for RowRealization {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(RowRealization);
 
 /// `request.plan` (Python's ValueError for an unavailable plan is a panic: every caller holds
 /// a verified plan).
@@ -8099,18 +7868,7 @@ pub struct CompiledSQLQuery {
     /// `written_units` of the units, which the statement writes.
     pub written: std::sync::OnceLock<Vec<Unit>>,
 }
-impl PartialEq for CompiledSQLQuery {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledSQLQuery {}
-impl std::hash::Hash for CompiledSQLQuery {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledSQLQuery);
 impl CompiledSQLQuery {
     /// py: line 3926
     pub fn bodies(&self) -> &[Unit] {

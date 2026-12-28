@@ -54,18 +54,7 @@ pub struct Realization {
     /// and refuse a `string_agg`, which has none, for its unknown width.
     pub origins: BTreeSet<String>,
 }
-impl PartialEq for Realization {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for Realization {}
-impl std::hash::Hash for Realization {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(Realization);
 impl Realization {
     /// `Realization(tag, storage, nullable, domain, proven_int_range)`, no binding or obligation.
     pub fn new(

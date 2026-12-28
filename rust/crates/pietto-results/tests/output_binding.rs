@@ -638,8 +638,7 @@ fn slot_values(description: &Description) -> Vec<PyValue> {
 /// `PIETTO_COMPILED_OUTPUT=<dump.jsonl>` runs another dump.
 #[test]
 fn compiled_outputs_match_the_oracle() {
-    let path = dump_path("PIETTO_COMPILED_OUTPUT", "compiled_output.jsonl");
-    let data = std::fs::read_to_string(&path).expect("compiled output dump");
+    let data = crate::vectors::oracle_text("PIETTO_COMPILED_OUTPUT", "compiled_output.jsonl.zst");
     let mut tally = Tally::default();
     let mut artifacts = 0;
     for (number, line) in data.lines().enumerate() {

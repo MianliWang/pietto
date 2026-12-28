@@ -38,18 +38,7 @@ pub struct ProjectCompletedOrderFacts {
     pub entry: crate::py::ProjectExistingEffectiveOutputOrProjectCompletedEffectiveOutput,
     pub ordering: crate::_project::project_final_outputs::ProjectRelationOrderingResult,
 }
-impl PartialEq for ProjectCompletedOrderFacts {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedOrderFacts {}
-impl std::hash::Hash for ProjectCompletedOrderFacts {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedOrderFacts);
 
 /// py: `_project/project_completed_semantics.py:153`
 pub fn _completed_order_facts(
@@ -133,18 +122,7 @@ pub struct ProjectCompletedRowReferenceFacts {
     pub r#where: Vec<std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
     pub groups: Vec<Vec<std::sync::Arc<crate::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>>,
 }
-impl PartialEq for ProjectCompletedRowReferenceFacts {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectCompletedRowReferenceFacts {}
-impl std::hash::Hash for ProjectCompletedRowReferenceFacts {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectCompletedRowReferenceFacts);
 
 /// py: `_project/project_completed_semantics.py:216`. References retained once in the
 /// effective replay's actual environment.
@@ -494,18 +472,7 @@ pub struct ProjectNonConcreteCompletedSemanticResult {
     pub effective_outputs: (),
     pub ok: bool,
 }
-impl PartialEq for ProjectNonConcreteCompletedSemanticResult {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectNonConcreteCompletedSemanticResult {}
-impl std::hash::Hash for ProjectNonConcreteCompletedSemanticResult {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectNonConcreteCompletedSemanticResult);
 impl ProjectNonConcreteCompletedSemanticResult {
     /// py: line 445 (`__post_init__`)
     pub fn new(
@@ -563,18 +530,7 @@ pub struct _ProjectCompletedSemanticRoots {
     pub declarations: pietto_semantic::semantic::analyzer::CheckedDeclarations,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
 }
-impl PartialEq for _ProjectCompletedSemanticRoots {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for _ProjectCompletedSemanticRoots {}
-impl std::hash::Hash for _ProjectCompletedSemanticRoots {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(_ProjectCompletedSemanticRoots);
 impl _ProjectCompletedSemanticRoots {
     /// py: line 503 (`__post_init__`): build and retain the exact Phase-61/62 through
     /// Slice-12 chain.
@@ -860,18 +816,7 @@ pub struct ProjectConcreteCompletedSemanticResult {
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
     pub ok: bool,
 }
-impl PartialEq for ProjectConcreteCompletedSemanticResult {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectConcreteCompletedSemanticResult {}
-impl std::hash::Hash for ProjectConcreteCompletedSemanticResult {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectConcreteCompletedSemanticResult);
 impl ProjectConcreteCompletedSemanticResult {
     /// py: line 620 (`__post_init__`)
     pub fn new(
@@ -4154,18 +4099,7 @@ fn null_siblings(
         .map(|(fact, civil)| civil.map_or(Err(Arc::clone(&fact.value_type)), |tag| Ok(tag.into())))
         .collect()
 }
-impl PartialEq for CompiledScalarFact {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledScalarFact {}
-impl std::hash::Hash for CompiledScalarFact {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledScalarFact);
 impl CompiledScalarFact {
     /// py: line 2469
     pub fn require_realization(&self) -> _Compiled<Arc<crate::ports::Realization>> {
@@ -4198,18 +4132,7 @@ pub struct CompiledCompletedSemanticResult {
         Vec<std::sync::Arc<crate::_project::project_single_match::CompiledSingleMatchRequest>>,
     pub parameters: Option<Vec<crate::ports::PyValue>>,
 }
-impl PartialEq for CompiledCompletedSemanticResult {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledCompletedSemanticResult {}
-impl std::hash::Hash for CompiledCompletedSemanticResult {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledCompletedSemanticResult);
 
 /// py: `_project/project_completed_semantics.py:2492`. A captured field read widened to
 /// nullable or unknown by the capture rule.

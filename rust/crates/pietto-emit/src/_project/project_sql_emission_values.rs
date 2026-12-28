@@ -80,18 +80,7 @@ pub struct ValuesOutputColumn {
     pub label: String,
     pub column: std::sync::Arc<crate::_project::project_sql_emission_rows::StageColumn>,
 }
-impl PartialEq for ValuesOutputColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ValuesOutputColumn {}
-impl std::hash::Hash for ValuesOutputColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ValuesOutputColumn);
 impl ValuesOutputColumn {
     /// py: line 60
     pub fn __repr__(&self) -> String {
@@ -123,18 +112,7 @@ pub struct ValuesBody {
     pub function: Option<String>,
     pub arguments: Vec<i64>,
 }
-impl PartialEq for ValuesBody {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ValuesBody {}
-impl std::hash::Hash for ValuesBody {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ValuesBody);
 impl ValuesBody {
     /// py: line 89
     /// The plan VALUES body names this unit wherever a stage block would.
@@ -688,18 +666,7 @@ pub fn requirement_evidence(
 pub struct CompiledValuesSubject {
     pub r#ref: Arc<CompiledIRReference>,
 }
-impl PartialEq for CompiledValuesSubject {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledValuesSubject {}
-impl std::hash::Hash for CompiledValuesSubject {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledValuesSubject);
 
 /// py: `_project/project_sql_emission_values.py:387`
 #[derive(Debug)]
@@ -707,18 +674,7 @@ pub struct CompiledValuesColumnSource {
     pub r#ref: Arc<CompiledIRReference>,
     pub name: String,
 }
-impl PartialEq for CompiledValuesColumnSource {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for CompiledValuesColumnSource {}
-impl std::hash::Hash for CompiledValuesColumnSource {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(CompiledValuesColumnSource);
 impl CompiledValuesColumnSource {
     /// py: line 394
     pub fn source(&self) -> &Self {

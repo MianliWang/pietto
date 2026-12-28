@@ -48,18 +48,7 @@ pub struct ProjectSQLValuesBody {
     pub arguments: Vec<i64>,
     pub row_count: Option<i64>,
 }
-impl PartialEq for ProjectSQLValuesBody {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLValuesBody {}
-impl std::hash::Hash for ProjectSQLValuesBody {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLValuesBody);
 
 /// py: `_project/project_sql_plan_values.py:54`
 pub struct ProjectSQLValuesColumn {
@@ -71,18 +60,7 @@ pub struct ProjectSQLValuesColumn {
     pub field: std::sync::Arc<pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputFieldOccurrence>,
     pub output: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLValuesColumn {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLValuesColumn {}
-impl std::hash::Hash for ProjectSQLValuesColumn {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLValuesColumn);
 
 /// py: `_project/project_sql_plan_values.py:66`
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -132,18 +110,7 @@ pub struct ProjectSQLValuesDemand {
     pub witness: crate::_project::project_sql_plan_values::Witness,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLValuesDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLValuesDemand {}
-impl std::hash::Hash for ProjectSQLValuesDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLValuesDemand);
 
 type Ref = Arc<ProjectSQLPlanRef>;
 

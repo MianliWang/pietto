@@ -90,18 +90,7 @@ pub struct ProjectSQLAggregationAuthority {
     pub satisfying: Option<crate::py::ProjectJoinedSatisfyingAnalysisOrSatisfyingResultPredicateInfo>,
     pub satisfying_references: Vec<crate::_project::project_sql_plan_aggregation::Reference>,
 }
-impl PartialEq for ProjectSQLAggregationAuthority {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregationAuthority {}
-impl std::hash::Hash for ProjectSQLAggregationAuthority {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregationAuthority);
 
 /// The joined-QUALIFY branch of `authority`.
 fn joined_authority(
@@ -665,18 +654,7 @@ pub fn sets_and_empty_input(
         },
     )
 }
-impl PartialEq for ProjectSQLAggregation {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregation {}
-impl std::hash::Hash for ProjectSQLAggregation {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregation);
 
 /// py: `_project/project_sql_plan_aggregation.py:393`
 pub struct ProjectSQLGroupKey {
@@ -688,18 +666,7 @@ pub struct ProjectSQLGroupKey {
     pub input: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub result: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLGroupKey {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLGroupKey {}
-impl std::hash::Hash for ProjectSQLGroupKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLGroupKey);
 
 /// py: `_project/project_sql_plan_aggregation.py:404`
 pub struct ProjectSQLAggregate {
@@ -712,18 +679,7 @@ pub struct ProjectSQLAggregate {
     pub result: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
 }
-impl PartialEq for ProjectSQLAggregate {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregate {}
-impl std::hash::Hash for ProjectSQLAggregate {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregate);
 
 /// Whether the SQL of the `sum` `sum` of `plan` gives 0 because there can be nothing to add.
 #[must_use]
@@ -783,18 +739,7 @@ pub struct ProjectSQLAggregateSite {
     pub evidence: crate::_project::project_sql_plan_aggregation::Evidence,
     pub references: Vec<crate::_project::project_sql_plan_aggregation::Reference>,
 }
-impl PartialEq for ProjectSQLAggregateSite {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregateSite {}
-impl std::hash::Hash for ProjectSQLAggregateSite {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregateSite);
 
 /// py: `_project/project_sql_plan_aggregation.py:431`
 pub struct ProjectSQLResultReference {
@@ -807,18 +752,7 @@ pub struct ProjectSQLResultReference {
     pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
-impl PartialEq for ProjectSQLResultReference {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLResultReference {}
-impl std::hash::Hash for ProjectSQLResultReference {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLResultReference);
 
 /// py: `_project/project_sql_plan_aggregation.py:442`
 pub struct ProjectSQLAggregateArgumentCall {
@@ -830,18 +764,7 @@ pub struct ProjectSQLAggregateArgumentCall {
     pub callee_symbol: std::sync::Arc<pietto_ir::ir::model::SymbolId>,
     pub arguments: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
-impl PartialEq for ProjectSQLAggregateArgumentCall {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregateArgumentCall {}
-impl std::hash::Hash for ProjectSQLAggregateArgumentCall {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregateArgumentCall);
 
 /// py: `_project/project_sql_plan_aggregation.py:454`
 pub struct ProjectSQLAggregateProjection {
@@ -855,18 +778,7 @@ pub struct ProjectSQLAggregateProjection {
     pub input: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub export: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLAggregateProjection {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregateProjection {}
-impl std::hash::Hash for ProjectSQLAggregateProjection {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregateProjection);
 
 /// py: `_project/project_sql_plan_aggregation.py:465`
 pub struct ProjectSQLAggregateRisk {
@@ -874,18 +786,7 @@ pub struct ProjectSQLAggregateRisk {
     pub aggregation: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub source: crate::_project::project_sql_plan_aggregation::Risk,
 }
-impl PartialEq for ProjectSQLAggregateRisk {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregateRisk {}
-impl std::hash::Hash for ProjectSQLAggregateRisk {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregateRisk);
 
 /// py: `_project/project_sql_plan_aggregation.py:471`
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -961,18 +862,7 @@ pub struct ProjectSQLAggregateDemand {
     pub subject: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
     pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
 }
-impl PartialEq for ProjectSQLAggregateDemand {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for ProjectSQLAggregateDemand {}
-impl std::hash::Hash for ProjectSQLAggregateDemand {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(ProjectSQLAggregateDemand);
 
 /// py: `_project/project_sql_plan_aggregation.py:497`
 pub fn aggregate_call(

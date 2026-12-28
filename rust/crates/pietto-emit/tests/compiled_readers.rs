@@ -80,14 +80,7 @@ fn dumped(value: &Json) -> String {
 
 #[test]
 fn readers_match_the_oracle() {
-    let path = std::env::var("PIETTO_COMPILED_READERS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/compiled_readers.jsonl"
-        )
-        .to_owned()
-    });
-    let data = std::fs::read_to_string(&path).expect("the dump");
+    let data = crate::vectors::oracle_text("PIETTO_COMPILED_READERS", "compiled_readers.jsonl.zst");
     let mut records: HashMap<String, Arc<_CompiledRecords>> = HashMap::new();
     let (mut checked, mut skipped) = (HashMap::<String, usize>::new(), 0);
     let mut failures = vec![];

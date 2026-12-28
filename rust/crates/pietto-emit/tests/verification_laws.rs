@@ -81,13 +81,8 @@ fn decode(value: &Value) -> Realization {
 
 #[test]
 fn verification_laws_match_the_oracle() {
-    let path = std::env::var("PIETTO_VERIFICATION_LAWS").unwrap_or_else(|_| {
-        format!(
-            "{}/tests/fixtures/verification_laws.jsonl",
-            env!("CARGO_MANIFEST_DIR")
-        )
-    });
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data =
+        crate::vectors::oracle_text("PIETTO_VERIFICATION_LAWS", "verification_laws.jsonl.zst");
     let mut lines = data.lines();
     let parse = |line: &str| loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");
     let catalog: Vec<Realization> = items(&parse(lines.next().unwrap()))

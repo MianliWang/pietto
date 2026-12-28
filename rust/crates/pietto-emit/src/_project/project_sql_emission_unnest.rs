@@ -92,23 +92,7 @@ pub struct WithheldPort {
     pub read: Option<Arc<NestedRead>>,
 }
 
-/// Python identity (`eq=False`) equality and hash.
-macro_rules! identity {
-    ($($t:ty),* $(,)?) => {
-        $(impl PartialEq for $t {
-            fn eq(&self, other: &Self) -> bool {
-                std::ptr::eq(self, other)
-            }
-        }
-        impl Eq for $t {}
-        impl std::hash::Hash for $t {
-            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                std::ptr::hash(self, state)
-            }
-        })*
-    };
-}
-identity!(NestedRead, UnnestColumn, UnnestRows, WithheldPort);
+pyvalue::identity_eq!(NestedRead, UnnestColumn, UnnestRows, WithheldPort);
 name_debug!(NestedRead, UnnestColumn, UnnestRows, WithheldPort);
 
 /// py: `_project/project_sql_emission_unnest.py:97`

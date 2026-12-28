@@ -308,14 +308,7 @@ fn split_field_pairs(predicate: &mut d::Predicate) -> bool {
 
 #[test]
 fn duckdb_sql_matches_oracle() {
-    let path = std::env::var("PIETTO_DUCKDB_SQL_CASES").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/duckdb_sql.jsonl"
-        )
-        .to_owned()
-    });
-    let text = std::fs::read_to_string(&path).expect("cases");
+    let text = crate::vectors::oracle_text("PIETTO_DUCKDB_SQL_CASES", "duckdb_sql.jsonl.zst");
     let (mut cases, mut rendered) = (0, 0);
     for (line_no, line) in text.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("a record");

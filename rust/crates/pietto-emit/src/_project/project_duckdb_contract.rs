@@ -62,18 +62,7 @@ pub struct DuckDBField {
     pub column: String,
     pub representation: Value,
 }
-impl PartialEq for DuckDBField {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBField {}
-impl std::hash::Hash for DuckDBField {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBField);
 
 /// py: `_project/project_duckdb_contract.py:68`
 pub struct DuckDBSource {
@@ -83,18 +72,7 @@ pub struct DuckDBSource {
     pub name: String,
     pub fields: Vec<std::sync::Arc<crate::_project::project_duckdb_contract::DuckDBField>>,
 }
-impl PartialEq for DuckDBSource {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBSource {}
-impl std::hash::Hash for DuckDBSource {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBSource);
 impl std::fmt::Debug for DuckDBSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DuckDBSource")
@@ -114,18 +92,7 @@ pub struct DuckDBContract {
     pub sources: Vec<std::sync::Arc<crate::_project::project_duckdb_contract::DuckDBSource>>,
     pub premises: Vec<std::sync::Arc<crate::_project::project_sql_emission_contract::Premise>>,
 }
-impl PartialEq for DuckDBContract {
-    /// Python identity (`eq=False` or a plain class).
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-    }
-}
-impl Eq for DuckDBContract {}
-impl std::hash::Hash for DuckDBContract {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self, state)
-    }
-}
+pyvalue::identity_eq!(DuckDBContract);
 
 /// py: `_project/project_duckdb_contract.py:87`: the JSON value, or the InputError the project
 /// emission reader gives (its JSON step is the same).
