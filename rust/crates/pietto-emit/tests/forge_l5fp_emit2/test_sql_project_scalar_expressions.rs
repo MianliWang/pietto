@@ -24,6 +24,17 @@ fn details(case: &Case) -> Vec<String> {
 /// emits each until its derived tables pass the statement's nesting limit.
 #[test]
 fn mysql_project_nested_lpad_emits_up_to_the_nesting_limit() {
+    // In a debug build this direct entry needs more than 4 MiB for the
+    // deepest case. The CLI and Python entry points use the command stack.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(check_nested_lpad)
+        .expect("start the nesting test")
+        .join()
+        .expect("check nested LPAD at every depth");
+}
+
+fn check_nested_lpad() {
     let all = cases(
         FIXTURE,
         FILE,
