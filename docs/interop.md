@@ -56,13 +56,13 @@ with execute(query, route="postgres_rows", access=access, premise=premise) as re
 ## Installing
 
 Choose `arrow` and the extra for each library you need. To install all
-five libraries with the 0.2.8 wheel, use this command.
+five libraries with the 0.2.9 wheel, use this command.
 
 ```sh
-python -m pip install "pietto[arrow,interop-pandas,interop-polars,interop-numpy,interop-scipy,interop-matplotlib]==0.2.8"
+python -m pip install "pietto[arrow,interop-pandas,interop-polars,interop-numpy,interop-scipy,interop-matplotlib]==0.2.9"
 ```
 
-`pietto[analytics]==0.2.8` selects the same combination. This extra includes PyArrow
+`pietto[analytics]==0.2.9` selects the same combination. This extra includes PyArrow
 and the five pins below. Add `execute-postgres-adbc` separately if you need
 the PostgreSQL ADBC driver. Pietto 0.2.7 has no `analytics` extra.
 
@@ -74,7 +74,7 @@ the PostgreSQL ADBC driver. Pietto 0.2.7 has no `analytics` extra.
 | `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr`, `to_scipy_coo` |
 | `pietto[arrow,interop-matplotlib]` | `matplotlib==3.11.2` | `plot_line`, `plot_scatter` |
 
-This checkout uses `pyarrow==27.0.0`. The published `0.2.8` wheel
+Pietto `0.2.9` uses `pyarrow==27.0.0`. The `0.2.8` wheel
 selects `pyarrow==26.0.1`. Only the matching pins on CPython 3.13 on Linux
 x86-64 with glibc 2.28 or later, are qualified. Pietto checks no library
 version at run time. Another route extra beside an interop extra, such as

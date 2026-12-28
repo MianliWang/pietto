@@ -42,8 +42,8 @@ compile_request(project, *, request, dialect, emission_contract,
 `emit-sql --request` does ([Request v1](request-v1.md#python)); the laws below hold for it with
 `--request REQUEST` in place of the selectors.
 
-`rewrite_rules` is `--rewrite-rules`, alpha: `"v2"`, the default since the
-release after `0.2.8`, `"off"` or `"v1"`
+`rewrite_rules` corresponds to the alpha option `--rewrite-rules`. It accepts
+`"v2"` (the default since `0.2.9`), `"off"` or `"v1"`
 ([rewrite rules](../language.md#rewrite-rules)). `constants`, added after
 `0.2.7`, maps the name of each top-level constant to change to the text that
 `--set NAME=VALUE` gives it, such as `constants={"cutoff": "2024-02-29"}`

@@ -15441,7 +15441,7 @@ start of a path. The view takes its name from the model and starts at that relat
 declare `model purchases`, use `purchases_view` to start at `orders`. A missing row on a
 path has `None` for every dimension, even one defined by a constant.
 
-Models are new after `0.2.8` and alpha: what a `model` block holds, what its members mean and the
+Models are new in `0.2.9` and alpha. What a `model` block holds, what its members mean and the
 SQL of the queries that read them can change in any release. The release notes say so when they do.
 
 ```pietto

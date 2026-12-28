@@ -34,9 +34,10 @@ integers while its sum exceeds the result type.
 ## Which version am I reading?
 
 - **Installed package.** Use `pietto --version`. Match it to the
-  [release notes](release-notes.md), [upgrade guide](upgrading.md) and
-  [release evidence](releases/0.2.8.md). The [support matrix](spec/support-matrix-v1.md)
-  distinguishes a published file from a tested combination.
+  [release notes](release-notes.md) and [upgrade guide](upgrading.md).
+  The [support matrix](spec/support-matrix-v1.md) distinguishes a published
+  file from a tested combination. The [0.2.8 record](releases/0.2.8.md)
+  covers the previous release.
 - **Current checkout.** [Status](status.md) identifies the last publication.
   [Pending notes](release-notes.d/) describe changes between releases.
   The Linux [review workspace](../tools/pietto-review/README.md) and

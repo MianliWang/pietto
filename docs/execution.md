@@ -1,10 +1,7 @@
 # Execution
 
-This document describes the public API of `0.2.8`. The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.8)
-and [PyPI](https://pypi.org/project/pietto/0.2.8/) carry the same wheels.
-It is the page of the development version: it also tells what Pietto has after `0.2.8`
-and no release yet. The [pending notes](release-notes.d/) name the additions. For `0.2.8`
-read [this page as released](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/execution.md).
+This document describes the public API of `0.2.9`. See [upgrading](upgrading.md#moving-from-028-to-029)
+for changes to server checks, workspaces, bundles and saved jobs.
 
 Use `pietto.execution.compile_query()` to compile one project query.
 Call `execute()` with an explicit read-only route to obtain typed Arrow
@@ -187,11 +184,11 @@ database execution or supported Windows execution profile.
 
 ## Install
 
-The `0.2.8` distribution exposes `pietto.execution`. Install the extra of the
+The `0.2.9` distribution exposes `pietto.execution`. Install the extra of the
 route you use from PyPI into a fresh virtual environment:
 
 ```bash
-pip install "pietto[execute-postgres]"
+pip install "pietto[execute-postgres]==0.2.9"
 ```
 
 | Extra | Route | Adds |
@@ -202,8 +199,9 @@ pip install "pietto[execute-postgres]"
 | `execute-duckdb` | `duckdb_arrow` | nothing more: the DuckDB engine is built into the wheel (`0.2.3` adds `duckdb==2.0.1`, the published `0.2.2` `2.0.0`) |
 | `arrow` | `sqlite_file` | nothing more: SQLite is built into the wheel (`0.2.3` uses the SQLite that CPython's `sqlite3` links) |
 
-In this checkout each extra also selects `pyarrow==27.0.0`. The published
-`0.2.8` selects `26.0.1`. Captured results use Arrow IPC and saved-result use without any database driver needs only `pietto[arrow]`.
+Each extra also selects `pyarrow==27.0.0` in `0.2.9` and `26.0.1` in
+`0.2.8`. Captured results use Arrow IPC. Reading saved results without a
+database driver needs only `pietto[arrow]`.
 Extras combine, for example `pip install "pietto[execute-postgres,execute-mysql]"`,
 and a wheel built from the matching checkout takes the same extras (see
 [install from a checkout](development.md#install-from-a-checkout)). Compiling,
@@ -3834,8 +3832,8 @@ or width. MySQL would compute the negation of a negative constant, such as
   environment that built it); there is no migration between versions. The
   identity is read from the installed files at each call, so restart running
   processes after the installed code changes.
-  A bundle or saved-job record made under `0.2.7` or earlier is refused under
-  `0.2.8` by the changed code identity: `load_bundle` refuses such a bundle's
+  A bundle or saved-job record made under `0.2.8` or earlier is refused under
+  `0.2.9` by the changed code identity. `load_bundle` refuses such a bundle's
   records with `PIE-R1005`, and every call given such a `job` but
   `inspect_job` refuses it with `PIE-R1009` and `detail`
   `job_code_mismatch`: `save` or `save_recoverable` with that `job`,
@@ -3845,8 +3843,8 @@ or width. MySQL would compute the negation of a negative constant, such as
   migration or rewrite.
   `0.1.11` changed compiled marks from `(7, 1, 7, 1)` to `(8, 1, 8, 1)`
   once, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2`, `0.2.3`, `0.2.4`, `0.2.5`,
-  `0.2.6`, `0.2.7` and `0.2.8` keep them. Keep `pietto==0.2.7` for its retained bundles and jobs; a new matching
-  environment requires recompilation from source.
+  `0.2.6`, `0.2.7`, `0.2.8` and `0.2.9` keep them. Keep `pietto==0.2.8`
+  for its retained bundles and jobs. Recompile from source in the new environment.
   Recompiling does not convert saved results or rerun a query. Reading old
   results follows their separate format, code-identity and trust contract;
   rerunning is a new database execution (see

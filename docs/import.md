@@ -9,7 +9,7 @@ changes no file that it reads, but for
 running until you have independently checked the result, permissions and downstream
 consumers.
 
-`pietto import` is new after `0.2.8` and alpha: its commands, options, JSON and `review.json` can
+`pietto import` is new in `0.2.9` and alpha. Its commands, options, JSON and `review.json` can
 change in any release. The release notes say so when they do.
 
 | Command | What it does | Exit code |

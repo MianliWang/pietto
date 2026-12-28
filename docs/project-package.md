@@ -949,7 +949,7 @@ a fresh copy because fetch verifies already present packages locally.
 
 ## Re-pinning edited packages
 
-The `pietto package` commands are new after `0.2.8`. `pietto package repin`
+Pietto `0.2.9` adds commands for editing packages. `pietto package repin`
 writes the new pins of the packages that you edited in place into a
 `schema_version = 4` project:
 
@@ -2848,17 +2848,15 @@ a FULL JOIN, which takes only `==` and `same_value` between fields.
 ## Installing a release
 
 Use the [version-pinned installation commands](../README.md#install) in
-a virtual environment. The [four 0.2.8 wheels](releases/0.2.8.md#artifact-verification)
-range from 41.9 to 49.5 MB (40 to 47 MiB). On Linux x86-64 the unpacked
-installation occupies about 124 MiB, including the native engine even
+a virtual environment. The four native wheels include the engines even
 for compiler-only use. A platform without a matching wheel may otherwise
 resolve to 0.2.3. Check the [platform matrix](spec/support-matrix-v1.md#interpreters-and-platforms).
 
 For an optional extra, put its name in brackets
-before the version pin, for example `pietto[arrow]==0.2.8`.
+before the version pin, for example `pietto[arrow]==0.2.9`.
 Since `0.2.0` the extras
 include the five `interop-*` extras of [Python interoperability](interop.md#installing),
-each installed beside `arrow`, as in `pip install "pietto[arrow,interop-pandas]==0.2.8"`,
+each installed beside `arrow`, as in `pip install "pietto[arrow,interop-pandas]==0.2.9"`,
 and `execute-duckdb` for the [DuckDB Arrow route](execution.md#duckdb-arrow-route),
 which includes the Arrow pin.
 The compiler and CLI are verified with CPython 3.13 and 3.14 on Linux
@@ -2886,17 +2884,17 @@ no sdist.
 Offline or behind a restricted network, the core package installs from its
 one wheel, since it needs no other distribution: check the wheel as above
 and install it with, for example,
-`pip install --no-index pietto-0.2.8-cp313-abi3-manylinux_2_28_x86_64.whl`.
+`pip install --no-index pietto-0.2.9-cp313-abi3-manylinux_2_28_x86_64.whl`.
 An extra also needs its pinned
 packages: download them with the wheel on a machine that reaches PyPI, for
 the target's platform and interpreter, and install from that directory on
 the target:
 
 ```bash
-pip download "pietto[arrow]==0.2.8" --only-binary=:all: --python-version 3.13 \
+pip download "pietto[arrow]==0.2.9" --only-binary=:all: --python-version 3.13 \
     --implementation cp --platform manylinux_2_28_x86_64 \
     --platform manylinux_2_17_x86_64 -d wheelhouse
-pip install --no-index --find-links wheelhouse "pietto[arrow]==0.2.8"
+pip install --no-index --find-links wheelhouse "pietto[arrow]==0.2.9"
 ```
 
 The `--platform` options name the target's platform tags: on Linux x86-64
@@ -2911,10 +2909,10 @@ checkout of the release tag
 supported install path, and offline it needs the Rust crates fetched in
 advance.
 
-[Upgrading](upgrading.md) lists what changes from `0.2.2` to `0.2.8`, each
+[Upgrading](upgrading.md) lists what changes from `0.2.2` to `0.2.9`, each
 item with the release that made it.
-Version `0.2.8` rejects bundles and saved jobs produced by `0.2.7` or earlier
-by code identity; Pietto neither migrates nor rewrites those bytes, so retained
+Version `0.2.9` rejects bundles and saved jobs produced by `0.2.8` or earlier
+by code identity. Pietto preserves those bytes, so retained
 state needs its matching old environment (see
 [execution](execution.md#known-limitations)). The Pietto extension for VS Code
 shows diagnostics through `pietto lsp`. The extension's own version `0.2.1`
@@ -2933,8 +2931,8 @@ or its baseline fingerprint and refuses `0.1.10`.
 
 `0.1.11` changed compiled version marks once, from
 `(7, 1, 7, 1)` to `(8, 1, 8, 1)`, and `0.1.12`, `0.2.0`, `0.2.1`, `0.2.2`,
-`0.2.3`, `0.2.4`, `0.2.5`, `0.2.6`, `0.2.7` and `0.2.8` keep them. Keep an exact `pietto==0.2.7`
-environment for retained `0.2.7` bundles and saved jobs. The new environment refuses incompatible
+`0.2.3`, `0.2.4`, `0.2.5`, `0.2.6`, `0.2.7`, `0.2.8` and `0.2.9` keep them.
+Keep an exact `pietto==0.2.8` environment for retained `0.2.8` bundles and saved jobs. The new environment refuses incompatible
 records with a typed
 failure and does not migrate or rewrite them. Recompile from original
 source, contracts and parameters to create new records in that environment.
@@ -2958,7 +2956,7 @@ is `>=3.13` from `0.2.4` (SW-28; `0.2.3`: `>=3.12`). Its versioned GitHub pre-re
 distribution availability.
 The extra matrix is CPython 3.13 on Linux x86-64: the published `0.1.10`
 was verified with PyArrow 26.0.0, and the CI Arrow compatibility jobs check
-this checkout's PyArrow 27.0.0.
+PyArrow 27.0.0 for Pietto 0.2.9.
 See [how to install an extra from a checkout](development.md#install-from-a-checkout).
 This is not a broader platform/version support promise.
 

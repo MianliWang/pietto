@@ -191,6 +191,16 @@ Label forthcoming links as pending until both channels have been read
 back. Review each feature and its supporting evidence by hand. Neither
 the link check nor the publication script verifies that mapping.
 
+Before the release gate, replay the two Linux editor sessions named in
+the reason for `RG-0002` in the [register](../tests/conformance/register.toml).
+Their projects have paths that differ only in case. Check the previous
+wheel's full replies against the reviewed bytes. For a version bump,
+derive the expected replies from those bytes by changing only
+`serverInfo.version` in the `initialize` response and its content length
+if needed. Compare the candidate replies byte for byte. Review any other
+difference separately. Keep the frozen reference and comparison rules
+intact and record the tool revision that pins the reviewed replies.
+
 After publication, use the
 [0.2.8 record](releases/0.2.8.md) as a template for the exact commit, tree,
 tag, validation counts and skips, interpreter, times, workflow links,

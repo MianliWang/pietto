@@ -474,7 +474,7 @@ on-type formatting are not provided.
 ## Completion
 
 ED.03 replaces D75.09's "no completion" with completion from a static
-vocabulary, ED.09 adds the identifiers of the open buffer, and after `0.2.8`
+vocabulary, ED.09 adds the identifiers of the open buffer, and from `0.2.9`
 the names that the place can read come first. The server
 answers `textDocument/completion` as soon as it reads the request. It never
 holds the request for an analysis and reads no disk file, project

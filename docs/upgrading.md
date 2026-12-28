@@ -1,14 +1,15 @@
-# Upgrading to 0.2.8
+# Upgrading to 0.2.9
 
-Start with the [0.2.8 checklist](#moving-from-027-to-028). From `0.2.6`,
-read [0.2.7's](#moving-from-026-to-027) too. If you use
+Start with the [0.2.9 checklist](#moving-from-028-to-029). From `0.2.7`
+or earlier, also read [0.2.8's](#moving-from-027-to-028). From `0.2.6`
+or earlier, include [0.2.7's](#moving-from-026-to-027). If you use
 `0.2.2` through `0.2.5`, also review the items below it marked with
 versions newer than yours. Alpha releases can break compatibility.
 Check the [support matrix](spec/support-matrix-v1.md) for your platform,
 target and execution route.
 
 Use `pietto --version` in the shell. To identify the package installed for
-a specific Python interpreter, use its package metadata. Pietto 0.2.8
+a specific Python interpreter, use its package metadata. Pietto 0.2.9
 has no `pietto.__version__` attribute.
 
 ```sh
@@ -17,6 +18,57 @@ python -c "from importlib.metadata import version; print(version('pietto'))"
 
 The [release notes](release-notes.md) and
 [archive](release-notes-archive.md) give the full history.
+
+## Moving from 0.2.8 to 0.2.9
+
+Keep the original environment for saved work. In a fresh one, install
+`pietto==0.2.9` with the [extras](execution.md#install) you use. For example,
+`python -m pip install "pietto[execute-duckdb]==0.2.9"` selects PyArrow
+27.0.0. Keeping 26.0.1 with the new execution routes gives `PIE-R2002`.
+Restart clients and recompile every query from source.
+
+### Check which answers change
+
+Run `pietto check` first. Then use the [migration command](language.md#keeping-an-older-meaning)
+on files or projects that pass. Use a fresh output path for the last command.
+
+```sh
+pietto migrate --since 0.2.8 --list totals.pietto
+pietto migrate --since 0.2.8 --list --project shop
+pietto migrate --since 0.2.8 totals.pietto > totals.new
+```
+
+The last command prints a copy that guards affected sums. Review the diff.
+Change project modules by hand and check each pinned package separately.
+The list covers only sums and certain MySQL enum and UUID expressions.
+Even with an empty list, check the following cases against expected rows.
+
+| In 0.2.9 | What to review |
+| --- | --- |
+| [A sum with no values](language.md#a-sum-over-no-rows) is zero | For no rows or only `None`, use `sum(x) if count(x) > 0 else None` to keep the old answer. Guard a divisor that can now be zero. A missing row on the right of a left join can still give `None`. |
+| [Decimal literals](language.md#number-literals) are exact | Check output types, rounding and ratios. Write `Float(0.5)` when the value must be binary, including in SQLite files that lack decimal storage. |
+| [`None` sorts last](language.md#the-place-of-none-in-an-order) in both directions | Check pages, windows and ordered aggregates. Use `nulls first` where missing values should come first. If [ties can change a result](language.md#rows-that-tie-in-an-order), add a key that resolves them. |
+| Text comparisons use bytes | Check case, accents and trailing spaces. Review the [column collation](project-package.md#text-collation) in PostgreSQL and MySQL contracts and the indexes used by [MySQL lookups](language.md#mysql-text-lookups). |
+| MySQL files compare UUIDs by value and order enums by declaration | Review listed expressions by hand. Also inspect enum sort keys stored as `VARCHAR`. Migration can miss a bare column. |
+
+### Check execution and saved work
+
+- Replace `verify_keys` on the PostgreSQL and MySQL deployment premises.
+  The default `verify="catalog"` checks the contract and may refuse a
+  missing column, a changed type or an unproved key with `PIE-R2007`.
+  Review [premise verification](execution.md#premise-verification) before
+  choosing `"data"` or `"trust"`.
+- Re-emit SQL before comparing plans. [Rule set v2](language.md#rewrite-rules)
+  is the default on PostgreSQL and MySQL. Use `--rewrite-rules off` to
+  compare forms. Recheck declared keys before running generated SQL
+  yourself, especially on SQLite pages that rely on uniqueness.
+- Review the [DuckDB Arrow resource limits](spec/duckdb-arrow-route-v1.md#resources)
+  if several queries share a host. The defaults allow 1 GiB of captured
+  columns, 2 GiB of engine memory and up to four threads.
+- Keep `pietto==0.2.8` to work with its [bundles and jobs](#bundles-saved-jobs-and-processes).
+  New workspaces use format v8. A v7 workspace still opens in 0.2.9,
+  but older clients refuse v8. Check the new `failure` field on save and
+  relay replies and review any matching on diagnostic text.
 
 ## Moving from 0.2.7 to 0.2.8
 
@@ -209,8 +261,8 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
 
 - **CPython 3.13 or later (`0.2.4`).** `0.2.4` dropped CPython 3.12, on
   which an installer may silently keep or pick `0.2.3`. Pin the version, as
-  in `python -m pip install "pietto==0.2.8"`, so that an install on an interpreter or
-  platform without a `0.2.8` wheel fails instead
+  in `python -m pip install "pietto==0.2.9"`, so that an install on an interpreter or
+  platform without a `0.2.9` wheel fails instead
   ([installing a release](project-package.md#installing-a-release)).
 - **Four native wheels and no sdist (`0.2.4`).** The wheels are for Linux
   x86-64 and aarch64 with glibc 2.28 or later, macOS arm64 11.0 or later
@@ -235,7 +287,7 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
   `interop-*` extra only its own library, so install an `interop-*` extra
   beside `arrow` ([Python interoperability](interop.md#installing)). Install
   each extra you use again with the new version, for example
-  `python -m pip install "pietto[execute-postgres]==0.2.8"`. `antlr4-python3-runtime`,
+  `python -m pip install "pietto[execute-postgres]==0.2.9"`. `antlr4-python3-runtime`,
   `psycopg`, `psycopg-binary`, `mysql-connector-python` and `duckdb` stay
   installed after an in-place upgrade. Check other packages before
   removing them.
@@ -297,19 +349,19 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
   computes its argument. Under a tight `resource_limits.sql_bytes`, such a
   project query that verified before can be BLOCKED
   ([against 0.2.2](release-notes.md#breaking-changes-and-repairs-against-022)).
-- **Premises of the server routes (after `0.2.8`).** Replace `verify_keys` on
+- **Premises of the server routes (`0.2.9`).** Replace `verify_keys` on
   `PostgresDeploymentPremise` and `MySQLDeploymentPremise`: `verify_keys=False`
   is `verify="trust"`, and `verify_keys=True` is `verify="data"`, which also
   checks the fields that are never `None`. The new default, `verify="catalog"`,
   refuses an attempt whose query relies on a NOT NULL or a unique key that the
   database's catalog does not prove ([Premise
   verification](execution.md#premise-verification)).
-- **Workspaces (after `0.2.8`).** `create_workspace` now creates a workspace of
+- **Workspaces (`0.2.9`).** `create_workspace` now creates a workspace of
   format v8, which keeps [why a run
   failed](execution.md#why-a-saved-or-relayed-run-failed). An earlier Pietto
   refuses it with `PIE-R1009`, so let each environment use workspaces of its
   own. A v7 workspace still opens.
-- **Exact numbers (after `0.2.8`).** A number with a dot is an exact `Decimal`:
+- **Exact numbers (`0.2.9`).** A number with a dot is an exact `Decimal`:
   `0.5` was a `Float`. A result of such numbers, `Int` and `Decimal` values
   reaches Python as `decimal.Decimal`. Beside a `Float` its value is the same as
   before. So is that of a quotient such as `5.0 / 9`, except in a MySQL file, which
@@ -318,13 +370,13 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
   binary value itself, write `Float(0.5)`: in a SQLite single file, which has no
   `Decimal`, and for a saved result whose column must stay a `Float` ([Number
   literals](language.md#number-literals)).
-- **The place of `None` in an order (after `0.2.8`).** `None` sorts last in both
+- **The place of `None` in an order (`0.2.9`).** `None` sorts last in both
   directions on every target. Review each ascending `order by` for MySQL and each
   descending one for the other targets whose key may be `None`, in relations,
   windows and `string_agg`, above all beside a `limit` or a `row_number()`; write
   `nulls first` after the key to keep the old rows
   ([The place of `None` in an order](language.md#the-place-of-none-in-an-order)).
-- **Rows that tie in an order (after `0.2.8`).** A `limit`, a `row_number`,
+- **Rows that tie in an order (`0.2.9`).** A `limit`, a `row_number`,
   `ntile`, `lag`, `lead`, `first_value`, `last_value` or `nth_value` window, an
   aggregate over a `rows` frame, a `string_agg` and a `collect` are refused where
   the rows that tie in their order could change the result, with PIE-S2389,
@@ -409,7 +461,7 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
 
 ## Staying on an older release
 
-`pip install "pietto==0.2.7"`, `"pietto==0.2.6"`, `"pietto==0.2.5"`, `"pietto==0.2.4"`, `"pietto==0.2.3"` or
+`pip install "pietto==0.2.8"`, `"pietto==0.2.7"`, `"pietto==0.2.6"`, `"pietto==0.2.5"`, `"pietto==0.2.4"`, `"pietto==0.2.3"` or
 `"pietto==0.2.2"`, with an extra as in
 `pip install "pietto[execute-postgres]==0.2.5"`, keeps that release's
 behaviour; `0.2.3` is the last release for CPython 3.12. Each release's own

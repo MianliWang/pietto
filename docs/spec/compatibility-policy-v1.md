@@ -152,7 +152,7 @@ is not a rewrite.
 A compile-time optimizer's
 rewrite keeps the rows, their types and names and every refusal, and
 [`--rewrite-rules off`](../language.md#rewrite-rules) gives the authored form.
-Since the release after `0.2.8` its rule set `v2` is the default on PostgreSQL
+Since `0.2.9` its rule set `v2` is the default on PostgreSQL
 and MySQL, in single files, projects and `compile_query`: it
 [computes only what the result needs](../language.md#computes-only-what-the-result-needs), and
 on MySQL it
@@ -183,7 +183,7 @@ From `0.2.4`, these Python names are public:
 - `pietto.parser_api.parse_source(source)`, with the `.diagnostics` of its
   result.
 - `pietto.sql`: `SqlArtifact`, `SqlArtifactKind` and `SqlResult`. No public
-  function of `0.2.4`, `0.2.5`, `0.2.6`, `0.2.7` or `0.2.8` returns them.
+  function of `0.2.4`, `0.2.5`, `0.2.6`, `0.2.7`, `0.2.8` or `0.2.9` returns them.
 - `pietto.interop`: `to_pandas`, `to_polars`, `to_numpy`, `to_scipy_csr`,
   `plot_line` and `plot_scatter`. The seventh function, `to_scipy_coo`,
   joins them from `0.2.7`

@@ -2,16 +2,13 @@
 
 ## Status
 
-**Pietto 0.2.8 shipped as a public alpha on 24 December 2026.** The [release record](../decisions.md#publication-of-028-2026-12-24)
-identifies the release commit and its checks. The [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.8)
-and [PyPI](https://pypi.org/project/pietto/0.2.8/) carry four native wheels with their [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.8/SHA256SUMS).
-Pin `pietto==0.2.8` and check `pietto --version`. Without the pin, a
+**Pietto 0.2.9 is a public alpha.** Publication of the four native wheels
+is pending verification on the [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.9)
+with its [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.9/SHA256SUMS)
+and on [PyPI](https://pypi.org/project/pietto/0.2.9/).
+Pin `pietto==0.2.9` and check `pietto --version`. Without the pin, a
 machine that cannot use a native wheel may install the older pure Python
 release `0.2.3`.
-
-This is the page of the development version: it also tells what Pietto has after `0.2.8`
-and no release yet. The [pending notes](../release-notes.d/) name the additions. For `0.2.8`
-read [this page as released](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/spec/support-matrix-v1.md).
 
 Start with [platforms](#interpreters-and-platforms), then check the
 [database version](#targets-and-accepted-releases), [feature](#features-by-target)
@@ -32,6 +29,15 @@ This page is the authority for support claims under the
 [Refusals](#refusals) explains which historical examples enter the contract.
 A skipped test or a development build alone cannot qualify a release.
 
+### Changes in 0.2.9
+
+| Surface | Scope | Evidence and limits |
+| --- | --- | --- |
+| Project sessions | Alpha. Python and the language server can reuse parsed local modules of schema 2 projects. Every request still checks the full project. | [Session rules](python-compile-api-v1.md#incremental-parsing), [compiler tests](../../tests/test_sql_compile_api.py), [query tests](../../tests/test_execution_api_queries.py) and [check tests](../../tests/test_execution_data_checks.py). |
+| Models and imports | Alpha. Describe models, request measures, import supported SQL and compare contracts or results offline. | [Features by target](#features-by-target), [order reports](../models.md) and [import limits](../import.md). |
+| Query results | Empty sums, decimal literals, byte comparisons, ordering and ties can affect existing reports. PostgreSQL and MySQL use rewrite rules `v2` by default. | [Upgrade checklist](../upgrading.md#moving-from-028-to-029) and [rewrite rules](../language.md#rewrite-rules). Check generated SQL against the declared keys and types. |
+| Execution | The Arrow and execution extras select PyArrow 27.0.0. Server routes check the catalog by default. | [Route pins and receipts](#execution-routes) and [premise verification](../execution.md#premise-verification). Existing platform limits still apply. |
+
 ### What shipped in 0.2.8
 
 | Surface | Scope | Evidence and limits |
@@ -49,15 +55,15 @@ A skipped test or a development build alone cannot qualify a release.
 | Recursive relations | [Literal graph walks and bounded source walks](../language.md#recursive-relation-lets) | See [Features by target](#features-by-target) for the differences between files and projects. |
 | `pietto capabilities` | [One query](capability-report-v1.md) in a schema 2 project, PostgreSQL or MySQL | Separate checking and SQL emission results. Execution and result reading stay unknown. |
 | Packages and exports | [Fetch](../project-package.md#fetching-dependencies), [`pietto package`](../project-package.md#re-pinning-edited-packages), the manifest `source` key, the package stream, [dbt](dbt-export-v1.md) and [Cube](cube-export-v1.md) export | Alpha. See the Fetch, dbt 1.12 and Cube 1.8 receipts. Both exporters take PostgreSQL contracts. |
-| Keys and rewrites | [Declared-key checks](../execution.md#premise-verification) on PostgreSQL and MySQL, [rewrite rules](../language.md#rewrite-rules): `v2` by default on PostgreSQL and MySQL, `v1` opt-in on PostgreSQL | Declared keys and Rewrites receipts. `verify_keys` defaults to false; after `0.2.8` `verify`, by default `"catalog"`, has its place. The alpha rewrite option defaults to `v2`. |
+| Keys and rewrites | Declared-key checks on PostgreSQL and MySQL and opt-in PostgreSQL rewrites | Declared keys and Rewrites receipts. In 0.2.7 `verify_keys` defaulted to false and rewrites were off by default. See [changes in 0.2.9](#changes-in-029). |
 | Numbers and expressions | Single-file PostgreSQL integer widening, MySQL and DuckDB Decimal sums, DuckDB Decimal join keys of equal precision and scale, and more forms on all four targets | [Numeric guide](../numeric-types.md), [release notes](../release-notes.md), Numeric checks and Dialect checks. Earlier qualification covers only the forms it measured. |
 | Time zone names | [Time zones](../language.md#time-zone-sql): IANA 2026f, 598 names, checked by name | Each server keeps its own rules for a zone; SQLite has none. |
 | Local queries | Additional DuckDB Arrow predicates, expressions, grouping, windows, joins and set operations. SQLite adds join conditions, windows and calendar fields. Both project targets admit verified VALUES without a physical source and 16-byte UUIDs. | [DuckDB](duckdb-arrow-route-v1.md#admission) and [SQLite](sqlite-project-v1.md#admission) describe the limits. The execution routes remain alpha. |
 | Interop | [`to_scipy_coo`](../interop.md#scipy) | Sparse COO receipt. Use the pinned Arrow and SciPy extras. |
 
-The [review tools](../../tools/pietto-review/README.md), including SQL
-import and the local MCP server, are separate source builds. The wheel
-installs the `pietto` CLI. Its `migrate` command works on Pietto source.
+The wheel installs the `pietto` CLI. Use `pietto migrate` for Pietto source
+and `pietto import` for SQL. The [review tools](../../tools/pietto-review/README.md),
+including `pietto-cache` and the local MCP server, are separate source builds.
 
 For earlier versions see the [release notes](../release-notes.md).
 The support contract starts at `0.2.3`, native wheels at `0.2.4` and
@@ -94,7 +100,7 @@ Usage text follows the [CLI rules for the running interpreter](python-compile-ap
 
 Compiler and CLI coverage includes `check`, `emit-sql`, `fmt` and `explain`
 for files and projects, `migrate` for files, `migrate --since` for files and with `--list` for projects, `pietto.compiler` and the
-diagnostic protocol of `lsp`. For additions in `0.2.7` and `0.2.8` use the scope and
+diagnostic protocol of `lsp`. For additions in `0.2.7` through `0.2.9` use the scope and
 tests under [Features by target](#features-by-target) and [Receipts](#receipts).
 Platform-specific restrictions below also apply. An unlisted combination
 is unverified.

@@ -1,14 +1,10 @@
 # Capabilities by mode and target
 
-Use this guide to see what **Pietto 0.2.8** can check and emit. For the
+Use this guide to see what **Pietto 0.2.9** can check and emit. For the
 builds, interpreters and execution routes covered by tests, use the
 [support matrix](spec/support-matrix-v1.md). The [language reference](language.md)
 and each target's contract give the full rules. These tables describe
 examples. Combining two supported forms can require additional evidence.
-
-This is the page of the development version: it also tells what Pietto has after `0.2.8`
-and no release yet. The [pending notes](release-notes.d/) name the additions. For `0.2.8`
-read [this page as released](https://github.com/MianliWang/pietto/blob/v0.2.8/docs/capabilities.md).
 
 ## Choose an entry point
 

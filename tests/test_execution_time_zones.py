@@ -14,10 +14,8 @@ import _pietto_sql_instants as instants
 import _pietto_sql_zones as zones
 from pietto import execution
 
-pa = pytest.importorskip("pyarrow")
 
-
-def _table(rows: tuple[tuple[Any, ...], ...]) -> Any:
+def _table(pa: Any, rows: tuple[tuple[Any, ...], ...]) -> Any:
     zoned = pa.timestamp("us", tz="UTC")
     types = {"Int": pa.int64(), "Instant": zoned, "Timestamp": pa.timestamp("us")}
     columns = {}
@@ -30,6 +28,8 @@ def _table(rows: tuple[tuple[Any, ...], ...]) -> Any:
 
 
 def _run(root: Path, form: str, rows: tuple[tuple[Any, ...], ...]) -> list[Any]:
+    # Collect every case even on the Arrow-free runner.
+    pa = pytest.importorskip("pyarrow")
     # `project` writes the files; the compiled query comes from the same ones.
     instants.project(root, "duckdb", zones.body(form))
     query = execution.compile_query(
@@ -43,7 +43,7 @@ def _run(root: Path, form: str, rows: tuple[tuple[Any, ...], ...]) -> list[Any]:
     handle = execution.execute(
         query,
         route="duckdb_arrow",
-        access=execution.DuckDBArrowInput("rows", _table(rows)),
+        access=execution.DuckDBArrowInput("rows", _table(pa, rows)),
         premise=None,
         parameters=None,
     )

@@ -94,7 +94,7 @@ version. `change: 1` means full-document synchronization. The empty
 A later release adds `"codeActionProvider": true`, for the
 [contract help](lsp-editor-facts-v1.md#contract-help), and
 `"referencesProvider": true`, for the readers of a source field in the
-[column lineage](lsp-editor-facts-v1.md#column-lineage). After `0.2.8`,
+[column lineage](lsp-editor-facts-v1.md#column-lineage). From `0.2.9`,
 `completionProvider` is `{"triggerCharacters": ["."]}`: a dot asks for the
 [columns of the input before it](lsp-editor-facts-v1.md#names-of-the-place).
 
