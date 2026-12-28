@@ -144,22 +144,45 @@ impl Statistics {
         })
     }
 
+    // One probe per distinct left key visits disjoint right buckets under
+    // the common native collation. At most `shared` buckets match, each has
+    // at most max_frequency rows and every other bucket retains at least
+    // one row. All repeat probes could hit the largest bucket. This sum is
+    // at most the v1 bound, even at the largest accepted counts.
+    fn candidate_pairs(&self) -> u128 {
+        let shared = self.left.distinct.min(self.right.distinct);
+        let first =
+            (shared * self.max_frequency).min(self.right.non_null - self.right.distinct + shared);
+        first + (self.left.non_null - self.left.distinct) * self.max_frequency
+    }
+
     fn cost(&self) -> (&'static str, u128) {
+        // Keep the v1 report's simple upper bound. Only the plan choice
+        // needs the tighter estimate from the distinct counts.
         let bound = self.left.non_null * self.max_frequency;
+        // MySQL 8.4.13 measurements in index-advice-v1.md. Compare
+        // candidates to the remaining budget without scaling a wide product.
+        let budget = self.right.rows / 2;
+        let probes = self.selected + 8 * self.left.non_null;
         let reason = if !self.indexed {
             "no_leading_index"
-        } else if bound == 0 || self.right.rows < 10_000 {
+        } else if bound == 0 || self.right.rows < 5_000 {
             "small_or_empty"
-        } else if self.selected > 1 && self.selected * 100 > self.left.rows {
-            "broad_filter"
-        } else if self.left.distinct * 2 < self.left.non_null
-            || self.right.distinct * 100 < self.right.non_null * 95
+        } else if probes >= budget
+            || self.selected > self.right.distinct
+            || self.left.rows > 2 * self.right.distinct
         {
-            "repeated_keys"
-        } else if bound > self.right.rows / 100 {
-            "many_candidates"
-        } else {
+            // With few right keys MySQL can choose to scan the right
+            // index first. This also happens with few selected rows when
+            // only the left join key is indexed. The snapshot says nothing
+            // about access to the left filter, so check both populations.
+            "broad_filter"
+        } else if self.candidate_pairs() <= budget - probes {
             "selective_lookup"
+        } else if self.left.distinct < self.left.non_null {
+            "repeated_keys"
+        } else {
+            "many_candidates"
         };
         (reason, bound)
     }
@@ -193,42 +216,51 @@ struct Lookup<'a> {
     filtered: bool,
 }
 
-fn left_filter(ast: &Ast, join: &JoinBody, value: &RowValue) -> bool {
+fn left_filter(ast: &Ast, join: &JoinBody, value: &RowValue, statistics: bool) -> bool {
     let RowValue::SQLOperation(op) = value else {
         return false;
-    };
-    if op.kind != "comparison"
-        || !matches!(
-            op.original.operator(ast),
-            Some("==" | "<=" | "<" | ">=" | ">")
-        )
-    {
-        return false;
-    };
-    let (read, literal) = match op.operands.as_slice() {
-        [
-            RowValue::SQLStageReference(read),
-            RowValue::SQLAnchor(literal),
-        ]
-        | [
-            RowValue::SQLAnchor(literal),
-            RowValue::SQLStageReference(read),
-        ] => (read, literal),
-        _ => return false,
     };
     let Producer::Source(source) = &join.inputs.0.producer else {
         return false;
     };
-    read.realization.tag == "Int"
-        && tag_of(ast, &literal.original) == Some("Int")
-        && read
-            .column
-            .field
-            .as_ref()
-            .is_some_and(|field| source.fields.iter().any(|f| Arc::ptr_eq(field, f)))
+    let field = |v: &RowValue| {
+        matches!(v, RowValue::SQLStageReference(read)
+        if read.realization.tag == "Int"
+            && read.column.field.as_ref()
+                .is_some_and(|field| source.fields.iter().any(|f| Arc::ptr_eq(field, f))))
+    };
+    let literal = |v: &RowValue| {
+        matches!(v, RowValue::SQLAnchor(a)
+        if tag_of(ast, &a.original) == Some("Int"))
+    };
+    let comparison = |op: &rows::SQLOperation| {
+        op.kind == "comparison"
+            && matches!(
+                op.original.operator(ast),
+                Some("==" | "<=" | "<" | ">=" | ">")
+            )
+            && matches!(op.operands.as_slice(), [a, b]
+                if field(a) && literal(b) || literal(a) && field(b))
+    };
+    // Keep advice-only documents and their size checks unchanged. With a
+    // snapshot, count the population after the entire left predicate.
+    if !statistics || op.kind == "comparison" {
+        return comparison(op);
+    }
+    match (op.kind.as_str(), op.operands.as_slice()) {
+        ("between", [read, low, high]) => field(read) && literal(low) && literal(high),
+        ("logical", [RowValue::SQLOperation(a), RowValue::SQLOperation(b)]) => {
+            op.original.operator(ast) == Some("and") && comparison(a) && comparison(b)
+        }
+        _ => false,
+    }
 }
 
-fn lookup<'a>(base: &EmissionArtifactBase, units: &'a [Unit]) -> Option<Lookup<'a>> {
+fn lookup<'a>(
+    base: &EmissionArtifactBase,
+    units: &'a [Unit],
+    statistics: bool,
+) -> Option<Lookup<'a>> {
     if base.request.family != "mysql" || !matches!(&base.ast, Query::SQLJoinQuery(_)) {
         return None;
     }
@@ -279,7 +311,7 @@ fn lookup<'a>(base: &EmissionArtifactBase, units: &'a [Unit]) -> Option<Lookup<'
             if filtered
                 || row.block.kind().value() != "where"
                 || test.guard_copy
-                || !left_filter(&base.arena, join, &test.value)
+                || !left_filter(&base.arena, join, &test.value, statistics)
             {
                 return None;
             }
@@ -497,7 +529,7 @@ pub(in crate::_project) fn apply(
         }
         _ => &[],
     };
-    let site = lookup(base, units);
+    let site = lookup(base, units, statistics.is_some());
     let (mut reason, bound) = match &site {
         Some(_)
             if baseline.changed.get().is_some()

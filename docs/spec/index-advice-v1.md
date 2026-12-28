@@ -164,26 +164,77 @@ two are zero together. For `n` non-null rows and `d > 0` distinct keys,
 the largest bucket must be between `ceil(n / d)` and `n - d + 1` inclusive.
 No sample values, SQL text, credentials or storage identifiers are inputs.
 
-The cost rule considers one ordinary inner join followed by a `where`
-that compares a left Int field with an Int literal. A Decimal comparison
-or a `having` filter cannot establish this selectivity. The rule excludes
-header parameters, other join or result stages, windows, lateral reads
-and a program already changed by the v2 rewrite. It never changes join order.
-With `L = left.selected - left.nulls` and `R = right.rows - right.nulls`,
-the pair estimate is bounded by `L × right.max_frequency` if the snapshot
-describes the data. The lookup needs **all** these conditions.
+## Choosing the text lookup
 
-1. The full right key is indexed, the right table has at least 10,000 rows
-   and the bound is positive.
-2. The filter selects at most one row or at most 1% of the left table.
-3. At least half the selected non-null left keys and 95% of non-null right
-   keys are distinct, measured as distinct count divided by non-null count.
-4. The candidate bound is at most 1% of right rows.
+Give counts for the entire `where` following one eligible inner join.
+A filter can compare a left Int field with an Int literal using `==`,
+`<`, `<=`, `>` or `>=`, in either order. A snapshot can also cover a
+chained integer range such as `1 <= buyers.id <= 300`, or two integer
+field-to-literal comparisons joined by `and`. For these two additional forms,
+advice alone still returns the statement digest with `unsupported_statement` and
+no candidate. If you change the example filter, refresh the digest and
+counts before supplying the snapshot.
 
-The compiler uses integer comparisons throughout. These conservative
-cutoffs can miss a faster lookup. Stale or inaccurate counts can select
-a slower equivalent statement. Recheck plans after changes to the data,
-indexes or target environment.
+Decimal comparisons, right fields, disjunctions and `having` cannot
+establish this selectivity. The rule excludes header parameters, other
+join or result stages, windows, lateral reads and a program already
+changed by the v2 rewrite. It never changes join order in the SQL.
+
+Count buckets **under the native collation**. Let `L` and `R` be the
+non-null counts on the filtered left and the whole right. Let `dL` and
+`dR` be their respective distinct counts and `F = right.max_frequency`.
+The v1 report keeps `candidate_pairs_upper_bound = L × F`. To cost the
+lookup the compiler uses a tighter bound from the same snapshot.
+
+```text
+d = min(dL, dR)
+pairs = (L - dL) × F + min(d × F, R - dR + d)
+```
+
+Together the first probes for distinct left keys touch at most `d`
+right buckets. Each holds at most `F` rows and at least one
+row must remain in each of the other `dR - d` buckets. Every repeated
+left key could still hit the largest bucket. For example, with 300
+distinct probes, a single bucket of three rows and all other right keys
+unique, the report gives 900. At most 302 pairs satisfy the native
+equality.
+These bounds hold if the snapshot describes the data. Neither enters
+the proof of SQL equivalence.
+
+A usable full right index, at least 5,000 right rows and a positive
+bound are required. Two checks protect against MySQL scanning the right
+index first and probing the left instead.
+
+* `left.selected <= dR`. Count even selected rows with a NULL key.
+  At an average of `right.rows / dR` rows per probe, more than `dR`
+  probes would cost more than a full scan under this estimate.
+* `left.rows <= 2 × dR`. The snapshot gives no index information for
+  the left filter. MySQL may estimate many more probes than the actual
+  filtered count, especially when the join key is the only left index.
+  The [access path comparisons](#stress-tests-and-limits) cover this case.
+
+Given those conditions, compare the cost of the probes with a scan of
+the right table.
+
+```text
+budget = floor(right.rows / 2)
+work = left.selected + 8 × L + pairs
+```
+
+Choose the lookup when `work <= budget`. Each selected row costs one unit,
+a non-null key adds eight for the index probe, and each possible native
+pair adds one for the exact check. With equally sized tables and unique
+non-null keys, this admits at most 5% of the rows. Three probes can be
+cheap even when they cover the whole left table.
+
+These are measured cutoffs, expressed in integer units. Without the index,
+expect `no_leading_index`. A small right table or a zero pair bound
+gives `small_or_empty`. Either failed check against `dR`, or probes alone
+using the whole budget, gives `broad_filter`. If candidate comparisons
+exceed the remaining budget, expect `repeated_keys` for repeated left
+keys or `many_candidates` otherwise.
+Stale or inaccurate counts can select a slower equivalent statement.
+Recheck plans after changes to data, indexes or target environment.
 
 ## Measurements
 
@@ -215,9 +266,10 @@ Compare retrieved pairs, including multiplicity, with a Python exact
 match. Time a separate count query using the same filter. Alternate the
 baseline with the lookup, including when only deliberately inaccurate
 counts would select it. The table shows the median of three medians,
-each with two warmups and twelve timed calls.
+each with two warmups and twelve timed calls. This first measurement
+used the earlier 1% cutoffs on left selectivity and candidate pairs.
 
-| Case | Baseline | With native equality | Selected with accurate counts |
+| Case | Baseline | With native equality | Earlier choice with accurate counts |
 | --- | ---: | ---: | --- |
 | No label index, 1 left row | 5.932 ms | 8.339 ms | Baseline |
 | Indexed, 1 left row | 5.741 ms | 1.233 ms | Lookup |
@@ -229,8 +281,141 @@ each with two warmups and twelve timed calls.
 
 The last case has 96,000 folded candidates and zero exact matches.
 At 300 rows the plan changed from a hash join to an indexed `ref` lookup.
-The 301-row case shows the cost of the conservative cutoff. Across 22
+The 301-row case missed the earlier cutoff by one row. Across 22
 cases, including mixed Unicode, NULLs, skew, repeated keys and empty input,
 the baseline, caller estimates and deliberately misleading estimates gave
 66 pair lists (422,646 pairs in total) and 66 matching counts. The
 compiler received only the snapshot in the two opt-in runs.
+
+### Checking the lookup costs
+
+On MySQL 8.4.13, 763 paired measurements informed the cutoffs. Some
+reused distributions or varied one index while holding the snapshot
+fixed. They covered up to 110,000 rows per table, different left and
+right sizes, NULLs, uniform and skewed repetitions, absent indexes,
+folded matches and disjoint keys. An initial 370 used two or three
+alternating passes of five or seven timed count calls per form after
+two warmups. The 22 replays below used three passes of twelve, the
+other 371 used three passes of seven. Compare the median of the
+per-pass medians before rounding.
+
+A miss means the baseline took more than 1.25 times as long as a lookup
+that was skipped. A large loss means the selected lookup took more than
+1.25 times as long as the baseline. Each alternative below changes one
+part of the rule on the same measurements.
+
+| Cost rule | Lookups | Misses | Slower lookups | Large losses |
+| --- | ---: | ---: | ---: | ---: |
+| Skip the check on `left.rows` | 485 | 65 | 52 | 19 |
+| Allow `left.rows <= 3 × dR` | 355 | 139 | 10 | 1 |
+| Require `left.rows <= dR` | 161 | 298 | 2 | 0 |
+| Use the reported `L × F` for the pair bound | 289 | 188 | 4 | 0 |
+| Add four units for each non-null probe | 343 | 157 | 14 | 3 |
+| Add twelve units for each non-null probe | 271 | 178 | 1 | 0 |
+| Require at least 10,000 right rows | 291 | 176 | 1 | 0 |
+| Remove the minimum right table size | 320 | 162 | 5 | 0 |
+| Current rule | 317 | 164 | 4 | 0 |
+
+Of the 317 chosen lookups, 263 beat the baseline by the same margin.
+Four were slower by up to 17%. For all 317, `EXPLAIN` showed a right
+`ref` lookup on the label index for the query returning ID pairs.
+Times here and below refer to the separate count query. Both statements
+run with all their existing MySQL safeguards. Depending on the filter,
+the lookup form can also require
+[`index_merge_intersection=off`](../language.md#mysql-index-intersections).
+The timings compare the complete statements.
+
+To separate the cost change from the additional kinds of filter, consider
+the 291 simple comparisons. The original 1% rule selected 32 lookups,
+missed 139 opportunities and incurred one large loss. The current rule
+selected 138, missed 55 and incurred no large loss. The other 472
+measurements used integer ranges or conjunctions that the original
+rule skipped. Here the current rule selected 179 and missed 109.
+
+An intermediate trial required a right index, at least 10,000 right rows,
+a positive bound, selected rows up to 3% of left or 1% of right rows,
+at least 95% distinct non-null right keys and the tighter pair bound
+up to 3% of right rows. Applied to the same eligible sites, that trial
+picked 180 lookups, missed 274 and incurred six large losses. On one
+subset of 115 cases it missed 37 opportunities. The current rule missed
+15 and selected 75 lookups there, all faster on these timings.
+
+The 22 replays used the original data and both SQL forms. The new rule
+picked ten lookups. All ten were faster and nine took less than half
+the baseline time. Five were new selections, including the four missed
+opportunities above the 1.25 threshold. The fifth selected 1,500 left
+rows and took 2.661 ms against 3.099 ms for the baseline.
+
+For the folded bucket, set the first left label to `a` and the first
+three right labels to `A`, `á` and `a`. For repeated left probes set the
+first 300 left labels to `k1` and keep the original unique right labels.
+For the small left table use `a`, `b` and `c` against the folded bucket
+and 49,997 unrelated unique right labels.
+
+| Case | Baseline | With native equality | Current choice |
+| --- | ---: | ---: | --- |
+| No label index, 300 left rows | 2.877 ms | 3.748 ms | Baseline |
+| Indexed, 301 left rows | 2.852 ms | 1.271 ms | Lookup |
+| One folded right bucket of three, 300 distinct left probes | 2.878 ms | 1.274 ms | Lookup |
+| 300 copies of one left key, unique right keys | 2.967 ms | 1.156 ms | Lookup |
+| All 3 left rows, 50,000 right rows | 4.557 ms | 0.842 ms | Lookup |
+| Indexed, 3,000 left rows | 3.395 ms | 4.452 ms | Baseline |
+| 96,000 folded candidates with no exact match | 0.869 ms | 7.425 ms | Baseline |
+
+### Stress tests and limits
+
+Several comparisons in the 763 measurements illustrate why counting
+candidate pairs alone is insufficient.
+
+* In one of 191 cases with varying filter offsets and table sizes,
+  65 distinct non-null labels and 23,935 NULLs on the right gave only
+  two candidate pairs for 376 selected left rows. Yet the lookup plan
+  scanned the right index first. The count took 4.369 ms against
+  3.053 ms for the baseline.
+* In 20 more cases the 25,000-row right table had between 1 and 110
+  distinct non-null keys repeated 30 to 9,700 times. A trial using the
+  probe and pair costs with a penalty for different table sizes, but
+  neither check against `dR`, chose 17 lookups. Ten scanned the right
+  table first and incurred large losses. The worst took 27.598 ms against
+  4.646 ms. The current rule skipped all 20, missing seven faster lookups.
+* From 103 cases we repeated 33 with the same data, SQL and snapshots,
+  leaving only a label index on the left. Without the check on
+  `left.rows`, all 33 qualified and 18 incurred large losses. With
+  30,700 left rows filtered to 439 and 27,800 right rows in buckets
+  of up to 22, the lookup with the left primary key took 3.172 ms
+  against 6.828 ms. Dropping that key reversed the plan and the lookup
+  took 97.485 ms against 15.544 ms. The current rule kept the baseline
+  in both cases. It selected seven lookups in the 33 repeats, all faster.
+
+For 24 cases we varied the overlap of the keys while holding the
+snapshot and SQL identical within each group of three. For example,
+use 31,100 left rows and 27,225 right rows. Give every right key 25
+copies and filter to 1,089 distinct left keys. With disjoint keys, a
+lookup took 3.652 ms against 6.145 ms for the baseline. If all the keys
+matched only after case folding, it took 9.551 ms against 4.418 ms.
+With exact matches it took 11.403 ms against 7.600 ms. The rule kept
+the baseline for all three. The snapshot cannot reveal overlap.
+
+### Checking other table sizes and indexes
+
+After choosing the cutoffs we measured 94 further cases on 22 new
+combinations of left and right sizes. These formed 46 groups with
+the same statements, data and counts within each group. Each compared
+an index on the left label alone against that index plus the primary
+key on the filter column. Two groups also had a run with no left index.
+They included repeated and folded keys, many NULLs and very different
+table sizes. We used three alternating passes of seven count timings
+per statement after two warmups.
+
+All 26 selected lookups had lower median times and 17 beat the baseline
+by the 1.25 margin. The rule missed 43 opportunities in this stress test.
+Allowing `left.rows <= 3 × dR` would have missed 16 but incurred two
+large losses. Removing the check on `left.rows` would have picked 90
+lookups, including nine large losses, the worst by a factor of 5.73.
+
+Each of those nine had a faster counterpart with identical input to the
+compiler. For instance, with 24,000 left rows filtered to 44 and 9,600
+unique right keys, the lookup took 2.152 ms against 3.694 ms with both
+left indexes. With the label index alone the lookup took 35.108 ms
+against 10.682 ms. The same snapshot cannot select the lookup in one
+case and avoid it in the other.

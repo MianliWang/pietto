@@ -289,14 +289,186 @@ def test_only_the_larger_rendering_exceeds_the_budget(tmp_path, limit):
 
 
 @pytest.mark.parametrize(
+    ("left", "right", "bound"),
+    [
+        ({"selected": 301, "distinct": 301}, {}, 301),
+        ({}, {"distinct": 29998, "max_frequency": 3}, 900),
+        ({"distinct": 1}, {}, 300),
+        ({}, {"distinct": 15000, "max_frequency": 2}, 600),
+        ({"selected": 1500, "distinct": 1500}, {}, 1500),
+        (
+            {"rows": 5000, "selected": 250, "distinct": 250},
+            {"rows": 5000, "distinct": 5000},
+            250,
+        ),
+        (
+            {"rows": 3, "selected": 3, "distinct": 3},
+            {"rows": 50000, "distinct": 49998, "max_frequency": 3},
+            9,
+        ),
+    ],
+)
+def test_lookup_uses_filtered_counts_and_native_duplicates_on_both_routes(
+    tmp_path, left, right, bound
+):
+    root = join(tmp_path, QUERY.replace("<= 300", f"<= {left.get('selected', 300)}"))
+    before = emit(root)
+    data = snapshot(before)
+    data["left"].update(left)
+    data["right"].update(right)
+    raw = json.dumps(data)
+    chosen = compile_sql(root, **OPTIONS, statistics=raw, index_advice=True)
+    cmd = command(root, "--index-advice", "--statistics", raw)
+    assert (cmd.returncode, cmd.stdout, cmd.stderr) == (0, chosen.document, b"")
+    doc = json.loads(chosen.document)
+    report = doc.pop("index_advice")
+    assert report["plan"] == "exact_with_lookup"
+    assert report["candidate_pairs_upper_bound"] == bound
+    assert doc["sql"].count("COLLATE utf8mb4_0900_bin") == 2
+    assert doc["sql"].count(" AND (`m0`.`customer_name` = `m1`.`customer_name`)") == 1
+    assert doc == emit(root, statistics=raw)
+    assert before == emit(root)
+
+
+def test_distinct_left_keys_cannot_all_hit_the_largest_right_bucket(tmp_path):
+    root = join(tmp_path)
+    before = emit(root)
+    data = snapshot(before)
+    # One bucket of 12,001 rows and 17,999 singletons. At most one of 300
+    # distinct probes can hit it. One duplicate can replace a singleton.
+    data["right"].update(distinct=18000, max_frequency=12001)
+    for distinct, reason in [(300, "selective_lookup"), (299, "repeated_keys")]:
+        data["left"]["distinct"] = distinct
+        doc = emit(root, index_advice=True, statistics=json.dumps(data))
+        advice = doc.pop("index_advice")
+        assert advice["reason"] == reason
+        assert advice["candidate_pairs_upper_bound"] == 300 * 12001
+        if reason == "repeated_keys":
+            assert doc == before
+        else:
+            assert doc["sql"] != before["sql"]
+
+
+def test_sparse_right_index_can_make_mysql_reverse_the_lookup(tmp_path):
+    root = join(tmp_path, QUERY.replace("<= 300", "<= 376"))
+    before = emit(root)
+    data = snapshot(before)
+    data["right"].update(rows=24000, nulls=23935, distinct=65)
+    # At most 65 pairs match in each case. MySQL can still cost a probe
+    # by the average size of a bucket across the entire index.
+    for rows, selected, nulls in [(130, 65, 0), (130, 66, 1), (17600, 376, 0)]:
+        data["left"].update(
+            rows=rows, selected=selected, nulls=nulls, distinct=selected - nulls
+        )
+        doc = emit(root, index_advice=True, statistics=json.dumps(data))
+        advice = doc.pop("index_advice")
+        assert advice["candidate_pairs_upper_bound"] == selected - nulls
+        if selected == 65:
+            assert advice["plan"] == "exact_with_lookup"
+        else:
+            assert advice["reason"] == "broad_filter" and doc == before
+
+
+def test_selectivity_counts_null_probes_and_uses_integer_cutoffs(tmp_path):
+    root = join(tmp_path)
+    before = emit(root)
+    data = snapshot(before)
+    rows = 2**63 - 1
+    data["right"].update(rows=rows, distinct=rows)
+    # Only one probe can match. NULLs still count as filtered rows.
+    limit = rows // 2 - 9
+    for selected in (limit, limit + 1):
+        data["left"].update(
+            rows=rows, selected=selected, nulls=selected - 1, distinct=1
+        )
+        doc = emit(root, index_advice=True, statistics=json.dumps(data))
+        report = doc.pop("index_advice")
+        assert report["candidate_pairs_upper_bound"] == 1
+        if selected == limit:
+            assert report["plan"] == "exact_with_lookup"
+        else:
+            assert report["reason"] == "broad_filter" and doc == before
+
+
+def test_left_filter_access_is_unknown_even_with_a_small_probe_count(tmp_path):
+    root = join(tmp_path)
+    before = emit(root)
+    data = snapshot(before)
+    # The filtered probes and exact upper bounds are identical. A missing
+    # index on the filter can make MySQL overestimate the number of probes.
+    for rows, eligible in [(60000, True), (60001, False)]:
+        data["left"]["rows"] = rows
+        doc = emit(root, index_advice=True, statistics=json.dumps(data))
+        report = doc.pop("index_advice")
+        assert report["candidate_pairs_upper_bound"] == 300
+        if eligible:
+            assert report["plan"] == "exact_with_lookup"
+        else:
+            assert report["reason"] == "broad_filter" and doc == before
+
+
+def test_small_right_table_keeps_baseline_even_with_one_unique_probe(tmp_path):
+    root = join(tmp_path)
+    before = emit(root)
+    data = snapshot(before)
+    data["left"].update(rows=5000, selected=1, distinct=1)
+    data["right"].update(rows=4999, distinct=4999)
+    doc = emit(root, statistics=json.dumps(data), index_advice=True)
+    assert doc.pop("index_advice")["reason"] == "small_or_empty"
+    assert doc == before
+
+
+def test_repeated_right_keys_are_costed_even_with_few_filtered_rows(tmp_path):
+    root = join(tmp_path)
+    before = emit(root)
+    data = snapshot(before)
+    data["left"].update(rows=23000, distinct=1)
+    data["right"].update(rows=23000, distinct=22601, max_frequency=400)
+    doc = emit(root, index_advice=True, statistics=json.dumps(data))
+    advice = doc.pop("index_advice")
+    assert advice["reason"] == "repeated_keys" and doc == before
+    assert advice["candidate_pairs_upper_bound"] == 120000
+
+
+@pytest.mark.parametrize(
+    "kind,predicate",
+    [
+        ("query", "1 <= buyers.id <= 300"),
+        ("table", "42 < buyers.id < 343"),
+        ("query", "101 <= buyers.id and buyers.id <= 400"),
+        ("table", "buyers.id >= 1 and 301 > buyers.id"),
+    ],
+)
+def test_integer_intervals_use_the_original_predicate_and_statement_digest(
+    tmp_path, kind, predicate
+):
+    source = QUERY.replace("query report:", f"{kind} report:")
+    original = emit(join(tmp_path, source), kind=kind)
+    root = join(tmp_path, source.replace("buyers.id <= 300", predicate))
+    before = emit(root, kind=kind)
+    advice = emit(root, kind=kind, index_advice=True)
+    report = advice.pop("index_advice")
+    assert advice == before and report["reason"] == "unsupported_statement"
+    assert report["statement_sha256"] == snapshot(before)["statement_sha256"]
+    stale = json.dumps(snapshot(original))
+    assert emit(root, kind=kind, statistics=stale) == before
+    selected = emit(
+        root, kind=kind, statistics=json.dumps(snapshot(before)), index_advice=True
+    )
+    assert selected["index_advice"]["plan"] == "exact_with_lookup"
+    assert selected["sql"].count("COLLATE utf8mb4_0900_bin") == 2
+    native = " AND (`m0`.`customer_name` = `m1`.`customer_name`)"
+    assert selected["sql"].replace(native, "") == before["sql"]
+
+
+@pytest.mark.parametrize(
     ("side", "changes", "reason"),
     [
-        ("left", {"selected": 301}, "broad_filter"),
-        ("left", {"distinct": 149}, "repeated_keys"),
+        ("left", {"selected": 1875, "distinct": 1875}, "broad_filter"),
+        ("right", {"distinct": 14999, "max_frequency": 3}, "broad_filter"),
         ("right", {"indexed": False}, "no_leading_index"),
-        ("right", {"distinct": 28499, "max_frequency": 2}, "repeated_keys"),
-        ("right", {"distinct": 29999, "max_frequency": 2}, "many_candidates"),
-        ("right", {"rows": 9999, "distinct": 9999}, "small_or_empty"),
+        ("right", {"distinct": 17999, "max_frequency": 12002}, "many_candidates"),
+        ("left", {"selected": 1501, "distinct": 1501}, "many_candidates"),
         ("left", {"selected": 0, "distinct": 0}, "small_or_empty"),
         ("left", {"nulls": 300, "distinct": 0}, "small_or_empty"),
         ("right", {"rows": 0, "distinct": 0, "max_frequency": 0}, "small_or_empty"),
@@ -458,6 +630,13 @@ def test_stale_estimates_and_unqualified_versions_cannot_change_the_default(tmp_
         (QUERY.replace("buyers.id <=", "events.id <="), COLLATION),
         (QUERY.replace("buyers.id <= 300", "buyers.id <= 300.5"), COLLATION),
         (QUERY.replace("buyers.id <= 300", "300.0 == buyers.id"), COLLATION),
+        (QUERY.replace("buyers.id <=", "1 <= events.id <="), COLLATION),
+        (QUERY.replace("buyers.id <=", "1.5 <= buyers.id <="), COLLATION),
+        (QUERY.replace("buyers.id <= 300", "1 <= buyers.id <= events.id"), COLLATION),
+        (QUERY.replace("buyers.id <= 300", "1 <= buyers.id <= 300.5"), COLLATION),
+        (QUERY.replace("buyers.id <=", "buyers.id > 0 and events.id <="), COLLATION),
+        (QUERY.replace("buyers.id <=", "buyers.id > 0.5 and buyers.id <="), COLLATION),
+        (QUERY.replace("buyers.id <=", "buyers.id > 0 or buyers.id <="), COLLATION),
         (
             QUERY.partition("    where")[0]
             + """    group by buyers.id
