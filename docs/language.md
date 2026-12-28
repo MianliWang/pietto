@@ -6791,10 +6791,27 @@ query order_prices:
   each later one is a LEFT JOIN, every test of the `where` reads only those inputs, and there is no
   FULL JOIN, aggregate or window: the SQL then computes these rows in a
   CTE named `__pietto_first`. Of 1,000,000 orders beside 100,000 prices, `order by orders.id` with
-  `limit 20` took 0.001 s on PostgreSQL 18.6 and 0.002 s on MySQL 8.4.12. In every other query
-  the window runs over all of them: the first 20 of an `asof inner join` took 1.7 and
-  4.8 s. So a JOIN that filters the
-  earlier rows belongs before the asof JOIN: an `inner join` with a table of 20 orders took
+  `limit 20` took 0.001 s on PostgreSQL 18.6 and 0.002 s on MySQL 8.4.12.
+- **The first matches of an inner JOIN.** In a single file for PostgreSQL or MySQL a final
+  query with just an `asof inner join` of two source tables can count only orders with a price.
+  It must project fields, order by `Int` fields of the orders and take 1 to 1,000 rows. The
+  JOIN has one or more `Int` equality keys and compares two dates or two timestamps. Any
+  `where` must read only the orders and [cannot fail](#a-test-that-can-fail). A test of a
+  price, a calculation in the result, grouping or a window leaves the original plan in place.
+  The SQL finds the earliest non-NULL price time per key present among the filtered orders.
+  A matching order has a price exactly when that time is at or before its own. The CTE
+  `__pietto_first` takes the first such orders. The final JOIN still finds the latest price,
+  including ties, and the final `limit` still counts result rows.
+
+  With 1,000,000 orders, 100,000 prices, indexes on the order id and the price key and
+  time, and no price for the first 1,000 orders, an early `limit 20` alone gave no rows.
+  Counting only matches returned orders 1,001 to 1,020. Three runs gave median times of
+  0.25 s in place of 1.20 s on PostgreSQL 18.7 and 0.24 s in place of 4.13 s on MySQL
+  8.4.13. Grouping can cost more than it saves. With 25 of 50,000 orders left by a filter
+  and 100,000 distinct price keys without an index, MySQL took 90 ms in place of 73 ms.
+
+  For a query outside these cases, put a JOIN that filters the earlier rows before the
+  asof JOIN. An `inner join` with a table of 20 orders took
   1.3 and 6.2 s after it, and 0.002 s before it. An `any(...)` that keeps those 20
   took 0.002 s on PostgreSQL, and one over a table or a query 6.6 s on MySQL, where such rows need
   a table of their own.

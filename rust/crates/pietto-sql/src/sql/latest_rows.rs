@@ -2,6 +2,8 @@
 //! each earlier row with every joined row of its keys and their latest time at or before its own.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+mod matches;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -512,7 +514,8 @@ fn split(
 /// relation of its own holds the first of them, as many as the LIMIT, since a window over every
 /// earlier row would do the work of the whole table for a few. Each of them has a row in the result,
 /// so no other one can be among the first there. A server computes the new relation once, so both
-/// reads of a window see the same rows where some tie.
+/// reads of a window see the same rows where some tie. For an INNER JOIN try counting
+/// only rows with a match (`matches::page`).
 ///
 /// Off PostgreSQL also each relation whose WHERE tests those rows alone with an `any(...)`, which
 /// `earlier_rows` leaves behind the window there: the relation of its own holds the rows that pass.
@@ -528,6 +531,12 @@ pub fn limit_first(relations: &mut Relations, sources: &Sources, native: bool) {
     let mut all = Relations::new();
     let certain = Certain::new(relations, simple);
     for (symbol, relation) in relations.iter() {
+        if !read.contains(symbol)
+            && let Some(page) = matches::page(relation, sources, native, &mut used)
+        {
+            all.extend(page);
+            continue;
+        }
         let bounded = leaves_earlier_rows(relation);
         let tested = || {
             let own = !native && !read.contains(symbol);
@@ -592,6 +601,21 @@ fn tests_earlier_rows(relation: &RelationIR) -> Option<usize> {
     tests.all(never_fails).then_some(position)
 }
 
+/// Select fields from the inputs under the given names.
+fn project(columns: IndexMap<String, Arc<FieldRefIR>>) -> Vec<Arc<ProjectionIR>> {
+    columns
+        .into_iter()
+        .map(|(name, field)| {
+            Arc::new(ProjectionIR {
+                name: Some(name),
+                span: field.span.clone(),
+                expression: ExpressionIR::FieldRefIR(field),
+                type_ref: None,
+            })
+        })
+        .collect()
+}
+
 /// The first rows before the asof JOIN at `position`, all of those that pass its tests where the LIMIT
 /// is not `bounded` to them, as the relation `name`, and the relation from that JOIN on. A LIMIT needs
 /// that no test of the WHERE is left to the latter.
@@ -606,18 +630,10 @@ fn first_rows(
     if bounded && rest.filter.is_some() {
         return Ok(None);
     }
-    let projections = ports.into_iter().map(|(port, field)| {
-        Arc::new(ProjectionIR {
-            name: Some(port),
-            span: field.span.clone(),
-            expression: ExpressionIR::FieldRefIR(field),
-            type_ref: None,
-        })
-    });
     let mut first = RelationIR {
         symbol: rest.source.target.clone(),
         name: name.to_owned(),
-        projections: projections.collect(),
+        projections: project(ports),
         row_schema: Arc::new(RowSchemaIR {
             fields: Vec::new(),
             is_unknown: false,

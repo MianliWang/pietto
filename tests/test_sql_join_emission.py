@@ -2122,10 +2122,11 @@ def test_a_mysql_asof_join_beside_other_reads_of_an_asof_relation_reads_it_once(
 
 
 def _asof_rows(sql: str) -> list[tuple[int, int | None]]:
-    """The rows of the asof JOIN of MySQL SQL, which SQLite reads but for its hint; the live
-    campaigns run it on MySQL and PostgreSQL. The declared unique of the prices is false here."""
+    """Read the asof JOIN with SQLite, leaving out MySQL's hint and unary COALESCE.
+    The declared unique of the prices is false here."""
 
-    sql = re.sub(r"/\*\+.*?\*/ ", "", sql).replace("COALESCE(", "(")
+    if "`" in sql:
+        sql = re.sub(r"/\*\+.*?\*/ ", "", sql).replace("COALESCE(", "(")
     sql = sql.replace("LIMIT 18446744073709551615", "")
     with contextlib.closing(sqlite3.connect(":memory:")) as database:
         database.execute("ATTACH ':memory:' AS shop")
@@ -3165,8 +3166,13 @@ def test_postgres_stores_the_rows_apart_from_a_table_of_the_name(
         (_ASOF, "", "orders.id", True),
         (_ASOF + "\n    where orders.product_id == 7", "", "orders.id", True),
         (_ASOF + "\n    left join p2 on p2.id == orders.id", "", "orders.id", True),
-        # These lose rows, order them by the joined ones or make a value of several.
-        (_ASOF.replace("left", "inner"), "", "orders.id", False),
+        # These can fail, lose rows, order them by prices or make a value of several.
+        (
+            _ASOF.replace("left", "inner") + "\n    where orders.id + 1 > 0",
+            "",
+            "orders.id",
+            False,
+        ),
         (_ASOF + "\n    where price.amount_cents > 3", "", "orders.id", False),
         (_ASOF + "\n    inner join p2 on p2.id == orders.id", "", "orders.id", False),
         (_ASOF, "", "price.amount_cents, orders.id", False),
@@ -3252,6 +3258,67 @@ def test_the_limit_of_an_asof_query_leaves_its_window_the_first_orders(
         tested=f"{keys} = 7" if where and dialect == "postgres" else "",
     )
     assert rows in rest
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("swapped", [False, True])
+def test_an_inner_asof_page_counts_only_orders_with_a_price(
+    dialect: str,
+    swapped: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Taking orders before checking the earliest price would lose later matches."""
+    join = _ASOF.replace("left", "inner")
+    if swapped:
+        join = join.replace(KEY, "price.product_id == orders.product_id").replace(
+            TIME, "price.valid_from <= orders.ordered_at"
+        )
+    source = asof_query(join, after="    where orders.id > 1\n", connector=dialect)
+    source = source.replace("    id: Int\n", "    id: Int\n    o_key = unique(id)\n", 1)
+    source += "    order by orders.id desc\n    limit 20\n"
+    code, sql = _asof_sql(tmp_path, capsys, source, dialect)
+    assert code == 0, sql
+    assert sql.endswith(" DESC\nLIMIT 20")
+    lower, after = sql.split("\nLIMIT 20", 1)
+    assert "MIN(" in lower and "EXISTS (" in lower
+    assert lower.count(" > 1") == 2
+    assert _asof_rows(sql) == sorted([(2, 10), (2, None), (3, 1)], key=repr)
+    assert _for(dialect, 'INNER JOIN "__pietto_eligible"') in lower
+    assert "MAX(" in after and " OVER (" in after
+    assert _for(dialect, '"latest_t"') in after
+    assert sql.count(_for(dialect, '"shop"."prices"')) == (
+        1 if dialect == "postgres" else 3
+    )
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize(
+    "where, order, page",
+    [
+        ("where price.amount_cents > 3", "orders.id", 20),
+        ("", "price.amount_cents, orders.id", 20),
+        ("", "orders.id", 15_000),
+    ],
+)
+def test_an_inner_asof_page_keeps_a_late_test_or_order(
+    dialect: str,
+    where: str,
+    order: str,
+    page: int,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    join = _ASOF.replace("left", "inner")
+    source = asof_query(
+        join, after=f"    {where}\n" if where else "", connector=dialect
+    )
+    source = source.replace("    id: Int\n", "    id: Int\n    o_key = unique(id)\n", 1)
+    source += f"    order by {order}\n    limit {page}\n"
+    code, sql = _asof_sql(tmp_path, capsys, source, dialect)
+    assert code == 0, sql
+    assert "__pietto_first" not in sql
+    assert "__pietto_eligible" not in sql
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)
