@@ -829,20 +829,27 @@ that it reads once, so neither has these limits. SQLite's own are
 
 ### Columns that nothing reads
 
-The PostgreSQL and MySQL SQL of a project writes only the columns that its result
-needs. A column of a table, query, `let` relation or JOIN that no later step, test,
-key, order or output reads is not in the statement, so the server neither reads nor
-computes it. A division by zero or an overflow in it then fails nothing. `check`,
-`explain` and the lineage still know the column, and it comes into the SQL once a
-later step reads it.
+In PostgreSQL and MySQL projects, Pietto can omit a column of a table,
+query, `let` relation or JOIN if no later step, test, key, order or output
+reads it. An omitted expression cannot cause a division by zero or an
+overflow on the server. `check`, `explain` and column lineage still know
+the column.
 
-These stay whole, because each column counts for the rows: a `distinct` relation, the
-relations of a `union`, `intersect` or `except`, and the rows of `values`. A column that
-holds a query parameter, or reads a relation with one, stays too, with its error, so that
-the SQL takes the parameters that the query declares. Under `--literal-policy bind-safe`
-a literal can be such a parameter: then `k = 7 / amount` stays in the SQL and fails for a
-zero `amount`, also where nothing reads `k`. Of a relation that is read for its rows alone, as
-for a `count()`, one column stays: one that is never `None` where the relation has one. On MySQL
+Some columns affect which rows survive. Pietto keeps every column of a
+`distinct` relation, the inputs of a `union`, `intersect` or `except`, and
+the rows of `values`.
+
+Pietto also keeps a column that holds a query parameter or reads a relation
+with one, so the SQL still accepts the declared parameters. Under
+`--literal-policy bind-safe`, the 7 in `k = 7 / amount` can occupy a parameter
+slot. The expression then stays in the SQL even if the next query selects
+only `id`. The server can skip computing `k` in that case. If the query reads
+`k`, or if `select distinct id, k` needs it to distinguish rows, evaluating
+the [integer division](#int-division) with a zero `amount` fails. If zero
+should give `None`, write `k = 7 / amount if amount != 0 else None`.
+
+When a query such as `count()` needs only the rows, Pietto keeps one column,
+choosing one that is never `None` if available. On MySQL
 such a column also stays where a `full join` reads a computed value of the relation, and where
 another outer JOIN reads one that does not become `None` by itself in a row that the JOIN
 misses, such as a `coalesce`, or that Pietto's own check can fail, such as a division: the
