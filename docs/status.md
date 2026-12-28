@@ -29,7 +29,7 @@ the conditions for further work.
 | Phases 92 and 97 | [Recursive lets](language.md#recursive-relation-lets) for integer walks, plus local [graph](phases/phase-92/completion-audit.md) and [event-time](phases/phase-97/completion-audit.md) replays over finite inputs. No continuous service. |
 | Phases 94 and 96 | Compare [transport](phases/phase-94/completion-audit.md) and [reader](phases/phase-96/completion-audit.md) evidence offline. No shipment or policy enforcement. |
 | Phase95 | [Change blocks](language.md#change-blocks) and `emit-change` for SQL review. [Legacy script inspection](phases/phase-95/completion-audit.md) in the separate tool workspace. No database writes. |
-| Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities and SQL compilation. The skill also works with the CLI alone. |
+| Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities, SQL compilation and selection of authorized model fields with per-request additivity. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
 
 ## Alpha features in `0.2.9`

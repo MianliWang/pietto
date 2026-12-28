@@ -442,6 +442,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.4.4",
  "hmac",
+ "pietto-argparse",
  "pietto-cli-core",
  "pietto-cli-text",
  "pietto-diag",

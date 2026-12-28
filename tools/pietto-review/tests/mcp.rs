@@ -320,6 +320,371 @@ fn modern_selection_failures_hide_the_query_and_only_details_adds_a_document() {
     assert_eq!(&details, summary);
 }
 
+fn model(dialect: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pietto-mcp"));
+    cmd.current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/models"))
+        .args([
+            "--project",
+            ".",
+            "--module",
+            "models.pietto",
+            "--dialect",
+            dialect,
+            "--contract",
+            "contract.json",
+            "--model",
+            "orders",
+        ]);
+    cmd
+}
+
+fn orders() -> Command {
+    let mut cmd = model("postgres");
+    cmd.args([
+        "--dimension",
+        "mode=lines.l_shipmode",
+        "--measure",
+        "order_total",
+        "--measure",
+        "qty=lines.line_quantity",
+        "--measure",
+        "order_share",
+    ]);
+    cmd
+}
+
+#[test]
+fn model_calls_keep_the_selection_order_and_each_contributing_branch() {
+    let wire = transcript(&[
+        modern(1, "tools/list", json!({})),
+        modern(2, "tools/call", json!({"name":"describe"})),
+        modern(
+            3,
+            "tools/call",
+            json!({"name":"compile_request","arguments":{
+            "dimensions":["mode"],"measures":["qty","order_total","order_share"]}}),
+        ),
+        modern(
+            4,
+            "tools/call",
+            json!({"name":"compile_request","arguments":{"measures":["order_total"]}}),
+        ),
+        modern(5, "tools/call", json!({"name":"compile"})),
+    ]);
+    let out = exchange(&mut orders(), wire.as_bytes());
+    let tools = out[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools.iter().map(|t| &t["name"]).collect::<Vec<_>>(),
+        ["describe", "compile_request"]
+    );
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["dimensions"]["items"]["enum"],
+        json!(["mode"])
+    );
+    assert_eq!(tools[1]["inputSchema"]["additionalProperties"], false);
+    let catalog = structured(&out[1]);
+    assert_eq!(catalog["status"], "CHECKED");
+    assert_eq!(catalog["model"], "orders");
+    assert_eq!(catalog["dimensions"], json!(["mode"]));
+    assert_eq!(
+        catalog["measures"],
+        json!(["order_total", "qty", "order_share"])
+    );
+    let grouped = structured(&out[2]);
+    assert_eq!(grouped["status"], "VERIFIED");
+    assert_eq!(
+        grouped["measures"]["outputs"],
+        json!([
+            {"output":"qty","additive":true,"overlap_keys":[]},
+            {"output":"order_total","additive":false,"overlap_keys":["mode"]},
+            {"output":"order_share","additive":false,"overlap_keys":["mode"]},
+            {"output":"order_share","additive":true,"overlap_keys":[]}
+        ])
+    );
+    assert_eq!(
+        structured(&out[3])["measures"]["outputs"],
+        json!([
+            {"output":"order_total","additive":true,"overlap_keys":[]}
+        ])
+    );
+    assert_eq!(out[4]["error"]["code"], -32602);
+    for hidden in [
+        "models.pietto",
+        "contract.json",
+        "SELECT ",
+        "l_shipmode",
+        "lines.",
+        "line_quantity",
+        "o_orderkey",
+        "urgent_total",
+        "document",
+    ] {
+        assert!(!json!(&out).to_string().contains(hidden), "{hidden}");
+    }
+    let full = exchange(orders().arg("--details"), wire.as_bytes());
+    assert_eq!(out[1], full[1]);
+    for i in [2, 3] {
+        let mut report = structured(&full[i]).clone();
+        let sql = report.as_object_mut().unwrap().remove("sql").unwrap();
+        assert!(sql.as_str().unwrap().contains("SELECT"));
+        assert_eq!(structured(&out[i]), &report);
+    }
+}
+
+#[test]
+fn model_grants_bind_paths_roles_and_dialect_across_protocols() {
+    let input = format!(
+        "{READY}{}",
+        r#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"compile_request","arguments":{"dimensions":["country"],"measures":["total"]}}}
+{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"compile_request","arguments":{"measures":["total"]}}}
+"#
+    );
+    let root = std::env::temp_dir().join(format!("pietto-mcp-models-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for dialect in ["postgres", "mysql", "sqlite", "duckdb"] {
+        let mut cmd = model(dialect);
+        let source = cmd.get_current_dir().unwrap();
+        for file in [
+            "pietto.toml",
+            "types.pietto",
+            "models.pietto",
+            "main.pietto",
+        ] {
+            std::fs::copy(source.join(file), root.join(file)).unwrap();
+        }
+        let binding = if dialect == "postgres" {
+            source.to_owned()
+        } else {
+            source.join(dialect)
+        };
+        for file in ["contract.json", "binding.pietto"] {
+            std::fs::copy(binding.join(file), root.join(file)).unwrap();
+        }
+        cmd.current_dir(&root).args([
+            "--dimension",
+            "country=customer.nation.n_name",
+            "--measure",
+            "total=order_total",
+        ]);
+        let out = exchange(&mut cmd, input.as_bytes());
+        assert_eq!(out.len(), 3);
+        assert_eq!(structured(&out[1])["dimensions"], json!(["country"]));
+        for res in &out[1..] {
+            assert_eq!(
+                structured(res)["measures"]["outputs"],
+                json!([{"output":"total","additive":true,"overlap_keys":[]}]),
+                "{dialect}: {res}"
+            );
+        }
+    }
+    std::fs::write(root.join("contract.json"), b"not_a_contract").unwrap();
+    let broken = exchange(
+        model("duckdb")
+            .current_dir(&root)
+            .args(["--measure", "total=order_total", "--details"]),
+        input.as_bytes(),
+    );
+    // A grant error is independent of the broken contract. The valid
+    // selection reaches the compiler and still discloses no details.
+    assert_eq!(structured(&broken[1])["status"], "INVALID_ARGUMENTS");
+    assert_eq!(structured(&broken[2])["status"], "INPUT_REJECTED");
+    for hidden in [
+        "not_a_contract",
+        "contract.json",
+        "order_total",
+        "SELECT ",
+        "document",
+    ] {
+        assert!(!json!(broken).to_string().contains(hidden));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn only_granted_labels_can_select_fields_and_client_data_cannot_change_scope() {
+    let args = [
+        json!({}),
+        json!({"measures":[]}),
+        json!({"measures":null}),
+        json!({"measures":["mode"]}),
+        json!({"measures":["order_total","order_total"]}),
+        json!({"measures":["order_total"],"dimensions":["qty"]}),
+        json!({"measures":["order_total"],"dimensions":["lines.l_shipmode"]}),
+        json!({"measures":["order_total"],"dimensions":["mode","mode"]}),
+        json!({"measures":["urgent_total"]}),
+        json!({"measures":["lines.line_quantity"]}),
+        json!({"measures":["order_total\nlimit 1"]}),
+        json!({"measures":["other = order_total"]}),
+        json!({"measures":["order_total"],"where":["private"]}),
+        json!({"measures":["order_total"],"model":"private"}),
+        json!({"measures":["order_total"],"details":true}),
+        json!({"measures":["order_total"],"_meta":{}}),
+        json!({"measures":["order_total"],"module":"private.pietto"}),
+        json!({"measures":["order_total"],"order_by":["private"]}),
+    ];
+    let mut requests: Vec<_> = args
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            modern(
+                i as i64,
+                "tools/call",
+                json!({"name":"compile_request","arguments":arg}),
+            )
+        })
+        .collect();
+    requests.push(modern(
+        99,
+        "tools/call",
+        json!({"name":"describe","arguments":{"model":"private"}}),
+    ));
+    let out = exchange(&mut orders(), transcript(&requests).as_bytes());
+    assert_eq!(out.len(), requests.len());
+    for response in out {
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(structured(&response)["status"], "INVALID_ARGUMENTS");
+        assert!(!response.to_string().contains("private"));
+    }
+    for args in [
+        &[][..],
+        &["--dimension", "mode"],
+        &["--measure", "sum(amount)"],
+        &["--measure", "bad..name"],
+        &[
+            "--measure",
+            "name=first.second.third.fourth.fifth.six.seven.eight.nine",
+        ],
+        &["--measure", "qty", "--dimension", "x", "--dimension", "x"],
+        &["--measure", "qty", "--dimension", "other=qty"],
+        &["--measure", "title=orders.*"],
+        &[
+            "--measure",
+            "private=private",
+            "--dimension",
+            "private=other",
+        ],
+        &["--measure", "a=one", "--measure", "b=one"],
+        &["--measure", "None"],
+        &["--measure", "True=order_total"],
+        &["--measure", "window=order_total"],
+        &["--measure", "order_total", "--dimension", "mode=lines.and"],
+        &["--query", "m03", "--measure", "order_total"],
+        &["--measure", "order_total", "--model", "lineitem"],
+    ] {
+        let refused = model("postgres").args(args).output().unwrap();
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert!(refused.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&refused.stderr).contains("private"));
+    }
+    let query = exchange(
+        &mut command("order_totals"),
+        transcript(&requests[..1]).as_bytes(),
+    );
+    assert_eq!(query[0]["error"]["code"], -32602);
+}
+
+#[test]
+fn model_failures_and_unknown_attributes_disclose_no_sql_or_names() {
+    let wire = transcript(&[
+        modern(1, "tools/call", json!({"name":"describe"})),
+        modern(
+            2,
+            "tools/call",
+            json!({"name":"compile_request","arguments":{"measures":["approved"]}}),
+        ),
+    ]);
+    let out = exchange(
+        model("postgres").args(["--measure", "approved=private_missing", "--details"]),
+        wire.as_bytes(),
+    );
+    for r in out {
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(structured(&r)["status"], "BLOCKED");
+        for hidden in ["private_missing", "models.pietto", "SELECT ", "document"] {
+            assert!(!r.to_string().contains(hidden));
+        }
+    }
+}
+
+#[test]
+fn model_errors_keep_their_codes_and_a_soft_keyword_remains_a_label() {
+    let requests = ["mode", "key", "is"].map(|label| {
+        modern(
+            1,
+            "tools/call",
+            json!({"name":"compile_request","arguments":{"measures":[label]}}),
+        )
+    });
+    let out = exchange(
+        model("postgres").args([
+            "--measure",
+            "mode=lines.l_shipmode",
+            "--measure",
+            "key=o_orderkey",
+            "--measure",
+            "is=order_total",
+        ]),
+        transcript(&requests).as_bytes(),
+    );
+    assert_eq!(structured(&out[0])["status"], "BLOCKED");
+    assert_eq!(structured(&out[0])["diagnostics"][0]["code"], "PIE-S2906");
+    assert_eq!(structured(&out[1])["status"], "INPUT_REJECTED");
+    assert_eq!(
+        structured(&out[1])["cli_errors"],
+        json!([{"kind":"request_input"}])
+    );
+    assert_eq!(structured(&out[2])["status"], "VERIFIED");
+    for hidden in ["l_shipmode", "o_orderkey", "order_total"] {
+        assert!(!json!(&out).to_string().contains(hidden));
+    }
+}
+
+#[test]
+fn model_grants_bound_the_catalog_and_a_measure_only_grant_has_no_dimensions() {
+    let wire = transcript(&[
+        modern(1, "tools/list", json!({})),
+        modern(
+            2,
+            "tools/call",
+            json!({"name":"compile_request","arguments":{
+            "dimensions":["mode"],"measures":["total"]}}),
+        ),
+        modern(
+            3,
+            "tools/call",
+            json!({"name":"compile_request","arguments":{
+            "dimensions":[],"measures":["total"]}}),
+        ),
+    ]);
+    let mut cmd = model("postgres");
+    cmd.args(["--measure", "total=order_total"]);
+    let out = exchange(&mut cmd, wire.as_bytes());
+    assert_eq!(
+        out[0]["result"]["tools"][1]["inputSchema"]["properties"]["dimensions"]["maxItems"],
+        0
+    );
+    assert_eq!(structured(&out[1])["status"], "INVALID_ARGUMENTS");
+    assert_eq!(structured(&out[2])["status"], "VERIFIED");
+    assert_eq!(
+        structured(&out[2])["measures"]["outputs"][0]["output"],
+        "total"
+    );
+    for i in 1..64 {
+        cmd.arg("--dimension").arg(format!("d{i}"));
+    }
+    let catalog = exchange(
+        &mut cmd,
+        transcript(&[modern(1, "tools/list", json!({}))]).as_bytes(),
+    );
+    assert_eq!(
+        catalog[0]["result"]["tools"][1]["inputSchema"]["properties"]["dimensions"]["maxItems"],
+        63
+    );
+    let rejected = cmd.args(["--dimension", "d64"]).output().unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(rejected.stdout.is_empty());
+}
+
 #[test]
 fn discovery_does_not_supply_metadata_for_later_calls() {
     let wire = transcript(&[

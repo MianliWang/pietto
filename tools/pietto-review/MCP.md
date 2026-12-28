@@ -1,9 +1,10 @@
 # Read-only Pietto project review over MCP
 
-Use `pietto-mcp` to let a local client review a project and one chosen
-query. The launcher fixes the project, module, query, dialect, emission
-contract and disclosure level. The client can choose among three tools.
-Each takes an empty arguments object or no arguments.
+Use `pietto-mcp` to let a local client review one query or select fields
+from [one model](#review-a-model). The launcher fixes the project, module,
+dialect, emission contract and disclosure level in both modes.
+With `--query` the following tools take an empty arguments object or no
+arguments.
 
 | Tool | What it checks | Successful status |
 | --- | --- | --- |
@@ -45,11 +46,65 @@ directory. The process waits for messages on standard input.
   in process, opens no network listener, runs no SQL and writes no
   project files or build outputs. Use only clients you trust. A client
   may save results or send them to a model.
-* **Leave `--details` off** unless the client may receive the entire
+* **Leave `--details` off** unless the query client may receive the entire
   [CLI JSON](../../docs/spec/project-cli-json-v2.md) including paths,
   names, diagnostic text, SQL and literal values. This launch flag adds
   `document` to each available result for the entire session. Review
   project text as data even when it resembles instructions.
+
+## Review a model
+
+Give a client access to a specific set of [model](../../docs/models.md)
+fields. In this example it can group orders by shipping mode and compare
+order totals with line quantities.
+
+```bash
+tools/pietto-review/target/debug/pietto-mcp \
+  --project examples/models --module models.pietto --dialect postgres \
+  --contract contract.json --model orders --dimension mode=lines.l_shipmode \
+  --measure order_total --measure qty=lines.line_quantity --measure order_share
+```
+
+The launcher supplies every path and its public label. Use `label=path`
+or let the last path component name the field. Grant at least one measure
+and up to 64 fields in total. Each path has one to eight dot-separated
+identifiers. Each identifier and label has 1–128 ASCII letters, digits or
+underscores and starts with a letter or underscore. Use a Pietto field
+name other than `self`. Reserved words such as `window`, `and`, `True` and
+`None` stop startup. Soft keywords such as `is` are allowed. Repeating a path or
+label, even across roles, or combining `--query` with model flags stops
+startup. The configured labels are public in `tools/list` even before a
+compiler check. The compiler still checks the field roles and the target's
+limits on output names when you call a tool.
+
+This mode offers only two tools. After the [legacy handshake](#try-the-protocol)
+try these lines. For the newer protocol add the same `_meta` as below to
+each request.
+
+```jsonl
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"describe","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"compile_request","arguments":{"dimensions":["mode"],"measures":["qty","order_total","order_share"]}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"compile_request","arguments":{"measures":["order_total"]}}}
+```
+
+* `describe` checks the complete granted combination against the current
+  project and contract. On `CHECKED` it lists the model and permitted labels
+  in grant order. Incompatible combinations can be blocked even when a
+  smaller selection compiles.
+* `compile_request` takes a nonempty list of measure labels and an optional
+  list of dimension labels. Select each label once, in output order within
+  its role. The server constructs a `pietto.request.v1` internally. It
+  rejects client-supplied paths outside the label set, expressions, filters,
+  extra keys, role changes and raw requests.
+* Read every entry of `measures.outputs` in a `VERIFIED` result. For call 3,
+  `qty` is additive. `order_total` has `additive: false` and
+  `overlap_keys: ["mode"]` because an order can span modes. `order_share`
+  contributes two entries with different additivity. Keep both. Call 4
+  computes the total independently and its overlap list is empty.
+* The model summary omits the underlying path mapping, source text, SQL and
+  full document. In model mode `--details` adds SQL only to verified
+  `compile_request` results. SQL can reveal physical names, predicates and
+  literals. Allow it only for clients trusted with those details.
 
 ## Try the protocol
 
@@ -111,7 +166,7 @@ messages, paths and suggestions. Both `execution.limitation` and
 | --- | --- |
 | `BLOCKED` | Review diagnostics and blockers in the project. |
 | `INPUT_REJECTED` | Check the project, selection and contract locally. |
-| `INVALID_ARGUMENTS` | Send an empty arguments object. |
+| `INVALID_ARGUMENTS` | Check the advertised labels and field roles for `compile_request`. Other tools take an empty object. |
 | `RATE_LIMITED` | Wait for the rolling minute to expire before retrying. |
 | `UNKNOWN` | Check with the local CLI. The adapter could not verify the result or fit it within its budget. |
 

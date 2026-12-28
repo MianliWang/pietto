@@ -88,6 +88,52 @@ pub fn report(
         .unwrap_or_else(|| json!({"status":"UNKNOWN"}))
 }
 
+/// Supply the request directly. Reading process stdin here would consume the next
+/// protocol frame. Keep the validated CLI document separate from the public summary.
+pub fn compile_request(
+    project: &str,
+    dialect: &str,
+    contract: &str,
+    request: Vec<u8>,
+) -> Option<(Value, Value)> {
+    use pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_reading;
+    let arguments = [
+        "--project",
+        project,
+        "--request",
+        "-",
+        "--dialect",
+        dialect,
+        "--emission-contract",
+        contract,
+        "--format",
+        "json",
+    ]
+    .map(pyvalue::PyStr::from);
+    let mut input = Some(request);
+    let result = pietto_cli_core::cli::on_command_stack(|| {
+        run_project_emit_sql_reading(
+            &arguments,
+            80,
+            pietto_argparse::Version::ANCHOR,
+            None,
+            &mut || input.take(),
+        )
+    })
+    .ok()?;
+    if result.written || !result.stderr.is_empty() || result.stdout.len() > MAX_DOCUMENT {
+        return None;
+    }
+    let mut report = summarize(
+        "compile",
+        (result.exit_code, result.stdout.clone(), vec![]),
+        true,
+        None,
+    )?;
+    let document = report.as_object_mut()?.remove("document")?;
+    Some((report, document))
+}
+
 // Restrict codes to the reviewed check / emission families of docs/spec/diagnostics.md.
 // An unfamiliar code never becomes a new free-text channel.
 fn code(value: &Value) -> Option<&str> {
@@ -104,7 +150,7 @@ fn code(value: &Value) -> Option<&str> {
         b'S' => matches!(number,
             2001..=2006 | 2102..=2107 | 2110..=2113 | 2202 | 2301..=2388 |
             2391..=2392 | 2395..=2399 | 2401..=2402 | 2501..=2504 |
-            2601..=2604 | 2701..=2708 | 2801..=2807),
+            2601..=2604 | 2701..=2708 | 2801..=2807 | 2901..=2909),
         _ => false,
     };
     known.then_some(text)
@@ -148,6 +194,7 @@ fn cli_error_kind(row: &Value) -> Option<&str> {
                 | "emission_contract_read"
                 | "emission_contract_schema"
                 | "emission_selector"
+                | "request_input"
         ))
     .then_some(kind)
 }

@@ -9541,3 +9541,12 @@ option lets a reviewer inspect suggested keys without changing the SQL.
 This leaves join order, execution, database access and release checks
 unchanged. The [patch comparison](references/patch-projections.md)
 justifies no change to the accepted database versions.
+
+## Fixed model grants, 2026-12-28
+
+The [model reviewer](../tools/pietto-review/MCP.md) accepts a subset
+of labels selected at launch. A general request document would also let
+the client choose other paths. Assemble the request locally and report
+overlap keys for the selected dimensions and every contributing measure
+branch. A fixed catalog flag would misdescribe the same amount grouped
+by shipping method and by nation. SQL disclosure stays opt-in.

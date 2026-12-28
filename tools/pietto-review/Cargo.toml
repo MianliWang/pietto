@@ -8,6 +8,7 @@ license = "MIT"
 [workspace]
 
 [dependencies]
+pietto-argparse = { path = "../../rust/crates/pietto-argparse" }
 pietto-project-core = { path = "../../rust/crates/pietto-project-core" }
 pietto-diag = { path = "../../rust/crates/pietto-diag" }
 pietto-emit = { path = "../../rust/crates/pietto-emit" }

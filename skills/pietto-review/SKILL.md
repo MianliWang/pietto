@@ -37,6 +37,10 @@ The report covers all four targets, on the 0.2.7 wheel PostgreSQL and MySQL
 alone. With the local
 MCP tool, use the launcher’s fixed selection and the available read-only
 tools. Default summaries omit file names, messages and suggestions.
+When the launcher offers `describe` and `compile_request`, use only the
+granted dimension and measure labels. Preserve every `measures.outputs`
+entry, including repeated output labels. If an entry has `additive: false`,
+report its `overlap_keys` and compile the total separately when permitted.
 Keep missing location details unspecified and respect the disclosure
 setting. Report unknown execution and readback as unknown.
 

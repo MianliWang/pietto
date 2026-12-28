@@ -1,5 +1,5 @@
 //! Read-only MCP over local stdio. Only the launcher
-//! chooses the project, query and disclosure policy.
+//! chooses the project, query or model grants, and disclosure policy.
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -13,7 +13,10 @@ use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "pietto-mcp --project DIR --module FILE --query NAME --dialect postgres|mysql|duckdb|sqlite --contract FILE [--details]";
+#[path = "pietto-mcp/model.rs"]
+mod model;
+
+const USAGE: &str = "pietto-mcp --project DIR --module FILE (--query NAME | --model NAME [--dimension [ALIAS=]PATH]... --measure [ALIAS=]PATH ...) --dialect postgres|mysql|duckdb|sqlite --contract FILE [--details]";
 const LEGACY: &str = "2025-11-25";
 const MODERN: &str = "2026-07-28";
 const VERSIONS: [&str; 2] = [MODERN, LEGACY];
@@ -30,6 +33,8 @@ struct Target {
     project: String,
     module: String,
     query: String,
+    model: String,
+    grants: model::Grants,
     dialect: String,
     contract: String,
     details: bool,
@@ -43,6 +48,13 @@ impl Target {
                 "--project" => &mut target.project,
                 "--module" => &mut target.module,
                 "--query" => &mut target.query,
+                "--model" => &mut target.model,
+                "--dimension" | "--measure" => {
+                    target
+                        .grants
+                        .add(arg == "--measure", args.next()?.to_str()?)?;
+                    continue;
+                }
                 "--dialect" => &mut target.dialect,
                 "--contract" => &mut target.contract,
                 "--details" if !target.details => {
@@ -57,10 +69,15 @@ impl Target {
             }
             *field = value;
         }
+        let selection = match (target.query.is_empty(), target.model.is_empty()) {
+            (false, true) if target.grants.is_empty() => &target.query,
+            (true, false) if target.grants.has_measure() => &target.model,
+            _ => return None,
+        };
         context::valid_target(
             &target.project,
             &target.module,
-            &target.query,
+            selection,
             &target.dialect,
             &target.contract,
         )
@@ -289,6 +306,9 @@ impl Session {
                 if !accepts(params, &[]) {
                     return Err(PARAMS);
                 }
+                if !target.model.is_empty() {
+                    return Ok(target.grants.tools(target.details));
+                }
                 Ok(json!({"tools":[
                     target.tool("check","Check the entire project selected at startup."),
                     target.tool("compile","Compile the query selected at startup for its fixed dialect."),
@@ -300,6 +320,24 @@ impl Session {
                     return Err(PARAMS);
                 }
                 let name = params["name"].as_str().ok_or(PARAMS)?;
+                if !target.model.is_empty() {
+                    if !matches!(name, "describe" | "compile_request") {
+                        return Err((-32602, "Unknown tool"));
+                    }
+                    let empty = json!({});
+                    let arguments = params
+                        .get("arguments")
+                        .unwrap_or(&empty)
+                        .as_object()
+                        .ok_or(PARAMS)?;
+                    let Some(selection) = target.grants.select(name, arguments) else {
+                        return Ok(tool_result(json!({"status":"INVALID_ARGUMENTS"})));
+                    };
+                    if !self.admit_call(Instant::now()) {
+                        return Ok(tool_result(json!({"status":"RATE_LIMITED"})));
+                    }
+                    return Ok(tool_result(selection.report(target, name)));
+                }
                 if !matches!(name, "check" | "compile" | "capabilities") {
                     return Err((-32602, "Unknown tool"));
                 }
