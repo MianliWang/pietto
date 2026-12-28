@@ -108,11 +108,12 @@ at that isolated environment even when a local editor environment exists.
 The Python tests cover compiled query replay, the conformance register
 and CI sample, synthetic PostgreSQL and MySQL receipts, scalar SQL, grouping,
 examples, capability claims, links, release notes, dependency inventories,
-static rules, the time zone list and native packaging. Add focused
-coverage for the affected rows above, including real database checks where
-needed. Record what was exercised, any unaffected surfaces and the reason,
-and remaining limits in the review. Avoid duplicating the full validation
-below. Natural CI still runs the complete suite.
+static rules, server fault tags and their source paths, the time zone list
+and native packaging. Add focused coverage for the affected rows above,
+including real database checks where needed. Record what was exercised,
+any unaffected surfaces and the reason, and remaining limits in the review.
+Avoid duplicating the full validation below. Natural CI still runs the
+complete suite.
 
 Write checked examples in top-level fenced blocks, with up to three spaces
 of indentation. Keep list and quote prefixes outside the fences. For a

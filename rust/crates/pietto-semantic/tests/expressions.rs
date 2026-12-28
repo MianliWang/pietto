@@ -43,6 +43,27 @@ struct Doc {
     index: HashMap<NodeId, usize>,
 }
 
+#[test]
+fn membership_widens_only_the_mix_of_decimal_and_int() {
+    let ast = Ast::new();
+    let ty = |name| expressions::_builtin_value_type(name, EffectiveNullability::NonNull);
+    for (names, expected) in [
+        (&[][..], None),
+        (&["Int", "Int"], Some("Int")),
+        (&["Decimal", "Int", "Decimal"], Some("Decimal")),
+        (&["Int", "Decimal", "Float"], None),
+        (&["Text", "Int"], None),
+    ] {
+        let values: Vec<_> = names.iter().map(|name| ty(name)).collect();
+        let result = expressions::_membership_canonical_type(&ast, &values, None);
+        assert_eq!(
+            result.as_ref().map(|t| t.name.as_str()),
+            expected,
+            "{names:?}"
+        );
+    }
+}
+
 impl Doc {
     fn new(text: &str) -> Self {
         let (ast, root) = decode_document(text).expect("a pietto-ast-1 document");

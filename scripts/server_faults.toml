@@ -1672,7 +1672,7 @@ wrong = ["8.4.12", "8.4.13.1"]
 right = []
 repair = "the letters are replaced by their pairs, or the call has room for them"
 code = [
-  "rust/crates/pietto-emit/src/_project/project_sql_emission_rows.rs",
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_rows/expressions.rs",
   "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
 ]
 reported = "no"

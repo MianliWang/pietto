@@ -710,7 +710,11 @@ fn split(ast: &Ast, plan: &ProjectSQLPlan, apart: &HashSet<Arc<Ref>>) -> Option<
     let owners: HashMap<_, usize> = (plan.bindings.definitions.iter().zip(&stages.first))
         .map(|(d, first)| (Arc::as_ptr(&d.entry.owner()), *first))
         .collect();
-    let rank: HashMap<usize, usize> = order.iter().enumerate().map(|(n, at)| (*at, n)).collect();
+    // Reads::order visits every definition exactly once. Its inverse is dense.
+    let mut rank = vec![0; order.len()];
+    for (position, &at) in order.iter().enumerate() {
+        *rank.get_mut(at)? = position;
+    }
     let mut of: HashMap<Arc<Ref>, usize> = (reads.at.iter())
         .map(|(r#ref, at)| ((*r#ref).clone(), *at))
         .collect();
@@ -725,19 +729,22 @@ fn split(ast: &Ast, plan: &ProjectSQLPlan, apart: &HashSet<Arc<Ref>>) -> Option<
         of.insert(expression.r#ref().clone(), at);
         units[unit(at)?].plan.expressions.push(expression.clone());
     }
+    // Sort positions instead of references of many different types. All lists share
+    // one stable sort, preserving plan order within each definition.
+    let by_rank = |(at, _): &(usize, usize)| rank.get(*at);
     macro_rules! share {
         ($($list:ident by $owner:ident)*) => {$(
-            let mut items = Vec::new();
-            for item in &plan.$list {
+            let mut items = Vec::with_capacity(plan.$list.len());
+            for (position, item) in plan.$list.iter().enumerate() {
                 let at = *of.get(&item.$owner)?;
                 of.insert(item.r#ref.clone(), at);
-                items.push((at, item));
+                items.push((at, position));
             }
-            items.sort_by_key(|(at, _)| rank.get(at));
-            for (at, item) in items {
+            items.sort_by_key(by_rank);
+            for (at, position) in items {
                 // What a VALUES relation returns is in the parts that read it.
                 if let Some(n) = unit(at) {
-                    units[n].plan.$list.push(item.clone());
+                    units[n].plan.$list.push(plan.$list[position].clone());
                 }
             }
         )*};

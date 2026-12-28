@@ -33,6 +33,7 @@ CHECKS = (
     "tests/test_repo_docs_links.py",
     "tests/test_repo_release_notes_fragments.py",
     "tests/test_repo_crate_graph.py",
+    "tests/test_repo_server_faults.py::test_the_code_has_a_tag_for_each_open_fault_and_for_no_other",
     "tests/test_repo_static_checks.py",
     "tests/test_repo_time_zones.py",
     "tests/test_release_native_build.py",
