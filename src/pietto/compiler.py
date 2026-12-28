@@ -58,13 +58,14 @@ def _root(project: str | os.PathLike[str]) -> str:
 
 
 class ProjectSession(os.PathLike[str]):
-    """A project path with optional incremental parsing (alpha).
+    """A project path with optional incremental compilation (alpha).
 
     Pass the same instance as the project to compile_sql(), compile_all_sql(),
     compile_request() and pietto.execution's compile_query() and compile_checks().
-    Each call reads the current inputs and checks the entire project.
-    Only unchanged local modules can reuse parsed syntax.
-    Discard the session to release its in-memory state.
+    Each call reads the current inputs and checks any package dependencies.
+    Unchanged modules can reuse parsed syntax. Matching complete projects
+    can reuse semantic analysis, IR and verified plans. Contracts and SQL
+    are evaluated afresh. Discard the session to release its in-memory state.
     """
 
     __slots__ = ("_parses", "_path")

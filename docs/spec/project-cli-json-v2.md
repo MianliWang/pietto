@@ -323,7 +323,31 @@ checks the project, selects one file-local block and writes a
 `emit-sql --all`. Neither command applies a change to a database.
 
 The [alpha surfaces](compatibility-policy-v1.md#alpha-surfaces) include
-`fetch`, `package`, `export-dbt`, `export-cube` and the `--rewrite-rules` option.
+`fetch`, `package`, `export-dbt`, `export-cube`, `--rewrite-rules` and `--session`.
+
+### Project emission sessions
+
+Use `--session` once with `emit-sql --project ROOT --format json` to
+compile repeatedly in one process. Keep the selector, `--all` or
+`--request FILE` and all other arguments fixed. Leave out `--output`
+and `--request -`. For example, from the repository root run
+
+```sh
+printf 'compile\ncompile\n' | pietto emit-sql --project examples/projects/postgres \
+    --all --dialect postgres --emission-contract contract.json --format json --session
+```
+
+Write exactly `compile` followed by LF or CRLF to standard input.
+The process reads current inputs, including a request file if supplied,
+and flushes one ordinary JSON document followed by LF before reading the
+next line. Inspect the status in each document. A blocked or rejected
+compilation leaves the session available for a correction. EOF between
+requests ends the session with exit 0. A different or unterminated line
+ends it with exit 2 and a diagnostic on standard error.
+
+The session follows the [Python session's reuse rules](python-compile-api-v1.md#incremental-parsing).
+It keeps no on-disk state. Run a new command to change arguments.
+Without `--session` each invocation retains the usual exit codes below.
 
 ## Exit Codes
 

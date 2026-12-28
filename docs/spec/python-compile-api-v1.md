@@ -145,20 +145,32 @@ after = compile_sql(project, module="main.pietto", kind="query",
                     name="order_totals", **options)
 ```
 
-The session holds at most one successful parse per selected local module
-of a schema-2 project. It matches the pinned root, relative path and exact
-text read on this call. Moving a file or changing only whitespace requires
-a new parse. Each call rebuilds the project tree in selection order, charges
-the full parser budget and checks all imports, declarations and contracts.
-A change to an unselected query can still block the requested one. Packages
-go through all their usual checks without reuse. A relative path resolves
-from the current directory each time.
+Each call resolves the path from the current directory and reopens the
+configuration, selected sources, request file and contract it needs.
+Schema-4 package trees go through manifest, asset and dependency pin checks
+on each call. A session can reuse work at two levels.
 
-Discard the session to release the retained source text and syntax trees.
-It stores no SQL, plan or project-wide analysis. A concurrent call can fall
-back to fresh parsing. Reuse is optional and must preserve the complete
-document and status of a fresh call. The session interface is alpha and
-may change within `0.2.x` with release notes.
+* For an unchanged module, the pinned root, relative path and exact source
+  text must match. It still spends its share of the project's parser budget.
+  An edit, even to whitespace, requires a new parse of that module.
+* For the whole analysis, the ordered selection, file identities, opened
+  sources, package tree and compilation inputs must match. These include
+  the generated request module, constant settings, target and available
+  recursion budget. The session can reuse the same semantic identities,
+  IR and verified plans for matching owners and literal policies. A change
+  to any module invalidates the analysis. An error in an unselected query
+  can still block the requested one.
+
+The contract and rendering are evaluated again. The session holds at most
+one project analysis and eight verified plans subject to a shared expression
+budget. It retains no emitted SQL or execution results and writes no cache
+files. Discard it to release retained inputs, syntax and analysis. A concurrent
+call can compile independently. Reuse must preserve the complete document
+and status of a fresh call.
+
+The [CLI session](project-cli-json-v2.md#project-emission-sessions)
+uses the same in-memory reuse with fixed arguments. Both session interfaces
+are alpha and may change within `0.2.x` with release notes.
 
 ## Resources And Scope
 
@@ -169,14 +181,11 @@ text format, and opens no database or network connection. The 64 MiB batch
 limit bounds the returned bytes, not peak memory. This interface makes no
 thread-safety claim.
 
-As currently built, and not as a promise of this interface, each call
-prepares the whole project before it emits. It reads and checks
-every selected module and builds the inputs of its plans, whichever owner
-it then emits. So N `compile_sql` calls prepare the project N times, and one
-`compile_all_sql` call prepares it once for every owner that its selectors
-match. The selectors are an exact AND filter; narrowing them shortens the
-emission, not the preparation. Both the preparation and the emission of
-each owner take longer as the project grows.
+With a plain path, each `compile_sql` call prepares the whole project.
+One `compile_all_sql` call shares that preparation across all matching
+owners. With a session, both calls can reuse prior work under the rules
+above. Narrowing the batch selectors limits the owners emitted. Every
+selected module still contributes to project checks.
 
 ## Related Entries
 

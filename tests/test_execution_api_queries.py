@@ -1470,7 +1470,7 @@ def test_a_project_session_tracks_the_live_inputs_of_a_bundle(tmp_path):
         return execution.export_bundle(compiled(project, kind="query"))
 
     first = build(session)
-    assert first == build(root)
+    assert first == build(session) == build(root)
     limits.write_bytes(original.replace(b"Int = 1", b"Int = 9"))
     updated = build(session)
     assert updated == build(root)

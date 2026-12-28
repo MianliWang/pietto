@@ -264,10 +264,34 @@ def test_the_forms_of_a_request_agree(
     assert by_path.status == "VERIFIED"
     assert main([*command, "--request", str(path)]) == 0
     assert capsysbinary.readouterr().out == by_path.document
+    limited = json.dumps(M09 | {"limit": 3}).encode()
+    path.write_bytes(limited)
+    changed = _request_path(root, path)
+    assert changed.status == "VERIFIED" and changed.document != by_path.document
+    path.write_bytes(data)
+
+    class Requests(io.BytesIO):
+        def readline(self, size: int | None = -1) -> bytes:
+            if self.tell() == len(b"compile\ncompile\n"):
+                path.write_bytes(limited)
+            return super().readline(size)
+
+    stream = io.TextIOWrapper(Requests(b"compile\ncompile\ncompile\n"))
+    monkeypatch.setattr(sys, "stdin", stream)
+    assert main([*command, "--request", str(path), "--session"]) == 0
+    assert capsysbinary.readouterr().out == by_path.document * 2 + changed.document
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
     assert main([*command, "--request", "-"]) == 0
     by_bytes = _request(root, data)
     assert capsysbinary.readouterr().out == by_bytes.document
+    # The generated module may be identical while the current request's
+    # path and source map belong to a different file or to a byte string.
+    session = ProjectSession(root)
+    assert _request_path(session, path) == changed
+    assert _request(session, limited) == _request(root, limited)
+    assert _request(session, data) == by_bytes
+    path.write_bytes(data)
+    assert _request_path(session, path) == by_path
     # They differ in the name of the request alone.
     named = json.dumps(str(path), ensure_ascii=False).encode()
     assert by_path.document.replace(named, b'"-"') == by_bytes.document
@@ -281,7 +305,7 @@ def test_the_forms_of_a_request_agree(
     assert b"Standard input could not be read." in capsysbinary.readouterr().out
 
 
-def _request_path(root: Path, path: Any) -> SqlEmission:
+def _request_path(root: Path | ProjectSession, path: Any) -> SqlEmission:
     return compile_request(
         root, request=path, dialect="postgres", emission_contract="contract.json"
     )
@@ -612,18 +636,26 @@ def test_a_request_to_a_package_reads_its_modules_and_dependencies(
     asked = {**M09, "model": "orders", "measures": ["order_total"]}
     asked |= {"dimensions": ["customer.c_mktsegment"], "where": [], "order_by": []}
     texts = []
+    session = ProjectSession(root)
     for module, model in (
         ("package:example/base/main.pietto", "orders"),
         ("own.pietto", "sales"),
     ):
-        found = _decoded(_request(root, asked | {"module": module, "model": model}))
+        request = asked | {"module": module, "model": model}
+        current = _request(session, request)
+        assert current == _request(session, request) == _request(root, request)
+        found = _decoded(current)
         assert found["status"] == "VERIFIED", found
         assert found["request"]["owner"]["model"] == {"module": module, "name": model}
         texts.append(found["sql"])
     assert texts[0] == texts[1]
     # A module of a dependency is no module of the root package.
-    refused = _decoded(_request(root, asked | {"module": "deps/base/main.pietto"}))
-    assert refused["diagnostics"][0]["code"] == "PIE-S2701"
+    private = asked | {"module": "deps/base/main.pietto"}
+    refused = _request(session, private)
+    assert refused == _request(root, private)
+    assert _decoded(refused)["diagnostics"][0]["code"] == "PIE-S2701"
+    public = asked | {"module": "package:example/base/main.pietto"}
+    assert _decoded(_request(session, public))["sql"] == texts[0]
 
 
 def test_the_options_of_the_command(

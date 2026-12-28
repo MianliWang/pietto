@@ -64,7 +64,7 @@ fn decoded(data: &[u8]) -> Value {
 }
 
 /// A new scratch directory under `TMPDIR`.
-fn scratch(name: &str) -> PathBuf {
+pub(super) fn scratch(name: &str) -> PathBuf {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "forge_l5fp_emit1_cli_{}_{name}_{}",
@@ -77,7 +77,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// `project(tmp_path, "postgres", name=name)`, with `extra` appended to `main.pietto`.
-fn project(dir: &Path, name: &str, extra: &str) -> PathBuf {
+pub(super) fn project(dir: &Path, name: &str, extra: &str) -> PathBuf {
     project_for(dir, "postgres", name, extra)
 }
 

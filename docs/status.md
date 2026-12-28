@@ -39,7 +39,7 @@ review tools require a separate build.
 
 | Work | Scope and limits |
 | --- | --- |
-| Incremental parsing | [Python project sessions](spec/python-compile-api-v1.md#incremental-parsing), the language server and the standalone [batch tool](../tools/pietto-review/CACHE.md) reuse unchanged local modules. Each call checks the whole project. |
+| Incremental compilation | Explicit [Python](spec/python-compile-api-v1.md#incremental-parsing), [CLI](spec/project-cli-json-v2.md#project-emission-sessions) and [batch tool](../tools/pietto-review/CACHE.md) sessions can reuse syntax, project analysis and verified plans after rechecking inputs. The language server reuses unchanged local syntax. |
 | Models and measures | [Model orders and their lines](models.md) at different grains. Inspect the [catalog](spec/semantic-catalog-v1.md) with `pietto describe` or [request measures](spec/request-v1.md) with `emit-sql --request`. |
 | Offline comparison | [Compare contracts](import.md#compare-two-contracts) from supplied snapshots or [compare result files](import.md#compare-two-results) with duplicate counts. Check live schema changes, ordering and downstream readers separately. |
 | SQL migration | [`pietto import`](import.md) scans SQL files and converts [supported statements](import.md#see-what-converts) or [built dbt projects](import.md#convert-a-dbt-project). Conversion runs no SQL. The separate [Linux review tool](../tools/pietto-review/IMPORT.md) checks a converted directory for edits. |

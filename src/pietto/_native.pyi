@@ -53,9 +53,15 @@ def parse_cli(
     | tuple[Literal["error"], str, str, str]
     | tuple[Literal["print"], str]
 ): ...
+
+class _EmissionSession:
+    def compile(self, line: bytes) -> bytes | None: ...
+
 def cli_main(
     arguments: Sequence[str], columns: int, version: str | None
-) -> tuple[int | str | None, list[tuple[int, bytes, str | None]]]: ...
+) -> tuple[
+    int | str | None | _EmissionSession, list[tuple[int, bytes, str | None]]
+]: ...
 def run_file(
     seam: str,
     path: str,

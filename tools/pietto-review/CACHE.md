@@ -73,18 +73,17 @@ key or unexpected file type may require choosing a fresh directory.
 
 ## What is reused
 
-With `--session`, edits invalidate the changed modules' parses. An unchanged
-module of a schema-2 project can reuse its syntax after the current pinned
-root, relative path and entire source text match. A hit still counts against
-the project's parsing limits. Syntax stays in this process and never enters
-the disk store. The status on stderr describes the **batch document** only.
-In particular, `cold` and `miss` can reuse individual modules.
+With `--session`, the compiler reopens the project and contract and checks
+the current selection and package dependencies on every request. It can
+reuse unchanged syntax, project analysis and verified plans [in memory](../../docs/spec/python-compile-api-v1.md#incremental-parsing).
+An edit invalidates the analysis and plans. Each module still counts against
+the project's parsing limits.
 
-Each request reopens the project and contract through the compiler,
-checks configuration and selection, and repeats semantic analysis and IR
-construction. Package projects and incomplete input identities go through
-ordinary emission. Only a complete successful batch can supply a previous document. No
-individual error, plan, IR or database result is retained.
+The status on stderr describes the **batch document** only. In particular,
+`cold` and `miss` can reuse compiler work. Package projects and incomplete
+input identities go through ordinary emission. Only a complete successful
+batch can supply a previous document. The disk store receives no individual
+error, syntax, plan, IR or database result.
 
 The key covers the invocation, pinned root, ordered source identities and
 contents, protected physical inputs and contract bytes. Configuration is

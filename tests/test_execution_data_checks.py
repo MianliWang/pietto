@@ -665,7 +665,8 @@ def test_every_rule_of_the_project_compiles_for_a_server(
     expected = checked.violations(target, oracle.tables(1))
     assert [name for _, name, _ in checks.rules] == list(expected)
     session = ProjectSession(root)
-    assert _checks(session, target).rules == checks.rules
+    first = _checks(session, target)
+    assert first.rules == _checks(session, target).rules == checks.rules
     parents = root / "a_parents.pietto"
     text = parents.read_bytes()
     parents.write_bytes(text.replace(b"source people,", b"source missing,"))

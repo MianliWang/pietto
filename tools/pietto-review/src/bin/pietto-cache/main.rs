@@ -1,6 +1,7 @@
 //! Explicit, local reuse of completed project batch JSON. The regular CLI
-//! and wheel never create a session, open a cache or read this program's data.
+//! and wheel do not open this tool's disk store or read its batch documents.
 #![forbid(unsafe_code)]
+#![recursion_limit = "1024"] // Send checks walk the session's recursive semantic graph.
 #![cfg_attr(
     not(test),
     deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
@@ -10,7 +11,7 @@ mod disk;
 
 use pietto_cli_core::cli::on_command_stack;
 use pietto_emit::_project::project_sql_emission_cli::{
-    _EmissionContext, DEFAULT_RULES, ModuleParses, POLICIES, PreparedBatch, REWRITE_RULES,
+    _EmissionContext, DEFAULT_RULES, POLICIES, PreparedBatch, ProjectSession, REWRITE_RULES,
 };
 use pietto_project_core::_project::trusted_source::require_trusted_sources;
 use sha2::{Digest, Sha256};
@@ -132,7 +133,7 @@ fn key(args: &Args, c: &_EmissionContext) -> Option<(Key, std::path::PathBuf)> {
 
 #[derive(Default)]
 struct Session {
-    parses: ModuleParses,
+    parses: ProjectSession,
     last: Option<(Key, Arc<Vec<u8>>)>,
 }
 

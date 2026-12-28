@@ -4,9 +4,11 @@
 //! sources, the list of the modules read and the warnings in modules outside the closure.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pietto_emit::_project::project_sql_emission_cli::{
-    POLICIES, emit_inputs_as_main, emit_project_with_inputs, serialize_emission,
+    _prepare_emission_context_at, POLICIES, ProjectSession, emit_inputs_as_main,
+    emit_project_with_inputs, serialize_emission,
 };
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_project_base::_project::project_compiled_schema::CompileInputs;
@@ -612,4 +614,29 @@ fn a_package_root_gives_no_inputs() {
         (outcome.status.as_str(), package_root, inputs),
         ("VERIFIED", true, None)
     );
+
+    // A verified package can share its immutable analysis in a session
+    // even though it cannot be compiled from raw in-memory modules.
+    let mut session = ProjectSession::default();
+    let mut prepare = || {
+        _prepare_emission_context_at(
+            &root,
+            &"contract.json".into(),
+            &[],
+            988,
+            "postgres",
+            Some(&mut session),
+        )
+    };
+    let first = prepare().ok().expect("verified package");
+    let second = prepare().ok().expect("reverified package");
+    assert!(Arc::ptr_eq(&first.completed, &second.completed));
+    assert!(Arc::ptr_eq(&first.bundle, &second.bundle));
+    let manifest = root.join("pietto-package.toml");
+    let bytes = std::fs::read(&manifest).expect("read manifest");
+    std::fs::write(&manifest, [bytes.as_slice(), b"# changed\n"].concat()).expect("edit");
+    assert!(prepare().is_err());
+    std::fs::write(&manifest, bytes).expect("repair");
+    let recovered = prepare().ok().expect("verified package");
+    assert!(!Arc::ptr_eq(&first.completed, &recovered.completed));
 }

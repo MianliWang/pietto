@@ -31,7 +31,7 @@ pyo3::create_exception!(
 #[pyo3::pymodule]
 mod _native {
     use pietto_cli_core::cli::on_command_stack;
-    use pietto_emit::_project::project_sql_emission_cli::ModuleParses;
+    use pietto_emit::_project::project_sql_emission_cli::ProjectSession;
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyInt, PyMapping, PyString};
 
@@ -117,16 +117,18 @@ mod _native {
         Ok(())
     }
 
-    /// Only an explicit Python project session owns a syntax cache. No Python
-    /// object, open file or project-wide result is kept here.
+    /// An explicit project session owns syntax, one analysis and verified plans.
+    /// No Python object, file handle, emitted SQL or execution result is retained.
     #[pyclass(frozen, module = "pietto._native")]
     struct _ModuleParses {
-        state: std::sync::Mutex<ModuleParses>,
+        state: std::sync::Mutex<ProjectSession>,
     }
 
     // Concurrent calls can compile independently. An unavailable cache
-    // costs a fresh parse and cannot affect the document.
-    fn session(parses: Option<&_ModuleParses>) -> Option<std::sync::MutexGuard<'_, ModuleParses>> {
+    // costs a fresh compilation and cannot affect the document.
+    fn session(
+        parses: Option<&_ModuleParses>,
+    ) -> Option<std::sync::MutexGuard<'_, ProjectSession>> {
         parses.and_then(|p| p.state.try_lock().ok())
     }
 
@@ -137,6 +139,45 @@ mod _native {
             Self {
                 state: std::sync::Mutex::default(),
             }
+        }
+    }
+
+    /// The streaming shell keeps the validated arguments fixed. No incoming
+    /// line can provide a path, a selector or an option.
+    #[pyclass(frozen, module = "pietto._native")]
+    struct _EmissionSession {
+        arguments: Vec<pyvalue::PyStr>,
+        columns: i64,
+        state: _ModuleParses,
+    }
+
+    #[pymethods]
+    impl _EmissionSession {
+        fn compile<'py>(
+            &self,
+            py: Python<'py>,
+            line: &[u8],
+        ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+            if line != b"compile\n" && line != b"compile\r\n" {
+                return Ok(None);
+            }
+            let info = py.version_info();
+            let python = pietto_argparse::Version(info.major, info.minor, info.patch);
+            let result = py.detach(|| {
+                on_command_stack(|| {
+                    pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_reading(
+                        &self.arguments,
+                        self.columns,
+                        python,
+                        session(Some(&self.state)).as_deref_mut(),
+                        None,
+                        &mut || None,
+                    )
+                })
+            }).map_err(|error| {
+                pyo3::exceptions::PyUnicodeEncodeError::new_err(("utf-8", "", 0, 0, error.message))
+            })?;
+            Ok(Some(PyBytes::new(py, &result.stdout)))
         }
     }
 
@@ -166,6 +207,7 @@ mod _native {
                     columns,
                     python,
                     session(parses).as_deref_mut(),
+                    None,
                     &mut || request.clone(),
                 )
             })
@@ -536,6 +578,15 @@ mod _native {
         let end = match end {
             ShellEnd::Exit(code) => code.into_bound_py_any(py)?,
             ShellEnd::Lsp => py.None().into_bound(py),
+            ShellEnd::ProjectSession(arguments) => Bound::new(
+                py,
+                _EmissionSession {
+                    arguments,
+                    columns,
+                    state: _ModuleParses::new(),
+                },
+            )?
+            .into_any(),
             ShellEnd::Note(note) => note.into_bound_py_any(py)?,
             ShellEnd::Fetch(request) => {
                 let (code, written) = crate::fetch::run(py, request)?;

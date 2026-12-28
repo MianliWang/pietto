@@ -3126,6 +3126,7 @@ fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
     let shell =
         SHELL.with_borrow(|shell| shell.as_ref().map(|shell| (shell.columns, shell.python)));
     let mut waits = false;
+    let mut session = false;
     let result = match shell {
         Some((columns, python)) => {
             pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql_reading(
@@ -3133,6 +3134,7 @@ fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
                 columns,
                 python,
                 None,
+                Some(&mut session),
                 &mut || {
                     let input = SHELL.with_borrow(|shell| shell.as_ref()?.input.clone());
                     waits = input.is_none();
@@ -3142,6 +3144,18 @@ fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
         }
         None => pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql(arguments),
     };
+    if session {
+        // Consume the shell option exactly once. A compile frame runs the
+        // ordinary project command, even if the session lock is unavailable.
+        SESSION.set(
+            arguments
+                .iter()
+                .filter(|arg| **arg != "--session")
+                .cloned()
+                .collect(),
+        );
+        return Ok(0);
+    }
     if waits {
         INPUT.set(true);
         return Ok(0);
@@ -3811,6 +3825,8 @@ pub enum ShellEnd {
     Exit(i64),
     /// `pietto lsp`: the shell serves the session on its own streams.
     Lsp,
+    /// A fixed project emission whose requests arrive on standard input.
+    ProjectSession(Vec<PyStr>),
     /// `main`'s `_StdoutWriteError` with a note (`terminal output could not be encoded`).
     Note(String),
     /// `pietto fetch`: the shell runs the request through pietto-fetch (Phase84).
@@ -3880,6 +3896,8 @@ std::thread_local! {
     static COMPARE: std::cell::RefCell<Option<CompareRequest>> = const { std::cell::RefCell::new(None) };
     /// Whether [`_main`] asked for standard input under [`run_in_shell`].
     static INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The fixed project emission arguments for a streaming invocation.
+    static SESSION: std::cell::RefCell<Vec<PyStr>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What the native shell found in the files of `request`; None when it must read them first and
@@ -3951,6 +3969,7 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
             CONTRACT.set(Vec::new());
             COMPARE.set(None);
             INPUT.set(false);
+            SESSION.take();
         }
     }
     let _restore = Restore;
@@ -3960,6 +3979,9 @@ pub fn run_in_shell(arguments: &[PyStr], shell: Shell) -> (ShellEnd, Vec<Chunk>)
     let end = match _main(arguments) {
         Ok(_) if LSP.get() => ShellEnd::Lsp,
         Ok(_) if INPUT.get() => ShellEnd::Input,
+        Ok(_) if SESSION.with_borrow(|arguments| !arguments.is_empty()) => {
+            ShellEnd::ProjectSession(SESSION.take())
+        }
         Ok(_) if UPDATE.with_borrow(Option::is_some) => {
             ShellEnd::PackageUpdate(UPDATE.take().expect("an update request"))
         }

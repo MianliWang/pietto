@@ -819,7 +819,7 @@ depends on recursion, multiple providers, policies or side effects.
 
 | Tentative phase | Owner |
 | ---: | --- |
-| 91 | Beyond [incremental module parsing](spec/python-compile-api-v1.md#incremental-parsing), require complete manifest, pin and package evidence before caching package results. Incremental Project IR needs a separate invalidation argument. |
+| 91 | Beyond [whole-project reuse](spec/python-compile-api-v1.md#incremental-parsing), reuse IR across edits only when the compiler can prove which imports and dependent declarations are unaffected. Keep package evidence complete on every call. |
 | 92 | Extend [recursive lets](language.md#recursive-relation-lets) beyond direct integer source fields only with target-specific evidence for recursive SQL verification, types, equality and termination. |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Validate [provider evidence](phases/phase-94/completion-audit.md) against coordinated snapshots before proposing physical transport. |

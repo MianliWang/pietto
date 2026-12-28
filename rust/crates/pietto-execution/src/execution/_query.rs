@@ -20,7 +20,7 @@ use pietto_emit::_project::project_duckdb_emission::{
     execution_facts, prepare_duckdb_live_template,
 };
 use pietto_emit::_project::project_sql_emission_cli::{
-    _render_failure, DEFAULT_RULES, ModuleParses, serialize_emission,
+    _render_failure, DEFAULT_RULES, ProjectSession, serialize_emission,
 };
 use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
 use pietto_exec::_project::project_execution_template::ExecutionTemplate;
@@ -309,7 +309,7 @@ pub fn compile_query_at(
     rewrite_rules: &Value,
     constants: &[(pyvalue::PyStr, pyvalue::PyStr)],
     supported: &[CompiledValue],
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
     pietto_semantic::semantic::type_aliases::with_caller_frames(frames, || {
         compile_query_with(
@@ -371,7 +371,7 @@ fn compile_query_with(
     rewrite_rules: &Value,
     constants: &[(pyvalue::PyStr, pyvalue::PyStr)],
     supported: &[CompiledValue],
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> Result<std::sync::Arc<crate::execution::_query::CompiledQuery>, CompileQueryError> {
     _checked_arguments(
         project,

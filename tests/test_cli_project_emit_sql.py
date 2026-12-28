@@ -138,6 +138,80 @@ def batch_argv(root: Path | str, target: str, **extra: str) -> list[str]:
     return arguments
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_session_reopens_inputs_flushes_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch: bool
+) -> None:
+    root, _ = project(tmp_path, "postgres")
+    args = (batch_argv if batch else argv)(root, "postgres", format="json")
+    contract = root / "contract.json"
+    source = root / "main.pietto"
+    original = source.read_bytes()
+    valid = contract.read_bytes()
+    expected = bytearray()
+
+    class Requests:
+        def __init__(self) -> None:
+            self.buffer = self
+            self.frames = iter(
+                [
+                    (original, valid),
+                    (original, valid),
+                    (original.replace(b"result", b"absent"), valid),
+                    (b"query broken:\n", valid),
+                    (original, b"{}"),
+                    (original, valid),
+                ]
+            )
+
+        def readline(self, size: int) -> bytes:
+            # The caller can wait for a response before editing the next input.
+            buffer = sys.stdout.buffer
+            assert isinstance(buffer, io.BytesIO) and buffer.getvalue() == expected
+            frame = next(self.frames, None)
+            if frame is None:
+                return b""
+            text, data = frame
+            if source.read_bytes() != text:
+                source.write_bytes(text)
+            if contract.read_bytes() != data:
+                contract.write_bytes(data)
+            _, document, err = run(args)
+            assert not err and len(document.splitlines()) == 1
+            expected.extend(document)
+            return b"compile\r\n" if data == valid else b"compile\n"
+
+    monkeypatch.setattr(sys, "stdin", Requests())
+    assert run([*args, "--session"]) == (0, bytes(expected), "")
+    assert len(expected.splitlines()) == 6
+
+
+def test_session_rejects_output_stdin_requests_and_malformed_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _ = project(tmp_path, "postgres")
+    args = argv(root, "postgres")
+    json_args = [*args, "--format", "json"]
+    request = [*batch_argv(root, "postgres")[:-1], "--request", "-", "--format", "json"]
+    target = tmp_path / "absent"
+    for invalid in (
+        args,
+        [*args, "--format", "text"],
+        [*json_args, "--output", str(target)],
+        [*json_args, "--session"],
+        request,
+    ):
+        code, out, err = run([*invalid, "--session"])
+        assert code == 2 and "--session" in (out.decode() + err)
+    assert not target.exists()
+    for line in (b"compile", b"\n", b"other\n", b"compile --all\n", b"x" * 100):
+        stream = io.TextIOWrapper(io.BytesIO(line))
+        monkeypatch.setattr(sys, "stdin", stream)
+        code, out, err = run([*json_args, "--session"])
+        assert code == 2 and not out and "expected a compile line" in err
+        assert stream.buffer.tell() <= 10
+
+
 def batch_document(data: bytes) -> dict[str, Any]:
     document = emission_public.decode_batch_public(data)
     for index, item in enumerate(document["items"]):

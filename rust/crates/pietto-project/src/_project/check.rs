@@ -415,6 +415,7 @@ pub fn _check_pass(
         Some(&mut checks),
         None,
         Some(parses),
+        None,
     );
     let parse = with_import_hints(&ast, parse);
     let mut related = module_related_locations(
@@ -1091,6 +1092,7 @@ pub fn _check_project_parse_only(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1137,6 +1139,7 @@ pub fn parse_with_checks(
         Some(&mut checks),
         None,
         None,
+        None,
     );
     (with_import_hints(ast, result), checks)
 }
@@ -1157,6 +1160,7 @@ pub fn parse_for_sql(
     settings: &[ConstantSetting],
     anchor_ints: bool,
     parses: Option<&mut ModuleParses>,
+    prior: Option<(&Ast, &Arc<ProjectParseCheckResult>)>,
 ) -> (
     Arc<ProjectParseCheckResult>,
     Option<SignedInputs>,
@@ -1178,7 +1182,12 @@ pub fn parse_for_sql(
         Some(&mut checks),
         Some(&mut rules),
         parses,
+        prior,
     );
+    if prior.is_some_and(|(_, old)| Arc::ptr_eq(old, &parsed)) {
+        // This arena and its result were already checked together, including hints.
+        return (parsed, None, None, None);
+    }
     (with_import_hints(ast, parsed), signed, checks, rules)
 }
 
@@ -1236,6 +1245,7 @@ pub fn read_memory_project(
         anchor_ints.then_some(&mut signed),
         Some(&mut checks),
         Some(&mut rules),
+        None,
         None,
     );
     Ok((with_import_hints(ast, parsed), signed, checks, rules))
@@ -1608,6 +1618,7 @@ pub fn describe_project(
         Some(&mut checks),
         None,
         None,
+        None,
     );
     let parse = with_import_hints(ast, parse);
     let mut found = DescribedProject {
@@ -1868,6 +1879,7 @@ fn read_project(
     checks: Option<&mut Option<CheckInputs>>,
     rules: Option<&mut Option<RuleInputs>>,
     parses: Option<&mut ModuleParses>,
+    prior: Option<(&Ast, &Arc<ProjectParseCheckResult>)>,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
@@ -1924,6 +1936,7 @@ fn read_project(
         checks,
         rules,
         parses,
+        prior,
     )
 }
 
@@ -1943,6 +1956,7 @@ fn read_selection(
     checks: Option<&mut Option<CheckInputs>>,
     rules: Option<&mut Option<RuleInputs>>,
     parses: Option<&mut ModuleParses>,
+    prior: Option<(&Ast, &Arc<ProjectParseCheckResult>)>,
 ) -> Arc<ProjectParseCheckResult> {
     let (Some(pinned_root), Some(index)) =
         (&selection.pinned_root, &selection.selected_input_index)
@@ -1950,10 +1964,9 @@ fn read_selection(
         return _selection_resource_error(selection);
     };
     let explicit_modules = selection.compilation_mode == ProjectCompilationMode::ExplicitModules;
-    // Keep package compilation and in-memory project snapshots on their ordinary
-    // paths. An editor overlay still passes through _overlay_source on every read.
-    let mut parses =
-        parses.filter(|_| explicit_modules && package.is_none() && snapshots.is_none());
+    // Only the SQL session shares parses of freshly verified package assets.
+    // In-memory compilation has no session. Editor overlays keep their own checks.
+    let mut parses = parses.filter(|_| explicit_modules && (package.is_none() || editor.is_none()));
     if let Some(parses) = &mut parses {
         parses.select(pinned_root, index);
     }
@@ -1970,9 +1983,8 @@ fn read_selection(
                     .is_some_and(|&owner| compilation.packages[owner].root)
             })
         });
-        let verified = added
-            .filter(|source| Arc::ptr_eq(&source.selected_input, entry))
-            .or_else(|| snapshots.map(|snapshots| &snapshots[position]));
+        let request = added.filter(|source| Arc::ptr_eq(&source.selected_input, entry));
+        let verified = request.or_else(|| snapshots.map(|snapshots| &snapshots[position]));
         let source = match (overlay, verified) {
             (Some(text), _) => _InputSource::Overlay(text),
             (None, Some(source)) => _InputSource::Verified(source),
@@ -1986,7 +1998,7 @@ fn read_selection(
             explicit_modules,
             editor.as_deref_mut(),
             &mut chain_expressions_left,
-            parses.as_deref_mut().filter(|_| verified.is_none()),
+            parses.as_deref_mut().filter(|_| request.is_none()),
         );
         let stop = matches!(&outcome, _Read::Outcome(found) if found.3.first().is_some_and(|error| error.path.is_none()));
         read.push(outcome);
@@ -2002,6 +2014,17 @@ fn read_selection(
         package.as_deref(),
     ) {
         return selection_error(selection, vec![error]);
+    }
+    // The read and its budget belong to this call, including package pin checks,
+    // synthetic request text and constant validation. Only a complete identical
+    // selection can reuse the prior arena. Never graft its IDs into the new one.
+    if let Some((arena, previous)) = prior
+        && parses.is_some()
+        && overlays.is_empty()
+        && parses::same_inputs(previous, selection, &package, &read)
+    {
+        *ast = arena.clone();
+        return Arc::clone(previous);
     }
     if signed.is_some() {
         ast.sign_least_int();

@@ -37,7 +37,7 @@ use pietto_plan::_project::project_sql_plan::{_closure, build_project_sql_plan};
 use pietto_plan::_project::project_sql_plan_verification::{
     ProjectSQLPlanVerification, verify_project_sql_plan,
 };
-pub use pietto_project::_project::check::ModuleParses;
+mod session;
 use pietto_project::_project::check::{
     CheckInputs, ProjectAdmission, RuleInputs, SignedInputs, last_completed, parse_for_sql,
     read_memory_project,
@@ -73,6 +73,7 @@ use pietto_semantic::semantic::models::ModelFact;
 use pietto_semantic::semantic::needed_rows::Declarations;
 use pietto_semantic::semantic::type_aliases::caller_frames;
 use pyvalue::{PyError, PyErrorKind, catch_type_or_value_error};
+pub use session::ProjectSession;
 
 use crate::_project::project_check_emission as checks;
 use crate::_project::project_duckdb_emission::{
@@ -287,6 +288,9 @@ pub fn _build_parser(batch: bool) -> _Parser {
         "change one top-level constant of the project (repeatable)",
     );
     parser.add_argument(once("--format").choices(&["text", "json"]));
+    parser.add_argument(Arg::option(&["--session"]).store_true().help(
+        "read one compile line per request and return a fresh JSON document (--format json, no --output)",
+    ));
     if batch {
         parser.add_argument(
             Arg::option(&["--all"])
@@ -396,7 +400,7 @@ pub fn run_project_emit_sql_at(
     columns: i64,
     python: Version,
 ) -> Result<Arc<ProjectEmitResult>, PyError> {
-    run_project_emit_sql_reading(arguments, columns, python, None, &mut || {
+    run_project_emit_sql_reading(arguments, columns, python, None, None, &mut || {
         read_request(std::io::stdin())
     })
 }
@@ -410,11 +414,15 @@ pub fn read_request(input: impl std::io::Read) -> Option<Vec<u8>> {
 }
 
 /// [`run_project_emit_sql_at`], where `input` gives what `--request -` reads.
+/// With `open_session`, validate the fixed invocation before the shell reads
+/// its first line. Each later compile passes the fixed arguments without
+/// the shell option, together with the session when available.
 pub fn run_project_emit_sql_reading(
     arguments: &[PyStr],
     columns: i64,
     python: Version,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
+    open_session: Option<&mut bool>,
     input: &mut dyn FnMut() -> Option<Vec<u8>>,
 ) -> Result<Arc<ProjectEmitResult>, PyError> {
     let text = text_presentation_requested(arguments);
@@ -486,6 +494,32 @@ pub fn run_project_emit_sql_reading(
     }
     let set = ConstantSetting::of(&set);
     let text = choice(&namespace, "format").as_deref() == Some("text");
+    if matches!(namespace.get("session"), Some(ArgValue::Bool(true))) {
+        if !selects("project")
+            || choice(&namespace, "format").as_deref() != Some("json")
+            || selects("output")
+            || request.as_ref().is_some_and(|path| *path == "-")
+            || options.iter().filter(|name| **name == "--session").count() != 1
+            || open_session.is_none()
+        {
+            return _usage(
+                &PyStr::from(
+                    "use --session once with --project and --format json, without --output or --request -",
+                ),
+                text,
+                all,
+            );
+        }
+        if let Some(open) = open_session {
+            *open = true;
+            return Ok(Arc::new(ProjectEmitResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: PyStr::new(),
+                written: false,
+            }));
+        }
+    }
     let policy_name = choice(&namespace, "literal_policy").unwrap_or_else(|| "preserve".into());
     let policy = POLICIES
         .iter()
@@ -537,7 +571,7 @@ pub fn _run_project_emit_sql_single(
     settings: &[ConstantSetting],
     output: Option<&Path>,
     input: &mut dyn FnMut() -> Option<Vec<u8>>,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> Arc<ProjectEmitResult> {
     entry(|| {
         let dialect = choice(namespace, "dialect");
@@ -996,7 +1030,7 @@ pub fn emit_project_with_inputs(
     settings: &[(PyStr, PyStr)],
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> (Outcome, Option<bool>, bool, Option<CompileInputs>) {
     let (at, frames) = selection_depth(true);
     let settings = ConstantSetting::of(settings);
@@ -1274,7 +1308,7 @@ pub fn _emit_selected(
     read_sources_only: bool,
     as_main: bool,
     request: Option<&Request>,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let (at, frames) = selection_depth(as_main);
     let context = selected_context(
@@ -1310,7 +1344,7 @@ fn selected_context(
     frames: u32,
     as_main: bool,
     request: Option<&Request>,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         &encoded_project(project)?,
@@ -1339,7 +1373,7 @@ fn emit_check(
     settings: &[ConstantSetting],
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> (Vec<u8>, _Protected, Vec<Arc<Diagnostic>>) {
     let failed = |outcome: Arc<EmissionOutcome>| {
         let diagnostics = outcome.diagnostics.clone();
@@ -1399,7 +1433,7 @@ pub fn compile_project_checks(
     dialect: &str,
     contract: &PyStr,
     settings: &[(PyStr, PyStr)],
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
     take: &mut dyn FnMut(checks::ProjectCheck),
 ) -> Result<Option<checks::Carrier>, (String, Arc<EmissionOutcome>)> {
     let of_none = |outcome| (String::new(), outcome);
@@ -1571,6 +1605,7 @@ fn emit_from_context(
                         completed: completed.clone(),
                         mysql_original: None,
                         bundle,
+                        plans: None,
                         ..context.clone()
                     };
                     &original
@@ -1744,7 +1779,7 @@ pub fn query_capabilities(
     })
 }
 
-/// py: `_project/project_sql_emission_cli.py:549`; `ast` is the project's arena (one per call).
+/// py: `_project/project_sql_emission_cli.py:549`; `ast` is the project's immutable arena.
 #[derive(Clone)]
 pub struct _EmissionContext {
     pub ast: Arc<Ast>,
@@ -1774,6 +1809,7 @@ pub struct _EmissionContext {
     pub(super) also_read: Vec<(PyStr, String)>,
     /// What the search of rule set `v2` keeps of each declaration between the statements.
     pub(super) declarations: Arc<Mutex<Declarations>>,
+    plans: Option<Arc<session::Plans>>,
     anchor_ints: bool,
     depth: u32,
 }
@@ -1795,7 +1831,7 @@ pub(crate) fn _prepared(
     settings: &[ConstantSetting],
     frames: u32,
     dialect: &str,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     _prepare_emission_context_at(
         &encoded_project(project)?,
@@ -1898,7 +1934,7 @@ pub fn _prepare_emission_context_at(
     settings: &[ConstantSetting],
     frames: u32,
     dialect: &str,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         project,
@@ -2009,8 +2045,19 @@ fn prepare_context(
     dialect: Option<&str>,
     retain_mysql_original: bool,
     checked: &mut Option<bool>,
-    parses: Option<&mut ModuleParses>,
+    mut parses: Option<&mut ProjectSession>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    let mode = parses.as_ref().map(|_| session::Mode {
+        settings: settings.to_vec(),
+        frames,
+        admission,
+        dialect: dialect.map(str::to_owned),
+        original: retain_mysql_original,
+    });
+    let previous = parses
+        .as_deref_mut()
+        .zip(mode.as_ref())
+        .and_then(|(session, mode)| session.begin(mode));
     let anchor_ints = matches!(dialect, Some("postgres" | "mysql"));
     let rejected = |diagnostics: &[Arc<Diagnostic>], error: InputError| {
         _emission_failure("INPUT_REJECTED", diagnostics, &[Arc::new(error)])
@@ -2032,7 +2079,8 @@ fn prepare_context(
         admission,
         settings,
         anchor_ints,
-        parses,
+        parses.as_deref_mut().map(|p| &mut p.syntax),
+        previous.as_ref().map(|saved| (&*saved.ast, &saved.parsed)),
     );
     let diagnostics = parsed.diagnostics.clone();
     if !parsed.errors.is_empty() {
@@ -2109,19 +2157,35 @@ fn prepare_context(
         let found = &contract_state.physical_identity;
         protected.push((contract_path, (found.device, found.inode)));
     }
-    analyzed_context(
-        ast,
-        &parsed,
-        signed,
-        checks,
-        rules,
-        anchor_ints,
-        contract_bytes,
-        protected,
-        frames,
-        retain_mysql_original,
-        checked,
-    )
+    // Contract I/O, file protections and target realization always belong to
+    // this invocation. Reuse only if the project reader returned the very same
+    // analysis inputs after reopening the entire selection.
+    let mut context =
+        if let Some(mut old) = previous.filter(|old| Arc::ptr_eq(&old.parsed, &parsed)) {
+            *checked = Some(true);
+            let prepared = Arc::make_mut(&mut old);
+            prepared.protected = protected;
+            prepared.contract_bytes = Arc::new(contract_bytes);
+            old
+        } else {
+            analyzed_context(
+                ast,
+                &parsed,
+                signed,
+                checks,
+                rules,
+                anchor_ints,
+                contract_bytes,
+                protected,
+                frames,
+                retain_mysql_original,
+                checked,
+            )?
+        };
+    if let Some((session, mode)) = parses.zip(mode) {
+        session.retain(mode, &mut context);
+    }
+    Ok(context)
 }
 
 /// The analysis and plan of a read project, for each of its owners; no I/O.
@@ -2220,6 +2284,7 @@ fn analyzed_context(
         models: Arc::new(models),
         also_read: Vec::new(),
         declarations: Arc::default(),
+        plans: None,
         anchor_ints,
         depth,
     }))
@@ -2307,6 +2372,7 @@ pub(super) fn with_scripts(
         parsed,
         lineage: Arc::new(OnceLock::from(lineage.ok())),
         declarations: Arc::default(),
+        plans: None,
         ..context.clone()
     })
 }
@@ -2489,9 +2555,31 @@ pub fn _emit_owner_at(
     rewrite_rules: &str,
     read_sources_only: bool,
 ) -> Outcome {
+    emit_owner(
+        frames,
+        context,
+        owner,
+        dialect,
+        policy,
+        rewrite_rules,
+        read_sources_only,
+        true,
+    )
+}
+
+fn emit_owner(
+    frames: i64,
+    context: &_EmissionContext,
+    owner: &Arc<ProjectDeclarationOccurrence>,
+    dialect: &str,
+    policy: ProjectSQLLiteralPolicy,
+    rewrite_rules: &str,
+    read_sources_only: bool,
+    admit_plan: bool,
+) -> Outcome {
     let rewrites = rewrite_rules == "v1";
     if rewrites && dialect == "mysql" {
-        let outcome = _emit_owner_at(
+        let outcome = emit_owner(
             frames,
             context,
             owner,
@@ -2499,6 +2587,7 @@ pub fn _emit_owner_at(
             policy,
             "off",
             read_sources_only,
+            admit_plan,
         );
         return _rewrites_refused(context, owner, outcome);
     }
@@ -2555,22 +2644,27 @@ pub fn _emit_owner_at(
     }
     // The `except (TypeError, ValueError)` also catches what a step raises as a panic.
     let checked = catch_type_or_value_error(|| {
-        Ok(
-            build_project_sql_plan(ast, &context.completed, &context.bundle, owner, policy)
-                .and_then(|plan| {
-                    #[cfg(feature = "forge-hooks")]
-                    crate::_project::forge_hooks::called("cli.verify_project_sql_plan");
-                    verify_project_sql_plan(
-                        ast,
-                        &plan,
-                        &context.completed,
-                        &context.bundle,
-                        owner,
-                        policy,
-                        None,
-                    )
-                }),
-        )
+        if let Some(plan) = context.saved_plan(frames, owner, policy) {
+            return Ok(Ok(plan));
+        }
+        let built = build_project_sql_plan(ast, &context.completed, &context.bundle, owner, policy)
+            .and_then(|plan| {
+                #[cfg(feature = "forge-hooks")]
+                crate::_project::forge_hooks::called("cli.verify_project_sql_plan");
+                verify_project_sql_plan(
+                    ast,
+                    &plan,
+                    &context.completed,
+                    &context.bundle,
+                    owner,
+                    policy,
+                    None,
+                )
+            });
+        if admit_plan && let Ok(checked) = &built {
+            context.save_plan(frames, checked);
+        }
+        Ok(built)
     })
     .unwrap_or_else(|raised| Err(raised.into()));
     let checked = match checked {
@@ -2724,7 +2818,7 @@ pub fn _emit_owner_at(
             return authored;
         }
         let emit = |context: &_EmissionContext, owner: &Arc<ProjectDeclarationOccurrence>| {
-            _emit_owner_at(
+            emit_owner(
                 frames,
                 context,
                 owner,
@@ -2732,6 +2826,7 @@ pub fn _emit_owner_at(
                 policy,
                 "off",
                 read_sources_only,
+                admit_plan,
             )
         };
         return needed(context, owner, dialect, &authored, emit).unwrap_or(authored);
@@ -2936,17 +3031,19 @@ pub fn _batch_rejected(
 }
 
 /// py: `_project/project_sql_emission_cli.py:882`: one batch owner's status and document
-/// inside its own verification scope, so no owner's plan outlives its item; the scope starts from
-/// the batch's marks, so the batch checks its analysis bundle once for all its owners.
-pub fn _emit_batch_owner(
+/// inside its own verification scope. Its marks end with the item. The batch
+/// checks its analysis bundle once for all its owners. An explicit session
+/// can keep an immutable verified plan independently of those marks.
+fn _emit_batch_owner(
     context: &_EmissionContext,
     owner: &Arc<ProjectDeclarationOccurrence>,
     dialect: &str,
     policy: ProjectSQLLiteralPolicy,
     rewrite_rules: &str,
+    admit_plan: bool,
 ) -> (String, Vec<u8>) {
     item(|| {
-        let outcome = _emit_owner_at(
+        let outcome = emit_owner(
             EMIT_OWNER_FRAMES - 1,
             context,
             owner,
@@ -2954,6 +3051,7 @@ pub fn _emit_batch_owner(
             policy,
             rewrite_rules,
             false,
+            admit_plan,
         );
         (status(&outcome).to_owned(), serialize_emission(&outcome))
     })
@@ -2993,7 +3091,7 @@ impl<'a> PreparedBatch<'a> {
         contract: &str,
         settings: &[ConstantSetting],
         dialect: &'a str,
-        parses: Option<&mut ModuleParses>,
+        parses: Option<&mut ProjectSession>,
     ) -> Self {
         Self {
             prepared: _prepare_emission_context_at(
@@ -3058,7 +3156,7 @@ pub fn _run_project_emit_sql_batch(
     text: bool,
     output: Option<&Path>,
     python: Version,
-    parses: Option<&mut ModuleParses>,
+    parses: Option<&mut ProjectSession>,
 ) -> Result<Arc<ProjectEmitResult>, _BatchStop> {
     emit_batch(
         || _prepared(project, contract, settings, BATCH_FRAMES, dialect, parses),
@@ -3191,11 +3289,21 @@ fn emit_batch(
             items.push(item);
             Ok(())
         };
-        for owner in owners {
+        for (index, owner) in owners.into_iter().enumerate() {
             let emitted = if relied {
                 checks::relied(&context, owner, &catalog, dialect, policy, rewrite_rules)
             } else {
-                _emit_batch_owner(&context, owner, dialect, policy, rewrite_rules)
+                // In a sequential scan, admitting the tail would evict every
+                // useful plan before the next scan can reach it. Keep looking
+                // up all owners, but only let the first cacheful replace plans.
+                _emit_batch_owner(
+                    &context,
+                    owner,
+                    dialect,
+                    policy,
+                    rewrite_rules,
+                    index < session::MAX_PLANS,
+                )
             };
             add(
                 emitted,

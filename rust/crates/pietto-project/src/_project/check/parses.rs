@@ -1,17 +1,57 @@
-//! Successful, file-local syntax for one explicit project session. Everything that
-//! sees another module runs again in the new project arena, starting with admission.
+//! File-local syntax and equality of complete, newly opened SQL inputs.
 #![cfg_attr(
     not(test),
     deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
 )]
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use pietto_diag::errors::StrOrPath;
 use pietto_syntax::parser_api::{ParseResult, parse_project_source};
 use pyvalue::PyStr;
 
-use super::{_has_errors, ProjectPinnedRoot, ProjectSelectedInputIndex};
+use super::{
+    _Read, _has_errors, ProjectDiscoveryResult, ProjectPackageCompilation, ProjectParseCheckResult,
+    ProjectPinnedRoot, ProjectSelectedInputIndex, ProjectSource,
+};
+
+/// Compare ordered, verified inputs, including the exact opened text and the
+/// applied constants. IndexMap equality alone ignores package asset order.
+pub(super) fn same_inputs(
+    previous: &ProjectParseCheckResult,
+    selection: &ProjectDiscoveryResult,
+    package: &Option<Arc<ProjectPackageCompilation>>,
+    read: &[_Read],
+) -> bool {
+    if previous.compilation_mode != selection.compilation_mode
+        || previous.root != selection.root
+        || previous.pinned_root != selection.pinned_root
+        || previous.config_path != selection.config_path
+        || previous.selected_input_index != selection.selected_input_index
+        || &previous.package_compilation != package
+        || previous.trusted_source_snapshots.len() != read.len()
+    {
+        return false;
+    }
+    if let (Some(old), Some(new)) = (&previous.package_compilation, package)
+        && (!old.module_package.iter().eq(new.module_package.iter())
+            || old
+                .packages
+                .iter()
+                .zip(&new.packages)
+                .any(|(a, b)| !a.assets.iter().eq(b.assets.iter())))
+    {
+        return false;
+    }
+    read.iter()
+        .zip(&previous.trusted_source_snapshots)
+        .all(|(input, source)| {
+            matches!(input, _Read::Input(item)
+            if matches!(source, ProjectSource::ProjectTrustedSourceSnapshot(_))
+                && item.trusted_source == *source)
+        })
+}
 
 #[derive(Default)]
 pub struct ModuleParses {

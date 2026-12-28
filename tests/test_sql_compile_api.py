@@ -17,7 +17,9 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -212,6 +214,11 @@ source edges: Edge = {read}("edges")
             step edges.src, edges.dst
     from walk
     select vertex
+
+query direct:
+    from seeds
+    inner join edges on seeds.node == edges.src
+    select edges.dst
 """
     contract = target.contract(
         target.source_entry("seeds", (("node", "Int", True),)),
@@ -265,6 +272,27 @@ source edges: Edge = {read}("edges")
         rows = db.execute(doc["sql"]).fetchall()
         assert len(rows) == len(seen) and set(rows) == {(v,) for v in seen}
 
+        # A new physical name must reach both plans in a warm batch.
+        session = compiler.ProjectSession(root)
+        batch: dict[str, Any] = dict(dialect=dialect, emission_contract="contract.json")
+        original = compile_all_sql(session, **batch)
+        assert original.status == "VERIFIED"
+        if target is sqlite:  # DuckDB reads registered Arrow columns by ordinal.
+            db.execute("ALTER TABLE edges RENAME COLUMN dst TO next_node")
+        contract["sources"][1]["fields"][1]["column"] = "next_node"
+        (root / "contract.json").write_bytes(json.dumps(contract).encode())
+        rebound = compile_all_sql(session, **batch)
+        assert rebound.status == "VERIFIED" and rebound != original
+        assert rebound == compile_all_sql(root, **batch)
+        walk, direct = json.loads(rebound.document)["items"]
+        assert Counter(db.execute(walk["document"]["sql"]).fetchall()) == Counter(rows)
+        assert Counter(db.execute(direct["document"]["sql"]).fetchall()) == Counter(
+            (dst,)
+            for seed in roots
+            for src, dst in links
+            if seed is not None and seed == src
+        )
+
 
 @pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
 def test_a_package_root_is_compiled_as_the_command_compiles_it(
@@ -311,9 +339,25 @@ def test_a_package_root_is_compiled_as_the_command_compiles_it(
     same(everything, space_argv(root, batch, batch=True))
     assert (emission, everything) == expected
     assert compile_all_sql(session, **batch) == everything
+    current = compile_sql(session, **values)
+    assert current == compile_sql(session, **values) == emission
+    # Revalidate both manifests, even when every selected source is unchanged.
+    for path in (root, root / dependency.path):
+        manifest = path / "pietto-package.toml"
+        original = manifest.read_bytes()
+        manifest.write_bytes(original + b"# changed\n" if path != root else b"")
+        refusal = compile_sql(session, **values)
+        assert refusal.status != "VERIFIED"
+        assert refusal == compile_sql(root, **values)
+        manifest.write_bytes(original)
+        assert compile_sql(session, **values) == emission
     asset, content = dependency.assets[0]
     path = root / dependency.path / asset
+    assert compile_all_sql(session, **batch) == everything
     path.write_bytes(content + b"\n")
+    blocked_batch = compile_all_sql(session, **batch)
+    assert blocked_batch.status != "VERIFIED"
+    assert blocked_batch == compile_all_sql(root, **batch)
     rejected = compile_sql(session, **values)
     assert rejected.status != "VERIFIED"
     assert rejected == compile_sql(root, **values)
@@ -756,6 +800,57 @@ def test_project_session_rechecks_sources_selection_and_contract(
     assert compare().status == "INPUT_REJECTED"
     contract.write_bytes(data)
     assert compare() == original
+
+
+def test_session_batch_resolves_a_relative_root_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def wide(alias: str) -> str:
+        return "".join(
+            f"\nquery copy{i}:\n    from rows\n    select {alias} = id\n"
+            for i in range(8)
+        )
+
+    first, _ = project(tmp_path, "postgres", extra=wide("first_id"))
+    other = tmp_path / "other"
+    other.mkdir()
+    second, _ = project(other, "postgres", extra=wide("other_id"))
+    session = compiler.ProjectSession(first.name)
+    options: dict[str, Any] = {
+        "dialect": "postgres",
+        "emission_contract": "contract.json",
+    }
+    original = compile_all_sql(first, **options)
+    for current in (first, second, first):
+        monkeypatch.chdir(current.parent)
+        expected = compile_all_sql(current, **options)
+        assert expected.status == "VERIFIED"
+        assert (expected == original) is (current == first)
+        assert compile_all_sql(session, **options) == expected
+        assert compile_all_sql(session, **options) == expected
+
+
+def test_project_session_isolates_concurrent_selectors_and_policies(
+    tmp_path: Path,
+) -> None:
+    root, _ = project(tmp_path, "postgres")
+    session = compiler.ProjectSession(root)
+    calls = [
+        single("postgres"),
+        single("postgres", literal_policy="bind-safe"),
+        single("postgres", name="missing"),
+        single("postgres", rewrite_rules="off"),
+    ]
+    expected = [compile_sql(root, **options) for options in calls]
+    assert expected[0].status == "VERIFIED" and expected[2].status != "VERIFIED"
+
+    def compile_one(index: int) -> SqlEmission:
+        return compile_sql(session, **calls[index])
+
+    order = [0, 1, 0, 2, 3, 1, 3, 0]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(compile_one, order)) == [expected[i] for i in order]
+    assert compile_one(0) == expected[0]
 
 
 def test_the_frozen_names_signatures_and_fields_are_exact() -> None:

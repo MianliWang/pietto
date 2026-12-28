@@ -117,6 +117,7 @@ pub fn compile_request(
             80,
             pietto_argparse::Version::ANCHOR,
             None,
+            None,
             &mut || input.take(),
         )
     })

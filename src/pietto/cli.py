@@ -105,12 +105,33 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 if note is None:
                     raise
                 raise _StdoutWriteError(note) from error.__cause__
+    if isinstance(end, _native._EmissionSession):
+        return _serve_compiles(end)
     if end is None:
         return _serve_lsp()
     if isinstance(end, str):
         _write_stderr(f"{end}\n")
         return _EXIT_USAGE_ERROR
     return end
+
+
+def _serve_compiles(session: _native._EmissionSession) -> int:
+    """Keep one command open, flushing each complete document before the next read."""
+    while True:
+        try:
+            # One more byte than the longest accepted CRLF request.
+            line = sys.stdin.buffer.readline(10)
+        except (AttributeError, OSError, ValueError):
+            _write_stderr("pietto emit-sql: error: session input could not be read\n")
+            return _EXIT_USAGE_ERROR
+        if line == b"":
+            return 0
+        data = session.compile(line)
+        if data is None:
+            _write_stderr("pietto emit-sql: error: expected a compile line\n")
+            return _EXIT_USAGE_ERROR
+        _write_stdout(data)
+        _flush_stdout()
 
 
 def _serve_lsp() -> int:

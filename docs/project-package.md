@@ -1485,6 +1485,11 @@ same pinned-root trust rules as project sources; legacy-flat projects and
 [PostgreSQL example](../examples/README.md#postgresql)
 and the [Slice13 contract](spec/phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md).
 
+For repeated compilations with fixed arguments, add
+[`--format json --session`](spec/project-cli-json-v2.md#project-emission-sessions)
+and write a `compile` line for each response. Each request reopens the
+project and contract. The process can reuse verified compiler work in memory.
+
 `--request FILE`, in place of `--module`, `--kind` and `--name`, compiles a query over one
 [model](language.md#models-paths-and-measures) that a JSON document asks for, and no module holds
 ([Request v1](spec/request-v1.md)).
@@ -1611,11 +1616,11 @@ prints for the same arguments, `constants={"cutoff": "2024-02-29"}` is
 selectors. Only a wrong Python argument type raises `TypeError`; rejected
 values, absent selectors, BLOCKED and the batch limit are returned documents.
 
-Each call prepares the whole project before it emits: it reads and checks
-every selected module, whichever owner it then emits. So several
-`compile_sql(...)` calls prepare the project once each, while one
-`compile_all_sql(...)` call prepares it once for every owner that its
-selectors match and returns each owner's single-owner document as an item.
+With a plain path, each `compile_sql(...)` call prepares the whole project.
+One `compile_all_sql(...)` call shares the preparation across all matching
+owners and returns each owner's single-owner document as an item.
+Both accept a [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing)
+to reuse unchanged compiler work across calls.
 The selectors are an exact AND filter: `module` alone takes every table and
 query of that module, `module` with `kind="query"` its queries, and `name`
 alone the owners of that name in every module; narrowing them shortens the
