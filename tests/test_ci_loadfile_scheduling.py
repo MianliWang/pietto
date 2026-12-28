@@ -1,5 +1,4 @@
-"""Cost-ordered loadfile keeps xdist's file units, except each test of PER_TEST_FILES as
-its own unit, and sends every test once."""
+"""Check worker assignments and exact coverage for Pietto's xdist schedulers."""
 
 from __future__ import annotations
 
@@ -70,14 +69,19 @@ def _quiet() -> Producer:
     return Producer("cost-ordered-test", enabled=False)
 
 
-def _run(scheduler: Any, workers: int = 2) -> list[Node]:
-    """Drive xdist's own bookkeeping: the least advanced node completes a test."""
+def _start(scheduler: Any, workers: int, collection: list[str]) -> list[Node]:
     nodes = [Node(f"gw{i}") for i in range(workers)]
     for node in nodes:
         scheduler.add_node(node)
     for node in nodes:
-        scheduler.add_node_collection(node, COLLECTION)
+        scheduler.add_node_collection(node, collection)
     scheduler.schedule()
+    return nodes
+
+
+def _run(scheduler: Any, workers: int = 2) -> list[Node]:
+    """Drive xdist's own bookkeeping: the least advanced node completes a test."""
+    nodes = _start(scheduler, workers, COLLECTION)
     done = {node.gateway.id: 0 for node in nodes}
     while scheduler.has_pending:
         node = min(
@@ -142,7 +146,36 @@ def test_without_estimates_the_order_is_exactly_stock_loadfile():
     assert [n.sent for n in ordered] == [n.sent for n in stock]
 
 
-def test_only_loadfile_is_replaced_and_it_reads_the_reviewed_registry():
+@pytest.mark.parametrize("size", [0, 1, 3, 8, 9, 10, 11, 16])
+def test_windows_sql_interleaves_adjacent_cases_without_changing_collection(
+    monkeypatch: pytest.MonkeyPatch, size: int
+):
+    monkeypatch.setenv("SHARD", "sql-h-z")
+    workers = 4
+    scheduler = conftest.pytest_xdist_make_scheduler(
+        _config("worksteal", workers), _quiet()
+    )
+    collection = [f"tests/test_sql_x.py::test_op[{i}]" for i in range(size)]
+    nodes = _start(scheduler, workers, collection)
+    assert scheduler.collection == collection
+    assert sorted(n.sent for n in nodes) == sorted(
+        list(range(i, size, workers)) for i in range(workers)
+    )
+
+
+def test_other_worksteal_shards_keep_the_stock_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    for shard in ("sql-a-f-and-areas", "sql-g-and-semantic"):
+        monkeypatch.setenv("SHARD", shard)
+        assert (
+            conftest.pytest_xdist_make_scheduler(_config("worksteal"), _quiet()) is None
+        )
+    monkeypatch.delenv("SHARD")
+    assert conftest.pytest_xdist_make_scheduler(_config("worksteal"), _quiet()) is None
+
+
+def test_loadfile_reads_the_reviewed_registry():
     assert conftest.pytest_xdist_make_scheduler(_config("load"), _quiet()) is None
     scheduler = conftest.pytest_xdist_make_scheduler(_config(), _quiet())
     policy = workloads.load_policy()

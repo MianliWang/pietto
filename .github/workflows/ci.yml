@@ -1243,18 +1243,15 @@ jobs:
       matrix:
         platform:
           - linux-aarch64
-          - windows-x86_64
         include:
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
-          - platform: windows-x86_64
-            os: windows-2025
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
       run:
         shell: bash
-    steps:
+    steps: &native_wheel_steps
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1312,18 +1309,15 @@ jobs:
       matrix:
         platform:
           - linux-aarch64
-          - windows-x86_64
         include:
           - platform: linux-aarch64
             os: ubuntu-24.04-arm
-          - platform: windows-x86_64
-            os: windows-2025
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
       run:
         shell: bash
-    steps:
+    steps: &native_ab_steps
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1385,6 +1379,41 @@ jobs:
             set -- --reference "$RUNNER_TEMP/ref-venv/$BIN/python"
           fi
           python -I tests/_pietto_harness_conformance_ab.py --python "$RUNNER_TEMP/ab-venv/$BIN/python" --work "$RUNNER_TEMP/ab" --ci-subset --jobs 4 $NO_LSP $EXEC --against "$RUNNER_TEMP/ab-outcomes/ab-outcomes.json" "$@"
+
+  native_wheel_windows:
+    name: Native / wheel ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - windows-x86_64
+        include:
+          - platform: windows-x86_64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps: *native_wheel_steps
+
+  native_ab_windows:
+    name: Native / A/B ${{ matrix.platform }}
+    needs: [native_wheel_windows, native_ab_linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - windows-x86_64
+        include:
+          - platform: windows-x86_64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps: *native_ab_steps
 
   native_tests:
     name: Native / tests ${{ matrix.platform }} ${{ matrix.shard }}

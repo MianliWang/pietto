@@ -132,7 +132,7 @@ jobs:
             sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
             *) exit 1 ;;
           esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
+          # tests/conftest.py spreads adjacent sql-h-z cases across the four workers.
           uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
       - name: Smoke test installed package
         if: matrix.shard == 'sql-g-and-semantic'
@@ -200,7 +200,7 @@ jobs:
             sql-h-z) set -- tests/test_sql_[!a-g]*.py ;;
             *) exit 1 ;;
           esac
-          # Tests, not files, are dealt: one SQL file holds a third of the time.
+          # tests/conftest.py spreads adjacent sql-h-z cases across the four workers.
           uv run pytest -n 4 --dist=worksteal -rfEs --durations=20 --basetemp "$RUNNER_TEMP/pytest" "$@"
       - name: Smoke test installed package
         if: matrix.shard == 'sql-g-and-semantic'

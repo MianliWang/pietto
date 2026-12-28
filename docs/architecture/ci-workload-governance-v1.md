@@ -130,6 +130,19 @@ L3起拓扑仍为6，job数不变：重的差分测试随L3进入，四个`Nativ
 
 拓扑版本为8（lane cispeed；owner 2026-12-11的SW-19 = B，[PL.158](../decisions.md) (1)，与2026-12-12的M1，[PL.160](../decisions.md)，本治理要求的单独拓扑授权）：拓扑7上改`rust/`的push为35–38分钟（PC 35.4、FIX025 36.1、PC2 37.8），关键路径是macOS的job：其runner（Apple M1 (Virtual)，3个vCPU、7 GB，构建期不换页）编同一crate比Linux x86-64慢2.1–2.6倍，rustc 1.100.0稳定版没有并行前端，拆分片也分摊不了每片都要编的crate链。(1) macOS的测试分片、wheel与A/B移出per-push，进`windows.yml`（每天在`main`的头上跑，dispatch在发布提交上跑，发布脚本要它全绿）：每个都是`ci.yml`同名job的拷贝，只有matrix只含`macos-arm64`；macOS的A/B读本run的Linux结果，所以`windows.yml`另有`Native / wheel linux-x86_64`与`Native / A/B linux-x86_64`的拷贝。两个workflow的原生平台合起来正是发布的四个；macOS的回归至多晚一天发现。(2) 除pull request外每个run都保存缓存：push，与`windows.yml`的每日和dispatch run（从此只有它们构建macOS），构建的都是已推送的代码；`windows.yml`的每个构建job都以保存结束，`Windows / wheel`也是。(3) `scripts/ci_rust_cache.py`删去陈旧构建之后，把留下的每个Pietto构建的全部文件以同一时刻改为现在：cargo也重编依赖的构建比自己新的crate，而被逐出的第三方层由下一次push重存，那次push命中的Pietto层不会再存，此后每个run都会重编该job的全部Pietto crate，直到`rust/`改变（lane cispeed实测：`b16e2234c`之后每次push有四个job如此，Linux wheel在内，Python job因此晚起约11分钟）；留下的构建所列文件更旧（已改回，或构建已删），其下同一key的第三方构建更旧，本run里cargo新编的构建更新，依赖它的仍重编。(4) `pietto-jobs`自成测试分片`jobs`，每个平台四个分片：在rest分片里，它的链（`pietto-exec`、`pietto-jobs`、其单元测试）收尾Linux x86-64的构建，只在Linux上重的`workspace_oracle`与其单元测试收尾测试，lane cispeed的演练里rest要29.0分钟，其余分片至多22.2。它与exec、execution分片一样按自己的包选择构建，所以它的依赖不带只有其他crate的dev-dependency才打开的测试接缝feature；rest去掉`pietto-jobs`后，其余每个crate的feature不变（lane cispeed以`cargo tree`逐个比对）。(5) 每个测试分片由`scripts/ci_rust_tests.py`先构建一次（`cargo test --no-run`），再把最慢的测试二进制（matrix的`--alone`）各放进一个`cargo test`，与分片其余的测试目标、单元测试和文档测试并行跑（lane cispeed：`cargo test`逐个跑二进制，分片的测试阶段原是各二进制之和）；每个`cargo test`带分片同一个包选择，cargo解析同样的feature、不再构建，构建报出的每个测试目标恰好跑一次，之后新加的也在内；选择里有`test = false`或`doctest = false`的库即拒绝（`--lib`与`--doc`会覆盖它），`pietto-native`的库正是`test = false`，它没有测试，所以`rest`不选它，它的构建只在wheel job里。`rest`的选择从此不含`pietto-jobs`与`pietto-native`，缓存名随之换成`tests-rest-2`。(6) 保存缓存的run在job结束时再查一次它命中的第三方层（`lookup-only`）：GitHub按最近使用先淘汰，而一个run的job都在头几分钟里恢复，旧Pietto层与第三方层的使用时刻交错，超过仓库10 GB时淘汰会带走第三方层（lane cispeed实测：缓存在上限上，`b16e2234c`只改一个Python测试的push有4个第三方层冷建，Linux wheel 26.0分钟，整轮30.8）；结束时再查一次，淘汰先取被取代的Pietto层。per-push是43个job：t=0起跑18个原生job，Linux wheel结束后19个Python job与Linux A/B入队，同时运行至多37个；`windows.yml`有15个job（`WINDOWS_JOBS`）。演练实测（lane cispeed，分支`rust-ci/cispeed-r3`，Pietto层只在`main`存）：改`pietto-syntax`一行的push（run 48967753442）20.6分钟，第三方层全部命中，最慢`Native / tests linux-aarch64 jobs` 20.6（构建14.1、测试6.2）、`Native / A/B windows-x86_64` 20.1（等16.5分钟的`Native / wheel windows-x86_64`）、`Native / tests windows-x86_64 execution` 18.0，Python job在第10.0–14.1分钟；jobs与rest分片没有Pietto层，重编了全部Pietto crate，是这两种分片的上界。`rust/`同`main`的push（run 48965331933）25.0分钟：`rest`与`jobs`两个新缓存名的第三方层冷建（`Native / tests linux-x86_64 jobs` 24.9），落地后`main`上的第一次push同样冷建一次；其余job都在11.6分钟内结束。估计（不是实测）：改更低的crate（`pietto-ast`、`pietto-semantic`或`pietto-project-core`）时，exec、execution与wheel的链前多`project-core`、`qbir`、`plan`，按该run的timings多1.7–3.3分钟，约21–23分钟；不改`rust/`的push约11–12分钟，由Linux wheel与其后的Python job定。拓扑版本为8：per-push的job集合变了，history在有三次拓扑8的run之前保持INSUFFICIENT_EVIDENCE。
 
+### Windows 与 Linux ARM 的任务调度
+
+按 [2026-12-28 的授权](../decisions.md#independent-platform-comparisons-and-windows-sql-scheduling-2026-12-28)，
+`ci.yml` 将 Windows x86-64 和 Linux ARM64 的 wheel 与比对分别列为独立任务。
+各自的比对只等本平台 wheel 和本次 Linux x86-64 的比对结果。两平台共用构建和比对步骤，
+构建失败仍使整轮失败。每次推送仍有 43 项检查，分区及实际任务集合不变，沿用拓扑版本 8。
+`run_cost` 按当前依赖计算每个平台各自的最长路径。历史记录的实际时长和任务时长总和仍来自原始运行。
+
+`windows.yml` 的 Python 3.13 和 3.14 各自保留三个分片，每个分片四个进程。
+只有 `SHARD=sql-h-z` 的 `worksteal` 任务调整首次分配。xdist 核对每个进程收集的测试完全一致后，
+`tests/conftest.py` 按进程数轮流分配相邻测试，后续仍由 xdist 动态调度。
+测试清单、跳过条件、安装检查和其他分片保持不变。历史耗时只用于评估改动。
+
 ## managed locality与观察
 
 同primary/runtime-domain、assurance purpose、group、child interpreter/seed/mode、input identity只允许

@@ -1,4 +1,4 @@
-"""Order Pietto's ``loadfile`` units by reviewed cost estimates.
+"""Order Pietto's loadfile units and distribute the Windows SQL shard.
 
 Stock ``--dist=loadfile`` keeps each test file on one worker but queues files
 by test count, so heavy files with few tests start late and stack on one
@@ -22,11 +22,12 @@ is missing, as in this Arrow-free environment.
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
 from xdist.remote import Producer
-from xdist.scheduler import LoadFileScheduling
+from xdist.scheduler import LoadFileScheduling, WorkStealingScheduling
 from xdist.workermanage import WorkerController
 
 
@@ -66,6 +67,20 @@ class CostOrderedFileScheduling(LoadFileScheduling):
         super()._assign_work_unit(node)
 
 
+class InterleavedWorkStealingScheduling(WorkStealingScheduling):
+    """Give adjacent parameter cases to different workers on the initial deal."""
+
+    def check_schedule(self) -> None:
+        if self.collection and len(self.pending) == len(self.collection):
+            workers = len(self.nodes)
+            if workers > 1:
+                # xdist gives the last workers the larger chunks. Start with
+                # the shorter strides so each chunk gets exactly one stride.
+                size = len(self.collection)
+                self.pending.sort(key=lambda index: (index - size) % workers)
+        super().check_schedule()
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--pietto-storage-class",
@@ -93,8 +108,11 @@ def pytest_configure(config: pytest.Config) -> None:
 @pytest.hookimpl(optionalhook=True)
 def pytest_xdist_make_scheduler(
     config: pytest.Config, log: Producer
-) -> LoadFileScheduling | None:
-    if config.getvalue("dist") != "loadfile":
+) -> LoadFileScheduling | WorkStealingScheduling | None:
+    dist = config.getvalue("dist")
+    if dist == "worksteal" and os.environ.get("SHARD") == "sql-h-z":
+        return InterleavedWorkStealingScheduling(config, log)
+    if dist != "loadfile":
         return None
     spec = importlib.util.spec_from_file_location(
         "pietto_ci_workloads_costs",

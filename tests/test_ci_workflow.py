@@ -61,6 +61,11 @@ PRIMARY = (("3.13", "thirteen"), ("3.14", "fourteen"))
 # Exact setup-python patch per logical family. Reports compare the full
 # python_version, so every producer and consumer of a family moves together.
 SETUP_PATCH = {"3.13": "3.13.15", "3.14": "3.14.10"}
+# The two Windows jobs reuse the ARM jobs' complete step lists.
+STEP_ALIASES = {
+    "native_wheel_windows": "native_wheel",
+    "native_ab_windows": "native_ab",
+}
 EXPECTED_JOBS = (
     "checks_thirteen",
     "package_thirteen",
@@ -80,13 +85,14 @@ EXPECTED_JOBS = (
             "native_ab_linux",
             "native_wheel",
             "native_ab",
+            *STEP_ALIASES,
             "native_tests",
         )
     ),
     "target_conformance",
     "target_conformance_aggregate",
 )
-# The native jobs that build rust/, each on the build cache, run on the pinned images
+# The distinct build recipes, each on the build cache, run on the pinned images
 # of the wheel platforms, since the compiler enters the bundled SQLite's identity; each
 # other platform's A/B job runs on that platform's.
 BUILDS = {
@@ -97,7 +103,9 @@ BUILDS = {
     "native_wheel": "${{ matrix.os }}",
     "native_tests": "${{ matrix.os }}",
 }
-NATIVE_RUNNERS = BUILDS | {"native_ab": "${{ matrix.os }}"}
+NATIVE_RUNNERS = BUILDS | {
+    job: "${{ matrix.os }}" for job in ("native_ab", *STEP_ALIASES)
+}
 # The build cache's two composite actions (PL.153 (4)).
 CACHE_ACTIONS = {
     step: REPO_ROOT / f".github/actions/rust-cache/{step}/action.yml"
@@ -138,6 +146,10 @@ def _setup_pins(workflow: str, jobs=EXPECTED_JOBS) -> dict[str, list[str]]:
         for job in jobs
     }
     assert workflow.count("python-version:") == sum(map(len, pins.values()))
+    for alias, owner in STEP_ALIASES.items():
+        if alias in pins:
+            assert not pins[alias]
+            pins[alias] = pins[owner]
     return pins
 
 
@@ -183,8 +195,7 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
     # that install the wheel and the Linux A/B start once the wheel's job ends,
     # beside the other 17 (37, within the account's 40
     # concurrent hosted jobs, so no job waits for queue order, PL.146); the other A/B
-    # jobs once their three jobs end, and the completions and the aggregate wait for
-    # theirs.
+    # jobs each need their own wheel and the Linux A/B outcomes.
     realized = _realized_job_names(workflow)
     assert sorted(realized) == sorted(ci.workloads.natural_jobs(ci.POLICY))
     assert len(realized) == 43
@@ -193,7 +204,7 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
         for job in EXPECTED_JOBS
     }
     first = [job for job in EXPECTED_JOBS if not needs[job]]
-    assert first == [*BUILDS]
+    assert set(first) == {*BUILDS, "native_wheel_windows"}
     installing = [
         j
         for j in EXPECTED_JOBS
@@ -211,12 +222,19 @@ def test_ci_triggers_permissions_runner_and_matrix_are_exact() -> None:
     started = len(_realized_job_names(workflow, first))
     assert started == 18
     assert needs["native_ab_linux"] == ["native_wheel_linux"]
-    assert needs["native_ab"] == ["[native_wheel, native_ab_linux]"]
+    for suffix, platform in (("", "linux-aarch64"), ("_windows", "windows-x86_64")):
+        wheel, compare = "native_wheel" + suffix, "native_ab" + suffix
+        assert needs[compare] == [f"[{wheel}, native_ab_linux]"]
+        for job in (wheel, compare):
+            body = _job(workflow, job)
+            assert re.findall(r"(?m)^          - ([\w-]+)$", body) == [platform]
+            assert re.findall(r"- platform: (\S+)\n            os: (\S+)", body) == [
+                (platform, RELEASE_RUNNERS[platform])
+            ]
     assert len(_realized_job_names(workflow, installing)) + 1 + started - 1 == 37
+    comparisons = ["native_ab_linux", "native_ab", "native_ab_windows"]
     waiting = [
-        job
-        for job in EXPECTED_JOBS
-        if job not in first + installing + ["native_ab_linux", "native_ab"]
+        job for job in EXPECTED_JOBS if job not in first + installing + comparisons
     ]
     assert waiting == [
         "python_thirteen",
@@ -379,6 +397,13 @@ def test_each_native_wheel_smoke_checks_the_build_identity() -> None:
 def test_every_push_wheel_compares() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     windows = WINDOWS_PATH.read_text(encoding="utf-8")
+    for alias, owner in STEP_ALIASES.items():
+        anchor = owner + "_steps"
+        assert workflow.count("&" + anchor) == 1
+        assert f"\n    steps: &{anchor}\n" in _job(workflow, owner)
+        header, steps = _job(workflow, alias).split("\n    steps: ")
+        assert steps.strip() == "*" + anchor
+        assert "    defaults:\n      run:\n        shell: bash" in header
     # The Linux wheel's A/B job compares it with the stored 0.2.3 outcomes, each other
     # wheel of a push with that job's outcomes or, off Linux, with 0.2.3 on its runner
     # (below); the daily Windows wheel's jobs run the platform-neutral areas instead,
@@ -979,8 +1004,7 @@ def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
             "          SHARD: ${{ matrix.shard }}\n",
             # An unknown shard fails rather than run pytest's default selection.
             "            *) exit 1 ;;\n",
-            # Tests, not files, are dealt: test_sql_grouped.py alone is a
-            # third of the areas' time.
+            # The SQL H-Z scheduler distributes individual cases across four workers.
             "uv run pytest -n 4 --dist=worksteal ",
             # The installed wheel smoke without extras backs the Windows claim;
             # one shard of each Python runs it.
@@ -1051,7 +1075,7 @@ def test_daily_jobs_run_each_day_and_on_dispatch_but_on_no_push() -> None:
         (ours, here), (theirs, there) = (
             unmatrixed(_job(text, job)) for text in (windows, workflow)
         )
-        assert ours == theirs
+        assert ours == theirs.replace(f"steps: &{job}_steps", "steps:")
         daily |= here
         on_push |= there
     assert daily == {"macos-arm64"} and not daily & on_push
@@ -1324,7 +1348,9 @@ def test_ci_has_no_write_credentials_and_only_scoped_evidence_artifacts() -> Non
     lowered = (workflow + fetch).lower()
     for forbidden in FORBIDDEN:
         assert forbidden not in lowered
-    assert workflow.count("persist-credentials: false") == len(EXPECTED_JOBS)
+    for job in EXPECTED_JOBS:
+        recipe = _job(workflow, STEP_ALIASES.get(job, job))
+        assert recipe.count("persist-credentials: false") == 1
     for python, word in PRIMARY:
         for owner, part in (
             ("checks", "collection"),

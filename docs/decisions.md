@@ -9501,3 +9501,29 @@ passed, with no further review of the checksums.
 The [publication record](releases/0.2.9.md) identifies the approved files,
 tag and commit, the comparison tool adjustment for the editor version,
 the successful first runs on that commit and the channel readback.
+
+## Independent platform comparisons and Windows SQL scheduling, 2026-12-28
+
+The owner approved keeping all push checks, separating the Windows and
+Linux ARM wheel dependencies and spreading the slow Windows SQL cases
+across existing workers. [CI governance](architecture/ci-workload-governance-v1.md#windows-与-linux-arm-的任务调度)
+describes the scheduling rules. The owner also authorized one dispatch
+of `windows.yml` on the change to measure both interpreters.
+
+In [0.2.9 CI](https://github.com/MianliWang/pietto/actions/runs/52255110379),
+Linux ARM waited 49 min 22 s after both its inputs were ready. Windows
+finished last. Replaying the two independent dependencies with measured
+durations and unchanged queue delays gives no overall saving there or
+on [52170326718](https://github.com/MianliWang/pietto/actions/runs/52170326718)
+and [52061582612](https://github.com/MianliWang/pietto/actions/runs/52061582612).
+It saves an estimated 173 s on
+[52157994679](https://github.com/MianliWang/pietto/actions/runs/52157994679),
+where Windows waited for Linux ARM. The change does not shorten compilation.
+
+In the Windows `sql-h-z` shard, adjacent parameter cases started on one
+worker. In a replay of the 20 longest calls from the
+[3.13](https://github.com/MianliWang/pietto/actions/runs/52264133793/job/161626589769)
+and [3.14](https://github.com/MianliWang/pietto/actions/runs/52264133793/job/161626589773)
+jobs, the largest initial sum on one worker fell from 160 to 101 s
+and from 168 to 100 s respectively. These sums exclude other cases and
+subsequent work stealing. They do not predict elapsed time.

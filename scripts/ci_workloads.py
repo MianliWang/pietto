@@ -1453,12 +1453,8 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             + durations["Python " + p]
             for p in PYTHONS
         ]
-        # The Linux A/B job waits for the Linux wheel, and each other platform's A/B
-        # job for that job's outcomes and every other platform's wheel (one matrix).
-        ab = max(
-            wheel + durations["Native / A/B linux-x86_64"],
-            *(durations[f"Native / wheel {p}"] for p in NATIVE_PLATFORMS[1:]),
-        )
+        # Each other platform needs its own wheel and the Linux comparison.
+        linux_ab = wheel + durations["Native / A/B linux-x86_64"]
         # The qualified job waits for the wheel and nothing waits for it.
         critical = max(
             max(
@@ -1468,7 +1464,11 @@ def run_cost(run: dict[str, Any], jobs: list[dict[str, Any]], policy):
             )
             + durations["Target conformance aggregate"],
             wheel + durations[QUALIFIED_JOB],
-            *(ab + durations[f"Native / A/B {p}"] for p in NATIVE_PLATFORMS[1:]),
+            *(
+                max(linux_ab, durations[f"Native / wheel {p}"])
+                + durations[f"Native / A/B {p}"]
+                for p in NATIVE_PLATFORMS[1:]
+            ),
             *(durations[job] for job in NATIVE_ALONE),
         )
     return {
