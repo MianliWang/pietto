@@ -312,6 +312,111 @@ def _request_path(root: Path | ProjectSession, path: Any) -> SqlEmission:
 
 
 @pytest.mark.parametrize(
+    ("model", "grain", "numeric", "sources"),
+    [
+        (
+            "orders",
+            ["nation", "mode"],
+            ["text", "text", "numeric(38,12)", "numeric(38,12)", "numeric(34,2)"],
+            ["customer", "lineitem", "nation", "orders"],
+        ),
+        (
+            "lineitem",
+            ["l_orderkey", "l_linenumber"],
+            ["bigint", "bigint", "numeric(34,2)", "numeric(38,4)"],
+            ["lineitem"],
+        ),
+    ],
+)
+def test_a_fixed_report_keeps_the_request_sql_types_and_measure_branches(
+    model: str,
+    grain: list[str],
+    numeric: list[str],
+    sources: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[1] / "examples/models"
+    path = root / f"request_{model}_report.json"
+    data = path.read_bytes()
+    document = _decoded(_request_path(root, path))
+    assert document["status"] == "VERIFIED"
+    expected = {
+        "format": "pietto.request.v1",
+        "model": model,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "grain": grain,
+        "columns": [
+            {k: c[k] for k in ("label", "logical_type", "nullable", "representation")}
+            for c in document["columns"]
+        ],
+        "measures": document["measures"],
+    }
+    if model == "orders":
+        assert document["measures"]["totals"] == [
+            {"branches": [2], "by": [], "join": "cross"}
+        ]
+        assert any(
+            row["output"] == "order_share"
+            and not row["additive"]
+            and row["overlap_keys"] == ["mode"]
+            for row in document["measures"]["outputs"]
+        )
+
+    def check_metadata(yaml: str) -> None:
+        [report] = [s for s in yaml.splitlines() if s.strip().startswith("request: ")]
+        assert json.loads(report.split(": ", 1)[1]) == expected
+        assert "lineage:" in yaml and "$request" not in yaml
+
+    common = [
+        "--project",
+        str(root),
+        "--emission-contract",
+        "contract.json",
+        "--lineage",
+    ]
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert main(["export-cube", *common, "--request", "-"]) == 0
+    cube = capsys.readouterr().out
+    check_metadata(cube)
+    assert f"  - name: '{model}_report'" in cube
+    assert "    measures:" not in cube and "views:" not in cube
+    assert "    sql: '" + document["sql"].replace("'", "''") + "'\n" in cube
+    for column, kind in zip(document["columns"], numeric, strict=True):
+        if kind != "text":
+            sql = 'CAST({CUBE}."' + column["label"] + '" AS pg_catalog.text)'
+            assert f"        sql: '{sql}'\n        type: 'string'" in cube
+
+    package = tmp_path / "pkg"
+    dbt = ["export-dbt", *common, "--prefix", "shop", "--output", str(package)]
+    args = ["--request", str(path), "--model-checks", "--data-tests"]
+    if sys.platform not in {"linux", "win32"}:
+        assert main([*dbt, *args]) == 2
+        assert "batch_output_platform" in capsys.readouterr().err
+        return
+    assert main([*dbt, *args]) == 0
+    models = package / "models"
+    properties = (models / "_pietto_models.yml").read_text(encoding="utf-8")
+    check_metadata(properties)
+    assert [
+        json.loads(line.split(": ", 1)[1])
+        for line in properties.splitlines()
+        if line.strip().startswith("data_type: ")
+    ] == numeric
+    assert "enforced: true" in properties
+    [file] = models.rglob("*.sql")
+    assert file.name == f"shop_{model}_report.sql"
+    body = file.read_text(encoding="utf-8")
+    assert body.endswith(document["sql"] + "\n")
+    assert sorted(body.removesuffix(document["sql"] + "\n").splitlines()) == [
+        "-- depends_on: {{ source('shop_public', '" + source + "') }}"
+        for source in sources
+    ]
+    assert (package / "tests/shop__lineitem.line_key.sql").is_file()
+
+
+@pytest.mark.parametrize(
     ("change", "code", "at"),
     [
         ({"dimensions": ["o_custkey", "o_nothing"]}, "PIE-S2102", "o_nothing"),

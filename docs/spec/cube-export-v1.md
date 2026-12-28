@@ -9,11 +9,14 @@ release notes. The [support matrix](support-matrix-v1.md#features-by-target)
 gives the tested versions. Pietto never connects to Cube or a database
 during export.
 
+The `--request` option requires a [source build after 0.2.9](../development.md#install-from-a-checkout).
+
 ## Command
 
 ```text
 pietto export-cube --project ROOT --emission-contract FILE
-                   [--set NAME=VALUE] [--time-dimensions] [--lineage] [--module MODULE] [--kind {source,table,query}] [--name NAME]
+                   [--set NAME=VALUE] [--time-dimensions] [--lineage]
+                   [--request FILE | [--module MODULE] [--kind {source,table,query}] [--name NAME]]
 ```
 
 The PostgreSQL 18.7 contract is read as for
@@ -28,7 +31,7 @@ pietto export-cube --project shop --emission-contract contract.json \
 `--set` changes a [constant](../language.md#constants-in-projects) as it does
 for `emit-sql --project`: the value is in the SQL of the cubes that read it.
 
-All supplied selectors must match exactly. Module paths are logical paths
+Without `--request`, all supplied selectors must match exactly. Module paths are logical paths
 in the root package. With no selectors, export includes root sources and
 the root's tables and queries, including sources no statement reads. A
 selected source needs a contract mapping with `relation_rows`. The mapping
@@ -46,6 +49,27 @@ requires the `read_only_object` and `row_domain_matches` premises.
 Success writes one complete YAML document to standard output and exits
 with 0. The command has no JSON mode or output directory. A failure leaves
 standard output empty. Check the exit code before replacing a working model.
+
+## Fixed reports
+
+Pass [`--request FILE`](request-v1.md) in place of all three selectors for
+one `<model>_report` cube. A dash reads standard input. Its `sql` holds
+the VERIFIED PostgreSQL request SQL with literals preserved and rewrite
+rules off. The same statement, member name, alias and YAML checks apply.
+The request selects no other cube or view. All outputs are dimensions,
+including the computations made by Pietto. The export adds no measures,
+joins or primary keys that a consumer could use to reaggregate the rows.
+See the [worked examples](../models.md#export-one-report-at-its-original-grain).
+
+Select the full grain with the values. Cube can group equal projections
+into a single row if you omit a key. To preserve exact values, report
+dimensions backed by PostgreSQL `numeric` or `bigint` use
+`CAST({CUBE}."column" AS pg_catalog.text)` with type `string`. Sort them
+as text or convert them to a suitable decimal type in the consumer.
+`--time-dimensions` keeps its usual effect. Request the original time
+values when a coarser time bucket would merge keys. The original types
+and branches are in [`meta.pietto.request`](request-v1.md#fixed-report-metadata).
+`--lineage` includes the underlying source fields on each dimension.
 
 ## Mapping
 

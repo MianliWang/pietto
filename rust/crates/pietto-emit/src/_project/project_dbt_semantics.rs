@@ -158,6 +158,7 @@ struct Rows<'a> {
 }
 
 /// The dbt models of the rows, the project that they are of, and the semantics over all.
+#[derive(Default)]
 pub(super) struct ModelRows<'a> {
     chosen: Vec<Rows<'a>>,
     pub(super) selected: Vec<Selected>,

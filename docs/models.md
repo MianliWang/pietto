@@ -257,6 +257,46 @@ the same division directly in the query would fail on zero.
   a foreign entity, the exporter needs a single equality to the target's
   one-column primary key.
 
+### Export one report at its original grain
+
+This section requires a [local build](development.md#install-from-a-checkout)
+after 0.2.9. Use the same project and model declarations as above.
+
+When a semantic layer omits a member, compile the calculation in Pietto
+and publish its rows. These examples use the PostgreSQL binding from
+the repository root. Choose a new output directory for each dbt package.
+
+```sh
+pietto export-dbt --project examples/models --emission-contract contract.json \
+    --prefix shop --output orders_dbt --model-checks --data-tests --lineage \
+    --request examples/models/request_orders_report.json
+pietto export-cube --project examples/models --emission-contract contract.json \
+    --lineage --request examples/models/request_orders_report.json
+```
+
+The [orders request](../examples/models/request_orders_report.json) groups
+by `customer.nation.n_name` and `lines.l_shipmode`. In dbt, query
+`shop_orders_report`. In Cube, select all five dimensions of
+`orders_report`, including `nation` and `mode`. Each row has
+`avg_order`, `order_share` and the corresponding line quantity. The share
+uses the total of **all orders** in the request, including orders without
+lines. With the sample rows above, the AIR share is 100/200, and the RAIL
+share is 150/200. Adding those shares counts order 1 twice.
+
+For the [line request](../examples/models/request_lineitem_report.json),
+use the same commands with `request_lineitem_report.json` and a fresh dbt
+output directory. Read `shop_lineitem_report` or `lineitem_report` at the
+two-column grain `l_orderkey`, `l_linenumber`. This keeps both fields of
+`line_key`, the quantity and the exact revenue. With `--data-tests`, the
+dbt package includes a source test of the composite key.
+
+The [dbt SQL model](spec/dbt-export-v1.md#fixed-reports) retains the
+verified decimal types. The [Cube report](spec/cube-export-v1.md#fixed-reports)
+exposes decimals and big integers as text to preserve all digits. Both
+carry the request's branch and overlap information. To change the grain
+or the denominator, edit the request and export it again. Filtering a
+report afterwards only selects among its existing rows.
+
 ## When a report is refused
 
 - A [plain aggregate](language.md#aggregates-beside-a-model) reads query

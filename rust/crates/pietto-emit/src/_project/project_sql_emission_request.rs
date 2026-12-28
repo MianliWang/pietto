@@ -22,7 +22,7 @@ use pyvalue::json_read::Hooks;
 use pyvalue::{PyInt, PyStr};
 
 use crate::_project::project_sql_emission::{EmissionOutcome, object};
-use crate::_project::project_sql_emission_cli::_EmissionContext;
+use crate::_project::project_sql_emission_cli::{_EmissionContext, _Protected};
 use crate::_project::project_sql_emission_contract::{
     InputError, MAX_INPUT_BYTES, canonical_bytes, read_json,
 };
@@ -42,10 +42,14 @@ const MOST_ERRORS: usize = 100;
 pub struct Request {
     /// `--request`, as given.
     path: String,
-    module: String,
-    model: String,
+    pub(super) module: String,
+    pub(super) model: String,
+    pub(super) dimension_count: usize,
+    /// For directory publication, the opened request file (none for stdin) replaces
+    /// the synthetic query in the list of files that must retain their identity.
+    pub(super) directory_inputs: Option<_Protected>,
     byte_count: usize,
-    sha256: String,
+    pub(super) sha256: String,
     /// The module that holds the query.
     pub(super) text: String,
     /// The name of the query, which no item reads.
@@ -252,6 +256,8 @@ impl Request {
             path: path.to_owned(),
             module: module.value,
             model: model.value,
+            dimension_count: dimensions.len(),
+            directory_inputs: None,
             byte_count: data.len(),
             sha256: sha256_hexdigest(data),
             text: query.text,
@@ -295,6 +301,13 @@ impl Request {
     /// Makes the emission document of the query one about the request (its owner, its own source
     /// record and each location), and gives its bytes.
     pub(super) fn document(&self, document: &mut Value) -> Vec<u8> {
+        self.describe(document);
+        let mut data = canonical_bytes(document);
+        data.push(b'\n');
+        data
+    }
+
+    pub(super) fn describe(&self, document: &mut Value) {
         let string = |text: &str| Value::Str(PyStr::from(text));
         for (key, value) in members_of(document) {
             // A project error keeps its own path.
@@ -332,9 +345,6 @@ impl Request {
                 }
             }
         }
-        let mut data = canonical_bytes(document);
-        data.push(b'\n');
-        data
     }
 
     /// Every path of the module in `value` as the request's, and each location with it.

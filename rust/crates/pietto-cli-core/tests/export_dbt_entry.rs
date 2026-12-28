@@ -7,8 +7,8 @@ use std::process::Command;
 const USAGE: &str = "usage: pietto export-dbt [-h] --project ROOT --emission-contract FILE
                          [--set NAME=VALUE] [--model-checks] [--data-tests]
                          --prefix NAME --output DIR [--lineage]
-                         [--module LOGICAL_MODULE] [--kind {table,query}]
-                         [--name NAME]
+                         [--request FILE] [--module LOGICAL_MODULE]
+                         [--kind {table,query}] [--name NAME]
 ";
 
 fn bin(args: &[&str]) -> (Option<i32>, String, String) {
@@ -63,6 +63,8 @@ options:
   --output DIR          new directory to write the package to
   --lineage             record the source fields that each model column reads
                         in its config meta
+  --request FILE        export one fixed-grain model request
+                        (pietto.request.v1; - reads standard input)
   --module LOGICAL_MODULE
                         project-relative module path, e.g.
                         models/queries.pietto
@@ -188,6 +190,7 @@ fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
     assert!(help.contains("--kind {source,table,query}"));
     assert!(help.contains("--time-dimensions"));
     assert!(help.contains("--lineage"));
+    assert!(help.contains("--request FILE"));
     assert!(!help.contains("--prefix") && !help.contains("--output"));
     let (code, body, error) = bin(&["export-cube"]);
     assert_eq!((code, body.as_str()), (Some(2), ""));
@@ -231,4 +234,49 @@ fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
     let (code, body, error) = run("source", "absent");
     assert_eq!((code, body.as_str()), (Some(2), ""));
     assert!(!error.is_empty());
+}
+
+#[test]
+fn export_request_errors_leave_no_document_or_package() {
+    let scratch = scratch("request");
+    let path = scratch.join("request.json");
+    let out = scratch.join("out");
+    let project = project();
+    let root = project.to_str().expect("UTF-8");
+    let file = path.to_str().expect("UTF-8");
+    let output = out.to_str().expect("UTF-8");
+    std::fs::write(&path, b"{}").expect("incomplete request");
+    for command in ["export-cube", "export-dbt"] {
+        let mut args = vec![
+            command,
+            "--project",
+            root,
+            "--emission-contract",
+            "contract.json",
+            "--request",
+            file,
+        ];
+        if command == "export-dbt" {
+            if !pietto_cli_text::_batch_output::supported(pietto_argparse::Version::ANCHOR) {
+                continue;
+            }
+            args.extend(["--prefix", "shop", "--output", output]);
+        }
+        for (option, reason) in [
+            (&[][..], "request_input"),
+            (&["--request", "-"], "option given more than once"),
+            (&["--name", "orders"], "emission_selector"),
+            (&["--kind", "query"], "emission_selector"),
+            (&["--module", "models/shop.pietto"], "emission_selector"),
+        ] {
+            let (code, stdout, stderr) = bin(&[args.as_slice(), option].concat());
+            assert_eq!((code, stdout.as_str()), (Some(2), ""));
+            assert!(stderr.contains(reason), "{stderr}");
+            assert!(!out.exists());
+        }
+        let (code, stdout, stderr) = bin(&[args.as_slice(), &["--dialect", "mysql"]].concat());
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        assert!(stderr.contains("unrecognized arguments"), "{stderr}");
+        assert!(!out.exists());
+    }
 }

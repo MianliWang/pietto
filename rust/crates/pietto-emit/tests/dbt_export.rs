@@ -85,6 +85,7 @@ fn export_with(
     let module = value("--module").map(PyStr::from);
     let result = _export_dbt_at(
         &ExportRequest {
+            report: None,
             model_checks: options.contains(&"--model-checks"),
             data_tests: options.contains(&"--data-tests"),
             lineage: options.contains(&"--lineage"),
@@ -562,6 +563,7 @@ fn the_pipelines_own_failures_keep_their_presentation() {
     let shown = PyStr::from(existing.to_str().expect("UTF-8"));
     let result = _export_dbt_at(
         &ExportRequest {
+            report: None,
             model_checks: false,
             data_tests: false,
             lineage: false,

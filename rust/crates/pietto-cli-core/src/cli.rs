@@ -489,6 +489,28 @@ pub fn _main(arguments: &[PyStr]) -> Out<i64> {
     }
 }
 
+fn request_input() -> Option<Vec<u8>> {
+    match SHELL.with_borrow(|shell| shell.as_ref().map(|s| s.input.clone())) {
+        None => pietto_emit::_project::project_sql_emission_cli::read_request(std::io::stdin()),
+        Some(None) => {
+            INPUT.set(true);
+            None
+        }
+        Some(Some(input)) => input,
+    }
+}
+
+fn report_input(
+    namespace: &Namespace,
+) -> Option<pietto_emit::_project::project_sql_emission_cli::ReportInput> {
+    Some(
+        pietto_emit::_project::project_sql_emission_cli::ReportInput {
+            path: ns_str(namespace, "request")?,
+            stdin: request_input,
+        },
+    )
+}
+
 /// Export only after every selected cube has passed its checks.
 fn _run_export_cube(namespace: &Namespace, parser: &ArgumentParser, columns: i64) -> Out<i64> {
     use pietto_emit::_project::project_cube_export::{ExportRequest, run_export_cube};
@@ -503,6 +525,7 @@ fn _run_export_cube(namespace: &Namespace, parser: &ArgumentParser, columns: i64
     let kind = ns_str(namespace, "kind").map(|kind| choice(&kind));
     let result = run_export_cube(
         &ExportRequest {
+            report: report_input(namespace),
             time_dimensions: ns_bool(namespace, "time_dimensions"),
             lineage: ns_bool(namespace, "lineage"),
             project: &project,
@@ -514,6 +537,9 @@ fn _run_export_cube(namespace: &Namespace, parser: &ArgumentParser, columns: i64
         },
         shell_python(),
     );
+    if INPUT.get() {
+        return Ok(0);
+    }
     if !result.stderr.is_empty() {
         _write_stderr_py(&result.stderr);
     }
@@ -538,6 +564,7 @@ fn _run_export_dbt(namespace: &Namespace, parser: &ArgumentParser, columns: i64)
     let kind = ns_str(namespace, "kind").map(|kind| choice(&kind));
     let result = pietto_emit::_project::project_dbt_export::run_export_dbt(
         &pietto_emit::_project::project_dbt_export::ExportRequest {
+            report: report_input(namespace),
             model_checks: ns_bool(namespace, "model_checks"),
             data_tests: ns_bool(namespace, "data_tests"),
             lineage: ns_bool(namespace, "lineage"),
@@ -552,6 +579,9 @@ fn _run_export_dbt(namespace: &Namespace, parser: &ArgumentParser, columns: i64)
         },
         shell_python(),
     );
+    if INPUT.get() {
+        return Ok(0);
+    }
     if !result.stderr.is_empty() {
         _write_stderr_py(&result.stderr);
     }
@@ -912,6 +942,12 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
         } else {
             "record the source fields that each model column reads in its config meta"
         }));
+        export.add_argument(
+            Arg::option(&["--request"])
+                .custom(pietto_emit::_project::project_sql_emission_cli::_once)
+                .metavar("FILE")
+                .help("export one fixed-grain model request (pietto.request.v1; - reads standard input)"),
+        );
         export.add_argument(
             Arg::option(&["--module"])
                 .metavar("LOGICAL_MODULE")
@@ -3125,7 +3161,6 @@ fn file_members(analysed: &Analysed) -> ArtifactMembers {
 fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
     let shell =
         SHELL.with_borrow(|shell| shell.as_ref().map(|shell| (shell.columns, shell.python)));
-    let mut waits = false;
     let mut session = false;
     let result = match shell {
         Some((columns, python)) => {
@@ -3135,11 +3170,7 @@ fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
                 python,
                 None,
                 Some(&mut session),
-                &mut || {
-                    let input = SHELL.with_borrow(|shell| shell.as_ref()?.input.clone());
-                    waits = input.is_none();
-                    input.flatten()
-                },
+                &mut request_input,
             )
         }
         None => pietto_emit::_project::project_sql_emission_cli::run_project_emit_sql(arguments),
@@ -3156,8 +3187,7 @@ fn _run_project_emit_sql(arguments: &[PyStr]) -> Out<i64> {
         );
         return Ok(0);
     }
-    if waits {
-        INPUT.set(true);
+    if INPUT.get() {
         return Ok(0);
     }
     let Ok(result) = result else {
@@ -3840,7 +3870,7 @@ pub enum ShellEnd {
     /// `pietto import compare-results`: the shell compares the files and runs the command again
     /// with what it found as [`Shell::compared`].
     ImportCompare(CompareRequest),
-    /// `emit-sql --request -`: the shell reads standard input and runs the command again with it
+    /// `--request -`: the shell reads standard input and runs the command again with it
     /// as [`Shell::input`].
     Input,
 }

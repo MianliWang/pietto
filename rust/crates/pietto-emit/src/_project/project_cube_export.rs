@@ -21,12 +21,12 @@ use super::project_cube_models::{
     ALIAS_BYTES, CubeFacts, CubeModel, Includes, Member, View, cube_models, quoted, short,
 };
 use super::project_export::{
-    ColumnLineage, Emitted, NO_LINEAGE, Report, Selected, collision, control, has,
+    ColumnLineage, Emitted, NO_LINEAGE, Report, RequestMetadata, Selected, collision, control, has,
     lineage_module_refusals, matches, member, model_description, model_lineage, select, snake_case,
     string, unmatched, write_grouping_sets, write_premises,
 };
 use super::project_sql_emission_cli::{
-    _EmissionContext, _emission_failure, _prepared, ProjectEmitResult, module_path, owner_name,
+    _EmissionContext, _emission_failure, ProjectEmitResult, ReportInput, module_path, owner_name,
 };
 use super::project_sql_emission_contract as contract;
 use super::project_sql_emission_enums as enums;
@@ -35,6 +35,7 @@ pub const INPUT: &str = "cube_input";
 pub const STATEMENT: &str = "cube_statement";
 
 pub struct ExportRequest<'a> {
+    pub report: Option<ReportInput>,
     pub time_dimensions: bool,
     pub lineage: bool,
     pub project: &'a PyStr,
@@ -53,6 +54,7 @@ struct Dimension {
 }
 
 struct Cube {
+    request: Option<RequestMetadata>,
     position: (i64, i64),
     module: PyStr,
     kind: String,
@@ -102,6 +104,7 @@ fn statement(
     let mut read = read.into_iter();
     let description = model_description(&model);
     Ok(Cube {
+        request: model.request,
         position: selected.position,
         module: selected.module,
         kind: selected.kind,
@@ -284,6 +287,7 @@ fn sources(
         // Keep even an unmapped source in its collision bucket. A refusal
         // prevents the entire selection from reaching the YAML writer.
         let mut cube = Cube {
+            request: None,
             issues: Vec::new(),
             position: (owner.module_position, owner.declaration_position),
             module: module.clone(),
@@ -423,6 +427,11 @@ impl Cube {
         for issue in &self.issues {
             refuse(issue);
         }
+        if let Some(point) = self.request.as_ref().and_then(|r| r.refused(forbidden)) {
+            refuse(&format!(
+                ": request metadata contains {point}, which export-cube does not write."
+            ));
+        }
         if self.parameters {
             refuse(" reads query header parameters, which a Cube model cannot bind.");
         }
@@ -545,6 +554,9 @@ impl Cube {
             quote(&self.kind),
             quote(&self.name)
         ));
+        if let Some(request) = &self.request {
+            request.write(yaml, 8);
+        }
         let order = self.order.as_deref().expect("unmapped orders refused");
         yaml.push_str(if order.is_empty() {
             "        order_by: []\n"
@@ -588,14 +600,19 @@ impl Cube {
             "    dimensions:\n"
         });
         for field in &self.dimensions {
+            // A fixed report presents exact numeric values as text, including integers
+            // outside the exact range of a JavaScript Number.
+            let exact = self.request.is_some()
+                && matches!(field.storage.as_deref(), Some("pg_numeric" | "pg_int8"));
             let kind = match field.storage.as_deref() {
+                _ if exact => "string",
                 Some("pg_date" | "pg_timestamp" | "pg_timestamptz") if time_dimensions => "time",
                 storage => storage
                     .and_then(dimension_type)
                     .expect("unmapped storage refused"),
             };
             let mut sql = format!("{{CUBE}}.{}", quoted(&field.column));
-            if matches!(field.storage.as_deref(), Some("pg_char" | "pg_enum")) {
+            if exact || matches!(field.storage.as_deref(), Some("pg_char" | "pg_enum")) {
                 // The same read as in Pietto's own SQL: text without the padding of `char(n)`, and
                 // the label of an `enum`.
                 sql = format!("CAST({sql} AS pg_catalog.text)");
@@ -716,6 +733,12 @@ fn with_models(
     cubes: &[&Cube],
     request: &ExportRequest<'_>,
 ) -> Result<(Vec<CubeModel>, Vec<View>), &'static str> {
+    if request.report.is_some() {
+        return Ok((
+            cubes.iter().map(|_| CubeModel::default()).collect(),
+            Vec::new(),
+        ));
+    }
     let facts: Vec<CubeFacts<'_>> = (cubes.iter())
         .map(|cube| CubeFacts {
             module: &cube.module,
@@ -750,26 +773,22 @@ fn with_models(
 /// Validate the entire selection before creating any stdout bytes.
 pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<ProjectEmitResult> {
     let mut report = Report::new("cube");
-    let context = match _prepared(
+    let Some((context, selected)) = select(
         request.project,
         request.contract,
         request.settings,
-        1000 - 9,
-        "postgres",
+        request.report.as_ref(),
+        (request.module, request.kind, request.name),
         None,
-    ) {
-        Ok(context) => context,
-        Err(common) => {
-            report.outcome(&common);
-            return report.result(Vec::new());
-        }
+        &mut report,
+    ) else {
+        return report.result(Vec::new());
     };
-    let sources = if request.kind.is_none_or(|kind| kind == "source") {
+    let sources = if request.report.is_none() && request.kind.is_none_or(|kind| kind == "source") {
         sources(&context, request, &mut report)
     } else {
         Vec::new()
     };
-    let selected = select(&context, request.module, request.kind, request.name, None);
     if report.exit == 0 && sources.is_empty() && selected.is_empty() {
         unmatched(&mut report, &context, request.module);
     }

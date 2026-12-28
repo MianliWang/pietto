@@ -5,26 +5,29 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::NullOrder;
 use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+use pietto_project::_project::constants::ConstantSetting;
 use pietto_project::_project_explain::lineage::{AuthoredLineage, Leaf, Place, Premise, Transform};
 use pietto_project_base::_project::project_verification_scope::{entry, item};
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
+use pietto_project_core::_project::module_graph::REQUEST_MODULE;
 use pietto_sql::sql::null_order::{NullOrderDialect, null_order_sql};
 use pyvalue::PyStr;
 use pyvalue::json::{Key, Value};
 
 use crate::_project::project_premises::{Premise as DataPremise, request_premises};
 use crate::_project::project_sql_emission::{
-    _public_document, EmissionArtifactBase, EmissionOutcome,
+    _public_document, EmissionArtifactBase, EmissionOutcome, object,
 };
 use crate::_project::project_sql_emission_ast::{
     RowBody, RowColumn, Unit, query_units, statement_units,
 };
 use crate::_project::project_sql_emission_cli::{
     _EmissionContext, _dependency_module, _emission_failure, _emit_owner_at, _escape,
-    _failure_document, _render_failure, EMIT_OWNER_FRAMES, ProjectEmitResult, module_path,
-    owner_name,
+    _failure_document, _render_failure, EMIT_OWNER_FRAMES, ProjectEmitResult, ReportInput,
+    module_path, opened_request, owner_name, selected_context,
 };
-use crate::_project::project_sql_emission_contract::InputError;
+use crate::_project::project_sql_emission_contract::{InputError, canonical_bytes};
+use crate::_project::project_sql_emission_request::Request;
 use crate::_project::project_sql_emission_rows::{RowValue, StageColumn};
 use crate::_project::project_sql_emission_unread::relations;
 use crate::py::{
@@ -59,10 +62,81 @@ pub struct Model {
     pub order: Option<Vec<OrderKey>>,
     /// The document's member `grouping_sets`.
     pub(super) grouping_sets: Option<Value>,
+    pub(super) request: Option<RequestMetadata>,
+}
+
+/// A fixed report carries the verified measure branches and types through both exporters.
+/// Never infer additivity or a dependency from the label of an expression.
+pub(super) struct RequestMetadata(Value);
+
+impl RequestMetadata {
+    fn new(request: &Request, document: &Value, output: &[Value]) -> Self {
+        let grain = output
+            .iter()
+            .take(request.dimension_count)
+            .map(|c| member(c, "label").clone())
+            .collect();
+        let columns = output
+            .iter()
+            .map(|column| {
+                object(
+                    ["label", "logical_type", "nullable", "representation"]
+                        .into_iter()
+                        .map(|key| (key, member(column, key).clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        Self(object(vec![
+            ("format", Value::Str("pietto.request.v1".into())),
+            ("model", Value::Str(PyStr::from(&request.model))),
+            ("sha256", Value::Str(PyStr::from(&request.sha256))),
+            ("grain", Value::Array(grain)),
+            ("columns", Value::Array(columns)),
+            (
+                "measures",
+                optional_member(document, "measures")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            ),
+        ]))
+    }
+
+    /// Check all scalar text, including nested module paths, before writing the YAML.
+    pub(super) fn refused(&self, test: fn(&PyStr) -> Option<String>) -> Option<String> {
+        fn visit(value: &Value, test: fn(&PyStr) -> Option<String>) -> Option<String> {
+            match value {
+                Value::Str(text) => test(text),
+                Value::Array(values) => values.iter().find_map(|v| visit(v, test)),
+                Value::Object(fields) => fields.iter().find_map(|(key, value)| {
+                    if let Key::Str(key) = key
+                        && let Some(found) = test(key)
+                    {
+                        return Some(found);
+                    }
+                    visit(value, test)
+                }),
+                _ => None,
+            }
+        }
+        visit(&self.0, test)
+    }
+
+    pub(super) fn write(&self, yaml: &mut String, indent: usize) {
+        // A JSON object is a YAML flow mapping. Canonical JSON always emits UTF-8.
+        yaml.push_str(&" ".repeat(indent));
+        yaml.push_str("request: ");
+        yaml.push_str(&String::from_utf8_lossy(&canonical_bytes(&self.0)));
+        yaml.push('\n');
+    }
 }
 
 /// The facts of a VERIFIED outcome: its SQL, columns, reads, contract relations and order.
 pub fn model(emission: &EmissionOutcome) -> Model {
+    model_for(emission, None)
+}
+
+fn model_for(emission: &EmissionOutcome, request: Option<&Request>) -> Model {
     let artifact = (emission.artifact.as_ref())
         .and_then(|artifact| artifact.base())
         .expect("a VERIFIED outcome holds its artifact");
@@ -181,6 +255,7 @@ pub fn model(emission: &EmissionOutcome) -> Model {
         collations,
         order,
         grouping_sets: optional_member(&document, "grouping_sets").cloned(),
+        request: request.map(|r| RequestMetadata::new(r, &document, output)),
     }
 }
 
@@ -705,7 +780,15 @@ impl Report {
 
 /// The existing text presentation of a non-VERIFIED outcome.
 pub(super) fn presentation(outcome: &Arc<EmissionOutcome>) -> String {
-    _render_failure(&_failure_document(outcome), Some("postgres"))
+    selected_failure(outcome, None)
+}
+
+fn selected_failure(outcome: &Arc<EmissionOutcome>, request: Option<&Request>) -> String {
+    let mut document = _failure_document(outcome);
+    if let Some(request) = request {
+        request.describe(&mut document);
+    }
+    _render_failure(&document, Some("postgres"))
 }
 
 pub(super) fn control(point: u32) -> bool {
@@ -764,11 +847,85 @@ pub(super) fn unmatched(report: &mut Report, context: &_EmissionContext, module:
 }
 
 pub(super) fn select(
+    project: &PyStr,
+    contract: &PyStr,
+    settings: &[ConstantSetting],
+    input: Option<&ReportInput>,
+    selectors: (Option<&PyStr>, Option<&str>, Option<&PyStr>),
+    prefix: Option<&PyStr>,
+    report: &mut Report,
+) -> Option<(Arc<_EmissionContext>, Vec<Selected>)> {
+    let (module, kind, name) = selectors;
+    if input.is_some() && (module.is_some() || kind.is_some() || name.is_some()) {
+        report.rejected(
+            "emission_selector",
+            "--request names its own query; leave out --module, --kind and --name",
+        );
+        return None;
+    }
+    let request = match input
+        .map(|i| {
+            let mut stdin = i.stdin;
+            opened_request(&i.path, None, &mut stdin, prefix.is_some())
+        })
+        .transpose()
+    {
+        Ok(request) => request,
+        Err(failure) => {
+            report.outcome(&failure);
+            return None;
+        }
+    };
+    let request = request.as_ref();
+    let context = selected_context(
+        project,
+        "postgres",
+        contract,
+        settings,
+        1000 - 9,
+        false,
+        request,
+        None,
+    );
+    let context = match request {
+        Some(request) => request.aggregated(context),
+        None => context,
+    };
+    let context = match context {
+        Ok(context) => context,
+        Err(failure) => {
+            report.failed(&failure.status, &selected_failure(&failure, request));
+            return None;
+        }
+    };
+    let selected = match request {
+        Some(r) => statements(
+            &context,
+            Some(&PyStr::from(REQUEST_MODULE)),
+            Some("query"),
+            Some(&PyStr::from(&r.name)),
+            prefix,
+            request,
+        ),
+        None => statements(&context, module, kind, name, prefix, None),
+    };
+    if request.is_some() && selected.len() != 1 {
+        report.rejected(
+            "emission_selector",
+            "Request does not select exactly one query.",
+        );
+        return None;
+    }
+    Some((context, selected))
+}
+
+fn statements(
     context: &_EmissionContext,
     module: Option<&PyStr>,
     kind: Option<&str>,
     name: Option<&PyStr>,
     prefix: Option<&PyStr>,
+    request: Option<&Request>,
 ) -> Vec<Selected> {
     let owners = context
         .owners
@@ -779,7 +936,18 @@ pub(super) fn select(
         let _ = pietto_plan::_project::project_sql_plan::check_analysis_bundle(&context.bundle);
         owners
             .map(|owner| {
-                let name = owner_name(&context.ast, owner).to_owned();
+                let (module, kind, name) = match request {
+                    Some(r) => (
+                        PyStr::from(&r.module),
+                        "request".to_owned(),
+                        format!("{}_report", r.model),
+                    ),
+                    None => (
+                        module_path(&context.modules, owner).clone(),
+                        owner.identity.declaration_kind.value().to_owned(),
+                        owner_name(&context.ast, owner).to_owned(),
+                    ),
+                };
                 // Each owner's plan ends with its item, as a batch item's does.
                 let emitted = item(|| {
                     let outcome = _emit_owner_at(
@@ -795,11 +963,11 @@ pub(super) fn select(
                         unreachable!("a PostgreSQL owner's outcome is an EmissionOutcome")
                     };
                     if emission.status == "VERIFIED" {
-                        Emitted::Verified(Box::new(model(emission)))
+                        Emitted::Verified(Box::new(model_for(emission, request)))
                     } else {
                         Emitted::Failed {
                             status: emission.status.clone(),
-                            text: presentation(emission),
+                            text: selected_failure(emission, request),
                         }
                     }
                 });
@@ -812,8 +980,8 @@ pub(super) fn select(
                 Selected {
                     owner: owner.clone(),
                     position: (owner.module_position, owner.declaration_position),
-                    module: module_path(&context.modules, owner).clone(),
-                    kind: owner.identity.declaration_kind.value().to_owned(),
+                    module,
+                    kind,
                     name,
                     model,
                     emitted,

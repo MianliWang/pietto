@@ -21,8 +21,8 @@ use super::project_export::{
 pub use super::project_export::{Model, description, model, order_keys, snake_case};
 use crate::_project::project_sql_emission::EmissionOutcome;
 use crate::_project::project_sql_emission_cli::{
-    _EmissionContext, _emission_failure, _escape, _escaped, _prepared, _protected_current,
-    _validate_batch_output, DIRECTORY_PLATFORM, MAX_BATCH_BYTES, ProjectEmitResult,
+    _EmissionContext, _emission_failure, _escape, _escaped, _protected_current,
+    _validate_batch_output, DIRECTORY_PLATFORM, MAX_BATCH_BYTES, ProjectEmitResult, ReportInput,
 };
 use pietto_argparse::Version;
 use pietto_project::_project::constants::ConstantSetting;
@@ -47,6 +47,7 @@ pub const TREE_LIMIT: &str =
 
 /// One `pietto export-dbt` invocation, as the CLI parsed it.
 pub struct ExportRequest<'a> {
+    pub report: Option<ReportInput>,
     pub model_checks: bool,
     pub data_tests: bool,
     pub lineage: bool,
@@ -140,29 +141,23 @@ pub fn _export_dbt_at(
         return report.result(Vec::new());
     }
     // The batch's frames at `load_project_config`; no Python caller sets them here.
-    let context = match _prepared(
+    let selectors = (request.module, request.kind, request.name);
+    let Some((context, mut selected)) = select(
         request.project,
         request.contract,
         request.settings,
-        1000 - 9,
-        "postgres",
-        None,
-    ) {
-        Ok(context) => context,
-        Err(common) => {
-            report.outcome(&common);
-            return report.result(Vec::new());
-        }
-    };
-    let mut selected = select(
-        &context,
-        request.module,
-        request.kind,
-        request.name,
+        request.report.as_ref(),
+        selectors,
         Some(prefix),
-    );
-    let selectors = (request.module, request.kind, request.name);
-    let mut models = semantics::chosen(&context, selectors, &selected);
+        &mut report,
+    ) else {
+        return report.result(Vec::new());
+    };
+    let mut models = if request.report.is_some() {
+        semantics::ModelRows::default()
+    } else {
+        semantics::chosen(&context, selectors, &selected)
+    };
     if selected.is_empty() && models.is_empty() {
         unmatched(&mut report, &context, request.module);
         return report.result(Vec::new());
@@ -362,6 +357,7 @@ fn tested_rules<'a>(
     let mut tested: BTreeMap<_, _> = with_rows(&|found| {
         found.rule.form.is_some()
             && !found.dependency
+            && request.report.is_none()
             && request.kind.is_none()
             && request.module.is_none_or(|module| *module == found.module)
             && request.name.is_none_or(|name| *name == *found.rule.name)
@@ -594,6 +590,16 @@ fn statement_refusals(
         text.push_str(rest);
         text
     };
+    if let Some(class) = model
+        .request
+        .as_ref()
+        .and_then(|r| r.refused(refused_class))
+    {
+        refuse(
+            report,
+            &format!(": request metadata contains {class}, which export-dbt does not write."),
+        );
+    }
     if model.parameters {
         refuse(
             report,
@@ -944,6 +950,9 @@ fn package(
         yaml.push_str(&format!("          module: {}\n", quoted(module)));
         yaml.push_str(&format!("          kind: {}\n", quoted(&current.kind)));
         yaml.push_str(&format!("          name: {}\n", quoted(&current.name)));
+        if let Some(request) = &model.request {
+            request.write(&mut yaml, 10);
+        }
         if order.is_empty() {
             yaml.push_str("          order_by: []\n");
         } else {

@@ -31,14 +31,17 @@ first (EQ1 B), this surface (EQ2 A), ordered statements exported with their
 order keys recorded (EQ3 B′) and, by default, no data tests (EQ4 A)
 ([decision record](../decisions.md)).
 
+The `--request` option requires a [source build after 0.2.9](../development.md#install-from-a-checkout).
+
 ## Command
 
 ```text
 pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output DIR
-                  [--set NAME=VALUE] [--model-checks] [--data-tests] [--lineage] [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]
+                  [--set NAME=VALUE] [--model-checks] [--data-tests] [--lineage]
+                  [--request FILE | [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]]
 ```
 
-- It runs the steps of `pietto emit-sql --project ROOT --all` with
+- Without `--request`, it runs the steps of `pietto emit-sql --project ROOT --all` with
   `--dialect postgres` and `--literal-policy preserve` fixed: the `--output`
   checks, the project load, the contract read (a contract whose target is
   not `postgres` fails as `emission_contract_schema`), the selectors, an
@@ -52,7 +55,7 @@ pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output
   file of the package names it.
 - `--prefix` is required. It names the dbt project and prefixes every model
   and every source ([names](#names)).
-- A model goes with its selected table or query. A model of a source goes
+- Without `--request`, a model goes with its selected table or query. A model of a source goes
   into the package when there is no `--kind` and its own module and name
   match the selectors. This includes a project with only sources and models.
   Models declared in dependency packages stay out.
@@ -85,6 +88,32 @@ pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output
 - No JSON output and no Python API exist for this command.
 - `export-dbt` sits outside project JSON v1 and v2
   ([project invocation](project-cli-json-v2.md#project-invocation)).
+
+## Fixed reports
+
+Use [`--request FILE`](request-v1.md) in place of all three selectors to
+export exactly one ordinary SQL model, `<prefix>_<model>_report`. A dash
+reads standard input. The same project and PostgreSQL contract checks,
+name and template restrictions, type checks and directory publication
+rules apply. The writer checks the identity of the opened request file
+alongside the project inputs. Standard input has no file to recheck.
+
+The body is the VERIFIED request SQL with literals preserved and rewrite
+rules off. Dependencies are the source relations it reads, including
+those inlined through upstream declarations. No other models are selected.
+The package adds no upstream `ref()`, MetricFlow definitions or time spine.
+`--model-checks` applies to the output columns, `--data-tests` selects
+the rules of the sources read, and `--lineage` records field dependencies.
+Explicit checks of other declarations stay out.
+
+The [request metadata](request-v1.md#fixed-report-metadata) goes in
+`config.meta.pietto`. Treat the rows as one report at the requested grain.
+For example, `avg_order` and `order_share` in the
+[orders report](../models.md#export-one-report-at-its-original-grain)
+keep `numeric(38,12)`. A different grouping or filter belongs in a new
+request. An outer filter leaves the compiled denominator unchanged.
+The existing dbt receipts describe the projects they exercised. They
+do not qualify a new report's materialization.
 
 ## Output tree
 

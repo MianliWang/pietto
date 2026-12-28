@@ -41,6 +41,7 @@ fn export_with(
 ) -> Arc<ProjectEmitResult> {
     run_export_cube(
         &ExportRequest {
+            report: None,
             time_dimensions,
             lineage,
             project: &PyStr::from(root.to_str().expect("UTF-8")),

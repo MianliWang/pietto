@@ -1,0 +1,8 @@
+{
+  "format": "pietto.request.v1",
+  "module": "models.pietto",
+  "model": "orders",
+  "dimensions": ["nation = customer.nation.n_name", "mode = lines.l_shipmode"],
+  "measures": ["avg_order", "order_share", "line_quantity = lines.line_quantity"],
+  "order_by": ["nation", "mode"]
+}

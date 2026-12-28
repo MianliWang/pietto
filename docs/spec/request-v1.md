@@ -14,6 +14,9 @@ pietto emit-sql --project ROOT --request FILE|- \
 
 `FILE` is a path from the working directory, and `-` reads standard input. `--request` stands in
 place of `--module`, `--kind` and `--name`; `--all` does not take it.
+The PostgreSQL exporters also accept the same document for a
+[dbt SQL model](dbt-export-v1.md#fixed-reports) or a
+[Cube report](cube-export-v1.md#fixed-reports).
 
 ## Status
 
@@ -21,6 +24,26 @@ place of `--module`, `--kind` and `--name`; `--all` does not take it.
 request in the emission document are kept alpha
 ([alpha surfaces](compatibility-policy-v1.md#alpha-surfaces)): a `0.2.x` release may add members, and
 each change is listed in the release notes.
+
+## Fixed report metadata
+
+For an export with `--request`, the enclosing `pietto` metadata gives
+the requested `module`, `kind: request` and the report's unprefixed
+`name`. Its `request` mapping contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `format`, `model` | `pietto.request.v1` and the model named by the request. |
+| `sha256` | SHA-256 of the original request bytes. The same request can compile differently after project, contract or setting changes. |
+| `grain` | The output labels of the requested dimensions in order. An empty list denotes the whole group. |
+| `columns` | Each emitted column's `label`, `logical_type`, `nullable` and PostgreSQL `representation` in output order. |
+| `measures` | The emission's [measure plan](project-cli-json-v2.md#measures), or null when absent. |
+
+One output may have several contributing branches. Read all its
+`additive` and `overlap_keys` entries together with `totals` and
+`total_by`. For example, a global total has an empty list of grouping
+keys. An additive input to a ratio gives no permission to sum the ratio.
+Keep the original project and request for changes to filters or grain.
 
 ## The document
 

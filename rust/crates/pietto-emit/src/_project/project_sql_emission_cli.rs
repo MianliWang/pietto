@@ -636,7 +636,7 @@ pub fn _run_project_emit_sql_single(
             );
         }
         let request = match option(namespace, "request")
-            .map(|path| opened_request(&path, output, input))
+            .map(|path| opened_request(&path, output, input, false))
             .transpose()
         {
             Ok(request) => request,
@@ -716,11 +716,19 @@ pub fn _run_project_emit_sql_single(
     })
 }
 
+/// A model report selected for export. Read standard input through the CLI's
+/// shell only when the request is reached and the supplied path is a dash.
+pub struct ReportInput {
+    pub path: PyStr,
+    pub stdin: fn() -> Option<Vec<u8>>,
+}
+
 /// The request at `path`, which `output` must not replace; `input` gives what `-` reads.
-fn opened_request(
+pub(super) fn opened_request(
     path: &PyStr,
     output: Option<&Path>,
     input: &mut dyn FnMut() -> Option<Vec<u8>>,
+    directory: bool,
 ) -> Result<Request, Arc<EmissionOutcome>> {
     let rejected = |error| _emission_failure("INPUT_REJECTED", &[], &[error]);
     let Some(text) = path.as_str() else {
@@ -729,7 +737,9 @@ fn opened_request(
     };
     if text == request::STANDARD_INPUT {
         let unread = || request::refused(text, "Standard input could not be read.".to_owned());
-        return Request::read(text, &input().ok_or_else(unread)?);
+        let mut request = Request::read(text, &input().ok_or_else(unread)?)?;
+        request.directory_inputs = directory.then(Vec::new);
+        return Ok(request);
     }
     let file = Path::new(text);
     if output.is_some_and(|output| {
@@ -740,9 +750,25 @@ fn opened_request(
         let message = "Output path must differ from the request.";
         return Err(rejected(input_error("output_path", message)));
     }
-    let data = std::fs::File::open(file).ok().and_then(read_request);
     let unread = || request::refused(text, "Request file could not be read.".to_owned());
-    Request::read(text, &data.ok_or_else(unread)?)
+    let handle = std::fs::File::open(file).map_err(|_| unread())?;
+    let state = directory
+        .then(|| _fstat_state(&handle))
+        .transpose()
+        .map_err(|_| unread())?;
+    let data = read_request(&handle).ok_or_else(unread)?;
+    let mut request = Request::read(text, &data)?;
+    if let Some(opened) = state {
+        if _fstat_state(&handle).map_err(|_| unread())? != opened {
+            return Err(request::refused(
+                text,
+                "Request file changed while reading.".to_owned(),
+            ));
+        }
+        let id = opened.physical_identity;
+        request.directory_inputs = Some(vec![(file.to_path_buf(), (id.device, id.inode))]);
+    }
+    Ok(request)
 }
 
 /// `finish` of `_run_project_emit_sql_single`.
@@ -1336,7 +1362,7 @@ pub fn _emit_selected(
     )
 }
 
-fn selected_context(
+pub(super) fn selected_context(
     project: &PyStr,
     dialect: &str,
     contract: &PyStr,
@@ -2140,10 +2166,18 @@ fn prepare_context(
         ));
     };
     let mut protected = vec![(config, config_identity)];
-    protected.extend(index.entries.iter().map(|entry| {
+    for entry in &index.entries {
+        // Only the compiler's own added module has this identity in a request compilation.
+        // A physical module with the same name is rejected before constructing the index.
+        if entry.identity.path == REQUEST_MODULE
+            && let Some(inputs) = request.and_then(|r| r.directory_inputs.as_ref())
+        {
+            protected.extend_from_slice(inputs);
+            continue;
+        }
         let found = &entry.final_target_state.physical_identity;
-        (entry.canonical_path.clone(), (found.device, found.inode))
-    }));
+        protected.push((entry.canonical_path.clone(), (found.device, found.inode)));
+    }
     // Native only: every package manifest of a package tree (its modules are index entries).
     let packages = parsed.package_compilation.iter().flat_map(|c| &c.packages);
     protected.extend(packages.map(|package| {

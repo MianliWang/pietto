@@ -1,0 +1,8 @@
+{
+  "format": "pietto.request.v1",
+  "module": "models.pietto",
+  "model": "lineitem",
+  "dimensions": ["l_orderkey", "l_linenumber"],
+  "measures": ["line_quantity", "revenue"],
+  "order_by": ["l_orderkey", "l_linenumber"]
+}
