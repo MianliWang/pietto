@@ -147,6 +147,10 @@ The [compatibility
 policy](compatibility-policy-v1.md#target-releases-and-pins) says what has
 run on a release before Pietto accepts it.
 
+The [three-projection patch comparison](../references/patch-projections.md)
+is a development experiment. The release checks still apply to every query,
+including those projections.
+
 Update a PostgreSQL 18.6 server also when it only runs SQL that Pietto 0.2.7
 or earlier emitted: 18.6 can return wrong rows for three outer JOINs with a
 constant test and for a JOIN of a table with itself on a unique key, and 18.7
