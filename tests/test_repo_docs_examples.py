@@ -557,6 +557,25 @@ def test_orders_and_lines_keep_their_grain_across_bindings(
         return doc
 
     request = emit("--request", str(example / "request.json"))
+    modes = emit("--request", str(example / "request_by_mode.json"))
+    total = emit("--request", str(example / "request_total.json"))
+
+    def outputs(document: dict[str, Any]) -> list[tuple[str, bool, list[str]]]:
+        return [
+            (v["output"], v["additive"], v["overlap_keys"])
+            for v in document["measures"]["outputs"]
+        ]
+
+    assert outputs(request) == [
+        ("orders", True, []),
+        ("order_total", True, []),
+        ("line_quantity", True, []),
+    ]
+    assert outputs(modes) == [
+        ("order_total", False, ["mode"]),
+        ("line_quantity", True, []),
+    ]
+    assert outputs(total) == [("order_total", True, [])]
     statements = {}
     for name in ("m03", "by_ship_mode", "air_orders", "shares", "m09"):
         doc = emit("--module", "main.pietto", "--kind", "query", "--name", name)
@@ -564,12 +583,8 @@ def test_orders_and_lines_keep_their_grain_across_bindings(
             assert doc["sql"] == request["sql"]
         statements[name] = doc["sql"]
         if name == "by_ship_mode":
-            assert [
-                (v["output"], v["overlap_keys"]) for v in doc["measures"]["outputs"]
-            ] == [
-                ("order_total", ["mode"]),
-                ("line_quantity", []),
-            ]
+            assert doc["sql"] == modes["sql"]
+            assert outputs(doc) == outputs(modes)
 
     if target != "sqlite":
         return
@@ -611,6 +626,8 @@ def test_orders_and_lines_keep_their_grain_across_bindings(
             ("RAIL", "150.00", "5.00"),
             (None, "50.00", "0.00"),
         ]
+        # A sum of those three groups would count order 1 twice.
+        assert db.execute(total["sql"]).fetchall() == [("200.00",)]
         # Order 1 has an AIR line, so the quantity includes its RAIL line too.
         assert db.execute(statements["air_orders"]).fetchall() == [
             ("FRANCE", 1, "7.00")

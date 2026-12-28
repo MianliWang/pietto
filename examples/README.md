@@ -7,6 +7,7 @@ No database is needed. Start with [one file](#single-files), try
 for [PostgreSQL](#postgresql), [MySQL](#mysql), [DuckDB](#duckdb) or [SQLite](#sqlite).
 Compare [one payment report on all four targets](../docs/payments/README.md)
 to see which files change when the data moves.
+For reusable measures, [try three model requests in 15 minutes](../docs/models.md#try-models-in-15-minutes).
 
 **Using Pietto 0.2.6?** Try the [quick start](../README.md#quick-start),
 [active email addresses](queries/active_user_emails.pietto) or the

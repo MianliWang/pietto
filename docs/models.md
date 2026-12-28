@@ -1,5 +1,80 @@
 # Count each order once alongside its lines
 
+## Try models in 15 minutes
+
+Three orders are worth 100, 50 and 50. A report by shipping method
+shows 100 for AIR, 150 for RAIL and 50 without a method. Can you add
+those rows to get the total? Use the same measure in three requests to
+find out. Start in the repository root with the [0.2.9 wheel](../README.md#install).
+All commands below compile or inspect local files. You need no database.
+
+### 1. Find the row that owns the amount (5 minutes)
+
+```bash
+pietto describe --project examples/models --model orders
+```
+
+Find `order_total` and its grain, `orders by order_key(o_orderkey)`.
+The model sums each order's price once per group. Follow the paths in the
+output. An order can have at most one `customer` and many `lines`.
+That difference matters when a line supplies the group name.
+
+### 2. Inspect what you can add (5 minutes)
+
+Compare [by nation](../examples/models/request.json) with
+[by shipping method](../examples/models/request_by_mode.json).
+The second request names the line's shipping method `mode`.
+Run this Python from the repository root. The wheel includes the compiler.
+
+```python
+import json
+from pathlib import Path
+
+from pietto.compiler import compile_request
+
+project = Path("examples/models")
+for name in ("request.json", "request_by_mode.json", "request_total.json"):
+    result = compile_request(
+        project, request=project / name,
+        dialect="postgres", emission_contract="contract.json",
+    )
+    report = json.loads(result.document)
+    if result.status != "VERIFIED":
+        raise SystemExit(report)
+    for item in report["measures"]["outputs"]:
+        print(name, item["output"], item["additive"], item["overlap_keys"])
+```
+
+| Request | Output | `additive` | `overlap_keys` |
+| --- | --- | --- | --- |
+| By nation | `orders` | `True` | `[]` |
+| By nation | `order_total` | `True` | `[]` |
+| By nation | `line_quantity` | `True` | `[]` |
+| By shipping method | `order_total` | `False` | `['mode']` |
+| By shipping method | `line_quantity` | `True` | `[]` |
+| Total | `order_total` | `True` | `[]` |
+
+In the [sample rows](#check-the-numbers), order 1 has two AIR lines and
+one RAIL line. Its 100 appears once in AIR and once in RAIL. The groups
+overlap for the order amount. Each line still belongs to just one group.
+Check additivity for **each output of this request**.
+
+### 3. Ask for the total (5 minutes)
+
+The [third request](../examples/models/request_total.json) omits dimensions.
+Inspect its SQL and `measures.outputs` with the CLI.
+
+```bash
+pietto emit-sql --project examples/models --request examples/models/request_total.json \
+    --dialect postgres --emission-contract contract.json
+```
+
+The compiled query would return **200.00** on the sample rows. Adding
+the shipping groups would give 300.00. The CLI returns a compilation
+report. To compare SQL for all four targets, [run the five reports](#run-the-five-reports).
+
+## Write the model
+
 How much did customers in each nation order, and how many units shipped?
 One order for 100.00 has three lines. Joining first and adding the order
 price on each line would give 300.00. Two *different* orders can also cost

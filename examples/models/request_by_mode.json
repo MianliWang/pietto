@@ -1,0 +1,8 @@
+{
+  "format": "pietto.request.v1",
+  "module": "models.pietto",
+  "model": "orders",
+  "dimensions": ["mode = lines.l_shipmode"],
+  "measures": ["order_total", "line_quantity = lines.line_quantity"],
+  "order_by": ["mode"]
+}

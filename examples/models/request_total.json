@@ -1,0 +1,6 @@
+{
+  "format": "pietto.request.v1",
+  "module": "models.pietto",
+  "model": "orders",
+  "measures": ["order_total"]
+}

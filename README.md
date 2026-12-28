@@ -82,6 +82,9 @@ that drop customers or double-count credit.
 
 ## Next steps
 
+- [Try models in 15 minutes](https://github.com/MianliWang/pietto/blob/main/docs/models.md#try-models-in-15-minutes).
+  See why orders worth 200 can add up to 300 across shipping methods.
+  Compare three requests offline, then compile the correct total.
 - [Run examples](https://github.com/MianliWang/pietto/tree/main/examples) for all four targets,
   including finite recursion and `emit-change` for reviewing DDL and DML.
   Pietto never applies those changes.
