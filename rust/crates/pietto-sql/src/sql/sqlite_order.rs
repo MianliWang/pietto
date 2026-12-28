@@ -4,6 +4,9 @@
 //! rules (`project_sqlite_sql`: `expected`, `Order` and `mixed`), over the project's own plan.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+mod lookups;
+use lookups::single_key;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
@@ -702,15 +705,9 @@ impl<'s, 'a> Order<'s, 'a> {
             let Some((Input::From(input), name)) = field(node) else {
                 return false;
             };
-            let Some(table) = select.target(input).and_then(|id| file.sources.get(id)) else {
-                return false;
-            };
-            matches!(self.place(at, node, file.unique), Some((_, true)))
-                && table
-                    .row_schema
-                    .fields
-                    .iter()
-                    .any(|f| f.name == name && f.nullability == NullabilityIR::NonNull)
+            select
+                .target(input)
+                .is_some_and(|id| single_key(file, id, name))
         };
         let plain = |r: &RelationIR| {
             r.set.is_none()
@@ -780,6 +777,30 @@ pub(crate) enum Lookup {
     Link(Equality),
     /// The page starts by the group key. Test both equalities after the group.
     Page,
+    /// One row per key, so direct fields supply its minimum and maximum.
+    Single(Arc<RelationIR>),
+    /// Drive the two lookups from the input that supplies both fields.
+    Drive,
+    /// Visit the grouped lookup before the other lookup of the same key.
+    GroupFirst,
+    /// Put the driving key first in a pair of GROUP BY keys.
+    KeyFirst,
+    /// Restrict a group to a lookup value determined by a unique key.
+    Point {
+        source: Arc<SymbolId>,
+        column: String,
+        number: i64,
+        probe: String,
+        key: ExpressionIR,
+    },
+    /// Only probe values that could be equal to a key in the group.
+    Range {
+        first: Arc<SymbolId>,
+        summary: Arc<SymbolId>,
+        key: String,
+        value: ExpressionIR,
+        direct: bool,
+    },
 }
 
 /// A direct Int lookup on the first table, in either orientation.
@@ -849,64 +870,6 @@ impl<'s, 'a> Plan<'s, 'a> {
             && field(key).is_some()
             && is_key(group.output(name)?, key))
         .then_some(group)
-    }
-
-    /// A match on the second table of a join also matches the first by
-    /// the same Int field. The outer INNER equality rejects every NULL
-    /// added by a LEFT JOIN. Keep both tests and expose the other lookup
-    /// to SQLite without changing the rows of the joined CTE.
-    fn both_keys(self, at: usize) -> Option<(usize, Arc<ProjectionIR>, Equality)> {
-        let reader = &self.selects[at];
-        let [outer] = reader.relation.joins.as_slice() else {
-            return None;
-        };
-        if !reader.row_wise()
-            || reader.relation.filter.is_some()
-            || !reader.relation.order_by.is_empty()
-            || reader.reads.len() != 2
-        {
-            return None;
-        }
-        let (a, b) = lookup(outer)?;
-        let (group, other) = if self.grouped(at, a).is_some() {
-            (a, b)
-        } else {
-            self.grouped(at, b)?;
-            (b, a)
-        };
-        let (input, name) = field(other)?;
-        let cte = reader.cte(input)?;
-        let joined = &self.selects[cte];
-        let relation = joined.relation;
-        let [inner] = relation.joins.as_slice() else {
-            return None;
-        };
-        if self.once.contains(&cte)
-            || !joined.reads.is_empty()
-            || !joined.row_wise()
-            || relation.filter.is_some()
-            || !relation.order_by.is_empty()
-            || relation.projections.len() >= COLUMNS
-            || !matches!(inner.kind, JoinKindIR::Inner | JoinKindIR::Left)
-        {
-            return None;
-        }
-        let (first, second) = lookup_fields(inner)?;
-        if !is_key(joined.output(name)?, second) {
-            return None;
-        }
-        let mut stage = OuterStage::new(relation, "__pietto_key");
-        let port = stage.port(first);
-        let ExpressionIR::FieldRefIR(mut through) = other.clone() else {
-            return None;
-        };
-        let read = Arc::make_mut(&mut through);
-        read.name.clone_from(&port.name);
-        Arc::make_mut(read.field.as_mut()?)
-            .name
-            .clone_from(&port.name);
-        let pair = (group.clone(), ExpressionIR::FieldRefIR(through));
-        Some((cte, stage.hidden.pop()?, pair))
     }
 
     /// Avoid forcing storage of a grouped lookup when SQLite can walk it by
@@ -1016,14 +979,7 @@ impl<'s, 'a> Plan<'s, 'a> {
             }
         }
         let mut orders: Vec<_> = found.into_iter().map(Option::unwrap_or_default).collect();
-        if let Some((reader, inputs)) = orders.split_last_mut()
-            && reader.behind.len() == 1
-            && let Some((cte, hidden, pair)) = self.both_keys(inputs.len())
-        {
-            reader.behind.clear();
-            reader.lookup = Some(Lookup::Link(pair));
-            inputs[cte].hidden = Some(hidden);
-        }
+        self.final_lookups(file, &mut orders);
         orders
     }
 

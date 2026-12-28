@@ -1855,6 +1855,29 @@ matches `sales.prod == prod.id` and an inner join to the group tests
 `totals.prod == sales.prod`, SQLite can use `totals.prod = prod.id` alongside
 that test. The joined query can carry `prod.id` privately. Even for a left join
 from products to sales, the inner equality rejects every missing sale.
+
+A single file can also use two **different** keys of the same row. For
+example, `sales.prod` finds a product and `sales.cust` finds a group
+by customer. The SQL keeps both equalities. The customer must be at
+most the largest key of a matching group, and the product input cannot
+be empty. With a non-null unique group key, the minimum and maximum of
+a direct `Int` column each equal its one value, including None. The SQL
+can then use that column directly, drive both lookups from the sale
+and check both ends of the key range. The rule also applies to a left
+join from products to sales when the final inner equality rejects every
+missing sale. It cannot replace a count with the value of a column, or
+infer a unique group key from a few rows.
+
+For a lookup by `sales.id == 77` with `unique(id)` on a non-null `Int`,
+only the group with that sale's customer can contribute to an inner
+join. SQLite can apply this condition before counting. A missing sale or
+a missing customer matches no group. A short ordered page with two
+lookups on the same field can visit the group first while keeping the
+driving table first. A count grouped by the two keys of a joined input
+can put the key of the sale first, retaining both grouping columns.
+All these forms depend on the declared keys. Using the SQL on a table
+that violates a declaration can change counts, multiplicity or page contents.
+
 Where a reader finds a join by a later input, SQLite can index the rows of a separate
 `AS MATERIALIZED` query. A reader's filter can still reach the input if it needs to pick
 rows there. For a checked output such as `reading = volts * 3`, the separate query can

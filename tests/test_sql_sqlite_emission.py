@@ -2024,6 +2024,23 @@ def test_a_group_and_a_lookup_can_group_by_the_key_of_the_sale(
     sql = _shop_sql(tmp_path, capsys, result, joined)
     assert "GROUP BY +`joined`.`p`, `joined`.`id`" in sql
     sqlite.grows_as_the_rows(sql)
+    # With the windowed input first, group the matching sales by id
+    # before the product. Both keys and every row must survive.
+    reverse = (
+        "from latest",
+        "inner join joined on joined.cust == latest.cust",
+        *result[2:],
+    )
+    other = _shop_sql(tmp_path, capsys, reverse, joined)
+    assert "GROUP BY `joined`.`id`, `joined`.`p`" in other
+    with closing(sqlite3.connect(":memory:")) as db:
+        sqlite.shop(db, 1000, key=True, indexed=True)
+        assert (
+            sorted(db.execute(other))
+            == sorted(db.execute(sql))
+            == sorted((i * 11 % 20, i, 1) for i in range(1000))
+        )
+    sqlite.grows_as_the_rows(other)
 
 
 _TWO_LOOKUPS = (
@@ -2346,6 +2363,228 @@ def test_a_shared_join_key_requires_two_plain_inner_equalities(
     )
     sql = _shop_sql(tmp_path, capsys, result, ())
     assert "`totals`.`cust` = `prod`.`id`" not in sql
+
+
+@pytest.mark.parametrize("join", ["left", "inner"])
+@pytest.mark.parametrize("direct", [True, False])
+def test_two_probe_columns_keep_nulls_empty_groups_and_duplicate_matches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], join: str, direct: bool
+) -> None:
+    # The sales product must match the first lookup, the customer the second.
+    # The two keys need not be equal. An outer match rejects a missing sale.
+    header = sqlite.SHOP_HEADER.replace("cust: Int", "cust: Int | None").replace(
+        "sale: Int", "sale: Int | None"
+    )
+    groups = (
+        "from refunds\n    group by id\n    select id, hi = max(sale)"
+        if direct
+        else "from sales\n    group by prod\n    select id = prod, hi = min(id)"
+    )
+    body = f"""
+query pairs:
+    from prod
+    {join} join sales on sales.prod == prod.id
+    select sales.id, sales.cust, prod.cat
+
+query summary:
+    {groups}
+
+query result:
+    from pairs
+    inner join summary on pairs.cust == summary.id
+    select pairs.id, pairs.cat, summary.hi
+"""
+    sql = _last_sql(tmp_path, capsys, body, header)
+    assert "EXISTS (SELECT 1 FROM `prod`)" in sql
+    assert (" BETWEEN " in sql) == direct
+    assert ("GROUP BY" in sql) != direct
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER);
+            CREATE TABLE prod(id INTEGER, cat INTEGER);
+            CREATE TABLE refunds(id INTEGER, sale INTEGER);
+            INSERT INTO sales VALUES
+                (1, 7, 3), (2, NULL, 3), (3, 7, 3), (4, 7, 8),
+                (5, 3, 7), (6, 999, 7), (7, -4, 7), (8, 4, 3);
+            INSERT INTO refunds VALUES (7, NULL), (3, 80), (-4, 0);
+        """)
+        assert db.execute(sql).fetchall() == []
+        db.execute("INSERT INTO prod VALUES (3, 20), (7, 90), (55, 8)")
+        expected = (
+            [(1, 20, None), (3, 20, None), (5, 90, 80), (7, 90, 0)]
+            if direct
+            else [(1, 20, 5), (3, 20, 5), (5, 90, 1)]
+        )
+        assert sorted(db.execute(sql)) == expected
+        db.execute("DELETE FROM refunds")
+        if direct:
+            assert db.execute(sql).fetchall() == []
+        else:
+            assert sorted(db.execute(sql)) == expected
+
+
+def test_a_lookup_cannot_reorder_competing_integer_and_float_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    header = sqlite.SHOP_HEADER.replace(
+        "    prod: Int", "    prod: Int\n    frac: Float"
+    )
+    body = """
+query pairs:
+    from prod
+    left join sales on sales.prod == prod.id
+    select sales.cust, n = sales.id * 2, v = sales.frac * sales.frac
+
+query summary:
+    from refunds
+    group by id
+    select id, hi = max(sale)
+
+query result:
+    from pairs
+    inner join summary on pairs.cust == summary.id
+    select pairs.n, pairs.v, summary.hi
+"""
+    sql = _last_sql(tmp_path, capsys, body, header)
+    assert " BETWEEN (SELECT MIN(" not in sql
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER, frac REAL);
+            CREATE TABLE prod(id INTEGER);
+            CREATE TABLE refunds(id INTEGER, sale INTEGER);
+            INSERT INTO sales VALUES (9223372036854775807, 1, 1, 0.0), (2, 1, 2, 1e240);
+            INSERT INTO prod VALUES (2), (1);
+            INSERT INTO refunds VALUES (1, 1);
+        """)
+        with pytest.raises(sqlite3.OperationalError, match="Pietto Float overflow"):
+            db.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize("unique", [True, False])
+def test_a_point_can_limit_counts_only_with_a_declared_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], unique: bool
+) -> None:
+    header = sqlite.SHOP_HEADER.replace("cust: Int", "cust: Int | None")
+    if not unique:
+        header = header.replace("    k = unique(id)\n", "", 1)
+    body = """
+query counts:
+    from refunds
+    group by cust
+    select cust, n = count()
+
+query result:
+    from sales
+    inner join prod on sales.prod == prod.id
+    inner join counts on counts.cust == sales.cust
+    where 41 == sales.id
+    select sales.id, counts.n
+"""
+    sql = _last_sql(tmp_path, capsys, body, header)
+    assert ("(SELECT `cust` FROM `sales` WHERE `id` = 41)" in sql) == unique
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER);
+            CREATE TABLE prod(id INTEGER);
+            CREATE TABLE refunds(id INTEGER, cust INTEGER);
+            INSERT INTO prod VALUES (9);
+            INSERT INTO refunds VALUES (3, 1), (4, 1), (5, 2), (6, NULL);
+        """)
+        assert db.execute(sql).fetchall() == []
+        db.execute("INSERT INTO sales VALUES (41, NULL, 9)")
+        assert db.execute(sql).fetchall() == []
+        db.execute("UPDATE sales SET cust = 1")
+        assert db.execute(sql).fetchall() == [(41, 2)]
+        if not unique:
+            db.execute("INSERT INTO sales VALUES (41, 2, 9)")
+            assert sorted(db.execute(sql)) == [(41, 1), (41, 2)]
+
+
+@pytest.mark.parametrize("unique", [True, False])
+def test_a_page_can_visit_a_unique_group_before_a_second_lookup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], unique: bool
+) -> None:
+    header = sqlite.SHOP_HEADER
+    if not unique:
+        header = header.replace("    k = unique(id)\nsource refunds", "source refunds")
+    body = """
+query amounts:
+    from refunds
+    group by id
+    select id, hi = max(sale)
+
+query result:
+    from sales
+    inner join prod on sales.prod == prod.id
+    inner join amounts on amounts.id == sales.prod
+    where sales.id > 10
+    select sales.id, sales.cust, prod.cat, amounts.hi
+    order by sales.cust, amounts.hi, sales.id
+    limit 2
+"""
+    sql = _last_sql(tmp_path, capsys, body, header)
+    assert (sql.index("JOIN `amounts`") < sql.index("JOIN `prod`")) == unique
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER);
+            CREATE TABLE prod(id INTEGER, cat INTEGER);
+            CREATE TABLE refunds(id INTEGER, sale INTEGER);
+            INSERT INTO sales VALUES (10, 0, 1), (11, 3, 2), (12, 1, 1),
+                (13, 1, 3), (14, 1, 1), (15, 0, 4);
+            INSERT INTO prod VALUES (1, 11), (2, 22), (4, 44);
+            INSERT INTO refunds VALUES (1, 2), (2, 9), (3, 5);
+        """)
+        if not unique:
+            db.execute("INSERT INTO refunds VALUES (1, 0)")
+        assert db.execute(sql).fetchall() == [(12, 1, 11, 2), (14, 1, 11, 2)]
+
+
+def test_skewed_lookups_do_not_rescan_a_dimension_without_a_physical_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = """
+query pairs:
+    from prod
+    left join sales on sales.prod == prod.id
+    select sales.id, sales.cust, prod.cat
+
+query summary:
+    from refunds
+    group by id
+    select id, hi = max(sale)
+
+query result:
+    from pairs
+    inner join summary on summary.id == pairs.cust
+    select pairs.id, summary.hi
+"""
+    sql = _last_sql(tmp_path, capsys, body, sqlite.SHOP_HEADER)
+    size = 40_000
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER);
+            CREATE TABLE prod(id INTEGER, cat INTEGER);
+            CREATE TABLE refunds(id INTEGER, sale INTEGER);
+            INSERT INTO prod VALUES (0, 3);
+        """)
+        db.executemany(
+            "INSERT INTO refunds VALUES (?, ?)", ((i, i + 3) for i in range(size))
+        )
+        db.executemany(
+            "INSERT INTO sales VALUES (?, 0, ?)",
+            ((i, i if i % 10 == 0 else 0) for i in range(size)),
+        )
+        db.executescript("""
+            CREATE INDEX sales_prod ON sales(prod);
+            CREATE INDEX sales_cust ON sales(cust);
+            ANALYZE;
+        """)
+        # A scan of all refunds per match needs over a billion instructions.
+        # Even building two automatic indexes fits comfortably below the cap.
+        db.set_progress_handler(lambda: 1, 200 * size)
+        assert sorted(db.execute(sql)) == [
+            (i, 3) for i in range(size) if i % 10 or not i
+        ]
 
 
 def _shop_sql(

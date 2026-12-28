@@ -577,7 +577,11 @@ fn render_statement(
         let casts = |name: &str| scope.ctes.casts(at, name);
         // The rows of the last relation that are a CTE of their own (`staged`).
         let rows = at + 1 == own && !file.relations.contains_key(&cte.symbol);
-        let sql = scope.select(cte, at, stored && rows, &casts)?;
+        let body = match &scope.ctes.join_order(at).lookup {
+            Some(Lookup::Single(single)) => single,
+            _ => cte,
+        };
+        let sql = scope.select(body, at, stored && rows, &casts)?;
         let once = if scope.ctes.is_materialized(at) {
             "MATERIALIZED "
         } else {
@@ -1130,29 +1134,36 @@ impl _Statement<'_> {
         casts: &dyn Fn(&str) -> bool,
     ) -> SqlResultOf<String> {
         // As SQLite takes such a JOIN by itself, so no value of its condition is filled.
+        let drive = matches!(lookup, Some(Lookup::Drive));
         let narrow = |join: &JoinIR| {
-            looped.iter().any(|(input, _)| *input == join.target_input)
-                && join.kind == JoinKindIR::Left
-                && partnered(relation, join.target_input)
+            join.kind == JoinKindIR::Left
+                && (drive
+                    || (looped.iter().any(|(input, _)| *input == join.target_input)
+                        && partnered(relation, join.target_input)))
         };
         let page = matches!(lookup, Some(Lookup::Page));
-        let inner = (page || relation.joins.iter().any(|join| narrow(join))).then(|| {
-            let mut inner = relation.clone();
-            for join in inner.joins.iter_mut().filter(|join| narrow(join)) {
-                Arc::make_mut(join).kind = JoinKindIR::Inner;
-            }
-            if page
-                && let [first, last] = inner.joins.as_mut_slice()
-                && let (Some(one), Some(two)) = (&first.condition, &last.condition)
-            {
-                let both = crate::sql::latest_rows::both(two.clone(), one.clone());
-                let first = Arc::make_mut(first);
-                first.kind = JoinKindIR::Cross;
-                first.condition = None;
-                Arc::make_mut(last).condition = Some(both);
-            }
-            inner
-        });
+        let group_first = matches!(lookup, Some(Lookup::GroupFirst));
+        let inner =
+            (group_first || page || relation.joins.iter().any(|join| narrow(join))).then(|| {
+                let mut inner = relation.clone();
+                if group_first {
+                    inner.joins.reverse();
+                }
+                for join in inner.joins.iter_mut().filter(|join| narrow(join)) {
+                    Arc::make_mut(join).kind = JoinKindIR::Inner;
+                }
+                if page
+                    && let [first, last] = inner.joins.as_mut_slice()
+                    && let (Some(one), Some(two)) = (&first.condition, &last.condition)
+                {
+                    let both = crate::sql::latest_rows::both(two.clone(), one.clone());
+                    let first = Arc::make_mut(first);
+                    first.kind = JoinKindIR::Cross;
+                    first.condition = None;
+                    Arc::make_mut(last).condition = Some(both);
+                }
+                inner
+            });
         let relation = inner.as_ref().unwrap_or(relation);
         // SQLite joins each `on`, and each test of a HAVING that reads only keys, to the WHERE
         // condition with an AND.
@@ -1234,12 +1245,20 @@ impl _Statement<'_> {
         let key = target(&key, &[], false);
         group_key_fields(group, &key)?;
         let mixed = self.mixed(&group.iter().collect::<Vec<_>>(), false);
-        let group_sql = (group.iter().enumerate())
+        let key_first = matches!(lookup, Some(Lookup::KeyFirst));
+        let mut group_sql = (group.iter().enumerate())
             .map(|(at, item)| {
-                let sort = if mixed.contains(&at) { "+" } else { "" };
+                let sort = if !key_first && mixed.contains(&at) {
+                    "+"
+                } else {
+                    ""
+                };
                 Ok(format!("{sort}{}", render_group_key(item, &key)?))
             })
             .collect::<SqlResultOf<Vec<_>>>()?;
+        if key_first {
+            group_sql.reverse();
+        }
         // The keys of an aggregated relation, whose values are keys, aggregates and what these
         // make: SQLite takes any other field from a row of the group that it chooses.
         let keys = (!group.is_empty()
@@ -1276,9 +1295,14 @@ impl _Statement<'_> {
             select_keyword(relation).to_owned(),
             projection_sql.join(",\n"),
         ];
-        let tables: Vec<String> = (self.inputs.iter())
+        let mut tables: Vec<String> = (self.inputs.iter())
             .map(|input| input.table.clone())
             .collect();
+        if drive {
+            // The reader rejects the NULLs of the second input. Keep the
+            // aliases and ON condition when putting that input first.
+            tables.reverse();
+        }
         let (joins, mut conditions) = render_join_sql(
             relation,
             &tables,
@@ -1288,6 +1312,45 @@ impl _Statement<'_> {
             false,
         )?;
         lines.extend(joins);
+        if let Some(Lookup::Point {
+            source,
+            column,
+            number,
+            probe,
+            key,
+        }) = lookup
+        {
+            let source = self.scope.input(source, None)?.0;
+            let column = quote_identifier(column, "lookup key")?;
+            let probe = quote_identifier(probe, "lookup value")?;
+            let key = on.render_value(key, false, None, true)?;
+            conditions.push(format!(
+                "{key} = (SELECT {probe} FROM {source} WHERE {column} = {number})"
+            ));
+        }
+        if let Some(Lookup::Range {
+            first,
+            summary,
+            key,
+            value,
+            direct,
+        }) = lookup
+        {
+            let first = self.scope.input(first, None)?.0;
+            let summary = self.scope.input(summary, None)?.0;
+            let key = quote_identifier(key, "group key")?;
+            let probe = on.render_value(value, false, None, true)?;
+            // Empty inputs cannot produce an inner match. In particular,
+            // do not walk all probe values when the first input is empty.
+            conditions.push(format!("EXISTS (SELECT 1 FROM {first})"));
+            let high = format!("(SELECT MAX({key}) FROM {summary})");
+            conditions.push(if *direct {
+                format!("{probe} BETWEEN (SELECT MIN({key}) FROM {summary}) AND {high}")
+            } else {
+                // A second bound would rescan the entire stored group.
+                format!("{probe} <= {high}")
+            });
+        }
         if let Some(filter) = &relation.filter {
             let own = Self {
                 lists: listed.then_some(false),
