@@ -2,10 +2,11 @@
 
 ## Status
 
-**Pietto 0.2.9 is a public alpha.** Publication of the four native wheels
-is pending verification on the [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.9)
+**Pietto 0.2.9 is a public alpha.** The four native wheels are available
+on the [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.9)
 with its [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.9/SHA256SUMS)
 and on [PyPI](https://pypi.org/project/pietto/0.2.9/).
+The [publication record](../releases/0.2.9.md) lists the verified files.
 Pin `pietto==0.2.9` and check `pietto --version`. Without the pin, a
 machine that cannot use a native wheel may install the older pure Python
 release `0.2.3`.

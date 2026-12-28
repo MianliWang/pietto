@@ -2,14 +2,15 @@
 
 Start with the [documentation guide](README.md). See the [0.2.9 release
 notes](release-notes.md) and [upgrade checklist](upgrading.md#moving-from-028-to-029).
-The [0.2.8 record](releases/0.2.8.md) covers the previous release.
+The [0.2.9 publication record](releases/0.2.9.md) lists the published files,
+checksums and verification results.
 
 Live `main` and its natural exact-head CI determine publication status.
 See the [support matrix](spec/support-matrix-v1.md) for current coverage.
 
 | Item | State |
 | --- | --- |
-| Repository package and CLI | `0.2.9` public alpha. Publication is pending verification of the four wheels on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.9) and [PyPI](https://pypi.org/project/pietto/0.2.9/). |
+| Repository package and CLI | `0.2.9` public alpha. The same four wheels are available on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.9) and [PyPI](https://pypi.org/project/pietto/0.2.9/). |
 | VS Code extension | [Extension commit `15404eac`](https://github.com/MianliWang/pietto-vscode-extension/commit/15404eac982ddf322accf3d34acde1469e43fdd7) synchronizes the vocabulary, highlighting and snippets with Pietto `0.2.7`. [CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/49889649582) covers Pietto `0.1.10` through `0.1.12` and `0.2.0` through `0.2.7`, with Windows host tests on `0.2.7`. The extension version stays at `0.4.0`. No new VSIX or Marketplace release accompanied this update. |
 
 ## Recent milestones

@@ -9489,3 +9489,15 @@ several measures and the blanket refusal of `by` beside subtotals.
   This also counts an order with lines in several groups once in their total.
 - A total can join by any keys present in every set. A missing key has
   no value to join by, even when None is a value of the key (PIE-S2908).
+
+## Publication of 0.2.9, 2026-12-28
+
+The owner approved publishing the work through `c23540d6dd` with the
+release preparation and verification fixes. The GitHub pre-release
+contains the four `cp313-abi3` wheels and `SHA256SUMS`. PyPI received
+the four wheels. The owner authorized publication once the checks
+passed, with no further review of the checksums.
+
+The [publication record](releases/0.2.9.md) identifies the approved files,
+tag and commit, the comparison tool adjustment for the editor version,
+the successful first runs on that commit and the channel readback.

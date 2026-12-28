@@ -36,8 +36,8 @@ integers while its sum exceeds the result type.
 - **Installed package.** Use `pietto --version`. Match it to the
   [release notes](release-notes.md) and [upgrade guide](upgrading.md).
   The [support matrix](spec/support-matrix-v1.md) distinguishes a published
-  file from a tested combination. The [0.2.8 record](releases/0.2.8.md)
-  covers the previous release.
+  file from a tested combination. The [0.2.9 record](releases/0.2.9.md)
+  lists the four published wheels, their checksums and the checks they passed.
 - **Current checkout.** [Status](status.md) identifies the last publication.
   [Pending notes](release-notes.d/) describe changes between releases.
   The Linux [review workspace](../tools/pietto-review/README.md) and
