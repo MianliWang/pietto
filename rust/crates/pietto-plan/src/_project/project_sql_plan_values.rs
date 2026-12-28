@@ -73,32 +73,13 @@ pub enum Witness {
     ),
 }
 
-/// py: `_project/project_sql_plan_values.py:69`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLValuesDemandKind {
-    /// `ROWS`
-    Rows,
-    /// `COLUMN`
-    Column,
-}
-impl ProjectSQLValuesDemandKind {
-    pub const ALL: &'static [Self] = &[Self::Rows, Self::Column];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Rows => "values_fixed_rows_within_static_bounds",
-            Self::Column => "values_declared_column_type_and_nullability",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLValuesDemandKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLValuesDemandKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_values.py:69`
+    ProjectSQLValuesDemandKind {
+        /// `ROWS`
+        Rows = "values_fixed_rows_within_static_bounds",
+        /// `COLUMN`
+        Column = "values_declared_column_type_and_nullability",
     }
 }
 

@@ -107,116 +107,43 @@ pub const _ATTRIBUTION_FACT_COLLECTION_FIELD_NAMES: &[&str] = &[
     "row_lineages",
 ];
 
-/// py: `_project/module_attribution.py:138`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleReferenceRole {
-    /// `TYPE_ALIAS_BASE`
-    TypeAliasBase,
-    /// `SHAPE_FIELD_TYPE`
-    ShapeFieldType,
-    /// `SOURCE_SHAPE`
-    SourceShape,
-    /// `RELATION_FROM`
-    RelationFrom,
-    /// `ROW_FIELD`
-    RowField,
-}
-impl ProjectModuleReferenceRole {
-    pub const ALL: &'static [Self] = &[
-        Self::TypeAliasBase,
-        Self::ShapeFieldType,
-        Self::SourceShape,
-        Self::RelationFrom,
-        Self::RowField,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::TypeAliasBase => "type_alias_base",
-            Self::ShapeFieldType => "shape_field_type",
-            Self::SourceShape => "source_shape",
-            Self::RelationFrom => "relation_from",
-            Self::RowField => "row_field",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleReferenceRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleReferenceRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_attribution.py:138`
+    ProjectModuleReferenceRole {
+        /// `TYPE_ALIAS_BASE`
+        TypeAliasBase = "type_alias_base",
+        /// `SHAPE_FIELD_TYPE`
+        ShapeFieldType = "shape_field_type",
+        /// `SOURCE_SHAPE`
+        SourceShape = "source_shape",
+        /// `RELATION_FROM`
+        RelationFrom = "relation_from",
+        /// `ROW_FIELD`
+        RowField = "row_field",
     }
 }
 
-/// py: `_project/module_attribution.py:148`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleDependencyKind {
-    /// `TYPE_REFERENCE`
-    TypeReference,
-    /// `SOURCE_SHAPE_REFERENCE`
-    SourceShapeReference,
-    /// `RELATION_REFERENCE`
-    RelationReference,
-    /// `ROW_FIELD_REFERENCE`
-    RowFieldReference,
-}
-impl ProjectModuleDependencyKind {
-    pub const ALL: &'static [Self] = &[
-        Self::TypeReference,
-        Self::SourceShapeReference,
-        Self::RelationReference,
-        Self::RowFieldReference,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::TypeReference => "type_reference",
-            Self::SourceShapeReference => "source_shape_reference",
-            Self::RelationReference => "relation_reference",
-            Self::RowFieldReference => "row_field_reference",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleDependencyKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleDependencyKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_attribution.py:148`
+    ProjectModuleDependencyKind {
+        /// `TYPE_REFERENCE`
+        TypeReference = "type_reference",
+        /// `SOURCE_SHAPE_REFERENCE`
+        SourceShapeReference = "source_shape_reference",
+        /// `RELATION_REFERENCE`
+        RelationReference = "relation_reference",
+        /// `ROW_FIELD_REFERENCE`
+        RowFieldReference = "row_field_reference",
     }
 }
 
-/// py: `_project/module_attribution.py:157`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleProjectionKind {
-    /// `DIRECT`
-    Direct,
-    /// `RENAMED`
-    Renamed,
-}
-impl ProjectModuleProjectionKind {
-    pub const ALL: &'static [Self] = &[Self::Direct, Self::Renamed];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Renamed => "renamed",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleProjectionKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleProjectionKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_attribution.py:157`
+    ProjectModuleProjectionKind {
+        /// `DIRECT`
+        Direct = "direct",
+        /// `RENAMED`
+        Renamed = "renamed",
     }
 }
 

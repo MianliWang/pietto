@@ -410,35 +410,13 @@ impl ProjectJoinedRowLineageIssue {
     }
 }
 
-/// py: `_project/project_joined_row_semantics.py:315`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedRowSemanticsNonConcreteReason {
-    /// `LET_NAMESPACE_NON_CONCRETE`
-    LetNamespaceNonConcrete,
-    /// `UPSTREAM_LINEAGE_NON_CONCRETE`
-    UpstreamLineageNonConcrete,
-}
-impl ProjectJoinedRowSemanticsNonConcreteReason {
-    pub const ALL: &'static [Self] = &[
-        Self::LetNamespaceNonConcrete,
-        Self::UpstreamLineageNonConcrete,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LetNamespaceNonConcrete => "let_namespace_non_concrete",
-            Self::UpstreamLineageNonConcrete => "upstream_lineage_non_concrete",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedRowSemanticsNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedRowSemanticsNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_row_semantics.py:315`
+    ProjectJoinedRowSemanticsNonConcreteReason {
+        /// `LET_NAMESPACE_NON_CONCRETE`
+        LetNamespaceNonConcrete = "let_namespace_non_concrete",
+        /// `UPSTREAM_LINEAGE_NON_CONCRETE`
+        UpstreamLineageNonConcrete = "upstream_lineage_non_concrete",
     }
 }
 

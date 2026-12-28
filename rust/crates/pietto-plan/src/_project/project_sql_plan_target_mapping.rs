@@ -62,147 +62,63 @@ pub fn _known_expression(expr: Expr) -> bool {
     )
 }
 
-/// py: `_project/project_sql_plan_target_mapping.py:74`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PropositionKind {
-    /// `SOURCE_FAMILY`
-    SourceFamily,
-    /// `TYPE`
-    Type,
-    /// `SCALAR`
-    Scalar,
-    /// `LITERAL`
-    Literal,
-    /// `AGGREGATE`
-    Aggregate,
-    /// `WINDOW`
-    Window,
-    /// `RESIDUAL`
-    Residual,
-}
-impl PropositionKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SourceFamily,
-        Self::Type,
-        Self::Scalar,
-        Self::Literal,
-        Self::Aggregate,
-        Self::Window,
-        Self::Residual,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SourceFamily => "source_family",
-            Self::Type => "compiler_type_identity",
-            Self::Scalar => "compiler_expression_result",
-            Self::Literal => "compiler_literal_result",
-            Self::Aggregate => "compiler_aggregate_signature",
-            Self::Window => "compiler_window_signature",
-            Self::Residual => "remaining_original_requirement",
-        }
-    }
-}
-impl PartialOrd for PropositionKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for PropositionKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_target_mapping.py:74`
+    PropositionKind {
+        /// `SOURCE_FAMILY`
+        SourceFamily = "source_family",
+        /// `TYPE`
+        Type = "compiler_type_identity",
+        /// `SCALAR`
+        Scalar = "compiler_expression_result",
+        /// `LITERAL`
+        Literal = "compiler_literal_result",
+        /// `AGGREGATE`
+        Aggregate = "compiler_aggregate_signature",
+        /// `WINDOW`
+        Window = "compiler_window_signature",
+        /// `RESIDUAL`
+        Residual = "remaining_original_requirement",
     }
 }
 
-/// py: `_project/project_sql_plan_target_mapping.py:84`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MappingGap {
-    /// `SOURCE`
-    Source,
-    /// `EXPORT`
-    Export,
-    /// `EXPRESSION`
-    Expression,
-    /// `STAGE`
-    Stage,
-    /// `FILTER`
-    Filter,
-    /// `SCOPE`
-    Scope,
-    /// `JOIN`
-    Join,
-    /// `AGGREGATE`
-    Aggregate,
-    /// `WINDOW`
-    Window,
-    /// `RESULT`
-    Result,
-    /// `SET`
-    Set,
-    /// `VALUES`
-    Values,
-    /// `COLLECTION`
-    Collection,
-    /// `TYPE_UNMODELED`
-    TypeUnmodeled,
-    /// `SCALAR_UNMODELED`
-    ScalarUnmodeled,
-    /// `AGGREGATE_UNMODELED`
-    AggregateUnmodeled,
-    /// `WINDOW_UNMODELED`
-    WindowUnmodeled,
-}
-impl MappingGap {
-    pub const ALL: &'static [Self] = &[
-        Self::Source,
-        Self::Export,
-        Self::Expression,
-        Self::Stage,
-        Self::Filter,
-        Self::Scope,
-        Self::Join,
-        Self::Aggregate,
-        Self::Window,
-        Self::Result,
-        Self::Set,
-        Self::Values,
-        Self::Collection,
-        Self::TypeUnmodeled,
-        Self::ScalarUnmodeled,
-        Self::AggregateUnmodeled,
-        Self::WindowUnmodeled,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Source => "source_locator_connection_and_realization",
-            Self::Export => "exact_export_representation_nullability_and_provenance",
-            Self::Expression => "typed_operands_null_comparison_collation_effect_and_lowering",
-            Self::Stage => "exact_stage_value_representation_and_availability",
-            Self::Filter => "sql_true_only_retention_in_original_clause",
-            Self::Scope => "original_predecessor_inputs_exports_and_evaluation_scope",
-            Self::Join => "original_join_kind_fields_scope_or_proof_requirement",
-            Self::Aggregate => "original_group_empty_input_comparison_projection_or_risk",
-            Self::Window => "original_window_inputs_policy_projection_and_lowering",
-            Self::Result => "original_result_boundary_equivalence_order_limit_or_export",
-            Self::Set => "original_set_operation_properties_membership_or_positional_types",
-            Self::Values => "original_values_rows_declared_column_types_and_static_bounds",
-            Self::Collection => "original_collection_bag_order_presence_and_children",
-            Self::TypeUnmodeled => "no_exact_type_catalog_schema",
-            Self::ScalarUnmodeled => "no_exact_scalar_schema_for_original_typed_expression",
-            Self::AggregateUnmodeled => "no_direct_field_signature_mapping_for_original_argument",
-            Self::WindowUnmodeled => "no_exact_window_signature_schema",
-        }
-    }
-}
-impl PartialOrd for MappingGap {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for MappingGap {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_target_mapping.py:84`
+    MappingGap {
+        /// `SOURCE`
+        Source = "source_locator_connection_and_realization",
+        /// `EXPORT`
+        Export = "exact_export_representation_nullability_and_provenance",
+        /// `EXPRESSION`
+        Expression = "typed_operands_null_comparison_collation_effect_and_lowering",
+        /// `STAGE`
+        Stage = "exact_stage_value_representation_and_availability",
+        /// `FILTER`
+        Filter = "sql_true_only_retention_in_original_clause",
+        /// `SCOPE`
+        Scope = "original_predecessor_inputs_exports_and_evaluation_scope",
+        /// `JOIN`
+        Join = "original_join_kind_fields_scope_or_proof_requirement",
+        /// `AGGREGATE`
+        Aggregate = "original_group_empty_input_comparison_projection_or_risk",
+        /// `WINDOW`
+        Window = "original_window_inputs_policy_projection_and_lowering",
+        /// `RESULT`
+        Result = "original_result_boundary_equivalence_order_limit_or_export",
+        /// `SET`
+        Set = "original_set_operation_properties_membership_or_positional_types",
+        /// `VALUES`
+        Values = "original_values_rows_declared_column_types_and_static_bounds",
+        /// `COLLECTION`
+        Collection = "original_collection_bag_order_presence_and_children",
+        /// `TYPE_UNMODELED`
+        TypeUnmodeled = "no_exact_type_catalog_schema",
+        /// `SCALAR_UNMODELED`
+        ScalarUnmodeled = "no_exact_scalar_schema_for_original_typed_expression",
+        /// `AGGREGATE_UNMODELED`
+        AggregateUnmodeled = "no_direct_field_signature_mapping_for_original_argument",
+        /// `WINDOW_UNMODELED`
+        WindowUnmodeled = "no_exact_window_signature_schema",
     }
 }
 

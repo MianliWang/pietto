@@ -1,4 +1,5 @@
 //! Mirror of `pietto._project.project_sql_plan_expressions` (`src/pietto/_project/project_sql_plan_expressions.py`, 1049 lines; Pietto 191f0eed).
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 #![allow(
     clippy::too_many_arguments,
     clippy::type_complexity,
@@ -18,6 +19,10 @@ use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_semantic::semantic::model::EffectiveNullability;
 
 use crate::_project::project_sql_plan::{ProjectSQLPlanRef, Raised};
+use crate::_project::project_sql_plan_aggregation::{
+    ProjectSQLAggregateArgumentCall, ProjectSQLResultReference,
+};
+use crate::_project::project_sql_plan_windows::ProjectSQLWindowReference;
 
 /// py: `_project/project_sql_plan_expressions.py:92`
 pub const _KNOWN_EXPRESSIONS: &[pietto_ast::ast_nodes::NodeKind] = {
@@ -48,186 +53,101 @@ pub const _KNOWN_EXPRESSIONS: &[pietto_ast::ast_nodes::NodeKind] = {
 /// py: `_project/project_sql_plan_expressions.py:117`
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProjectSQLOrdinaryEvidence {
-    ProjectModuleLetBindingFact(std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleLetBindingFact>),
-    ProjectModuleSelectExpressionFact(std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleSelectExpressionFact>),
-    ProjectModuleWhereFact(std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleWhereFact>),
-    ProjectNoJoinScalarExpression(std::sync::Arc<pietto_project_core::_project::project_final_outputs::ProjectNoJoinScalarExpression>),
+    ProjectModuleLetBindingFact(Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleLetBindingFact>),
+    ProjectModuleSelectExpressionFact(Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleSelectExpressionFact>),
+    ProjectModuleWhereFact(Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleWhereFact>),
+    ProjectNoJoinScalarExpression(Arc<pietto_project_core::_project::project_final_outputs::ProjectNoJoinScalarExpression>),
 }
 
 /// py: `_project/project_sql_plan_expressions.py:123`
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProjectSQLScalarEvidence {
-    ProjectSQLOrdinaryEvidence(crate::_project::project_sql_plan_expressions::ProjectSQLOrdinaryEvidence),
-    ProjectModuleNestedCarryFact(std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleNestedCarryFact>),
-    ProjectJoinedLetValue(std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedLetValue>),
-    ProjectConcreteJoinedNamespaceExpression(std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedNamespaceExpression>),
-    ProjectJoinCondition(std::sync::Arc<pietto_project_core::_project::project_join_conditions::ProjectJoinCondition>),
+    ProjectSQLOrdinaryEvidence(ProjectSQLOrdinaryEvidence),
+    ProjectModuleNestedCarryFact(Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleNestedCarryFact>),
+    ProjectJoinedLetValue(Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedLetValue>),
+    ProjectConcreteJoinedNamespaceExpression(Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedNamespaceExpression>),
+    ProjectJoinCondition(Arc<pietto_project_core::_project::project_join_conditions::ProjectJoinCondition>),
     Evidence(crate::_project::project_sql_plan_aggregation::Evidence),
     Qualify(crate::_project::project_sql_plan_windows::Qualify),
 }
 
-/// py: `_project/project_sql_plan_expressions.py:134`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLExpressionRole {
-    /// `MATCH`
-    Match,
-    /// `LET`
-    Let,
-    /// `WHERE`
-    Where,
-    /// `SELECT`
-    Select,
-    /// `AGGREGATE_ARGUMENT`
-    AggregateArgument,
-    /// `SATISFYING`
-    Satisfying,
-    /// `QUALIFY`
-    Qualify,
-    /// `ORDER`: a computed ORDER BY key, a hidden value of its relation's projection.
-    Order,
-}
-impl ProjectSQLExpressionRole {
-    pub const ALL: &'static [Self] = &[
-        Self::Match,
-        Self::Let,
-        Self::Where,
-        Self::Select,
-        Self::AggregateArgument,
-        Self::Satisfying,
-        Self::Qualify,
-        Self::Order,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Match => "match",
-            Self::Let => "let",
-            Self::Where => "where",
-            Self::Select => "select",
-            Self::AggregateArgument => "aggregate_argument",
-            Self::Satisfying => "satisfying",
-            Self::Qualify => "qualify",
-            Self::Order => "order",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLExpressionRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLExpressionRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_expressions.py:134`
+    ProjectSQLExpressionRole {
+        /// `MATCH`
+        Match = "match",
+        /// `LET`
+        Let = "let",
+        /// `WHERE`
+        Where = "where",
+        /// `SELECT`
+        Select = "select",
+        /// `AGGREGATE_ARGUMENT`
+        AggregateArgument = "aggregate_argument",
+        /// `SATISFYING`
+        Satisfying = "satisfying",
+        /// `QUALIFY`
+        Qualify = "qualify",
+        /// `ORDER`: a computed ORDER BY key, a hidden value of its relation's projection.
+        Order = "order",
     }
 }
 
-/// py: `_project/project_sql_plan_expressions.py:144`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLStageKind {
-    /// `LET`
-    Let,
-    /// `WHERE`
-    Where,
-    /// `PROJECTION`
-    Projection,
-    /// `AGGREGATE`
-    Aggregate,
-    /// `SATISFYING`
-    Satisfying,
-    /// `WINDOW`
-    Window,
-    /// `QUALIFY`
-    Qualify,
-}
-impl ProjectSQLStageKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Let,
-        Self::Where,
-        Self::Projection,
-        Self::Aggregate,
-        Self::Satisfying,
-        Self::Window,
-        Self::Qualify,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Let => "let",
-            Self::Where => "where",
-            Self::Projection => "projection",
-            Self::Aggregate => "aggregate",
-            Self::Satisfying => "satisfying",
-            Self::Window => "window",
-            Self::Qualify => "qualify",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLStageKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLStageKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_expressions.py:144`
+    ProjectSQLStageKind {
+        /// `LET`
+        Let = "let",
+        /// `WHERE`
+        Where = "where",
+        /// `PROJECTION`
+        Projection = "projection",
+        /// `AGGREGATE`
+        Aggregate = "aggregate",
+        /// `SATISFYING`
+        Satisfying = "satisfying",
+        /// `WINDOW`
+        Window = "window",
+        /// `QUALIFY`
+        Qualify = "qualify",
     }
 }
 
-/// py: `_project/project_sql_plan_expressions.py:154`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLStagePortKind {
-    /// `INPUT`
-    Input,
-    /// `EXPORT`
-    Export,
-}
-impl ProjectSQLStagePortKind {
-    pub const ALL: &'static [Self] = &[Self::Input, Self::Export];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Input => "input",
-            Self::Export => "export",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLStagePortKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLStagePortKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_expressions.py:154`
+    ProjectSQLStagePortKind {
+        /// `INPUT`
+        Input = "input",
+        /// `EXPORT`
+        Export = "export",
     }
 }
 
 /// py: `_project/project_sql_plan_expressions.py:160`
 pub struct ProjectSQLExpressionSite {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub owner: std::sync::Arc<pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence>,
-    pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub role: crate::_project::project_sql_plan_expressions::ProjectSQLExpressionRole,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub owner: Arc<ProjectDeclarationOccurrence>,
+    pub block: Arc<ProjectSQLPlanRef>,
+    pub role: ProjectSQLExpressionRole,
     pub ordinal: i64,
     pub occurrence: crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem,
-    pub input_schema: std::sync::Arc<pietto_project_core::_project::model::ProjectRowSchema>,
-    pub let_scope: std::sync::Arc<pietto_project_core::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
-    pub let_prefix: Vec<pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LetBinding>>,
-    pub evidence: crate::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence,
-    pub references: Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
+    pub input_schema: Arc<pietto_project_core::_project::model::ProjectRowSchema>,
+    pub let_scope: Arc<pietto_project_core::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
+    pub let_prefix: Vec<Id<pietto_ast::ast_nodes::LetBinding>>,
+    pub evidence: ProjectSQLScalarEvidence,
+    pub references: Vec<Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
 }
 pyvalue::identity_eq!(ProjectSQLExpressionSite);
 
 /// py: `_project/project_sql_plan_expressions.py:175`
 pub struct ProjectSQLJoinedSite {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub owner: std::sync::Arc<pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence>,
-    pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub role: crate::_project::project_sql_plan_expressions::ProjectSQLExpressionRole,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub owner: Arc<ProjectDeclarationOccurrence>,
+    pub block: Arc<ProjectSQLPlanRef>,
+    pub role: ProjectSQLExpressionRole,
     pub ordinal: i64,
     pub occurrence: crate::py::LetBindingOrWhereClauseOrSelectItemOrOrderItem,
-    pub namespace: std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedScalarNamespace>,
+    pub namespace: Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedScalarNamespace>,
     pub evidence: crate::py::ProjectJoinedLetValueOrProjectConcreteJoinedNamespaceExpressionEtcf43155,
     pub references: Vec<crate::py::ProjectJoinedNamespaceReferenceResolutionOrProjectScalarReferenceResolutionEtc63aa29>,
 }
@@ -235,20 +155,15 @@ pyvalue::identity_eq!(ProjectSQLJoinedSite);
 
 /// py: `_project/project_sql_plan_expressions.py:195`
 pub struct ProjectSQLMatchSite {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub owner:
-        std::sync::Arc<pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence>,
-    pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub role: crate::_project::project_sql_plan_expressions::ProjectSQLExpressionRole,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub owner: Arc<ProjectDeclarationOccurrence>,
+    pub block: Arc<ProjectSQLPlanRef>,
+    pub role: ProjectSQLExpressionRole,
     pub ordinal: i64,
-    pub occurrence: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::JoinOnClause>,
-    pub evidence: std::sync::Arc<
-        pietto_project_core::_project::project_join_conditions::ProjectJoinCondition,
-    >,
+    pub occurrence: Id<pietto_ast::ast_nodes::JoinOnClause>,
+    pub evidence: Arc<pietto_project_core::_project::project_join_conditions::ProjectJoinCondition>,
     pub references: Vec<
-        std::sync::Arc<
-            pietto_project_core::_project::project_join_conditions::ProjectJoinConditionReference,
-        >,
+        Arc<pietto_project_core::_project::project_join_conditions::ProjectJoinConditionReference>,
     >,
 }
 pyvalue::identity_eq!(ProjectSQLMatchSite);
@@ -256,26 +171,18 @@ pyvalue::identity_eq!(ProjectSQLMatchSite);
 /// py: `_project/project_sql_plan_expressions.py:206`
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ProjectSQLSite {
-    ProjectSQLExpressionSite(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLExpressionSite>,
-    ),
-    ProjectSQLJoinedSite(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLJoinedSite>,
-    ),
-    ProjectSQLMatchSite(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLMatchSite>,
-    ),
+    ProjectSQLExpressionSite(Arc<ProjectSQLExpressionSite>),
+    ProjectSQLJoinedSite(Arc<ProjectSQLJoinedSite>),
+    ProjectSQLMatchSite(Arc<ProjectSQLMatchSite>),
     ProjectSQLAggregateSite(
-        std::sync::Arc<crate::_project::project_sql_plan_aggregation::ProjectSQLAggregateSite>,
+        Arc<crate::_project::project_sql_plan_aggregation::ProjectSQLAggregateSite>,
     ),
-    ProjectSQLQualifySite(
-        std::sync::Arc<crate::_project::project_sql_plan_windows::ProjectSQLQualifySite>,
-    ),
+    ProjectSQLQualifySite(Arc<crate::_project::project_sql_plan_windows::ProjectSQLQualifySite>),
 }
 
 impl ProjectSQLSite {
     /// `site.ref`.
-    pub fn r#ref(&self) -> &std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef> {
+    pub fn r#ref(&self) -> &Arc<ProjectSQLPlanRef> {
         match self {
             Self::ProjectSQLExpressionSite(v) => &v.r#ref,
             Self::ProjectSQLJoinedSite(v) => &v.r#ref,
@@ -285,7 +192,7 @@ impl ProjectSQLSite {
         }
     }
     /// `site.block`.
-    pub fn block(&self) -> &std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef> {
+    pub fn block(&self) -> &Arc<ProjectSQLPlanRef> {
         match self {
             Self::ProjectSQLExpressionSite(v) => &v.block,
             Self::ProjectSQLJoinedSite(v) => &v.block,
@@ -295,10 +202,7 @@ impl ProjectSQLSite {
         }
     }
     /// `site.owner`.
-    pub fn owner(
-        &self,
-    ) -> &std::sync::Arc<pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence>
-    {
+    pub fn owner(&self) -> &Arc<ProjectDeclarationOccurrence> {
         match self {
             Self::ProjectSQLExpressionSite(v) => &v.owner,
             Self::ProjectSQLJoinedSite(v) => &v.owner,
@@ -328,7 +232,7 @@ impl ProjectSQLSite {
         }
     }
     /// `site.role`.
-    pub fn role(&self) -> crate::_project::project_sql_plan_expressions::ProjectSQLExpressionRole {
+    pub fn role(&self) -> ProjectSQLExpressionRole {
         match self {
             Self::ProjectSQLExpressionSite(v) => v.role,
             Self::ProjectSQLJoinedSite(v) => v.role,
@@ -339,103 +243,33 @@ impl ProjectSQLSite {
     }
 }
 
-/// py: `_project/project_sql_plan_expressions.py:216`
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum ProjectSQLExpressionBase {
-    ProjectSQLLiteral(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLLiteral>,
-    ),
-    ProjectSQLBoundLiteral(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLBoundLiteral>,
-    ),
-    ProjectSQLParameterRead(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLParameterRead>,
-    ),
-    ProjectSQLReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLReference>,
-    ),
-    ProjectSQLJoinedReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLJoinedReference>,
-    ),
-    ProjectSQLMatchReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLMatchReference>,
-    ),
-    ProjectSQLUnary(std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLUnary>),
-    ProjectSQLBinary(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLBinary>,
-    ),
-    ProjectSQLComparison(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLComparison>,
-    ),
-    ProjectSQLIsNull(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLIsNull>,
-    ),
-    ProjectSQLBetween(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLBetween>,
-    ),
-    ProjectSQLConditional(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLConditional>,
-    ),
-    ProjectSQLMembership(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLMembership>,
-    ),
-    ProjectSQLAny(std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLAny>),
-    ProjectSQLAnyReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLAnyReference>,
-    ),
-    ProjectSQLRelationExists(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLRelationExists>,
-    ),
-    ProjectSQLRelationScalar(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLRelationScalar>,
-    ),
-    ProjectSQLRelationMembership(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLRelationMembership>,
-    ),
-    ProjectSQLCapturedField(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLCapturedField>,
-    ),
-    ProjectSQLCast(std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLCast>),
-    ProjectSQLScalarCall(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLScalarCall>,
-    ),
-    ProjectSQLListOperation(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLListOperation>,
-    ),
-    ProjectSQLElementReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLElementReference>,
-    ),
-}
-impl ProjectSQLExpressionBase {}
-
 /// py: `_project/project_sql_plan_expressions.py:223`
 pub struct ProjectSQLLiteral {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LiteralExpr>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::LiteralExpr>,
 }
 pyvalue::identity_eq!(ProjectSQLLiteral);
 
 /// py: `_project/project_sql_plan_expressions.py:228`
 pub struct ProjectSQLBoundLiteral {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::LiteralExpr>,
-    pub r#use: std::sync::Arc<crate::_project::project_sql_plan_literals::ProjectSQLBindUse>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::LiteralExpr>,
+    pub r#use: Arc<crate::_project::project_sql_plan_literals::ProjectSQLBindUse>,
 }
 pyvalue::identity_eq!(ProjectSQLBoundLiteral);
 
 /// py: `_project/project_sql_plan_expressions.py:234`
 #[derive(Debug)]
 pub struct ProjectSQLQueryParameter {
-    pub owner:
-        std::sync::Arc<pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence>,
+    pub owner: Arc<ProjectDeclarationOccurrence>,
     pub ordinal: i64,
-    pub declaration: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::QueryParameter>,
+    pub declaration: Id<pietto_ast::ast_nodes::QueryParameter>,
     pub tag: String,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
     pub decimal: Option<(i64, i64)>,
 }
 pyvalue::identity_eq!(ProjectSQLQueryParameter);
@@ -505,153 +339,150 @@ impl ProjectSQLCountRead {
 
 /// py: `_project/project_sql_plan_expressions.py:247`
 pub struct ProjectSQLParameterRead {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ParameterRefExpr>,
-    pub parameter:
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLQueryParameter>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<ParameterRefExpr>,
+    pub parameter: Arc<ProjectSQLQueryParameter>,
 }
 pyvalue::identity_eq!(ProjectSQLParameterRead);
 
 /// py: `_project/project_sql_plan_expressions.py:255`
 pub struct ProjectSQLReference {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
     pub expression: crate::py::NameExprOrDottedNameExpr,
-    pub reference: std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>,
-    pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
+    pub reference: Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>,
+    pub port: Arc<ProjectSQLPlanRef>,
+    pub symbol: Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
 pyvalue::identity_eq!(ProjectSQLReference);
 
 /// py: `_project/project_sql_plan_expressions.py:263`
 pub struct ProjectSQLJoinedReference {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
     pub expression: crate::py::NameExprOrDottedNameExpr,
     pub reference: pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution,
-    pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
+    pub port: Arc<ProjectSQLPlanRef>,
+    pub symbol: Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
 pyvalue::identity_eq!(ProjectSQLJoinedReference);
 
 /// py: `_project/project_sql_plan_expressions.py:271`
 pub struct ProjectSQLMatchReference {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
     pub expression: crate::py::NameExprOrDottedNameExpr,
-    pub reference: std::sync::Arc<
-        pietto_project_core::_project::project_join_conditions::ProjectJoinConditionReference,
-    >,
-    pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
+    pub reference:
+        Arc<pietto_project_core::_project::project_join_conditions::ProjectJoinConditionReference>,
+    pub port: Arc<ProjectSQLPlanRef>,
+    pub symbol: Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
 }
 pyvalue::identity_eq!(ProjectSQLMatchReference);
 
 /// py: `_project/project_sql_plan_expressions.py:279`
 pub struct ProjectSQLUnary {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::UnaryExpr>,
-    pub operand: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::UnaryExpr>,
+    pub operand: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLUnary);
 
 /// py: `_project/project_sql_plan_expressions.py:285`
 pub struct ProjectSQLBinary {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::BinaryExpr>,
-    pub left: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub right: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::BinaryExpr>,
+    pub left: Arc<ProjectSQLPlanRef>,
+    pub right: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLBinary);
 
 /// py: `_project/project_sql_plan_expressions.py:292`
 pub struct ProjectSQLComparison {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ComparisonExpr>,
-    pub left: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub right: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::ComparisonExpr>,
+    pub left: Arc<ProjectSQLPlanRef>,
+    pub right: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLComparison);
 
 /// py: `_project/project_sql_plan_expressions.py:299`
 pub struct ProjectSQLIsNull {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::IsNullExpr>,
-    pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::IsNullExpr>,
+    pub value: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLIsNull);
 
 /// py: `_project/project_sql_plan_expressions.py:305`
 pub struct ProjectSQLBetween {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::BetweenExpr>,
-    pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub lower: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub upper: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::BetweenExpr>,
+    pub value: Arc<ProjectSQLPlanRef>,
+    pub lower: Arc<ProjectSQLPlanRef>,
+    pub upper: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLBetween);
 
 /// py: `_project/project_sql_plan_expressions.py:313`
 pub struct ProjectSQLConditional {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::ConditionalExpr>,
-    pub when_true: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub condition: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub when_false: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::ConditionalExpr>,
+    pub when_true: Arc<ProjectSQLPlanRef>,
+    pub condition: Arc<ProjectSQLPlanRef>,
+    pub when_false: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLConditional);
 
 /// py: `_project/project_sql_plan_expressions.py:321`
 pub struct ProjectSQLMembership {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::MembershipExpr>,
-    pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub options: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::MembershipExpr>,
+    pub value: Arc<ProjectSQLPlanRef>,
+    pub options: Vec<Arc<ProjectSQLPlanRef>>,
 }
 pyvalue::identity_eq!(ProjectSQLMembership);
 
 /// py: `_project/project_sql_plan_expressions.py:328`
 pub struct ProjectSQLAny {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::AnyExpr>,
-    pub r#use: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub predicate: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub evidence: std::sync::Arc<pietto_project_core::_project::existence_values::ProjectAnyValue>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::AnyExpr>,
+    pub r#use: Arc<ProjectSQLPlanRef>,
+    pub predicate: Arc<ProjectSQLPlanRef>,
+    pub evidence: Arc<pietto_project_core::_project::existence_values::ProjectAnyValue>,
 }
 pyvalue::identity_eq!(ProjectSQLAny);
 
 /// py: `_project/project_sql_plan_expressions.py:338`
 pub struct ProjectSQLAnyReference {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
     pub expression: crate::py::NameExprOrDottedNameExpr,
-    pub reference:
-        std::sync::Arc<pietto_project_core::_project::existence_values::ProjectAnyReference>,
-    pub r#use: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
+    pub reference: Arc<pietto_project_core::_project::existence_values::ProjectAnyReference>,
+    pub r#use: Option<Arc<ProjectSQLPlanRef>>,
     pub position: Option<i64>,
-    pub port: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
+    pub port: Option<Arc<ProjectSQLPlanRef>>,
 }
 pyvalue::identity_eq!(ProjectSQLAnyReference);
 impl ProjectSQLAnyReference {
@@ -684,268 +515,156 @@ impl ProjectSQLAnyReference {
 
 /// py: `_project/project_sql_plan_expressions.py:366`
 pub struct ProjectSQLRelationExists {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::RelationExistsExpr>,
-    pub r#use: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::RelationExistsExpr>,
+    pub r#use: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLRelationExists);
 
 /// py: `_project/project_sql_plan_expressions.py:374`
 pub struct ProjectSQLRelationScalar {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::RelationScalarExpr>,
-    pub r#use: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::RelationScalarExpr>,
+    pub r#use: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLRelationScalar);
 
 /// py: `_project/project_sql_plan_expressions.py:382`
 pub struct ProjectSQLRelationMembership {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::RelationMembershipExpr>,
-    pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub r#use: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::RelationMembershipExpr>,
+    pub value: Arc<ProjectSQLPlanRef>,
+    pub r#use: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLRelationMembership);
 
 /// py: `_project/project_sql_plan_expressions.py:392`
 pub struct ProjectSQLCapturedField {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CapturedFieldExpr>,
-    pub capture: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::CapturedFieldExpr>,
+    pub capture: Arc<ProjectSQLPlanRef>,
     pub position: i64,
 }
 pyvalue::identity_eq!(ProjectSQLCapturedField);
 
 /// py: `_project/project_sql_plan_expressions.py:405`
 pub struct ProjectSQLCast {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CastExpr>,
-    pub value: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::CastExpr>,
+    pub value: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLCast);
 
 /// py: `_project/project_sql_plan_expressions.py:411`
 pub struct ProjectSQLScalarCall {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CallExpr>,
-    pub callee_symbol: std::sync::Arc<pietto_ir::ir::model::SymbolId>,
-    pub arguments: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::CallExpr>,
+    pub callee_symbol: Arc<pietto_ir::ir::model::SymbolId>,
+    pub arguments: Vec<Arc<ProjectSQLPlanRef>>,
 }
 pyvalue::identity_eq!(ProjectSQLScalarCall);
 
 /// py: `_project/project_sql_plan_expressions.py:418`
 pub struct ProjectSQLListOperation {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::CallExpr>,
-    pub reference: std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>,
-    pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub symbol: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::CallExpr>,
+    pub reference: Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>,
+    pub port: Arc<ProjectSQLPlanRef>,
+    pub symbol: Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
     pub operation: String,
-    pub body: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
-    pub condition: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
+    pub body: Option<Arc<ProjectSQLPlanRef>>,
+    pub condition: Option<Arc<ProjectSQLPlanRef>>,
 }
 pyvalue::identity_eq!(ProjectSQLListOperation);
 
 /// py: `_project/project_sql_plan_expressions.py:436`
 pub struct ProjectSQLElementReference {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression: pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::DottedNameExpr>,
-    pub operation: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Id<pietto_ast::ast_nodes::DottedNameExpr>,
+    pub operation: Arc<ProjectSQLPlanRef>,
     pub position: i64,
 }
 pyvalue::identity_eq!(ProjectSQLElementReference);
 
-/// py: `_project/project_sql_plan_expressions.py:446`
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum ProjectSQLExpression {
-    ProjectSQLLiteral(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLLiteral>,
-    ),
-    ProjectSQLBoundLiteral(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLBoundLiteral>,
-    ),
-    ProjectSQLParameterRead(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLParameterRead>,
-    ),
-    ProjectSQLReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLReference>,
-    ),
-    ProjectSQLJoinedReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLJoinedReference>,
-    ),
-    ProjectSQLMatchReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLMatchReference>,
-    ),
-    ProjectSQLUnary(std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLUnary>),
-    ProjectSQLBinary(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLBinary>,
-    ),
-    ProjectSQLComparison(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLComparison>,
-    ),
-    ProjectSQLIsNull(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLIsNull>,
-    ),
-    ProjectSQLBetween(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLBetween>,
-    ),
-    ProjectSQLConditional(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLConditional>,
-    ),
-    ProjectSQLMembership(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLMembership>,
-    ),
-    ProjectSQLAny(std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLAny>),
-    ProjectSQLAnyReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLAnyReference>,
-    ),
-    ProjectSQLRelationExists(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLRelationExists>,
-    ),
-    ProjectSQLRelationScalar(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLRelationScalar>,
-    ),
-    ProjectSQLRelationMembership(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLRelationMembership>,
-    ),
-    ProjectSQLCapturedField(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLCapturedField>,
-    ),
-    ProjectSQLCast(std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLCast>),
-    ProjectSQLScalarCall(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLScalarCall>,
-    ),
-    ProjectSQLListOperation(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLListOperation>,
-    ),
-    ProjectSQLElementReference(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLElementReference>,
-    ),
-    ProjectSQLResultReference(
-        std::sync::Arc<crate::_project::project_sql_plan_aggregation::ProjectSQLResultReference>,
-    ),
-    ProjectSQLWindowReference(
-        std::sync::Arc<crate::_project::project_sql_plan_windows::ProjectSQLWindowReference>,
-    ),
-    ProjectSQLAggregateArgumentCall(
-        std::sync::Arc<
-            crate::_project::project_sql_plan_aggregation::ProjectSQLAggregateArgumentCall,
-        >,
-    ),
+// The two unions share their base variants, in order. Only the stage
+// expressions need to lift a narrower site into the general site union.
+macro_rules! expression_unions {
+    (base { $($base:ident),+ $(,)? } stages { $($stage:ident => $site:ident),+ $(,)? }) => {
+        /// py: `_project/project_sql_plan_expressions.py:216`
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        pub enum ProjectSQLExpressionBase {
+            $($base(Arc<$base>),)+
+        }
+
+        /// py: `_project/project_sql_plan_expressions.py:446`
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        pub enum ProjectSQLExpression {
+            $($base(Arc<$base>),)+
+            $($stage(Arc<$stage>),)+
+        }
+
+        impl ProjectSQLExpression {
+            pub fn r#ref(&self) -> &Arc<ProjectSQLPlanRef> {
+                match self {
+                    $(Self::$base(value) => &value.r#ref,)+
+                    $(Self::$stage(value) => &value.r#ref,)+
+                }
+            }
+
+            pub fn site(&self) -> ProjectSQLSite {
+                match self {
+                    $(Self::$base(value) => value.site.clone(),)+
+                    $(Self::$stage(value) => ProjectSQLSite::$site(value.site.clone()),)+
+                }
+            }
+
+            pub fn value_type(&self) -> &Arc<pietto_semantic::semantic::model::ValueType> {
+                match self {
+                    $(Self::$base(value) => &value.value_type,)+
+                    $(Self::$stage(value) => &value.value_type,)+
+                }
+            }
+        }
+    };
 }
+
+expression_unions! {
+    base {
+        ProjectSQLLiteral, ProjectSQLBoundLiteral, ProjectSQLParameterRead,
+        ProjectSQLReference, ProjectSQLJoinedReference, ProjectSQLMatchReference,
+        ProjectSQLUnary, ProjectSQLBinary, ProjectSQLComparison,
+        ProjectSQLIsNull, ProjectSQLBetween, ProjectSQLConditional,
+        ProjectSQLMembership, ProjectSQLAny, ProjectSQLAnyReference,
+        ProjectSQLRelationExists, ProjectSQLRelationScalar, ProjectSQLRelationMembership,
+        ProjectSQLCapturedField, ProjectSQLCast, ProjectSQLScalarCall,
+        ProjectSQLListOperation, ProjectSQLElementReference,
+    }
+    stages {
+        ProjectSQLResultReference => ProjectSQLAggregateSite,
+        ProjectSQLWindowReference => ProjectSQLQualifySite,
+        ProjectSQLAggregateArgumentCall => ProjectSQLAggregateSite,
+    }
+}
+
 impl ProjectSQLExpression {
-    /// `expression.ref`.
-    pub fn r#ref(&self) -> &std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef> {
-        match self {
-            Self::ProjectSQLLiteral(v) => &v.r#ref,
-            Self::ProjectSQLBoundLiteral(v) => &v.r#ref,
-            Self::ProjectSQLParameterRead(v) => &v.r#ref,
-            Self::ProjectSQLReference(v) => &v.r#ref,
-            Self::ProjectSQLJoinedReference(v) => &v.r#ref,
-            Self::ProjectSQLMatchReference(v) => &v.r#ref,
-            Self::ProjectSQLUnary(v) => &v.r#ref,
-            Self::ProjectSQLBinary(v) => &v.r#ref,
-            Self::ProjectSQLComparison(v) => &v.r#ref,
-            Self::ProjectSQLIsNull(v) => &v.r#ref,
-            Self::ProjectSQLBetween(v) => &v.r#ref,
-            Self::ProjectSQLConditional(v) => &v.r#ref,
-            Self::ProjectSQLMembership(v) => &v.r#ref,
-            Self::ProjectSQLAny(v) => &v.r#ref,
-            Self::ProjectSQLAnyReference(v) => &v.r#ref,
-            Self::ProjectSQLRelationExists(v) => &v.r#ref,
-            Self::ProjectSQLRelationScalar(v) => &v.r#ref,
-            Self::ProjectSQLRelationMembership(v) => &v.r#ref,
-            Self::ProjectSQLCapturedField(v) => &v.r#ref,
-            Self::ProjectSQLCast(v) => &v.r#ref,
-            Self::ProjectSQLScalarCall(v) => &v.r#ref,
-            Self::ProjectSQLListOperation(v) => &v.r#ref,
-            Self::ProjectSQLElementReference(v) => &v.r#ref,
-            Self::ProjectSQLResultReference(v) => &v.r#ref,
-            Self::ProjectSQLWindowReference(v) => &v.r#ref,
-            Self::ProjectSQLAggregateArgumentCall(v) => &v.r#ref,
-        }
-    }
-    /// `expression.site` (an aggregate or QUALIFY site as its `ProjectSQLSite` member).
-    pub fn site(&self) -> crate::_project::project_sql_plan_expressions::ProjectSQLSite {
-        use crate::_project::project_sql_plan_expressions::ProjectSQLSite as S;
-        match self {
-            Self::ProjectSQLLiteral(v) => v.site.clone(),
-            Self::ProjectSQLBoundLiteral(v) => v.site.clone(),
-            Self::ProjectSQLParameterRead(v) => v.site.clone(),
-            Self::ProjectSQLReference(v) => v.site.clone(),
-            Self::ProjectSQLJoinedReference(v) => v.site.clone(),
-            Self::ProjectSQLMatchReference(v) => v.site.clone(),
-            Self::ProjectSQLUnary(v) => v.site.clone(),
-            Self::ProjectSQLBinary(v) => v.site.clone(),
-            Self::ProjectSQLComparison(v) => v.site.clone(),
-            Self::ProjectSQLIsNull(v) => v.site.clone(),
-            Self::ProjectSQLBetween(v) => v.site.clone(),
-            Self::ProjectSQLConditional(v) => v.site.clone(),
-            Self::ProjectSQLMembership(v) => v.site.clone(),
-            Self::ProjectSQLAny(v) => v.site.clone(),
-            Self::ProjectSQLAnyReference(v) => v.site.clone(),
-            Self::ProjectSQLRelationExists(v) => v.site.clone(),
-            Self::ProjectSQLRelationScalar(v) => v.site.clone(),
-            Self::ProjectSQLRelationMembership(v) => v.site.clone(),
-            Self::ProjectSQLCapturedField(v) => v.site.clone(),
-            Self::ProjectSQLCast(v) => v.site.clone(),
-            Self::ProjectSQLScalarCall(v) => v.site.clone(),
-            Self::ProjectSQLListOperation(v) => v.site.clone(),
-            Self::ProjectSQLElementReference(v) => v.site.clone(),
-            Self::ProjectSQLResultReference(v) => S::ProjectSQLAggregateSite(v.site.clone()),
-            Self::ProjectSQLWindowReference(v) => S::ProjectSQLQualifySite(v.site.clone()),
-            Self::ProjectSQLAggregateArgumentCall(v) => S::ProjectSQLAggregateSite(v.site.clone()),
-        }
-    }
-    /// `expression.value_type`.
-    pub fn value_type(&self) -> &std::sync::Arc<pietto_semantic::semantic::model::ValueType> {
-        match self {
-            Self::ProjectSQLLiteral(v) => &v.value_type,
-            Self::ProjectSQLBoundLiteral(v) => &v.value_type,
-            Self::ProjectSQLParameterRead(v) => &v.value_type,
-            Self::ProjectSQLReference(v) => &v.value_type,
-            Self::ProjectSQLJoinedReference(v) => &v.value_type,
-            Self::ProjectSQLMatchReference(v) => &v.value_type,
-            Self::ProjectSQLUnary(v) => &v.value_type,
-            Self::ProjectSQLBinary(v) => &v.value_type,
-            Self::ProjectSQLComparison(v) => &v.value_type,
-            Self::ProjectSQLIsNull(v) => &v.value_type,
-            Self::ProjectSQLBetween(v) => &v.value_type,
-            Self::ProjectSQLConditional(v) => &v.value_type,
-            Self::ProjectSQLMembership(v) => &v.value_type,
-            Self::ProjectSQLAny(v) => &v.value_type,
-            Self::ProjectSQLAnyReference(v) => &v.value_type,
-            Self::ProjectSQLRelationExists(v) => &v.value_type,
-            Self::ProjectSQLRelationScalar(v) => &v.value_type,
-            Self::ProjectSQLRelationMembership(v) => &v.value_type,
-            Self::ProjectSQLCapturedField(v) => &v.value_type,
-            Self::ProjectSQLCast(v) => &v.value_type,
-            Self::ProjectSQLScalarCall(v) => &v.value_type,
-            Self::ProjectSQLListOperation(v) => &v.value_type,
-            Self::ProjectSQLElementReference(v) => &v.value_type,
-            Self::ProjectSQLResultReference(v) => &v.value_type,
-            Self::ProjectSQLWindowReference(v) => &v.value_type,
-            Self::ProjectSQLAggregateArgumentCall(v) => &v.value_type,
-        }
-    }
     /// `expression.expression`: the AST node this plan value stands for.
-    pub fn expression(&self) -> pietto_ast::ast_nodes::Expr {
+    pub fn expression(&self) -> Expr {
         use crate::py::NameExprOrDottedNameExpr as N;
         use pietto_ast::ast_nodes::Expr as E;
         match self {
@@ -994,9 +713,7 @@ impl ProjectSQLExpression {
         self.expression().raw()
     }
     /// `getattr(expression, "port", None)`.
-    pub fn port(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>> {
+    pub fn port(&self) -> Option<&Arc<ProjectSQLPlanRef>> {
         match self {
             Self::ProjectSQLReference(v) => Some(&v.port),
             Self::ProjectSQLJoinedReference(v) => Some(&v.port),
@@ -1012,38 +729,34 @@ impl ProjectSQLExpression {
 
 /// py: `_project/project_sql_plan_expressions.py:477`
 pub struct ProjectSQLExpressionOperand {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub parent: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub parent: Arc<ProjectSQLPlanRef>,
     pub position: i64,
-    pub child: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub child: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLExpressionOperand);
 
 /// py: `_project/project_sql_plan_expressions.py:486`
 pub struct ProjectSQLStagePort {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub kind: crate::_project::project_sql_plan_expressions::ProjectSQLStagePortKind,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub block: Arc<ProjectSQLPlanRef>,
+    pub kind: ProjectSQLStagePortKind,
     pub key: crate::py::ProjectRowFieldOrLetBindingEtc4210bf,
-    pub source: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub source: Arc<ProjectSQLPlanRef>,
     pub type_evidence: crate::py::ProjectRowFieldOrValueType,
 }
 pyvalue::identity_eq!(ProjectSQLStagePort);
 
 /// py: `_project/project_sql_plan_expressions.py:505`
 pub struct ProjectSQLStageContext {
-    pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub ports:
-        Vec<std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLStagePort>>,
-    pub symbols: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>>,
-    pub _ports: indexmap::IndexMap<
-        std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLStagePort>,
-    >,
+    pub block: Arc<ProjectSQLPlanRef>,
+    pub ports: Vec<Arc<ProjectSQLStagePort>>,
+    pub symbols: Vec<Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>>,
+    pub _ports: indexmap::IndexMap<Arc<ProjectSQLPlanRef>, Arc<ProjectSQLStagePort>>,
     pub _symbols: indexmap::IndexMap<
-        std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-        std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
+        Arc<ProjectSQLPlanRef>,
+        Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>,
     >,
 }
 pyvalue::identity_eq!(ProjectSQLStageContext);
@@ -1051,11 +764,10 @@ impl ProjectSQLStageContext {
     /// py: lines 505-532 (the dataclass `__init__` and its `__post_init__` check).
     #[allow(clippy::mutable_key_type)] // plan refs hash by address (Python identity)
     pub fn new(
-        block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-        ports: Vec<std::sync::Arc<ProjectSQLStagePort>>,
-        symbols: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>>,
+        block: Arc<ProjectSQLPlanRef>,
+        ports: Vec<Arc<ProjectSQLStagePort>>,
+        symbols: Vec<Arc<crate::_project::project_sql_plan::ProjectSQLSymbol>>,
     ) -> Result<Self, crate::_project::project_sql_plan::Raised> {
-        use std::sync::Arc;
         let by_port: indexmap::IndexMap<_, _> =
             ports.iter().map(|p| (p.r#ref.clone(), p.clone())).collect();
         let by_symbol: indexmap::IndexMap<_, _> = symbols
@@ -1087,12 +799,8 @@ impl ProjectSQLStageContext {
     /// py: line 534
     pub fn lookup(
         &self,
-        r#ref: &std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    ) -> Result<
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::ProjectSQLStagePort>,
-        crate::_project::project_sql_plan::Raised,
-    > {
-        use std::sync::Arc;
+        r#ref: &Arc<ProjectSQLPlanRef>,
+    ) -> Result<Arc<ProjectSQLStagePort>, crate::_project::project_sql_plan::Raised> {
         let symbol = self._symbols.get(r#ref);
         let port = self._ports.get(symbol.map_or(r#ref, |s| &s.subject));
         match port {
@@ -1111,96 +819,96 @@ impl ProjectSQLStageContext {
 
 /// py: `_project/project_sql_plan_expressions.py:547`
 pub struct ProjectSQLLetValue {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
     pub site: crate::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSite,
-    pub expression: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub port: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub expression: Arc<ProjectSQLPlanRef>,
+    pub port: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLLetValue);
 
 /// py: `_project/project_sql_plan_expressions.py:555`
 pub struct ProjectSQLFilter {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
     pub site: crate::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtceee0e2,
-    pub predicate: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub retention_effects: Vec<std::sync::Arc<pietto_project_core::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>>,
+    pub predicate: Arc<ProjectSQLPlanRef>,
+    pub retention_effects: Vec<Arc<pietto_project_core::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>>,
 }
 pyvalue::identity_eq!(ProjectSQLFilter);
 
 /// py: `_project/project_sql_plan_expressions.py:569`
 pub struct ProjectSQLExpressionDemand {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub subject: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub site: crate::_project::project_sql_plan_expressions::ProjectSQLSite,
-    pub expression: pietto_ast::ast_nodes::Expr,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub operand_types: Vec<std::sync::Arc<pietto_semantic::semantic::model::ValueType>>,
-    pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub subject: Arc<ProjectSQLPlanRef>,
+    pub site: ProjectSQLSite,
+    pub expression: Expr,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub operand_types: Vec<Arc<pietto_semantic::semantic::model::ValueType>>,
+    pub origin: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLExpressionDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:580`
 pub struct ProjectSQLStageValueDemand {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub subject: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub block: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub subject: Arc<ProjectSQLPlanRef>,
+    pub block: Arc<ProjectSQLPlanRef>,
     pub type_evidence: crate::py::ProjectRowFieldOrValueType,
-    pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub origin: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLStageValueDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:589`
 pub struct ProjectSQLFilterDemand {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub subject: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub subject: Arc<ProjectSQLPlanRef>,
     pub site: crate::py::ProjectSQLExpressionSiteOrProjectSQLJoinedSiteEtceee0e2,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub retention_effects: Vec<std::sync::Arc<pietto_project_core::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>>,
-    pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub retention_effects: Vec<Arc<pietto_project_core::_project::project_joined_row_filter::ProjectJoinedRowRetentionEffect>>,
+    pub origin: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLFilterDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:605`
 pub struct ProjectSQLScopeDemand {
-    pub r#ref: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub subject: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub predecessor: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
-    pub inputs: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
-    pub exports: Vec<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
-    pub origin: std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>,
+    pub r#ref: Arc<ProjectSQLPlanRef>,
+    pub subject: Arc<ProjectSQLPlanRef>,
+    pub predecessor: Arc<ProjectSQLPlanRef>,
+    pub inputs: Vec<Arc<ProjectSQLPlanRef>>,
+    pub exports: Vec<Arc<ProjectSQLPlanRef>>,
+    pub origin: Arc<ProjectSQLPlanRef>,
 }
 pyvalue::identity_eq!(ProjectSQLScopeDemand);
 
 /// py: `_project/project_sql_plan_expressions.py:615`
 pub struct ProjectSQLRowAuthority {
-    pub input_schema: std::sync::Arc<pietto_project_core::_project::model::ProjectRowSchema>,
-    pub let_scope: std::sync::Arc<pietto_project_core::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
-    pub lets: Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleLetBindingFact>>,
-    pub selections: Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>>,
+    pub input_schema: Arc<pietto_project_core::_project::model::ProjectRowSchema>,
+    pub let_scope: Arc<pietto_project_core::_project::let_scope_facts::ProjectRelationLetScopeFacts>,
+    pub lets: Vec<Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleLetBindingFact>>,
+    pub selections: Vec<Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>>,
     pub selected_evidence: Vec<Option<crate::py::ProjectModuleSelectExpressionFactOrProjectNoJoinScalarExpressionEtc5a9c26>>,
-    pub selected_references: Vec<Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>>,
+    pub selected_references: Vec<Vec<Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>>,
     pub r#where: Option<crate::py::ProjectModuleWhereFactOrProjectNoJoinScalarExpression>,
-    pub where_references: Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
+    pub where_references: Vec<Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleExpressionReferenceFact>>,
 }
 pyvalue::identity_eq!(ProjectSQLRowAuthority);
 
 /// py: `_project/project_sql_plan_expressions.py:635`
 pub struct ProjectSQLJoinedRowAuthority {
-    pub binding_environment: std::sync::Arc<pietto_project_core::_project::project_scalar_bindings::ProjectJoinedScalarBindingEnvironment>,
-    pub namespaces: std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedLetNamespaces>,
-    pub lets: Vec<std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedLetValue>>,
-    pub selections: Vec<std::sync::Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>>,
+    pub binding_environment: Arc<pietto_project_core::_project::project_scalar_bindings::ProjectJoinedScalarBindingEnvironment>,
+    pub namespaces: Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedLetNamespaces>,
+    pub lets: Vec<Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedLetValue>>,
+    pub selections: Vec<Arc<pietto_project_core::_project::module_semantic_fact_preservation::ProjectModuleSelectFact>>,
     pub selected_evidence: Vec<Option<crate::py::ProjectConcreteJoinedNamespaceExpressionOrProjectModuleNestedCarryFactEtc5bca2f>>,
     pub selected_references: Vec<Vec<crate::py::ProjectJoinedNamespaceReferenceResolutionOrProjectScalarReferenceResolutionEtc63aa29>>,
-    pub r#where: Option<std::sync::Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedNamespaceExpression>>,
+    pub r#where: Option<Arc<pietto_project_core::_project::project_scalar_namespaces::ProjectConcreteJoinedNamespaceExpression>>,
     pub where_references: Vec<pietto_project_core::_project::project_scalar_namespaces::ProjectJoinedNamespaceReferenceResolution>,
 }
 pyvalue::identity_eq!(ProjectSQLJoinedRowAuthority);
 
 /// py: `_project/project_sql_plan_expressions.py:656`
 pub fn row_authority(
-    ast: &pietto_ast::ast_nodes::Ast,
-    completed: &std::sync::Arc<pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult>,
+    ast: &Ast,
+    completed: &Arc<pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult>,
     entry: &pietto_qbir::_project::project_query_block_ir::ProjectIRConcreteQueryBlockEntry,
 ) -> Result<
     Option<crate::py::ProjectSQLRowAuthorityOrProjectSQLJoinedRowAuthority>,
@@ -1217,7 +925,6 @@ pub fn row_authority(
         ProjectCompletedOutputSource as Output, ProjectFinalOutputRoot as Root,
     };
     use pietto_qbir::_project::project_query_block_ir::ProjectIRConcreteQueryBlockEntry as E;
-    use std::sync::Arc;
     let facts = match entry {
         E::ProjectIRReusedEffectiveOutput(e) => Some(e.semantic_entry.fragment.semantic_facts()),
         E::ProjectIRReboundExistingOutput(e) => Some(e.semantic_entry.fragment.semantic_facts()),
@@ -1420,16 +1127,15 @@ pub fn row_authority(
 pub fn input_keys(
     entry: &pietto_qbir::_project::project_query_block_ir::ProjectIRConcreteQueryBlockEntry,
     authority: &ProjectSQLRowAuthority,
-    ports: &[std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPort>],
+    ports: &[Arc<crate::_project::project_sql_plan::ProjectSQLPort>],
 ) -> Result<
-    Vec<std::sync::Arc<pietto_project_core::_project::model::ProjectRowField>>,
+    Vec<Arc<pietto_project_core::_project::model::ProjectRowField>>,
     crate::_project::project_sql_plan::Raised,
 > {
     use pietto_project_core::_project::project_ir_relational_properties::ProjectIRRelationalRowOutput as Rel;
     use pietto_qbir::_project::project_query_block_ir::{
         ProjectIRActiveRowOutput as Active, ProjectIRConcreteQueryBlockEntry as E,
     };
-    use std::sync::Arc;
     let E::ProjectIRReboundExistingOutput(entry) = entry else {
         return Ok(ports
             .iter()
@@ -1467,13 +1173,10 @@ pub fn input_keys(
 
 /// py: `_project/project_sql_plan_expressions.py:804`
 pub fn evidence_types(
-    ast: &pietto_ast::ast_nodes::Ast,
-    evidence: &crate::_project::project_sql_plan_expressions::ProjectSQLScalarEvidence,
+    ast: &Ast,
+    evidence: &ProjectSQLScalarEvidence,
 ) -> Result<
-    indexmap::IndexMap<
-        pietto_ast::ast_nodes::Expr,
-        std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    >,
+    indexmap::IndexMap<Expr, Arc<pietto_semantic::semantic::model::ValueType>>,
     crate::_project::project_sql_plan::Raised,
 > {
     use crate::_project::project_sql_plan_aggregation::Evidence as A;
@@ -1517,9 +1220,9 @@ pub fn evidence_types(
 /// namespace resolution, clause dependency, satisfying references); a window reference reads
 /// `windows::reference_expression` and a join-condition reference its `expression` directly.
 pub fn reference_expression(
-    ast: &pietto_ast::ast_nodes::Ast,
+    ast: &Ast,
     reference: &crate::_project::project_sql_plan_aggregation::Reference,
-) -> Result<pietto_ast::ast_nodes::Expr, crate::_project::project_sql_plan::Raised> {
+) -> Result<Expr, crate::_project::project_sql_plan::Raised> {
     crate::_project::project_sql_plan_aggregation::_reference_expression(ast, reference)
 }
 
@@ -1582,7 +1285,7 @@ pub fn reference_key(
 
 /// py: `_project/project_sql_plan_expressions.py:876`
 pub fn stage_key_label(
-    ast: &pietto_ast::ast_nodes::Ast,
+    ast: &Ast,
     key: &crate::_project::project_sql_plan_windows::StageKey,
 ) -> Result<String, crate::_project::project_sql_plan::Raised> {
     use crate::_project::project_sql_plan::Raised;
@@ -1616,15 +1319,10 @@ pub fn stage_key_label(
 
 /// py: `_project/project_sql_plan_expressions.py:910`
 pub fn list_parts(
-    ast: &pietto_ast::ast_nodes::Ast,
-    expression: pietto_ast::ast_nodes::Expr,
-    nested: &dyn Fn(pietto_ast::ast_nodes::Expr) -> bool,
-) -> Option<(
-    String,
-    pietto_ast::ast_nodes::Expr,
-    Option<pietto_ast::ast_nodes::Expr>,
-    Option<pietto_ast::ast_nodes::Expr>,
-)> {
+    ast: &Ast,
+    expression: Expr,
+    nested: &dyn Fn(Expr) -> bool,
+) -> Option<(String, Expr, Option<Expr>, Option<Expr>)> {
     use pietto_ast::ast_nodes::{Expr, NameOrDotted};
     let Expr::CallExpr(id) = expression else {
         return None;
@@ -1633,11 +1331,7 @@ pub fn list_parts(
         pietto_semantic::semantic::aggregates::list_generator_of(ast, expression)
     {
         let generator = ast.get(generator);
-        let read = Expr::DottedNameExpr(
-            generator
-                .source_read
-                .expect("list_generator_of keeps a generator with a source read"),
-        );
+        let read = Expr::DottedNameExpr(generator.source_read?);
         let any = matches!(ast.get(id).callee, NameOrDotted::NameExpr(name) if ast.get(name).name == "any");
         return Some(if any {
             ("any".to_owned(), read, Some(generator.body), None)
@@ -1665,10 +1359,10 @@ pub fn list_parts(
 
 /// py: `_project/project_sql_plan_expressions.py:939`
 pub fn scalar_children(
-    ast: &pietto_ast::ast_nodes::Ast,
-    expression: pietto_ast::ast_nodes::Expr,
-    nested: &dyn Fn(pietto_ast::ast_nodes::Expr) -> bool,
-) -> Result<Vec<pietto_ast::ast_nodes::Expr>, crate::_project::project_sql_plan::Raised> {
+    ast: &Ast,
+    expression: Expr,
+    nested: &dyn Fn(Expr) -> bool,
+) -> Result<Vec<Expr>, crate::_project::project_sql_plan::Raised> {
     #[cfg(test)]
     crate::_project::project_sql_plan_requirements::calls::hit("row.scalar_children");
     #[cfg(test)]
@@ -1714,11 +1408,11 @@ pub fn scalar_children(
 
 /// py: `_project/project_sql_plan_expressions.py:968`
 pub fn scalar_nodes(
-    ast: &pietto_ast::ast_nodes::Ast,
-    expression: pietto_ast::ast_nodes::Expr,
-    leaves: &[pietto_ast::ast_nodes::Expr],
-    nested: &dyn Fn(pietto_ast::ast_nodes::Expr) -> bool,
-) -> Result<Vec<pietto_ast::ast_nodes::Expr>, crate::_project::project_sql_plan::Raised> {
+    ast: &Ast,
+    expression: Expr,
+    leaves: &[Expr],
+    nested: &dyn Fn(Expr) -> bool,
+) -> Result<Vec<Expr>, crate::_project::project_sql_plan::Raised> {
     #[cfg(test)]
     crate::_project::project_sql_plan_requirements::calls::hit("row.scalar_nodes");
     #[cfg(test)]
@@ -1743,12 +1437,12 @@ pub fn scalar_nodes(
 ///
 /// Keyed by the read's node identity (Python's `id(leaf)`). `leaves` are not walked into.
 pub fn element_reads(
-    ast: &pietto_ast::ast_nodes::Ast,
-    expression: pietto_ast::ast_nodes::Expr,
-    leaves: &[pietto_ast::ast_nodes::Expr],
-    nested: &dyn Fn(pietto_ast::ast_nodes::Expr) -> bool,
+    ast: &Ast,
+    expression: Expr,
+    leaves: &[Expr],
+    nested: &dyn Fn(Expr) -> bool,
 ) -> Result<
-    indexmap::IndexMap<pietto_ast::ast_nodes::NodeId, (pietto_ast::ast_nodes::Expr, String)>,
+    indexmap::IndexMap<pietto_ast::ast_nodes::NodeId, (Expr, String)>,
     crate::_project::project_sql_plan::Raised,
 > {
     use pietto_ast::ast_nodes::Expr;
@@ -1786,22 +1480,17 @@ pyvalue::identity_eq!(CompiledExpressionPrimitive);
 /// py: `_project/project_sql_plan_expressions.py:1019`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CompiledPlanValue {
-    CompiledLiteral(std::sync::Arc<crate::_project::project_sql_plan_expressions::CompiledLiteral>),
-    CompiledBoundLiteral(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::CompiledBoundLiteral>,
-    ),
-    CompiledParameterRead(
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::CompiledParameterRead>,
-    ),
-    CompiledPlanValueBase(std::sync::Arc<CompiledPlanValueBase>),
+    CompiledLiteral(Arc<CompiledLiteral>),
+    CompiledBoundLiteral(Arc<CompiledBoundLiteral>),
+    CompiledParameterRead(Arc<CompiledParameterRead>),
+    CompiledPlanValueBase(Arc<CompiledPlanValueBase>),
 }
 impl CompiledPlanValue {
     /// `value.ref`.
     pub fn r#ref(
         &self,
-    ) -> &std::sync::Arc<
-        pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-    > {
+    ) -> &Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>
+    {
         match self {
             Self::CompiledLiteral(v) => &v.r#ref,
             Self::CompiledBoundLiteral(v) => &v.r#ref,
@@ -1810,7 +1499,7 @@ impl CompiledPlanValue {
         }
     }
     /// `value.value_type`.
-    pub fn value_type(&self) -> &std::sync::Arc<pietto_semantic::semantic::model::ValueType> {
+    pub fn value_type(&self) -> &Arc<pietto_semantic::semantic::model::ValueType> {
         match self {
             Self::CompiledLiteral(v) => &v.value_type,
             Self::CompiledBoundLiteral(v) => &v.value_type,
@@ -1819,7 +1508,7 @@ impl CompiledPlanValue {
         }
     }
     /// `value.expression`.
-    pub fn expression(&self) -> &std::sync::Arc<CompiledExpressionPrimitive> {
+    pub fn expression(&self) -> &Arc<CompiledExpressionPrimitive> {
         match self {
             Self::CompiledLiteral(v) => &v.expression,
             Self::CompiledBoundLiteral(v) => &v.expression,
@@ -1831,52 +1520,37 @@ impl CompiledPlanValue {
 /// The base class's own instances.
 #[derive(Debug)]
 pub struct CompiledPlanValueBase {
-    pub r#ref: std::sync::Arc<
-        pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-    >,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression:
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::CompiledExpressionPrimitive>,
-    pub operands: Vec<
-        std::sync::Arc<
-            pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-        >,
-    >,
+    pub r#ref:
+        Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Arc<CompiledExpressionPrimitive>,
+    pub operands:
+        Vec<Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>>,
 }
 pyvalue::identity_eq!(CompiledPlanValueBase);
 
 /// py: `_project/project_sql_plan_expressions.py:1027`
 #[derive(Debug)]
 pub struct CompiledLiteral {
-    pub r#ref: std::sync::Arc<
-        pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-    >,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression:
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::CompiledExpressionPrimitive>,
-    pub operands: Vec<
-        std::sync::Arc<
-            pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-        >,
-    >,
+    pub r#ref:
+        Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Arc<CompiledExpressionPrimitive>,
+    pub operands:
+        Vec<Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>>,
 }
 pyvalue::identity_eq!(CompiledLiteral);
 
 /// py: `_project/project_sql_plan_expressions.py:1032`
 #[derive(Debug)]
 pub struct CompiledBoundLiteral {
-    pub r#ref: std::sync::Arc<
-        pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-    >,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression:
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::CompiledExpressionPrimitive>,
-    pub operands: Vec<
-        std::sync::Arc<
-            pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-        >,
-    >,
-    pub r#use: std::sync::Arc<crate::_project::project_sql_plan::CompiledBindUse>,
+    pub r#ref:
+        Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Arc<CompiledExpressionPrimitive>,
+    pub operands:
+        Vec<Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>>,
+    pub r#use: Arc<crate::_project::project_sql_plan::CompiledBindUse>,
 }
 pyvalue::identity_eq!(CompiledBoundLiteral);
 
@@ -1894,17 +1568,12 @@ pyvalue::identity_eq!(CompiledQueryParameter);
 /// py: `_project/project_sql_plan_expressions.py:1048`
 #[derive(Debug)]
 pub struct CompiledParameterRead {
-    pub r#ref: std::sync::Arc<
-        pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-    >,
-    pub value_type: std::sync::Arc<pietto_semantic::semantic::model::ValueType>,
-    pub expression:
-        std::sync::Arc<crate::_project::project_sql_plan_expressions::CompiledExpressionPrimitive>,
-    pub operands: Vec<
-        std::sync::Arc<
-            pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference,
-        >,
-    >,
-    pub parameter: std::sync::Arc<CompiledQueryParameter>,
+    pub r#ref:
+        Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>,
+    pub value_type: Arc<pietto_semantic::semantic::model::ValueType>,
+    pub expression: Arc<CompiledExpressionPrimitive>,
+    pub operands:
+        Vec<Arc<pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference>>,
+    pub parameter: Arc<CompiledQueryParameter>,
 }
 pyvalue::identity_eq!(CompiledParameterRead);

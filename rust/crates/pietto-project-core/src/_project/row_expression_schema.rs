@@ -85,163 +85,67 @@ pub const _KNOWN_EXPRESSIONS: &[NodeKind] = &[
     NodeKind::GeneratorExpr,
 ];
 
-/// py: `_project/row_expression_schema.py:105`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectExpressionSchemaStatus {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `DEFERRED`
-    Deferred,
-    /// `BLOCKED`
-    Blocked,
-}
-impl ProjectExpressionSchemaStatus {
-    pub const ALL: &'static [Self] =
-        &[Self::Concrete, Self::Unknown, Self::Deferred, Self::Blocked];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectExpressionSchemaStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectExpressionSchemaStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/row_expression_schema.py:105`
+    ProjectExpressionSchemaStatus {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `DEFERRED`
+        Deferred = "deferred",
+        /// `BLOCKED`
+        Blocked = "blocked",
     }
 }
 
-/// py: `_project/row_expression_schema.py:114`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectExpressionSchemaReason {
-    /// `DIRECT_FIELD`
-    DirectField,
-    /// `RENAMED_PROJECTION`
-    RenamedProjection,
-    /// `KNOWN_EXPRESSION_VALUE`
-    KnownExpressionValue,
-    /// `KNOWN_LET_VALUE`
-    KnownLetValue,
-    /// `MISSING_VALUE_TYPE`
-    MissingValueType,
-    /// `UNKNOWN_VALUE_TYPE`
-    UnknownValueType,
-    /// `UPSTREAM_UNKNOWN`
-    UpstreamUnknown,
-    /// `UPSTREAM_DEFERRED`
-    UpstreamDeferred,
-    /// `UPSTREAM_BLOCKED`
-    UpstreamBlocked,
-    /// `AGGREGATE_OR_GROUPED_DEFERRED`
-    AggregateOrGroupedDeferred,
-    /// `MISSING_INPUT_FIELD`
-    MissingInputField,
-    /// `UNAVAILABLE_PROJECT_TYPE`
-    UnavailableProjectType,
-}
-impl ProjectExpressionSchemaReason {
-    pub const ALL: &'static [Self] = &[
-        Self::DirectField,
-        Self::RenamedProjection,
-        Self::KnownExpressionValue,
-        Self::KnownLetValue,
-        Self::MissingValueType,
-        Self::UnknownValueType,
-        Self::UpstreamUnknown,
-        Self::UpstreamDeferred,
-        Self::UpstreamBlocked,
-        Self::AggregateOrGroupedDeferred,
-        Self::MissingInputField,
-        Self::UnavailableProjectType,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DirectField => "direct_field",
-            Self::RenamedProjection => "renamed_projection",
-            Self::KnownExpressionValue => "known_expression_value",
-            Self::KnownLetValue => "known_let_value",
-            Self::MissingValueType => "missing_value_type",
-            Self::UnknownValueType => "unknown_value_type",
-            Self::UpstreamUnknown => "upstream_unknown",
-            Self::UpstreamDeferred => "upstream_deferred",
-            Self::UpstreamBlocked => "upstream_blocked",
-            Self::AggregateOrGroupedDeferred => "aggregate_grouped_deferred",
-            Self::MissingInputField => "missing_input_field",
-            Self::UnavailableProjectType => "unavailable_project_type",
-        }
-    }
-}
-impl PartialOrd for ProjectExpressionSchemaReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectExpressionSchemaReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/row_expression_schema.py:114`
+    ProjectExpressionSchemaReason {
+        /// `DIRECT_FIELD`
+        DirectField = "direct_field",
+        /// `RENAMED_PROJECTION`
+        RenamedProjection = "renamed_projection",
+        /// `KNOWN_EXPRESSION_VALUE`
+        KnownExpressionValue = "known_expression_value",
+        /// `KNOWN_LET_VALUE`
+        KnownLetValue = "known_let_value",
+        /// `MISSING_VALUE_TYPE`
+        MissingValueType = "missing_value_type",
+        /// `UNKNOWN_VALUE_TYPE`
+        UnknownValueType = "unknown_value_type",
+        /// `UPSTREAM_UNKNOWN`
+        UpstreamUnknown = "upstream_unknown",
+        /// `UPSTREAM_DEFERRED`
+        UpstreamDeferred = "upstream_deferred",
+        /// `UPSTREAM_BLOCKED`
+        UpstreamBlocked = "upstream_blocked",
+        /// `AGGREGATE_OR_GROUPED_DEFERRED`
+        AggregateOrGroupedDeferred = "aggregate_grouped_deferred",
+        /// `MISSING_INPUT_FIELD`
+        MissingInputField = "missing_input_field",
+        /// `UNAVAILABLE_PROJECT_TYPE`
+        UnavailableProjectType = "unavailable_project_type",
     }
 }
 
-/// py: `_project/row_expression_schema.py:131`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectExpressionSchemaOriginKind {
-    /// `SOURCE_FIELD`
-    SourceField,
-    /// `DIRECT_PROJECTION`
-    DirectProjection,
-    /// `RENAMED_PROJECTION`
-    RenamedProjection,
-    /// `DERIVED_EXPRESSION`
-    DerivedExpression,
-    /// `LET_DERIVED`
-    LetDerived,
-    /// `AGGREGATE`
-    Aggregate,
-    /// `UNKNOWN`
-    Unknown,
-}
-impl ProjectExpressionSchemaOriginKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SourceField,
-        Self::DirectProjection,
-        Self::RenamedProjection,
-        Self::DerivedExpression,
-        Self::LetDerived,
-        Self::Aggregate,
-        Self::Unknown,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SourceField => "source_field",
-            Self::DirectProjection => "direct_projection",
-            Self::RenamedProjection => "renamed_projection",
-            Self::DerivedExpression => "derived_expression",
-            Self::LetDerived => "let_derived",
-            Self::Aggregate => "aggregate",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-impl PartialOrd for ProjectExpressionSchemaOriginKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectExpressionSchemaOriginKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/row_expression_schema.py:131`
+    ProjectExpressionSchemaOriginKind {
+        /// `SOURCE_FIELD`
+        SourceField = "source_field",
+        /// `DIRECT_PROJECTION`
+        DirectProjection = "direct_projection",
+        /// `RENAMED_PROJECTION`
+        RenamedProjection = "renamed_projection",
+        /// `DERIVED_EXPRESSION`
+        DerivedExpression = "derived_expression",
+        /// `LET_DERIVED`
+        LetDerived = "let_derived",
+        /// `AGGREGATE`
+        Aggregate = "aggregate",
+        /// `UNKNOWN`
+        Unknown = "unknown",
     }
 }
 

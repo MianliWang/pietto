@@ -294,131 +294,51 @@ fn location_key(diagnostic: &Diagnostic) -> SpanKey {
     (location.path.clone(), location.line, location.column)
 }
 
-/// py: `_project/aggregate_grouped_clause_facts.py:128`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRelationClauseDependencyKind {
-    /// `GROUP_KEY_INPUT`
-    GroupKeyInput,
-    /// `SATISFYING_OUTPUT`
-    SatisfyingOutput,
-    /// `GROUPED_ORDER_OUTPUT`
-    GroupedOrderOutput,
-}
-impl ProjectRelationClauseDependencyKind {
-    pub const ALL: &'static [Self] = &[
-        Self::GroupKeyInput,
-        Self::SatisfyingOutput,
-        Self::GroupedOrderOutput,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::GroupKeyInput => "group_key_input",
-            Self::SatisfyingOutput => "satisfying_output",
-            Self::GroupedOrderOutput => "grouped_order_output",
-        }
-    }
-}
-impl PartialOrd for ProjectRelationClauseDependencyKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRelationClauseDependencyKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/aggregate_grouped_clause_facts.py:128`
+    ProjectRelationClauseDependencyKind {
+        /// `GROUP_KEY_INPUT`
+        GroupKeyInput = "group_key_input",
+        /// `SATISFYING_OUTPUT`
+        SatisfyingOutput = "satisfying_output",
+        /// `GROUPED_ORDER_OUTPUT`
+        GroupedOrderOutput = "grouped_order_output",
     }
 }
 
-/// py: `_project/aggregate_grouped_clause_facts.py:136`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectAggregateGroupedClauseReadinessStatus {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `DEFERRED`
-    Deferred,
-    /// `BLOCKED`
-    Blocked,
-}
-impl ProjectAggregateGroupedClauseReadinessStatus {
-    pub const ALL: &'static [Self] =
-        &[Self::Concrete, Self::Unknown, Self::Deferred, Self::Blocked];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectAggregateGroupedClauseReadinessStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectAggregateGroupedClauseReadinessStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/aggregate_grouped_clause_facts.py:136`
+    ProjectAggregateGroupedClauseReadinessStatus {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `DEFERRED`
+        Deferred = "deferred",
+        /// `BLOCKED`
+        Blocked = "blocked",
     }
 }
 
-/// py: `_project/aggregate_grouped_clause_facts.py:145`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectAggregateGroupedClauseReadinessReason {
-    /// `CLAUSES_READY`
-    ClausesReady,
-    /// `SCHEMA_FINALIZATION_NON_CONCRETE`
-    SchemaFinalizationNonConcrete,
-    /// `UNAVAILABLE_CLAUSE_DEPENDENCY`
-    UnavailableClauseDependency,
-    /// `INVALID_CLAUSE_OUTPUT_REFERENCE`
-    InvalidClauseOutputReference,
-    /// `INVALID_CLAUSE_EXPRESSION`
-    InvalidClauseExpression,
-    /// `UNSUPPORTED_CLAUSE_FAMILY`
-    UnsupportedClauseFamily,
-    /// `MISSING_REQUIRED_CLAUSE_FACT`
-    MissingRequiredClauseFact,
-    /// `CONFLICTING_CLAUSE_FACTS`
-    ConflictingClauseFacts,
-}
-impl ProjectAggregateGroupedClauseReadinessReason {
-    pub const ALL: &'static [Self] = &[
-        Self::ClausesReady,
-        Self::SchemaFinalizationNonConcrete,
-        Self::UnavailableClauseDependency,
-        Self::InvalidClauseOutputReference,
-        Self::InvalidClauseExpression,
-        Self::UnsupportedClauseFamily,
-        Self::MissingRequiredClauseFact,
-        Self::ConflictingClauseFacts,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ClausesReady => "clauses_ready",
-            Self::SchemaFinalizationNonConcrete => "schema_finalization_non_concrete",
-            Self::UnavailableClauseDependency => "unavailable_clause_dependency",
-            Self::InvalidClauseOutputReference => "invalid_clause_output_reference",
-            Self::InvalidClauseExpression => "invalid_clause_expression",
-            Self::UnsupportedClauseFamily => "unsupported_clause_family",
-            Self::MissingRequiredClauseFact => "missing_required_clause_fact",
-            Self::ConflictingClauseFacts => "conflicting_clause_facts",
-        }
-    }
-}
-impl PartialOrd for ProjectAggregateGroupedClauseReadinessReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectAggregateGroupedClauseReadinessReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/aggregate_grouped_clause_facts.py:145`
+    ProjectAggregateGroupedClauseReadinessReason {
+        /// `CLAUSES_READY`
+        ClausesReady = "clauses_ready",
+        /// `SCHEMA_FINALIZATION_NON_CONCRETE`
+        SchemaFinalizationNonConcrete = "schema_finalization_non_concrete",
+        /// `UNAVAILABLE_CLAUSE_DEPENDENCY`
+        UnavailableClauseDependency = "unavailable_clause_dependency",
+        /// `INVALID_CLAUSE_OUTPUT_REFERENCE`
+        InvalidClauseOutputReference = "invalid_clause_output_reference",
+        /// `INVALID_CLAUSE_EXPRESSION`
+        InvalidClauseExpression = "invalid_clause_expression",
+        /// `UNSUPPORTED_CLAUSE_FAMILY`
+        UnsupportedClauseFamily = "unsupported_clause_family",
+        /// `MISSING_REQUIRED_CLAUSE_FACT`
+        MissingRequiredClauseFact = "missing_required_clause_fact",
+        /// `CONFLICTING_CLAUSE_FACTS`
+        ConflictingClauseFacts = "conflicting_clause_facts",
     }
 }
 

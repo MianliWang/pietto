@@ -132,31 +132,12 @@ impl ProjectIRRowShape {
     }
 }
 
-/// py: `_project/project_ir_properties.py:105`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRStageRowCheckpointKind {
-    Input,
-    BaseResult,
-    Final,
-}
-impl ProjectIRStageRowCheckpointKind {
-    pub const ALL: &'static [Self] = &[Self::Input, Self::BaseResult, Self::Final];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Input => "input",
-            Self::BaseResult => "base_result",
-            Self::Final => "final",
-        }
-    }
-}
-impl PartialOrd for ProjectIRStageRowCheckpointKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRStageRowCheckpointKind {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_properties.py:105`
+    ProjectIRStageRowCheckpointKind {
+        Input = "input",
+        BaseResult = "base_result",
+        Final = "final",
     }
 }
 
@@ -1176,62 +1157,38 @@ impl ProjectIRRequiredRowShape {
 /// py: `_project/project_ir_properties.py:754`
 pub type ProjectIRRequiredInputProperty = Arc<ProjectIRRequiredRowShape>;
 
-macro_rules! evidence_enum {
-    ($(#[$m:meta])* $name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
-        $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $name { $($variant),+ }
-        impl $name {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
-            pub fn value(self) -> &'static str {
-                match self { $(Self::$variant => $value),+ }
-            }
-        }
-        impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for $name {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.value().cmp(other.value())
-            }
-        }
-    };
-}
-
-evidence_enum!(
+crate::project_str_enum! {
     /// py: `_project/project_ir_properties.py:757`
     ProjectIRDeterminismEvidence {
         Unknown = "unknown",
         Deterministic = "deterministic",
         Volatile = "volatile",
     }
-);
-evidence_enum!(
+}
+crate::project_str_enum! {
     /// py: `_project/project_ir_properties.py:765`
     ProjectIRErrorBehaviorEvidence {
         Unknown = "unknown",
         MayError = "may_error",
         CannotError = "cannot_error",
     }
-);
-evidence_enum!(
+}
+crate::project_str_enum! {
     /// py: `_project/project_ir_properties.py:773`
     ProjectIRSideEffectEvidence {
         Unknown = "unknown",
         HasSideEffects = "has_side_effects",
         SideEffectFree = "side_effect_free",
     }
-);
-evidence_enum!(
+}
+crate::project_str_enum! {
     /// py: `_project/project_ir_properties.py:781`
     ProjectIREvaluationCountEvidence {
         Unknown = "unknown",
         Sensitive = "sensitive",
         Insensitive = "insensitive",
     }
-);
+}
 
 /// py: `_project/project_ir_properties.py:790`
 #[derive(Clone, PartialEq, Eq)]

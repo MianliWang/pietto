@@ -14,35 +14,15 @@ fn value_error(message: &str) -> PyError {
     }
 }
 
-/// py: `_project/module_carrier.py:16`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectCompilationMode {
-    /// `LEGACY_FLAT`
-    LegacyFlat,
-    /// `EXPLICIT_MODULES`
-    ExplicitModules,
-    /// `PACKAGE_ROOT`
-    PackageRoot,
-}
-impl ProjectCompilationMode {
-    pub const ALL: &'static [Self] = &[Self::LegacyFlat, Self::ExplicitModules, Self::PackageRoot];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LegacyFlat => "legacy_flat",
-            Self::ExplicitModules => "explicit_modules",
-            Self::PackageRoot => "package_root",
-        }
-    }
-}
-impl PartialOrd for ProjectCompilationMode {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectCompilationMode {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_carrier.py:16`
+    ProjectCompilationMode {
+        /// `LEGACY_FLAT`
+        LegacyFlat = "legacy_flat",
+        /// `EXPLICIT_MODULES`
+        ExplicitModules = "explicit_modules",
+        /// `PACKAGE_ROOT`
+        PackageRoot = "package_root",
     }
 }
 

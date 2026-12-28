@@ -117,51 +117,21 @@ pub enum Witness {
     ),
 }
 
-/// py: `_project/project_sql_plan_sets.py:102`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLSetDemandKind {
-    /// `OPERATION`
-    Operation,
-    /// `PROPERTIES`
-    Properties,
-    /// `COMPARISON`
-    Comparison,
-    /// `OPERAND`
-    Operand,
-    /// `INPUT`
-    Input,
-    /// `COLUMN`
-    Column,
-}
-impl ProjectSQLSetDemandKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Operation,
-        Self::Properties,
-        Self::Comparison,
-        Self::Operand,
-        Self::Input,
-        Self::Column,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Operation => "set_operation_quantifier_multiplicity_and_membership",
-            Self::Properties => "set_properties_and_row_domain",
-            Self::Comparison => "set_whole_row_equivalence",
-            Self::Operand => "set_operand_membership",
-            Self::Input => "set_input_type_null_and_representation",
-            Self::Column => "set_positional_column_and_value_sources",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLSetDemandKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLSetDemandKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_sets.py:102`
+    ProjectSQLSetDemandKind {
+        /// `OPERATION`
+        Operation = "set_operation_quantifier_multiplicity_and_membership",
+        /// `PROPERTIES`
+        Properties = "set_properties_and_row_domain",
+        /// `COMPARISON`
+        Comparison = "set_whole_row_equivalence",
+        /// `OPERAND`
+        Operand = "set_operand_membership",
+        /// `INPUT`
+        Input = "set_input_type_null_and_representation",
+        /// `COLUMN`
+        Column = "set_positional_column_and_value_sources",
     }
 }
 

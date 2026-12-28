@@ -59,47 +59,19 @@ pub struct ProjectSQLUnnest {
 }
 pyvalue::identity_eq!(ProjectSQLUnnest);
 
-/// py: `_project/project_sql_plan_nested.py:90`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLCollectionDemandKind {
-    /// `COLLECT`
-    Collect,
-    /// `COLLECT_ORDER`
-    CollectOrder,
-    /// `COLLECT_EXPORT`
-    CollectExport,
-    /// `UNNEST_ROWS`
-    UnnestRows,
-    /// `UNNEST_SOURCE`
-    UnnestSource,
-}
-impl ProjectSQLCollectionDemandKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Collect,
-        Self::CollectOrder,
-        Self::CollectExport,
-        Self::UnnestRows,
-        Self::UnnestSource,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Collect => "collect_completed_bag_per_parent_row",
-            Self::CollectOrder => "collect_element_order_from_producer_order",
-            Self::CollectExport => "collect_container_and_child_fields",
-            Self::UnnestRows => "unnest_child_rows_and_left_placeholder",
-            Self::UnnestSource => "unnest_source_field_and_children",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLCollectionDemandKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLCollectionDemandKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_nested.py:90`
+    ProjectSQLCollectionDemandKind {
+        /// `COLLECT`
+        Collect = "collect_completed_bag_per_parent_row",
+        /// `COLLECT_ORDER`
+        CollectOrder = "collect_element_order_from_producer_order",
+        /// `COLLECT_EXPORT`
+        CollectExport = "collect_container_and_child_fields",
+        /// `UNNEST_ROWS`
+        UnnestRows = "unnest_child_rows_and_left_placeholder",
+        /// `UNNEST_SOURCE`
+        UnnestSource = "unnest_source_field_and_children",
     }
 }
 

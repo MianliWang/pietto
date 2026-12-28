@@ -42,47 +42,19 @@ use crate::_project::project_phase62_verification::{
 use crate::_project::project_relationship_uses::ProjectJoinUseState;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652;
 
-/// py: `_project/project_query_block.py:48`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectQueryBlockNonConcreteReason {
-    /// `LEGACY_FLAT_MODE`
-    LegacyFlatMode,
-    /// `PACKAGE_ROOT_MODE`
-    PackageRootMode,
-    /// `RELATION_SOURCE_NON_CONCRETE`
-    RelationSourceNonConcrete,
-    /// `PHASE62_VERIFICATION_INVALID`
-    Phase62VerificationInvalid,
-    /// `JOIN_REGION_NON_CONCRETE`
-    JoinRegionNonConcrete,
-}
-impl ProjectQueryBlockNonConcreteReason {
-    pub const ALL: &'static [Self] = &[
-        Self::LegacyFlatMode,
-        Self::PackageRootMode,
-        Self::RelationSourceNonConcrete,
-        Self::Phase62VerificationInvalid,
-        Self::JoinRegionNonConcrete,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LegacyFlatMode => "legacy_flat_mode",
-            Self::PackageRootMode => "package_root_mode",
-            Self::RelationSourceNonConcrete => "relation_source_non_concrete",
-            Self::Phase62VerificationInvalid => "phase62_verification_invalid",
-            Self::JoinRegionNonConcrete => "join_region_non_concrete",
-        }
-    }
-}
-impl PartialOrd for ProjectQueryBlockNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectQueryBlockNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_query_block.py:48`
+    ProjectQueryBlockNonConcreteReason {
+        /// `LEGACY_FLAT_MODE`
+        LegacyFlatMode = "legacy_flat_mode",
+        /// `PACKAGE_ROOT_MODE`
+        PackageRootMode = "package_root_mode",
+        /// `RELATION_SOURCE_NON_CONCRETE`
+        RelationSourceNonConcrete = "relation_source_non_concrete",
+        /// `PHASE62_VERIFICATION_INVALID`
+        Phase62VerificationInvalid = "phase62_verification_invalid",
+        /// `JOIN_REGION_NON_CONCRETE`
+        JoinRegionNonConcrete = "join_region_non_concrete",
     }
 }
 

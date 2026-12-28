@@ -308,8 +308,12 @@ def _rust_adapters(*families: str) -> list[Path]:
 
 
 def _rust_code(path: Path) -> str:
-    """The source without its comments, which may name what the code must not use."""
-    return re.sub(r"//[^\n]*", "", path.read_text(encoding="utf-8"))
+    """Read an owner and its submodules on both sides of the adapter boundary."""
+    files = (path, *sorted(path.with_suffix("").rglob("*.rs")))
+    # Comments may name what the code must not use.
+    return "\n".join(
+        re.sub(r"//[^\n]*", "", file.read_text(encoding="utf-8")) for file in files
+    )
 
 
 def test_the_adapters_name_no_compiled_join_derivation() -> None:

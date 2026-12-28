@@ -203,51 +203,21 @@ impl ProjectIRRelationalRowOutput {
     }
 }
 
-/// py: `_project/project_ir_relational_properties.py:78`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRGrainComparisonStatus {
-    /// `EQUAL`
-    Equal,
-    /// `LEFT_FINER`
-    LeftFiner,
-    /// `RIGHT_FINER`
-    RightFiner,
-    /// `INCOMPARABLE`
-    Incomparable,
-    /// `UNKNOWN`
-    Unknown,
-    /// `CONFLICT`
-    Conflict,
-}
-impl ProjectIRGrainComparisonStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::Equal,
-        Self::LeftFiner,
-        Self::RightFiner,
-        Self::Incomparable,
-        Self::Unknown,
-        Self::Conflict,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Equal => "equal",
-            Self::LeftFiner => "left_finer",
-            Self::RightFiner => "right_finer",
-            Self::Incomparable => "incomparable",
-            Self::Unknown => "unknown",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-impl PartialOrd for ProjectIRGrainComparisonStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRGrainComparisonStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_relational_properties.py:78`
+    ProjectIRGrainComparisonStatus {
+        /// `EQUAL`
+        Equal = "equal",
+        /// `LEFT_FINER`
+        LeftFiner = "left_finer",
+        /// `RIGHT_FINER`
+        RightFiner = "right_finer",
+        /// `INCOMPARABLE`
+        Incomparable = "incomparable",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `CONFLICT`
+        Conflict = "conflict",
     }
 }
 
@@ -509,32 +479,13 @@ pub struct ProjectIROutputStrictClosure {
     pub witness: Vec<Arc<ProjectIROutputFDProofStep>>,
 }
 
-/// py: `_project/project_ir_relational_properties.py:232`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIROutputDeterminationStatus {
-    /// `PROVEN`
-    Proven,
-    /// `NOT_PROVEN`
-    NotProven,
-}
-impl ProjectIROutputDeterminationStatus {
-    pub const ALL: &'static [Self] = &[Self::Proven, Self::NotProven];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Proven => "proven",
-            Self::NotProven => "not_proven",
-        }
-    }
-}
-impl PartialOrd for ProjectIROutputDeterminationStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIROutputDeterminationStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_relational_properties.py:232`
+    ProjectIROutputDeterminationStatus {
+        /// `PROVEN`
+        Proven = "proven",
+        /// `NOT_PROVEN`
+        NotProven = "not_proven",
     }
 }
 
@@ -2701,32 +2652,13 @@ fn _dependency(
     fact.__post_init__();
     Arc::new(fact)
 }
-/// py: `_project/project_ir_relational_properties.py:964`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRGrainDirectionStatus {
-    /// `PROVEN`
-    Proven,
-    /// `NOT_PROVEN`
-    NotProven,
-}
-impl ProjectIRGrainDirectionStatus {
-    pub const ALL: &'static [Self] = &[Self::Proven, Self::NotProven];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Proven => "proven",
-            Self::NotProven => "not_proven",
-        }
-    }
-}
-impl PartialOrd for ProjectIRGrainDirectionStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRGrainDirectionStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_relational_properties.py:964`
+    ProjectIRGrainDirectionStatus {
+        /// `PROVEN`
+        Proven = "proven",
+        /// `NOT_PROVEN`
+        NotProven = "not_proven",
     }
 }
 

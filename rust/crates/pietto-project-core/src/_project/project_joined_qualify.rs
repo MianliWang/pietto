@@ -518,47 +518,19 @@ pub fn _hidden_value_type(
         .expect("ValueError: Concrete hidden window requires one result value type.")
 }
 
-/// py: `_project/project_joined_qualify.py:226`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum _ProjectQualifyPredicateNonConcreteReason {
-    /// `WINDOW_COMPUTATION_REQUIRED`
-    WindowComputationRequired,
-    /// `HIDDEN_WINDOW_NON_CONCRETE`
-    HiddenWindowNonConcrete,
-    /// `REFERENCE_NON_CONCRETE`
-    ReferenceNonConcrete,
-    /// `SCALAR_KERNEL_NON_CONCRETE`
-    ScalarKernelNonConcrete,
-    /// `KNOWN_NON_BOOL_PREDICATE`
-    KnownNonBoolPredicate,
-}
-impl _ProjectQualifyPredicateNonConcreteReason {
-    pub const ALL: &'static [Self] = &[
-        Self::WindowComputationRequired,
-        Self::HiddenWindowNonConcrete,
-        Self::ReferenceNonConcrete,
-        Self::ScalarKernelNonConcrete,
-        Self::KnownNonBoolPredicate,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::WindowComputationRequired => "window_computation_required",
-            Self::HiddenWindowNonConcrete => "hidden_window_non_concrete",
-            Self::ReferenceNonConcrete => "reference_non_concrete",
-            Self::ScalarKernelNonConcrete => "scalar_kernel_non_concrete",
-            Self::KnownNonBoolPredicate => "known_non_bool_predicate",
-        }
-    }
-}
-impl PartialOrd for _ProjectQualifyPredicateNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for _ProjectQualifyPredicateNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_qualify.py:226`
+    _ProjectQualifyPredicateNonConcreteReason {
+        /// `WINDOW_COMPUTATION_REQUIRED`
+        WindowComputationRequired = "window_computation_required",
+        /// `HIDDEN_WINDOW_NON_CONCRETE`
+        HiddenWindowNonConcrete = "hidden_window_non_concrete",
+        /// `REFERENCE_NON_CONCRETE`
+        ReferenceNonConcrete = "reference_non_concrete",
+        /// `SCALAR_KERNEL_NON_CONCRETE`
+        ScalarKernelNonConcrete = "scalar_kernel_non_concrete",
+        /// `KNOWN_NON_BOOL_PREDICATE`
+        KnownNonBoolPredicate = "known_non_bool_predicate",
     }
 }
 
@@ -734,32 +706,13 @@ pub fn _analyze_qualify_predicate(
     )
 }
 
-/// py: `_project/project_joined_qualify.py:377`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedQualifyStageKind {
-    /// `ABSENT`
-    Absent,
-    /// `AUTHORED_QUALIFY`
-    AuthoredQualify,
-}
-impl ProjectJoinedQualifyStageKind {
-    pub const ALL: &'static [Self] = &[Self::Absent, Self::AuthoredQualify];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::AuthoredQualify => "authored_qualify",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedQualifyStageKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedQualifyStageKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_qualify.py:377`
+    ProjectJoinedQualifyStageKind {
+        /// `ABSENT`
+        Absent = "absent",
+        /// `AUTHORED_QUALIFY`
+        AuthoredQualify = "authored_qualify",
     }
 }
 
@@ -1061,51 +1014,21 @@ impl ProjectConcreteJoinedQualify {
     }
 }
 
-/// py: `_project/project_joined_qualify.py:622`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedQualifyNonConcreteReason {
-    /// `UPSTREAM_WINDOW_NON_CONCRETE`
-    UpstreamWindowNonConcrete,
-    /// `WINDOW_COMPUTATION_REQUIRED`
-    WindowComputationRequired,
-    /// `REFERENCE_NON_CONCRETE`
-    ReferenceNonConcrete,
-    /// `HIDDEN_WINDOW_NON_CONCRETE`
-    HiddenWindowNonConcrete,
-    /// `SCALAR_KERNEL_NON_CONCRETE`
-    ScalarKernelNonConcrete,
-    /// `KNOWN_NON_BOOL_PREDICATE`
-    KnownNonBoolPredicate,
-}
-impl ProjectJoinedQualifyNonConcreteReason {
-    pub const ALL: &'static [Self] = &[
-        Self::UpstreamWindowNonConcrete,
-        Self::WindowComputationRequired,
-        Self::ReferenceNonConcrete,
-        Self::HiddenWindowNonConcrete,
-        Self::ScalarKernelNonConcrete,
-        Self::KnownNonBoolPredicate,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::UpstreamWindowNonConcrete => "upstream_window_non_concrete",
-            Self::WindowComputationRequired => "window_computation_required",
-            Self::ReferenceNonConcrete => "reference_non_concrete",
-            Self::HiddenWindowNonConcrete => "hidden_window_non_concrete",
-            Self::ScalarKernelNonConcrete => "scalar_kernel_non_concrete",
-            Self::KnownNonBoolPredicate => "known_non_bool_predicate",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedQualifyNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedQualifyNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_qualify.py:622`
+    ProjectJoinedQualifyNonConcreteReason {
+        /// `UPSTREAM_WINDOW_NON_CONCRETE`
+        UpstreamWindowNonConcrete = "upstream_window_non_concrete",
+        /// `WINDOW_COMPUTATION_REQUIRED`
+        WindowComputationRequired = "window_computation_required",
+        /// `REFERENCE_NON_CONCRETE`
+        ReferenceNonConcrete = "reference_non_concrete",
+        /// `HIDDEN_WINDOW_NON_CONCRETE`
+        HiddenWindowNonConcrete = "hidden_window_non_concrete",
+        /// `SCALAR_KERNEL_NON_CONCRETE`
+        ScalarKernelNonConcrete = "scalar_kernel_non_concrete",
+        /// `KNOWN_NON_BOOL_PREDICATE`
+        KnownNonBoolPredicate = "known_non_bool_predicate",
     }
 }
 

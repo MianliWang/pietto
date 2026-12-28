@@ -277,55 +277,23 @@ impl ProjectExistingEffectiveOutput {
     }
 }
 
-/// py: `_project/project_completion.py:274`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectEffectiveOutputTerminalReason {
-    /// `DEPENDENCY_CYCLE`
-    DependencyCycle,
-    /// `UPSTREAM_DEPENDENCY_CYCLE`
-    UpstreamDependencyCycle,
-    /// `JOINED_TAIL_PENDING`
-    JoinedTailPending,
-    /// `UPSTREAM_EFFECTIVE_OUTPUT_PENDING`
-    UpstreamEffectiveOutputPending,
-    /// `JOINED_COMPLETION_NON_CONCRETE`
-    JoinedCompletionNonConcrete,
-    /// `HISTORICAL_NON_CONCRETE`
-    HistoricalNonConcrete,
-    /// `EFFECTIVE_UPSTREAM_JOIN_UNSUPPORTED`
-    EffectiveUpstreamJoinUnsupported,
-}
-impl ProjectEffectiveOutputTerminalReason {
-    pub const ALL: &'static [Self] = &[
-        Self::DependencyCycle,
-        Self::UpstreamDependencyCycle,
-        Self::JoinedTailPending,
-        Self::UpstreamEffectiveOutputPending,
-        Self::JoinedCompletionNonConcrete,
-        Self::HistoricalNonConcrete,
-        Self::EffectiveUpstreamJoinUnsupported,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DependencyCycle => "dependency_cycle",
-            Self::UpstreamDependencyCycle => "upstream_dependency_cycle",
-            Self::JoinedTailPending => "joined_tail_pending",
-            Self::UpstreamEffectiveOutputPending => "upstream_effective_output_pending",
-            Self::JoinedCompletionNonConcrete => "joined_completion_non_concrete",
-            Self::HistoricalNonConcrete => "historical_non_concrete",
-            Self::EffectiveUpstreamJoinUnsupported => "effective_upstream_join_unsupported",
-        }
-    }
-}
-impl PartialOrd for ProjectEffectiveOutputTerminalReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectEffectiveOutputTerminalReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_completion.py:274`
+    ProjectEffectiveOutputTerminalReason {
+        /// `DEPENDENCY_CYCLE`
+        DependencyCycle = "dependency_cycle",
+        /// `UPSTREAM_DEPENDENCY_CYCLE`
+        UpstreamDependencyCycle = "upstream_dependency_cycle",
+        /// `JOINED_TAIL_PENDING`
+        JoinedTailPending = "joined_tail_pending",
+        /// `UPSTREAM_EFFECTIVE_OUTPUT_PENDING`
+        UpstreamEffectiveOutputPending = "upstream_effective_output_pending",
+        /// `JOINED_COMPLETION_NON_CONCRETE`
+        JoinedCompletionNonConcrete = "joined_completion_non_concrete",
+        /// `HISTORICAL_NON_CONCRETE`
+        HistoricalNonConcrete = "historical_non_concrete",
+        /// `EFFECTIVE_UPSTREAM_JOIN_UNSUPPORTED`
+        EffectiveUpstreamJoinUnsupported = "effective_upstream_join_unsupported",
     }
 }
 

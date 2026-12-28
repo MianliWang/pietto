@@ -294,35 +294,13 @@ impl ProjectScalarReferenceResolution {
     }
 }
 
-/// py: `_project/project_scalar_references.py:281`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectScalarTypeNonConcreteReason {
-    /// `REFERENCE_RESOLUTION_NON_CONCRETE`
-    ReferenceResolutionNonConcrete,
-    /// `TYPE_KERNEL_NON_CONCRETE`
-    TypeKernelNonConcrete,
-}
-impl ProjectScalarTypeNonConcreteReason {
-    pub const ALL: &'static [Self] = &[
-        Self::ReferenceResolutionNonConcrete,
-        Self::TypeKernelNonConcrete,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ReferenceResolutionNonConcrete => "reference_resolution_non_concrete",
-            Self::TypeKernelNonConcrete => "type_kernel_non_concrete",
-        }
-    }
-}
-impl PartialOrd for ProjectScalarTypeNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectScalarTypeNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_scalar_references.py:281`
+    ProjectScalarTypeNonConcreteReason {
+        /// `REFERENCE_RESOLUTION_NON_CONCRETE`
+        ReferenceResolutionNonConcrete = "reference_resolution_non_concrete",
+        /// `TYPE_KERNEL_NON_CONCRETE`
+        TypeKernelNonConcrete = "type_kernel_non_concrete",
     }
 }
 

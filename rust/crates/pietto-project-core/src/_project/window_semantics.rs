@@ -167,47 +167,19 @@ impl WindowResultIdentity {
     }
 }
 
-/// py: `_project/window_semantics.py:98`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WindowDependencyRole {
-    /// `RELATION_INPUT`
-    RelationInput,
-    /// `WINDOW_ARGUMENT`
-    WindowArgument,
-    /// `WINDOW_DEFAULT`
-    WindowDefault,
-    /// `WINDOW_PARTITION`
-    WindowPartition,
-    /// `WINDOW_ORDER`
-    WindowOrder,
-}
-impl WindowDependencyRole {
-    pub const ALL: &'static [Self] = &[
-        Self::RelationInput,
-        Self::WindowArgument,
-        Self::WindowDefault,
-        Self::WindowPartition,
-        Self::WindowOrder,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::RelationInput => "relation_input",
-            Self::WindowArgument => "window_argument",
-            Self::WindowDefault => "window_default",
-            Self::WindowPartition => "window_partition",
-            Self::WindowOrder => "window_order",
-        }
-    }
-}
-impl PartialOrd for WindowDependencyRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for WindowDependencyRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/window_semantics.py:98`
+    WindowDependencyRole {
+        /// `RELATION_INPUT`
+        RelationInput = "relation_input",
+        /// `WINDOW_ARGUMENT`
+        WindowArgument = "window_argument",
+        /// `WINDOW_DEFAULT`
+        WindowDefault = "window_default",
+        /// `WINDOW_PARTITION`
+        WindowPartition = "window_partition",
+        /// `WINDOW_ORDER`
+        WindowOrder = "window_order",
     }
 }
 

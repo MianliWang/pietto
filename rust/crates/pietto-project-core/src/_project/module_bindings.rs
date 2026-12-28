@@ -68,59 +68,25 @@ pub fn _import_kind(
     _eligible_export_kind(kind)
 }
 
-/// py: `_project/module_bindings.py:81`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleBindingIssueStatus {
-    /// `UNRESOLVED_TARGET_MODULE`
-    UnresolvedTargetModule,
-    /// `UNKNOWN_EXPORTED_NAME`
-    UnknownExportedName,
-    /// `PRIVATE_OR_UNEXPORTED_DECLARATION`
-    PrivateOrUnexportedDeclaration,
-    /// `INCONSISTENT_TARGET_FACADE`
-    InconsistentTargetFacade,
-    /// `AMBIGUOUS_TARGET_FACADE`
-    AmbiguousTargetFacade,
-    /// `LOCAL_DECLARATION_COLLISION`
-    LocalDeclarationCollision,
-    /// `IMPORT_BINDING_COLLISION`
-    ImportBindingCollision,
-    /// `DUPLICATE_SOURCE_REQUEST`
-    DuplicateSourceRequest,
-}
-impl ProjectModuleBindingIssueStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::UnresolvedTargetModule,
-        Self::UnknownExportedName,
-        Self::PrivateOrUnexportedDeclaration,
-        Self::InconsistentTargetFacade,
-        Self::AmbiguousTargetFacade,
-        Self::LocalDeclarationCollision,
-        Self::ImportBindingCollision,
-        Self::DuplicateSourceRequest,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::UnresolvedTargetModule => "unresolved_target_module",
-            Self::UnknownExportedName => "unknown_exported_name",
-            Self::PrivateOrUnexportedDeclaration => "private_or_unexported_declaration",
-            Self::InconsistentTargetFacade => "inconsistent_target_facade",
-            Self::AmbiguousTargetFacade => "ambiguous_target_facade",
-            Self::LocalDeclarationCollision => "local_declaration_collision",
-            Self::ImportBindingCollision => "import_binding_collision",
-            Self::DuplicateSourceRequest => "duplicate_source_request",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleBindingIssueStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleBindingIssueStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_bindings.py:81`
+    ProjectModuleBindingIssueStatus {
+        /// `UNRESOLVED_TARGET_MODULE`
+        UnresolvedTargetModule = "unresolved_target_module",
+        /// `UNKNOWN_EXPORTED_NAME`
+        UnknownExportedName = "unknown_exported_name",
+        /// `PRIVATE_OR_UNEXPORTED_DECLARATION`
+        PrivateOrUnexportedDeclaration = "private_or_unexported_declaration",
+        /// `INCONSISTENT_TARGET_FACADE`
+        InconsistentTargetFacade = "inconsistent_target_facade",
+        /// `AMBIGUOUS_TARGET_FACADE`
+        AmbiguousTargetFacade = "ambiguous_target_facade",
+        /// `LOCAL_DECLARATION_COLLISION`
+        LocalDeclarationCollision = "local_declaration_collision",
+        /// `IMPORT_BINDING_COLLISION`
+        ImportBindingCollision = "import_binding_collision",
+        /// `DUPLICATE_SOURCE_REQUEST`
+        DuplicateSourceRequest = "duplicate_source_request",
     }
 }
 

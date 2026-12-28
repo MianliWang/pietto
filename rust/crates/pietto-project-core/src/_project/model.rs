@@ -63,63 +63,27 @@ pub fn _readonly_nested_mapping<
     values.cloned().unwrap_or_default()
 }
 
-/// py: `_project/model.py:197`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectDiscoveryErrorKind {
-    /// `PROJECT_ROOT`
-    ProjectRoot,
-    /// `CONFIG_READ`
-    ConfigRead,
-    /// `CONFIG_PARSE`
-    ConfigParse,
-    /// `CONFIG_SCHEMA`
-    ConfigSchema,
-    /// `PROJECT_PATH`
-    ProjectPath,
-    /// `PROJECT_GLOB`
-    ProjectGlob,
-    /// `PROJECT_RESOURCE`
-    ProjectResource,
-    /// `SOURCE_READ`
-    SourceRead,
-    /// `USAGE`: a `--set` that the project cannot take.
-    Usage,
-}
-impl ProjectDiscoveryErrorKind {
-    pub const ALL: &'static [Self] = &[
-        Self::ProjectRoot,
-        Self::ConfigRead,
-        Self::ConfigParse,
-        Self::ConfigSchema,
-        Self::ProjectPath,
-        Self::ProjectGlob,
-        Self::ProjectResource,
-        Self::SourceRead,
-        Self::Usage,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ProjectRoot => "project_root",
-            Self::ConfigRead => "config_read",
-            Self::ConfigParse => "config_parse",
-            Self::ConfigSchema => "config_schema",
-            Self::ProjectPath => "project_path",
-            Self::ProjectGlob => "project_glob",
-            Self::ProjectResource => "project_resource",
-            Self::SourceRead => "source_read",
-            Self::Usage => "usage",
-        }
-    }
-}
-impl PartialOrd for ProjectDiscoveryErrorKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectDiscoveryErrorKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:197`
+    ProjectDiscoveryErrorKind {
+        /// `PROJECT_ROOT`
+        ProjectRoot = "project_root",
+        /// `CONFIG_READ`
+        ConfigRead = "config_read",
+        /// `CONFIG_PARSE`
+        ConfigParse = "config_parse",
+        /// `CONFIG_SCHEMA`
+        ConfigSchema = "config_schema",
+        /// `PROJECT_PATH`
+        ProjectPath = "project_path",
+        /// `PROJECT_GLOB`
+        ProjectGlob = "project_glob",
+        /// `PROJECT_RESOURCE`
+        ProjectResource = "project_resource",
+        /// `SOURCE_READ`
+        SourceRead = "source_read",
+        /// `USAGE`: a `--set` that the project cannot take.
+        Usage = "usage",
     }
 }
 
@@ -628,110 +592,47 @@ impl ProjectParseCheckResult {
     }
 }
 
-/// py: `_project/model.py:614`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSymbolNamespace {
-    /// `TYPE`
-    Type,
-    /// `RELATION`
-    Relation,
-    /// `CALLABLE`
-    Callable,
-    /// The models, whose names their relations have too.
-    Model,
-}
-impl ProjectSymbolNamespace {
-    pub const ALL: &'static [Self] = &[Self::Type, Self::Relation, Self::Callable, Self::Model];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Type => "type",
-            Self::Relation => "relation",
-            Self::Callable => "callable",
-            Self::Model => "model",
-        }
-    }
-}
-impl PartialOrd for ProjectSymbolNamespace {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSymbolNamespace {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:614`
+    ProjectSymbolNamespace {
+        /// `TYPE`
+        Type = "type",
+        /// `RELATION`
+        Relation = "relation",
+        /// `CALLABLE`
+        Callable = "callable",
+        /// The models, whose names their relations have too.
+        Model = "model",
     }
 }
 
-/// py: `_project/model.py:622`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSymbolKind {
-    /// `TYPE_ALIAS`
-    TypeAlias,
-    /// `ENUM`
-    Enum,
-    /// `SHAPE`
-    Shape,
-    /// `SOURCE`
-    Source,
-    /// `TABLE`
-    Table,
-    /// `QUERY`
-    Query,
-    /// `CONSTRAINT`
-    Constraint,
-    /// `DERIVE`
-    Derive,
-    /// `DEF`
-    Def,
-    /// `RELATIONSHIP`
-    Relationship,
-    /// `CONSTANT`
-    Constant,
-    /// `MODEL`
-    Model,
-}
-impl ProjectSymbolKind {
-    pub const ALL: &'static [Self] = &[
-        Self::TypeAlias,
-        Self::Enum,
-        Self::Shape,
-        Self::Source,
-        Self::Table,
-        Self::Query,
-        Self::Constraint,
-        Self::Derive,
-        Self::Def,
-        Self::Relationship,
-        Self::Constant,
-        Self::Model,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::TypeAlias => "type",
-            Self::Enum => "enum",
-            Self::Shape => "shape",
-            Self::Source => "source",
-            Self::Table => "table",
-            Self::Query => "query",
-            Self::Constraint => "constraint",
-            Self::Derive => "derive",
-            Self::Def => "def",
-            Self::Relationship => "relationship",
-            Self::Constant => "constant",
-            Self::Model => "model",
-        }
-    }
-}
-impl PartialOrd for ProjectSymbolKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSymbolKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:622`
+    ProjectSymbolKind {
+        /// `TYPE_ALIAS`
+        TypeAlias = "type",
+        /// `ENUM`
+        Enum = "enum",
+        /// `SHAPE`
+        Shape = "shape",
+        /// `SOURCE`
+        Source = "source",
+        /// `TABLE`
+        Table = "table",
+        /// `QUERY`
+        Query = "query",
+        /// `CONSTRAINT`
+        Constraint = "constraint",
+        /// `DERIVE`
+        Derive = "derive",
+        /// `DEF`
+        Def = "def",
+        /// `RELATIONSHIP`
+        Relationship = "relationship",
+        /// `CONSTANT`
+        Constant = "constant",
+        /// `MODEL`
+        Model = "model",
     }
 }
 
@@ -785,35 +686,15 @@ impl ProjectNominalDeclarationIdentity {
     }
 }
 
-/// py: `_project/model.py:674`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleRowFieldKind {
-    /// `SHAPE_FIELD`
-    ShapeField,
-    /// `SOURCE_FIELD`
-    SourceField,
-    /// `RELATION_OUTPUT`
-    RelationOutput,
-}
-impl ProjectModuleRowFieldKind {
-    pub const ALL: &'static [Self] = &[Self::ShapeField, Self::SourceField, Self::RelationOutput];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ShapeField => "shape_field",
-            Self::SourceField => "source_field",
-            Self::RelationOutput => "relation_output",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleRowFieldKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleRowFieldKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:674`
+    ProjectModuleRowFieldKind {
+        /// `SHAPE_FIELD`
+        ShapeField = "shape_field",
+        /// `SOURCE_FIELD`
+        SourceField = "source_field",
+        /// `RELATION_OUTPUT`
+        RelationOutput = "relation_output",
     }
 }
 
@@ -919,51 +800,21 @@ impl ProjectModuleRowFieldIdentity {
     }
 }
 
-/// py: `_project/model.py:776`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectResolvedTypeKind {
-    /// `BUILTIN`
-    Builtin,
-    /// `TYPE_ALIAS`
-    TypeAlias,
-    /// `ENUM`
-    Enum,
-    /// `SHAPE`
-    Shape,
-    /// `UNKNOWN`
-    Unknown,
-    /// `NESTED_RELATION`
-    NestedRelation,
-}
-impl ProjectResolvedTypeKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Builtin,
-        Self::TypeAlias,
-        Self::Enum,
-        Self::Shape,
-        Self::Unknown,
-        Self::NestedRelation,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::TypeAlias => "type",
-            Self::Enum => "enum",
-            Self::Shape => "shape",
-            Self::Unknown => "unknown",
-            Self::NestedRelation => "nested_relation",
-        }
-    }
-}
-impl PartialOrd for ProjectResolvedTypeKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectResolvedTypeKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:776`
+    ProjectResolvedTypeKind {
+        /// `BUILTIN`
+        Builtin = "builtin",
+        /// `TYPE_ALIAS`
+        TypeAlias = "type",
+        /// `ENUM`
+        Enum = "enum",
+        /// `SHAPE`
+        Shape = "shape",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `NESTED_RELATION`
+        NestedRelation = "nested_relation",
     }
 }
 
@@ -1025,127 +876,49 @@ pub fn nested_relation_type(
     })
 }
 
-/// py: `_project/model.py:842`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowFieldNullability {
-    /// `NON_NULL`
-    NonNull,
-    /// `NULLABLE`
-    Nullable,
-    /// `UNKNOWN`
-    Unknown,
-}
-impl ProjectRowFieldNullability {
-    pub const ALL: &'static [Self] = &[Self::NonNull, Self::Nullable, Self::Unknown];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NonNull => "non_null",
-            Self::Nullable => "nullable",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-impl PartialOrd for ProjectRowFieldNullability {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowFieldNullability {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:842`
+    ProjectRowFieldNullability {
+        /// `NON_NULL`
+        NonNull = "non_null",
+        /// `NULLABLE`
+        Nullable = "nullable",
+        /// `UNKNOWN`
+        Unknown = "unknown",
     }
 }
 
-/// py: `_project/model.py:850`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowResultRole {
-    /// `ORDINARY_ROW_VALUE`
-    OrdinaryRowValue,
-    /// `GROUP_KEY`
-    GroupKey,
-    /// `AGGREGATE_RESULT`
-    AggregateResult,
-    /// `WINDOW_RESULT`
-    WindowResult,
-}
-impl ProjectRowResultRole {
-    pub const ALL: &'static [Self] = &[
-        Self::OrdinaryRowValue,
-        Self::GroupKey,
-        Self::AggregateResult,
-        Self::WindowResult,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::OrdinaryRowValue => "ordinary_row_value",
-            Self::GroupKey => "group_key",
-            Self::AggregateResult => "aggregate_result",
-            Self::WindowResult => "window_result",
-        }
-    }
-}
-impl PartialOrd for ProjectRowResultRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowResultRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:850`
+    ProjectRowResultRole {
+        /// `ORDINARY_ROW_VALUE`
+        OrdinaryRowValue = "ordinary_row_value",
+        /// `GROUP_KEY`
+        GroupKey = "group_key",
+        /// `AGGREGATE_RESULT`
+        AggregateResult = "aggregate_result",
+        /// `WINDOW_RESULT`
+        WindowResult = "window_result",
     }
 }
 
-/// py: `_project/model.py:859`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowFieldProvenanceKind {
-    /// `SOURCE_FIELD`
-    SourceField,
-    /// `DIRECT_PROJECTION`
-    DirectProjection,
-    /// `DERIVED_EXPRESSION`
-    DerivedExpression,
-    /// `LET_DERIVED`
-    LetDerived,
-    /// `EXPRESSION`
-    Expression,
-    /// `AGGREGATE`
-    Aggregate,
-    /// `UNKNOWN`
-    Unknown,
-}
-impl ProjectRowFieldProvenanceKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SourceField,
-        Self::DirectProjection,
-        Self::DerivedExpression,
-        Self::LetDerived,
-        Self::Expression,
-        Self::Aggregate,
-        Self::Unknown,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SourceField => "source_field",
-            Self::DirectProjection => "direct_projection",
-            Self::DerivedExpression => "derived_expression",
-            Self::LetDerived => "let_derived",
-            Self::Expression => "expression",
-            Self::Aggregate => "aggregate",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-impl PartialOrd for ProjectRowFieldProvenanceKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowFieldProvenanceKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:859`
+    ProjectRowFieldProvenanceKind {
+        /// `SOURCE_FIELD`
+        SourceField = "source_field",
+        /// `DIRECT_PROJECTION`
+        DirectProjection = "direct_projection",
+        /// `DERIVED_EXPRESSION`
+        DerivedExpression = "derived_expression",
+        /// `LET_DERIVED`
+        LetDerived = "let_derived",
+        /// `EXPRESSION`
+        Expression = "expression",
+        /// `AGGREGATE`
+        Aggregate = "aggregate",
+        /// `UNKNOWN`
+        Unknown = "unknown",
     }
 }
 
@@ -1492,151 +1265,67 @@ impl ProjectRowSchema {
     pub fn __post_init__(&self) {}
 }
 
-/// py: `_project/model.py:1118`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRelationRowSchemaStatus {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `DEFERRED`
-    Deferred,
-    /// `BLOCKED`
-    Blocked,
-}
-impl ProjectRelationRowSchemaStatus {
-    pub const ALL: &'static [Self] =
-        &[Self::Concrete, Self::Unknown, Self::Deferred, Self::Blocked];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectRelationRowSchemaStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRelationRowSchemaStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:1118`
+    ProjectRelationRowSchemaStatus {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `DEFERRED`
+        Deferred = "deferred",
+        /// `BLOCKED`
+        Blocked = "blocked",
     }
 }
 
-/// py: `_project/model.py:1127`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRelationRowSchemaReason {
-    /// `DIRECT_SOURCE_CONCRETE`
-    DirectSourceConcrete,
-    /// `TABLE_UPSTREAM_CONCRETE`
-    TableUpstreamConcrete,
-    /// `RELATION_UPSTREAM_CONCRETE`
-    RelationUpstreamConcrete,
-    /// `UNKNOWN_SCHEMA`
-    UnknownSchema,
-    /// `DUPLICATE_OUTPUT_NAME`
-    DuplicateOutputName,
-    /// `DUPLICATE_GROUP_KEY`
-    DuplicateGroupKey,
-    /// `UNAVAILABLE_AGGREGATE_OR_GROUPED_FACT`
-    UnavailableAggregateOrGroupedFact,
-    /// `INVALID_AGGREGATE_OR_GROUPED_OUTPUT`
-    InvalidAggregateOrGroupedOutput,
-    /// `AGGREGATE_OR_GROUPED_DEFERRED`
-    AggregateOrGroupedDeferred,
-    /// `CONFLICTING_AGGREGATE_OR_GROUPED_FACTS`
-    ConflictingAggregateOrGroupedFacts,
-    /// `UNAVAILABLE_WINDOW_RESULT_FACT`
-    UnavailableWindowResultFact,
-    /// `INVALID_WINDOW_OUTPUT`
-    InvalidWindowOutput,
-    /// `WINDOW_RESULT_DEFERRED`
-    WindowResultDeferred,
-    /// `CONFLICTING_WINDOW_RESULT_FACTS`
-    ConflictingWindowResultFacts,
-    /// `RELATIONAL_SYNTAX_UNSUPPORTED`
-    RelationalSyntaxUnsupported,
-    /// `AUTHORED_JOIN_DEFERRED`
-    AuthoredJoinDeferred,
-    /// `DEFERRED_PHASE48_BEHAVIOR`
-    DeferredPhase48Behavior,
-    /// `UNRESOLVED_RELATION_BLOCKED`
-    UnresolvedRelationBlocked,
-    /// `CYCLE_BLOCKED`
-    CycleBlocked,
-    /// `UPSTREAM_UNKNOWN`
-    UpstreamUnknown,
-    /// `UPSTREAM_DEFERRED`
-    UpstreamDeferred,
-    /// `UPSTREAM_BLOCKED`
-    UpstreamBlocked,
-}
-impl ProjectRelationRowSchemaReason {
-    pub const ALL: &'static [Self] = &[
-        Self::DirectSourceConcrete,
-        Self::TableUpstreamConcrete,
-        Self::RelationUpstreamConcrete,
-        Self::UnknownSchema,
-        Self::DuplicateOutputName,
-        Self::DuplicateGroupKey,
-        Self::UnavailableAggregateOrGroupedFact,
-        Self::InvalidAggregateOrGroupedOutput,
-        Self::AggregateOrGroupedDeferred,
-        Self::ConflictingAggregateOrGroupedFacts,
-        Self::UnavailableWindowResultFact,
-        Self::InvalidWindowOutput,
-        Self::WindowResultDeferred,
-        Self::ConflictingWindowResultFacts,
-        Self::RelationalSyntaxUnsupported,
-        Self::AuthoredJoinDeferred,
-        Self::DeferredPhase48Behavior,
-        Self::UnresolvedRelationBlocked,
-        Self::CycleBlocked,
-        Self::UpstreamUnknown,
-        Self::UpstreamDeferred,
-        Self::UpstreamBlocked,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DirectSourceConcrete => "direct_source_concrete",
-            Self::TableUpstreamConcrete => "table_upstream_concrete",
-            Self::RelationUpstreamConcrete => "relation_upstream_concrete",
-            Self::UnknownSchema => "unknown_schema",
-            Self::DuplicateOutputName => "duplicate_output_name",
-            Self::DuplicateGroupKey => "duplicate_group_key",
-            Self::UnavailableAggregateOrGroupedFact => "unavailable_aggregate_or_grouped_fact",
-            Self::InvalidAggregateOrGroupedOutput => "invalid_aggregate_or_grouped_output",
-            Self::AggregateOrGroupedDeferred => "aggregate_grouped_deferred",
-            Self::ConflictingAggregateOrGroupedFacts => "conflicting_aggregate_or_grouped_facts",
-            Self::UnavailableWindowResultFact => "unavailable_window_result_fact",
-            Self::InvalidWindowOutput => "invalid_window_output",
-            Self::WindowResultDeferred => "window_result_deferred",
-            Self::ConflictingWindowResultFacts => "conflicting_window_result_facts",
-            Self::RelationalSyntaxUnsupported => "relational_syntax_unsupported",
-            Self::AuthoredJoinDeferred => "authored_join_deferred",
-            Self::DeferredPhase48Behavior => "deferred_phase48_behavior",
-            Self::UnresolvedRelationBlocked => "unresolved_relation_blocked",
-            Self::CycleBlocked => "cycle_blocked",
-            Self::UpstreamUnknown => "upstream_unknown",
-            Self::UpstreamDeferred => "upstream_deferred",
-            Self::UpstreamBlocked => "upstream_blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectRelationRowSchemaReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRelationRowSchemaReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:1127`
+    ProjectRelationRowSchemaReason {
+        /// `DIRECT_SOURCE_CONCRETE`
+        DirectSourceConcrete = "direct_source_concrete",
+        /// `TABLE_UPSTREAM_CONCRETE`
+        TableUpstreamConcrete = "table_upstream_concrete",
+        /// `RELATION_UPSTREAM_CONCRETE`
+        RelationUpstreamConcrete = "relation_upstream_concrete",
+        /// `UNKNOWN_SCHEMA`
+        UnknownSchema = "unknown_schema",
+        /// `DUPLICATE_OUTPUT_NAME`
+        DuplicateOutputName = "duplicate_output_name",
+        /// `DUPLICATE_GROUP_KEY`
+        DuplicateGroupKey = "duplicate_group_key",
+        /// `UNAVAILABLE_AGGREGATE_OR_GROUPED_FACT`
+        UnavailableAggregateOrGroupedFact = "unavailable_aggregate_or_grouped_fact",
+        /// `INVALID_AGGREGATE_OR_GROUPED_OUTPUT`
+        InvalidAggregateOrGroupedOutput = "invalid_aggregate_or_grouped_output",
+        /// `AGGREGATE_OR_GROUPED_DEFERRED`
+        AggregateOrGroupedDeferred = "aggregate_grouped_deferred",
+        /// `CONFLICTING_AGGREGATE_OR_GROUPED_FACTS`
+        ConflictingAggregateOrGroupedFacts = "conflicting_aggregate_or_grouped_facts",
+        /// `UNAVAILABLE_WINDOW_RESULT_FACT`
+        UnavailableWindowResultFact = "unavailable_window_result_fact",
+        /// `INVALID_WINDOW_OUTPUT`
+        InvalidWindowOutput = "invalid_window_output",
+        /// `WINDOW_RESULT_DEFERRED`
+        WindowResultDeferred = "window_result_deferred",
+        /// `CONFLICTING_WINDOW_RESULT_FACTS`
+        ConflictingWindowResultFacts = "conflicting_window_result_facts",
+        /// `RELATIONAL_SYNTAX_UNSUPPORTED`
+        RelationalSyntaxUnsupported = "relational_syntax_unsupported",
+        /// `AUTHORED_JOIN_DEFERRED`
+        AuthoredJoinDeferred = "authored_join_deferred",
+        /// `DEFERRED_PHASE48_BEHAVIOR`
+        DeferredPhase48Behavior = "deferred_phase48_behavior",
+        /// `UNRESOLVED_RELATION_BLOCKED`
+        UnresolvedRelationBlocked = "unresolved_relation_blocked",
+        /// `CYCLE_BLOCKED`
+        CycleBlocked = "cycle_blocked",
+        /// `UPSTREAM_UNKNOWN`
+        UpstreamUnknown = "upstream_unknown",
+        /// `UPSTREAM_DEFERRED`
+        UpstreamDeferred = "upstream_deferred",
+        /// `UPSTREAM_BLOCKED`
+        UpstreamBlocked = "upstream_blocked",
     }
 }
 
@@ -1680,35 +1369,15 @@ impl ProjectRelationRowSchemaState {
     }
 }
 
-/// py: `_project/model.py:1192`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum _ProjectDirectFieldProjectionStatus {
-    /// `SUPPORTED`
-    Supported,
-    /// `INVALID`
-    Invalid,
-    /// `DEFERRED`
-    Deferred,
-}
-impl _ProjectDirectFieldProjectionStatus {
-    pub const ALL: &'static [Self] = &[Self::Supported, Self::Invalid, Self::Deferred];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Supported => "supported",
-            Self::Invalid => "invalid",
-            Self::Deferred => "deferred",
-        }
-    }
-}
-impl PartialOrd for _ProjectDirectFieldProjectionStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for _ProjectDirectFieldProjectionStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/model.py:1192`
+    _ProjectDirectFieldProjectionStatus {
+        /// `SUPPORTED`
+        Supported = "supported",
+        /// `INVALID`
+        Invalid = "invalid",
+        /// `DEFERRED`
+        Deferred = "deferred",
     }
 }
 

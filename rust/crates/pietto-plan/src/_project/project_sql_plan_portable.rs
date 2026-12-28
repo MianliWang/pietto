@@ -33,43 +33,17 @@ use crate::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as PlanOrUnavailable;
 
 mod records;
 
-/// py: `_project/project_sql_plan_portable.py:121`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RuntimeIssue {
-    /// `INVALID_REQUEST`
-    InvalidRequest,
-    /// `UNSUPPORTED_VALUE`
-    UnsupportedValue,
-    /// `RESOURCE_LIMIT`
-    ResourceLimit,
-    /// `CORRESPONDENCE`
-    Correspondence,
-}
-impl RuntimeIssue {
-    pub const ALL: &'static [Self] = &[
-        Self::InvalidRequest,
-        Self::UnsupportedValue,
-        Self::ResourceLimit,
-        Self::Correspondence,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::InvalidRequest => "invalid_runtime_request",
-            Self::UnsupportedValue => "unsupported_transport_value",
-            Self::ResourceLimit => "transport_resource_limit",
-            Self::Correspondence => "runtime_document_correspondence",
-        }
-    }
-}
-impl PartialOrd for RuntimeIssue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for RuntimeIssue {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_portable.py:121`
+    RuntimeIssue {
+        /// `INVALID_REQUEST`
+        InvalidRequest = "invalid_runtime_request",
+        /// `UNSUPPORTED_VALUE`
+        UnsupportedValue = "unsupported_transport_value",
+        /// `RESOURCE_LIMIT`
+        ResourceLimit = "transport_resource_limit",
+        /// `CORRESPONDENCE`
+        Correspondence = "runtime_document_correspondence",
     }
 }
 

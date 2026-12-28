@@ -1618,47 +1618,19 @@ pub struct ProjectSQLWindowUse {
 }
 pyvalue::identity_eq!(ProjectSQLWindowUse);
 
-/// py: `_project/project_sql_plan_windows.py:784`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLWindowArgumentRole {
-    /// `VALUE`
-    Value,
-    /// `DEFAULT`
-    Default,
-    /// `OFFSET`
-    Offset,
-    /// `BUCKET`
-    Bucket,
-    /// `POSITION`
-    Position,
-}
-impl ProjectSQLWindowArgumentRole {
-    pub const ALL: &'static [Self] = &[
-        Self::Value,
-        Self::Default,
-        Self::Offset,
-        Self::Bucket,
-        Self::Position,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Value => "value",
-            Self::Default => "default",
-            Self::Offset => "offset",
-            Self::Bucket => "bucket",
-            Self::Position => "position",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLWindowArgumentRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLWindowArgumentRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_windows.py:784`
+    ProjectSQLWindowArgumentRole {
+        /// `VALUE`
+        Value = "value",
+        /// `DEFAULT`
+        Default = "default",
+        /// `OFFSET`
+        Offset = "offset",
+        /// `BUCKET`
+        Bucket = "bucket",
+        /// `POSITION`
+        Position = "position",
     }
 }
 
@@ -1813,47 +1785,19 @@ pub struct ProjectSQLWindowProjection {
 }
 pyvalue::identity_eq!(ProjectSQLWindowProjection);
 
-/// py: `_project/project_sql_plan_windows.py:899`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLWindowDemandKind {
-    /// `INPUT_BAG_AND_RESULT`
-    InputBagAndResult,
-    /// `INPUT_USE`
-    InputUse,
-    /// `ARGUMENT`
-    Argument,
-    /// `POLICY`
-    Policy,
-    /// `PROJECTION`
-    Projection,
-}
-impl ProjectSQLWindowDemandKind {
-    pub const ALL: &'static [Self] = &[
-        Self::InputBagAndResult,
-        Self::InputUse,
-        Self::Argument,
-        Self::Policy,
-        Self::Projection,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::InputBagAndResult => "input_bag_and_result",
-            Self::InputUse => "input_use",
-            Self::Argument => "argument",
-            Self::Policy => "frame_modifiers_named_components",
-            Self::Projection => "result_projection",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLWindowDemandKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLWindowDemandKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_windows.py:899`
+    ProjectSQLWindowDemandKind {
+        /// `INPUT_BAG_AND_RESULT`
+        InputBagAndResult = "input_bag_and_result",
+        /// `INPUT_USE`
+        InputUse = "input_use",
+        /// `ARGUMENT`
+        Argument = "argument",
+        /// `POLICY`
+        Policy = "frame_modifiers_named_components",
+        /// `PROJECTION`
+        Projection = "result_projection",
     }
 }
 

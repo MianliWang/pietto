@@ -577,32 +577,13 @@ impl ProjectStrictClosureResult {
     }
 }
 
-/// py: `_project/project_value_fds.py:418`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectValueFDDeterminationStatus {
-    /// `PROVEN`
-    Proven,
-    /// `NOT_PROVEN`
-    NotProven,
-}
-impl ProjectValueFDDeterminationStatus {
-    pub const ALL: &'static [Self] = &[Self::Proven, Self::NotProven];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Proven => "proven",
-            Self::NotProven => "not_proven",
-        }
-    }
-}
-impl PartialOrd for ProjectValueFDDeterminationStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectValueFDDeterminationStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_value_fds.py:418`
+    ProjectValueFDDeterminationStatus {
+        /// `PROVEN`
+        Proven = "proven",
+        /// `NOT_PROVEN`
+        NotProven = "not_proven",
     }
 }
 

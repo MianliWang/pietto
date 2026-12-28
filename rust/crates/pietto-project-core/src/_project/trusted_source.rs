@@ -17,55 +17,23 @@
 /// py: `_project/trusted_source.py:30`
 pub const _PROJECT_SOURCE_UTF8_BYTES: i64 = 1048576;
 
-/// py: `_project/trusted_source.py:33`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectTrustedSourceFailure {
-    /// `ROOT_CHANGED`
-    RootChanged,
-    /// `IDENTITY_UNAVAILABLE`
-    IdentityUnavailable,
-    /// `SYMBOLIC_LINK_CHANGED`
-    SymbolicLinkChanged,
-    /// `SOURCE_CHANGED`
-    SourceChanged,
-    /// `OPENED_IDENTITY_MISMATCH`
-    OpenedIdentityMismatch,
-    /// `NOT_REGULAR`
-    NotRegular,
-    /// `READ_MUTATION`
-    ReadMutation,
-}
-impl ProjectTrustedSourceFailure {
-    pub const ALL: &'static [Self] = &[
-        Self::RootChanged,
-        Self::IdentityUnavailable,
-        Self::SymbolicLinkChanged,
-        Self::SourceChanged,
-        Self::OpenedIdentityMismatch,
-        Self::NotRegular,
-        Self::ReadMutation,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::RootChanged => "root_changed",
-            Self::IdentityUnavailable => "identity_unavailable",
-            Self::SymbolicLinkChanged => "symbolic_link_changed",
-            Self::SourceChanged => "source_changed",
-            Self::OpenedIdentityMismatch => "opened_identity_mismatch",
-            Self::NotRegular => "not_regular",
-            Self::ReadMutation => "read_mutation",
-        }
-    }
-}
-impl PartialOrd for ProjectTrustedSourceFailure {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectTrustedSourceFailure {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/trusted_source.py:33`
+    ProjectTrustedSourceFailure {
+        /// `ROOT_CHANGED`
+        RootChanged = "root_changed",
+        /// `IDENTITY_UNAVAILABLE`
+        IdentityUnavailable = "identity_unavailable",
+        /// `SYMBOLIC_LINK_CHANGED`
+        SymbolicLinkChanged = "symbolic_link_changed",
+        /// `SOURCE_CHANGED`
+        SourceChanged = "source_changed",
+        /// `OPENED_IDENTITY_MISMATCH`
+        OpenedIdentityMismatch = "opened_identity_mismatch",
+        /// `NOT_REGULAR`
+        NotRegular = "not_regular",
+        /// `READ_MUTATION`
+        ReadMutation = "read_mutation",
     }
 }
 

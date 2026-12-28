@@ -50,83 +50,37 @@ pub(crate) mod calls {
     }
 }
 
-/// py: `_project/project_sql_plan_requirements.py:40`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLDemandFamily {
-    /// `SOURCE`
-    Source,
-    /// `EXPORT`
-    Export,
-    /// `EXPRESSION`
-    Expression,
-    /// `STAGE_VALUE`
-    StageValue,
-    /// `FILTER`
-    Filter,
-    /// `SCOPE`
-    Scope,
-    /// `JOIN`
-    Join,
-    /// `AGGREGATE`
-    Aggregate,
-    /// `WINDOW`
-    Window,
-    /// `RESULT`
-    Result,
-    /// `SET`
-    Set,
-    /// `VALUES`
-    Values,
-    /// `LITERAL`
-    Literal,
-    /// `COLLECTION`
-    Collection,
-}
-impl ProjectSQLDemandFamily {
-    pub const ALL: &'static [Self] = &[
-        Self::Source,
-        Self::Export,
-        Self::Expression,
-        Self::StageValue,
-        Self::Filter,
-        Self::Scope,
-        Self::Join,
-        Self::Aggregate,
-        Self::Window,
-        Self::Result,
-        Self::Set,
-        Self::Values,
-        Self::Literal,
-        Self::Collection,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Source => "source_realization",
-            Self::Export => "export_representation",
-            Self::Expression => "expression",
-            Self::StageValue => "stage_value",
-            Self::Filter => "filter",
-            Self::Scope => "scope",
-            Self::Join => "join",
-            Self::Aggregate => "aggregation",
-            Self::Window => "window",
-            Self::Result => "result",
-            Self::Set => "set",
-            Self::Values => "values",
-            Self::Literal => "fixed_literal_transport",
-            Self::Collection => "collection",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLDemandFamily {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLDemandFamily {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_requirements.py:40`
+    ProjectSQLDemandFamily {
+        /// `SOURCE`
+        Source = "source_realization",
+        /// `EXPORT`
+        Export = "export_representation",
+        /// `EXPRESSION`
+        Expression = "expression",
+        /// `STAGE_VALUE`
+        StageValue = "stage_value",
+        /// `FILTER`
+        Filter = "filter",
+        /// `SCOPE`
+        Scope = "scope",
+        /// `JOIN`
+        Join = "join",
+        /// `AGGREGATE`
+        Aggregate = "aggregation",
+        /// `WINDOW`
+        Window = "window",
+        /// `RESULT`
+        Result = "result",
+        /// `SET`
+        Set = "set",
+        /// `VALUES`
+        Values = "values",
+        /// `LITERAL`
+        Literal = "fixed_literal_transport",
+        /// `COLLECTION`
+        Collection = "collection",
     }
 }
 
@@ -403,35 +357,15 @@ impl ProjectSQLDemandEntry {
     }
 }
 
-/// py: `_project/project_sql_plan_requirements.py:224`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLDemandLinkKind {
-    /// `LITERAL_CONTEXT`
-    LiteralContext,
-    /// `PROOF_ROOT`
-    ProofRoot,
-    /// `PROOF_CHILD`
-    ProofChild,
-}
-impl ProjectSQLDemandLinkKind {
-    pub const ALL: &'static [Self] = &[Self::LiteralContext, Self::ProofRoot, Self::ProofChild];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LiteralContext => "literal_ancestor_context",
-            Self::ProofRoot => "single_match_root_proof",
-            Self::ProofChild => "single_match_child_proof",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLDemandLinkKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLDemandLinkKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_requirements.py:224`
+    ProjectSQLDemandLinkKind {
+        /// `LITERAL_CONTEXT`
+        LiteralContext = "literal_ancestor_context",
+        /// `PROOF_ROOT`
+        ProofRoot = "single_match_root_proof",
+        /// `PROOF_CHILD`
+        ProofChild = "single_match_child_proof",
     }
 }
 
@@ -459,29 +393,11 @@ pub struct ProjectSQLSingleMatchReport {
 }
 pyvalue::identity_eq!(ProjectSQLSingleMatchReport);
 
-/// py: `_project/project_sql_plan_requirements.py:248`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLRealizationPosture {
-    /// `PENDING`
-    Pending,
-}
-impl ProjectSQLRealizationPosture {
-    pub const ALL: &'static [Self] = &[Self::Pending];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Pending => "pending_lowering_realization",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLRealizationPosture {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLRealizationPosture {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_requirements.py:248`
+    ProjectSQLRealizationPosture {
+        /// `PENDING`
+        Pending = "pending_lowering_realization",
     }
 }
 
@@ -495,36 +411,15 @@ pub struct ProjectSQLHiddenOrderReport {
 }
 pyvalue::identity_eq!(ProjectSQLHiddenOrderReport);
 
-/// py: `_project/project_sql_plan_requirements.py:259`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLAggregateEvidenceKind {
-    /// `GROUP_PROTECTION`
-    GroupProtection,
-    /// `GRAIN_LINKAGE`
-    GrainLinkage,
-    /// `PAIR_LINKAGE`
-    PairLinkage,
-}
-impl ProjectSQLAggregateEvidenceKind {
-    pub const ALL: &'static [Self] =
-        &[Self::GroupProtection, Self::GrainLinkage, Self::PairLinkage];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::GroupProtection => "group_protection",
-            Self::GrainLinkage => "grain_linkage",
-            Self::PairLinkage => "pair_linkage",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLAggregateEvidenceKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLAggregateEvidenceKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_requirements.py:259`
+    ProjectSQLAggregateEvidenceKind {
+        /// `GROUP_PROTECTION`
+        GroupProtection = "group_protection",
+        /// `GRAIN_LINKAGE`
+        GrainLinkage = "grain_linkage",
+        /// `PAIR_LINKAGE`
+        PairLinkage = "pair_linkage",
     }
 }
 
@@ -553,29 +448,11 @@ pub struct ProjectSQLAggregateEvidenceReport {
 }
 pyvalue::identity_eq!(ProjectSQLAggregateEvidenceReport);
 
-/// py: `_project/project_sql_plan_requirements.py:283`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLReportTargetPosture {
-    /// `NOT_ASSESSED`
-    NotAssessed,
-}
-impl ProjectSQLReportTargetPosture {
-    pub const ALL: &'static [Self] = &[Self::NotAssessed];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NotAssessed => "not_assessed",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLReportTargetPosture {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLReportTargetPosture {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_requirements.py:283`
+    ProjectSQLReportTargetPosture {
+        /// `NOT_ASSESSED`
+        NotAssessed = "not_assessed",
     }
 }
 
@@ -1644,67 +1521,29 @@ fn demand_fields(demand: &ProjectSQLDemand) -> (&Ref, &Ref, &Ref) {
     }
 }
 
-/// py: `_project/project_sql_plan_requirements.py:747`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLRequirementIssue {
-    /// `PLAN`
-    Plan,
-    /// `ROOTS`
-    Roots,
-    /// `ENTRIES`
-    Entries,
-    /// `LINKS`
-    Links,
-    /// `OBLIGATIONS`
-    Obligations,
-    /// `REALIZATIONS`
-    Realizations,
-    /// `RISKS`
-    Risks,
-    /// `INDEXES`
-    Indexes,
-    /// `SUMMARY`
-    Summary,
-    /// `STRUCTURE`
-    Structure,
-}
-impl ProjectSQLRequirementIssue {
-    pub const ALL: &'static [Self] = &[
-        Self::Plan,
-        Self::Roots,
-        Self::Entries,
-        Self::Links,
-        Self::Obligations,
-        Self::Realizations,
-        Self::Risks,
-        Self::Indexes,
-        Self::Summary,
-        Self::Structure,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Plan => "plan_request",
-            Self::Roots => "report_roots",
-            Self::Entries => "demand_entries",
-            Self::Links => "related_demand_links",
-            Self::Obligations => "single_match_evidence",
-            Self::Realizations => "hidden_realizations",
-            Self::Risks => "aggregate_evidence",
-            Self::Indexes => "report_indexes",
-            Self::Summary => "report_summary",
-            Self::Structure => "report_structure",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLRequirementIssue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLRequirementIssue {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_requirements.py:747`
+    ProjectSQLRequirementIssue {
+        /// `PLAN`
+        Plan = "plan_request",
+        /// `ROOTS`
+        Roots = "report_roots",
+        /// `ENTRIES`
+        Entries = "demand_entries",
+        /// `LINKS`
+        Links = "related_demand_links",
+        /// `OBLIGATIONS`
+        Obligations = "single_match_evidence",
+        /// `REALIZATIONS`
+        Realizations = "hidden_realizations",
+        /// `RISKS`
+        Risks = "aggregate_evidence",
+        /// `INDEXES`
+        Indexes = "report_indexes",
+        /// `SUMMARY`
+        Summary = "report_summary",
+        /// `STRUCTURE`
+        Structure = "report_structure",
     }
 }
 

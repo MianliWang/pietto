@@ -149,269 +149,109 @@ impl PartialEq for ProjectSQLLiteralEvidence {
     }
 }
 
-/// py: `_project/project_sql_plan_literals.py:67`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLLiteralPolicy {
-    /// `PRESERVE_LITERALS`
-    PreserveLiterals,
-    /// `BIND_SAFE_LITERALS`
-    BindSafeLiterals,
-}
-impl ProjectSQLLiteralPolicy {
-    pub const ALL: &'static [Self] = &[Self::PreserveLiterals, Self::BindSafeLiterals];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::PreserveLiterals => "preserve_literals",
-            Self::BindSafeLiterals => "bind_safe_literals",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLLiteralPolicy {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLLiteralPolicy {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_literals.py:67`
+    ProjectSQLLiteralPolicy {
+        /// `PRESERVE_LITERALS`
+        PreserveLiterals = "preserve_literals",
+        /// `BIND_SAFE_LITERALS`
+        BindSafeLiterals = "bind_safe_literals",
     }
 }
 
-/// py: `_project/project_sql_plan_literals.py:72`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLLiteralRole {
-    /// `SELECT`
-    Select,
-    /// `LET`
-    Let,
-    /// `WHERE`
-    Where,
-    /// `ON`
-    On,
-    /// `AGGREGATE_ARGUMENT`
-    AggregateArgument,
-    /// `SATISFYING`
-    Satisfying,
-    /// `QUALIFY`
-    Qualify,
-    /// `WINDOW_ARGUMENT`
-    WindowArgument,
-    /// `WINDOW_PARTITION`
-    WindowPartition,
-    /// `WINDOW_ORDER`
-    WindowOrder,
-    /// `FRAME`
-    Frame,
-    /// `ORDER`
-    Order,
-    /// `LIMIT`
-    Limit,
-    /// `CONNECTOR`
-    Connector,
-    /// `TYPE`
-    Type,
-    /// `UNKNOWN`
-    Unknown,
-}
-impl ProjectSQLLiteralRole {
-    pub const ALL: &'static [Self] = &[
-        Self::Select,
-        Self::Let,
-        Self::Where,
-        Self::On,
-        Self::AggregateArgument,
-        Self::Satisfying,
-        Self::Qualify,
-        Self::WindowArgument,
-        Self::WindowPartition,
-        Self::WindowOrder,
-        Self::Frame,
-        Self::Order,
-        Self::Limit,
-        Self::Connector,
-        Self::Type,
-        Self::Unknown,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Select => "select",
-            Self::Let => "let",
-            Self::Where => "where",
-            Self::On => "on",
-            Self::AggregateArgument => "aggregate_argument",
-            Self::Satisfying => "satisfying",
-            Self::Qualify => "qualify",
-            Self::WindowArgument => "window_argument",
-            Self::WindowPartition => "window_partition",
-            Self::WindowOrder => "window_order",
-            Self::Frame => "frame",
-            Self::Order => "relation_order",
-            Self::Limit => "limit",
-            Self::Connector => "connector",
-            Self::Type => "type_argument",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLLiteralRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLLiteralRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_literals.py:72`
+    ProjectSQLLiteralRole {
+        /// `SELECT`
+        Select = "select",
+        /// `LET`
+        Let = "let",
+        /// `WHERE`
+        Where = "where",
+        /// `ON`
+        On = "on",
+        /// `AGGREGATE_ARGUMENT`
+        AggregateArgument = "aggregate_argument",
+        /// `SATISFYING`
+        Satisfying = "satisfying",
+        /// `QUALIFY`
+        Qualify = "qualify",
+        /// `WINDOW_ARGUMENT`
+        WindowArgument = "window_argument",
+        /// `WINDOW_PARTITION`
+        WindowPartition = "window_partition",
+        /// `WINDOW_ORDER`
+        WindowOrder = "window_order",
+        /// `FRAME`
+        Frame = "frame",
+        /// `ORDER`
+        Order = "relation_order",
+        /// `LIMIT`
+        Limit = "limit",
+        /// `CONNECTOR`
+        Connector = "connector",
+        /// `TYPE`
+        Type = "type_argument",
+        /// `UNKNOWN`
+        Unknown = "unknown",
     }
 }
 
-/// py: `_project/project_sql_plan_literals.py:91`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLLiteralDisposition {
-    /// `BOUND`
-    Bound,
-    /// `PRESERVED_WITH_REASON`
-    PreservedWithReason,
-}
-impl ProjectSQLLiteralDisposition {
-    pub const ALL: &'static [Self] = &[Self::Bound, Self::PreservedWithReason];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Bound => "bound",
-            Self::PreservedWithReason => "preserved_with_reason",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLLiteralDisposition {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLLiteralDisposition {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_literals.py:91`
+    ProjectSQLLiteralDisposition {
+        /// `BOUND`
+        Bound = "bound",
+        /// `PRESERVED_WITH_REASON`
+        PreservedWithReason = "preserved_with_reason",
     }
 }
 
-/// py: `_project/project_sql_plan_literals.py:96`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLLiteralReason {
-    /// `POLICY`
-    Policy,
-    /// `SPECIALIZED`
-    Specialized,
-    /// `CALL_ARGUMENT`
-    CallArgument,
-    /// `UNKNOWN_CONTEXT`
-    UnknownContext,
-    /// `NULL`
-    Null,
-    /// `TYPED_NULL`
-    TypedNull,
-    /// `TYPE_UNAVAILABLE`
-    TypeUnavailable,
-    /// `NON_BUILTIN`
-    NonBuiltin,
-    /// `VALUE_REPRESENTATION`
-    ValueRepresentation,
-    /// `NONFINITE`
-    Nonfinite,
-    /// An `Int` constant in a Decimal operation: no bound value has its type, any `Int`.
-    DeclaredType,
-    /// A number whose digits a Decimal type counts, so that another number changes the type.
-    CountedDigits,
-    /// A number in an operation whose SQL can write an operand twice, or a literal that the query
-    /// reads twice, where a bound value is one read.
-    RepeatedOperand,
-}
-impl ProjectSQLLiteralReason {
-    pub const ALL: &'static [Self] = &[
-        Self::Policy,
-        Self::Specialized,
-        Self::CallArgument,
-        Self::UnknownContext,
-        Self::Null,
-        Self::TypedNull,
-        Self::TypeUnavailable,
-        Self::NonBuiltin,
-        Self::ValueRepresentation,
-        Self::Nonfinite,
-        Self::DeclaredType,
-        Self::CountedDigits,
-        Self::RepeatedOperand,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Policy => "preserve_policy",
-            Self::Specialized => "specialized_or_structural_context",
-            Self::CallArgument => "call_argument_subtree",
-            Self::UnknownContext => "unknown_extraction_context",
-            Self::Null => "untyped_null",
-            Self::TypedNull => "contextual_typed_null",
-            Self::TypeUnavailable => "literal_type_unavailable",
-            Self::NonBuiltin => "not_an_admitted_builtin",
-            Self::ValueRepresentation => "original_scalar_representation_unavailable",
-            Self::Nonfinite => "nonfinite_float",
-            Self::DeclaredType => "declared_constant_type",
-            Self::CountedDigits => "counted_decimal_digits",
-            Self::RepeatedOperand => "repeated_operand",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLLiteralReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLLiteralReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_literals.py:96`
+    ProjectSQLLiteralReason {
+        /// `POLICY`
+        Policy = "preserve_policy",
+        /// `SPECIALIZED`
+        Specialized = "specialized_or_structural_context",
+        /// `CALL_ARGUMENT`
+        CallArgument = "call_argument_subtree",
+        /// `UNKNOWN_CONTEXT`
+        UnknownContext = "unknown_extraction_context",
+        /// `NULL`
+        Null = "untyped_null",
+        /// `TYPED_NULL`
+        TypedNull = "contextual_typed_null",
+        /// `TYPE_UNAVAILABLE`
+        TypeUnavailable = "literal_type_unavailable",
+        /// `NON_BUILTIN`
+        NonBuiltin = "not_an_admitted_builtin",
+        /// `VALUE_REPRESENTATION`
+        ValueRepresentation = "original_scalar_representation_unavailable",
+        /// `NONFINITE`
+        Nonfinite = "nonfinite_float",
+        /// An `Int` constant in a Decimal operation: no bound value has its type, any `Int`.
+        DeclaredType = "declared_constant_type",
+        /// A number whose digits a Decimal type counts, so that another number changes the type.
+        CountedDigits = "counted_decimal_digits",
+        /// A number in an operation whose SQL can write an operand twice, or a literal that the query
+        /// reads twice, where a bound value is one read.
+        RepeatedOperand = "repeated_operand",
     }
 }
 
-/// py: `_project/project_sql_plan_literals.py:109`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLLiteralTag {
-    /// `BOOL`
-    Bool,
-    /// `INT`
-    Int,
-    /// `TEXT`
-    Text,
-    /// `FLOAT`
-    Float,
-    Decimal,
-}
-impl ProjectSQLLiteralTag {
-    pub const ALL: &'static [Self] = &[
-        Self::Bool,
-        Self::Int,
-        Self::Text,
-        Self::Float,
-        Self::Decimal,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Bool => "Bool",
-            Self::Int => "Int",
-            Self::Text => "Text",
-            Self::Float => "Float",
-            Self::Decimal => "Decimal",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLLiteralTag {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLLiteralTag {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_literals.py:109`
+    ProjectSQLLiteralTag {
+        /// `BOOL`
+        Bool = "Bool",
+        /// `INT`
+        Int = "Int",
+        /// `TEXT`
+        Text = "Text",
+        /// `FLOAT`
+        Float = "Float",
+        Decimal = "Decimal",
     }
 }
 
@@ -620,47 +460,19 @@ pub struct ProjectSQLFixedEnvelope {
 }
 pyvalue::identity_eq!(ProjectSQLFixedEnvelope);
 
-/// py: `_project/project_sql_plan_literals.py:173`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLLiteralRequirement {
-    /// `DATA_TYPE`
-    DataType,
-    /// `NULLABILITY`
-    Nullability,
-    /// `RANGE_PRECISION`
-    RangePrecision,
-    /// `OPERATOR_OPERAND`
-    OperatorOperand,
-    /// `COLLATION_OVERLOAD`
-    CollationOverload,
-}
-impl ProjectSQLLiteralRequirement {
-    pub const ALL: &'static [Self] = &[
-        Self::DataType,
-        Self::Nullability,
-        Self::RangePrecision,
-        Self::OperatorOperand,
-        Self::CollationOverload,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DataType => "exact_data_representation",
-            Self::Nullability => "original_nullability",
-            Self::RangePrecision => "exact_range_and_precision",
-            Self::OperatorOperand => "typed_operator_and_operand_context",
-            Self::CollationOverload => "applicable_collation_and_overload",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLLiteralRequirement {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLLiteralRequirement {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_literals.py:173`
+    ProjectSQLLiteralRequirement {
+        /// `DATA_TYPE`
+        DataType = "exact_data_representation",
+        /// `NULLABILITY`
+        Nullability = "original_nullability",
+        /// `RANGE_PRECISION`
+        RangePrecision = "exact_range_and_precision",
+        /// `OPERATOR_OPERAND`
+        OperatorOperand = "typed_operator_and_operand_context",
+        /// `COLLATION_OVERLOAD`
+        CollationOverload = "applicable_collation_and_overload",
     }
 }
 

@@ -38,91 +38,35 @@ use crate::py::{
     DefinitionOrValuesRelationDefEtcab6652, FromClauseOrJoinClause, TableDefOrQueryDef,
 };
 
-/// py: `_project/project_relationship_uses.py:51`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinUseState {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `BLOCKED`
-    Blocked,
-    /// `AMBIGUOUS`
-    Ambiguous,
-}
-impl ProjectJoinUseState {
-    pub const ALL: &'static [Self] = &[
-        Self::Concrete,
-        Self::Unknown,
-        Self::Blocked,
-        Self::Ambiguous,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Blocked => "blocked",
-            Self::Ambiguous => "ambiguous",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinUseState {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinUseState {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_relationship_uses.py:51`
+    ProjectJoinUseState {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `BLOCKED`
+        Blocked = "blocked",
+        /// `AMBIGUOUS`
+        Ambiguous = "ambiguous",
     }
 }
 
-/// py: `_project/project_relationship_uses.py:60`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinUseIssueKind {
-    /// `SYNTAX_UNSUPPORTED`
-    SyntaxUnsupported,
-    /// `UNKNOWN_SOURCE_BINDING`
-    UnknownSourceBinding,
-    /// `BLOCKED_SOURCE_BINDING`
-    BlockedSourceBinding,
-    /// `UNKNOWN_TARGET_RELATION`
-    UnknownTargetRelation,
-    /// `AMBIGUOUS_TARGET_RELATION`
-    AmbiguousTargetRelation,
-    /// `BLOCKED_TARGET_RELATION`
-    BlockedTargetRelation,
-}
-impl ProjectJoinUseIssueKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SyntaxUnsupported,
-        Self::UnknownSourceBinding,
-        Self::BlockedSourceBinding,
-        Self::UnknownTargetRelation,
-        Self::AmbiguousTargetRelation,
-        Self::BlockedTargetRelation,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SyntaxUnsupported => "syntax_unsupported",
-            Self::UnknownSourceBinding => "unknown_source_binding",
-            Self::BlockedSourceBinding => "blocked_source_binding",
-            Self::UnknownTargetRelation => "unknown_target_relation",
-            Self::AmbiguousTargetRelation => "ambiguous_target_relation",
-            Self::BlockedTargetRelation => "blocked_target_relation",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinUseIssueKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinUseIssueKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_relationship_uses.py:60`
+    ProjectJoinUseIssueKind {
+        /// `SYNTAX_UNSUPPORTED`
+        SyntaxUnsupported = "syntax_unsupported",
+        /// `UNKNOWN_SOURCE_BINDING`
+        UnknownSourceBinding = "unknown_source_binding",
+        /// `BLOCKED_SOURCE_BINDING`
+        BlockedSourceBinding = "blocked_source_binding",
+        /// `UNKNOWN_TARGET_RELATION`
+        UnknownTargetRelation = "unknown_target_relation",
+        /// `AMBIGUOUS_TARGET_RELATION`
+        AmbiguousTargetRelation = "ambiguous_target_relation",
+        /// `BLOCKED_TARGET_RELATION`
+        BlockedTargetRelation = "blocked_target_relation",
     }
 }
 

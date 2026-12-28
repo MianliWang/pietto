@@ -582,32 +582,13 @@ pub fn authority(
     })))
 }
 
-/// py: `_project/project_sql_plan_aggregation.py:373`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLAggregateEmptyInput {
-    /// `NO_GROUPS`
-    NoGroups,
-    /// `ONE_GLOBAL_ROW`
-    OneGlobalRow,
-}
-impl ProjectSQLAggregateEmptyInput {
-    pub const ALL: &'static [Self] = &[Self::NoGroups, Self::OneGlobalRow];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NoGroups => "no_groups",
-            Self::OneGlobalRow => "one_global_row",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLAggregateEmptyInput {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLAggregateEmptyInput {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_aggregation.py:373`
+    ProjectSQLAggregateEmptyInput {
+        /// `NO_GROUPS`
+        NoGroups = "no_groups",
+        /// `ONE_GLOBAL_ROW`
+        OneGlobalRow = "one_global_row",
     }
 }
 
@@ -810,47 +791,19 @@ pub enum Witness {
     ),
 }
 
-/// py: `_project/project_sql_plan_aggregation.py:480`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLAggregateDemandKind {
-    /// `GROUPING_AND_EMPTY_INPUT`
-    GroupingAndEmptyInput,
-    /// `GROUP_COMPARISON`
-    GroupComparison,
-    /// `AGGREGATE_OPERATION`
-    AggregateOperation,
-    /// `RESULT_PROJECTION`
-    ResultProjection,
-    /// `RETAINED_RISK`
-    RetainedRisk,
-}
-impl ProjectSQLAggregateDemandKind {
-    pub const ALL: &'static [Self] = &[
-        Self::GroupingAndEmptyInput,
-        Self::GroupComparison,
-        Self::AggregateOperation,
-        Self::ResultProjection,
-        Self::RetainedRisk,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::GroupingAndEmptyInput => "grouping_and_empty_input",
-            Self::GroupComparison => "group_comparison",
-            Self::AggregateOperation => "aggregate_operation",
-            Self::ResultProjection => "result_projection",
-            Self::RetainedRisk => "retained_risk",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLAggregateDemandKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLAggregateDemandKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_aggregation.py:480`
+    ProjectSQLAggregateDemandKind {
+        /// `GROUPING_AND_EMPTY_INPUT`
+        GroupingAndEmptyInput = "grouping_and_empty_input",
+        /// `GROUP_COMPARISON`
+        GroupComparison = "group_comparison",
+        /// `AGGREGATE_OPERATION`
+        AggregateOperation = "aggregate_operation",
+        /// `RESULT_PROJECTION`
+        ResultProjection = "result_projection",
+        /// `RETAINED_RISK`
+        RetainedRisk = "retained_risk",
     }
 }
 

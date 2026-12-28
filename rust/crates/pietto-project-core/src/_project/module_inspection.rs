@@ -77,90 +77,33 @@ use crate::_project::module_semantic_fact_preservation::{
 };
 use crate::_project::project_ir::py_eq;
 
-/// py: `_project/module_inspection.py:107`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectInspectionFormat {
-    /// `MODULE_INSPECTION_V1`
-    ModuleInspectionV1,
-}
-impl ProjectInspectionFormat {
-    pub const ALL: &'static [Self] = &[Self::ModuleInspectionV1];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ModuleInspectionV1 => "pietto.module-inspection.v1",
-        }
-    }
-}
-impl PartialOrd for ProjectInspectionFormat {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectInspectionFormat {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_inspection.py:107`
+    ProjectInspectionFormat {
+        /// `MODULE_INSPECTION_V1`
+        ModuleInspectionV1 = "pietto.module-inspection.v1",
     }
 }
 
-/// py: `_project/module_inspection.py:113`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectInspectionBinding {
-    /// `LOCAL_DECLARATION`
-    LocalDeclaration,
-    /// `IMPORTED_BINDING`
-    ImportedBinding,
-}
-impl ProjectInspectionBinding {
-    pub const ALL: &'static [Self] = &[Self::LocalDeclaration, Self::ImportedBinding];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LocalDeclaration => "local_declaration",
-            Self::ImportedBinding => "imported_binding",
-        }
-    }
-}
-impl PartialOrd for ProjectInspectionBinding {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectInspectionBinding {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_inspection.py:113`
+    ProjectInspectionBinding {
+        /// `LOCAL_DECLARATION`
+        LocalDeclaration = "local_declaration",
+        /// `IMPORTED_BINDING`
+        ImportedBinding = "imported_binding",
     }
 }
 
-/// py: `_project/module_inspection.py:120`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectInspectionIssueFamily {
-    /// `GRAPH`
-    Graph,
-    /// `TYPE_SOURCE`
-    TypeSource,
-    /// `RELATION`
-    Relation,
-}
-impl ProjectInspectionIssueFamily {
-    pub const ALL: &'static [Self] = &[Self::Graph, Self::TypeSource, Self::Relation];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Graph => "graph",
-            Self::TypeSource => "type_source",
-            Self::Relation => "relation",
-        }
-    }
-}
-impl PartialOrd for ProjectInspectionIssueFamily {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectInspectionIssueFamily {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_inspection.py:120`
+    ProjectInspectionIssueFamily {
+        /// `GRAPH`
+        Graph = "graph",
+        /// `TYPE_SOURCE`
+        TypeSource = "type_source",
+        /// `RELATION`
+        Relation = "relation",
     }
 }
 

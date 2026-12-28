@@ -185,47 +185,19 @@ pub fn _query_block(
     Arc::clone(&block.owner_bridge.query_block)
 }
 
-/// py: `_project/project_joined_windows.py:105`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedWindowInputBindingKind {
-    /// `JOINED_FIELD`
-    JoinedField,
-    /// `FIELD_BACKED_LET`
-    FieldBackedLet,
-    /// `GROUP_KEY`
-    GroupKey,
-    /// `AGGREGATE_RESULT`
-    AggregateResult,
-    /// `GROUP_KEY_BACKED_LET`
-    GroupKeyBackedLet,
-}
-impl ProjectJoinedWindowInputBindingKind {
-    pub const ALL: &'static [Self] = &[
-        Self::JoinedField,
-        Self::FieldBackedLet,
-        Self::GroupKey,
-        Self::AggregateResult,
-        Self::GroupKeyBackedLet,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::JoinedField => "joined_field",
-            Self::FieldBackedLet => "field_backed_let",
-            Self::GroupKey => "group_key",
-            Self::AggregateResult => "aggregate_result",
-            Self::GroupKeyBackedLet => "group_key_backed_let",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedWindowInputBindingKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedWindowInputBindingKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_windows.py:105`
+    ProjectJoinedWindowInputBindingKind {
+        /// `JOINED_FIELD`
+        JoinedField = "joined_field",
+        /// `FIELD_BACKED_LET`
+        FieldBackedLet = "field_backed_let",
+        /// `GROUP_KEY`
+        GroupKey = "group_key",
+        /// `AGGREGATE_RESULT`
+        AggregateResult = "aggregate_result",
+        /// `GROUP_KEY_BACKED_LET`
+        GroupKeyBackedLet = "group_key_backed_let",
     }
 }
 
@@ -690,32 +662,13 @@ pub fn build_project_joined_window_input_namespace(
     ProjectJoinedWindowInputNamespace::new(ast, result, _window_input_bindings(ast, result)?)
 }
 
-/// py: `_project/project_joined_windows.py:478`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectWindowComputationSiteKind {
-    /// `SELECTED_OUTPUT`
-    SelectedOutput,
-    /// `HIDDEN_INLINE`
-    HiddenInline,
-}
-impl ProjectWindowComputationSiteKind {
-    pub const ALL: &'static [Self] = &[Self::SelectedOutput, Self::HiddenInline];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SelectedOutput => "selected_output",
-            Self::HiddenInline => "hidden_inline",
-        }
-    }
-}
-impl PartialOrd for ProjectWindowComputationSiteKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectWindowComputationSiteKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_windows.py:478`
+    ProjectWindowComputationSiteKind {
+        /// `SELECTED_OUTPUT`
+        SelectedOutput = "selected_output",
+        /// `HIDDEN_INLINE`
+        HiddenInline = "hidden_inline",
     }
 }
 
@@ -1010,32 +963,13 @@ pub fn _semantic_provenance(
     Arc::new(provenance)
 }
 
-/// py: `_project/project_joined_windows.py:696`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectWindowComputationNonConcreteReason {
-    /// `NAMED_USE_NON_CONCRETE`
-    NamedUseNonConcrete,
-    /// `SEMANTIC_NON_CONCRETE`
-    SemanticNonConcrete,
-}
-impl ProjectWindowComputationNonConcreteReason {
-    pub const ALL: &'static [Self] = &[Self::NamedUseNonConcrete, Self::SemanticNonConcrete];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NamedUseNonConcrete => "named_use_non_concrete",
-            Self::SemanticNonConcrete => "semantic_non_concrete",
-        }
-    }
-}
-impl PartialOrd for ProjectWindowComputationNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectWindowComputationNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_windows.py:696`
+    ProjectWindowComputationNonConcreteReason {
+        /// `NAMED_USE_NON_CONCRETE`
+        NamedUseNonConcrete = "named_use_non_concrete",
+        /// `SEMANTIC_NON_CONCRETE`
+        SemanticNonConcrete = "semantic_non_concrete",
     }
 }
 
@@ -1896,32 +1830,13 @@ impl ProjectJoinedWindowPreservationWitness {
     }
 }
 
-/// py: `_project/project_joined_windows.py:1333`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedWindowStageKind {
-    /// `ABSENT`
-    Absent,
-    /// `WINDOW_EVALUATION`
-    WindowEvaluation,
-}
-impl ProjectJoinedWindowStageKind {
-    pub const ALL: &'static [Self] = &[Self::Absent, Self::WindowEvaluation];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::WindowEvaluation => "window_evaluation",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedWindowStageKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedWindowStageKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_windows.py:1333`
+    ProjectJoinedWindowStageKind {
+        /// `ABSENT`
+        Absent = "absent",
+        /// `WINDOW_EVALUATION`
+        WindowEvaluation = "window_evaluation",
     }
 }
 
@@ -2018,39 +1933,15 @@ fn in_aggregation_set(
     })
 }
 
-/// py: `_project/project_joined_windows.py:1409`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedWindowStageNonConcreteReason {
-    /// `UPSTREAM_AGGREGATION_NON_CONCRETE`
-    UpstreamAggregationNonConcrete,
-    /// `NAMED_NAMESPACE_NON_CONCRETE`
-    NamedNamespaceNonConcrete,
-    /// `SELECTED_COMPUTATION_NON_CONCRETE`
-    SelectedComputationNonConcrete,
-}
-impl ProjectJoinedWindowStageNonConcreteReason {
-    pub const ALL: &'static [Self] = &[
-        Self::UpstreamAggregationNonConcrete,
-        Self::NamedNamespaceNonConcrete,
-        Self::SelectedComputationNonConcrete,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::UpstreamAggregationNonConcrete => "upstream_aggregation_non_concrete",
-            Self::NamedNamespaceNonConcrete => "named_namespace_non_concrete",
-            Self::SelectedComputationNonConcrete => "selected_computation_non_concrete",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedWindowStageNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedWindowStageNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_windows.py:1409`
+    ProjectJoinedWindowStageNonConcreteReason {
+        /// `UPSTREAM_AGGREGATION_NON_CONCRETE`
+        UpstreamAggregationNonConcrete = "upstream_aggregation_non_concrete",
+        /// `NAMED_NAMESPACE_NON_CONCRETE`
+        NamedNamespaceNonConcrete = "named_namespace_non_concrete",
+        /// `SELECTED_COMPUTATION_NON_CONCRETE`
+        SelectedComputationNonConcrete = "selected_computation_non_concrete",
     }
 }
 
@@ -2367,29 +2258,11 @@ pub fn build_project_joined_window_stages(
     Ok(Arc::new(set))
 }
 
-/// py: `_project/project_joined_windows.py:1652`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectHiddenWindowComputationNonConcreteReason {
-    /// `NAMED_USE_FORBIDDEN`
-    NamedUseForbidden,
-}
-impl ProjectHiddenWindowComputationNonConcreteReason {
-    pub const ALL: &'static [Self] = &[Self::NamedUseForbidden];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NamedUseForbidden => "named_use_forbidden",
-        }
-    }
-}
-impl PartialOrd for ProjectHiddenWindowComputationNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectHiddenWindowComputationNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_windows.py:1652`
+    ProjectHiddenWindowComputationNonConcreteReason {
+        /// `NAMED_USE_FORBIDDEN`
+        NamedUseForbidden = "named_use_forbidden",
     }
 }
 

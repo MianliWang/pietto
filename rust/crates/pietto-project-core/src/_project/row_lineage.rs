@@ -31,283 +31,121 @@ type Lineage = Arc<ProjectRelationRowLineage>;
 type Segment = Arc<ProjectRowLineageSegment>;
 type Result<T> = std::result::Result<T, pyvalue::PyError>;
 
-/// py: `_project/row_lineage.py:31`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowLineageStatus {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `DEFERRED`
-    Deferred,
-    /// `BLOCKED`
-    Blocked,
-}
-impl ProjectRowLineageStatus {
-    pub const ALL: &'static [Self] =
-        &[Self::Concrete, Self::Unknown, Self::Deferred, Self::Blocked];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectRowLineageStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowLineageStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/row_lineage.py:31`
+    ProjectRowLineageStatus {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `DEFERRED`
+        Deferred = "deferred",
+        /// `BLOCKED`
+        Blocked = "blocked",
     }
 }
 
-/// py: `_project/row_lineage.py:40`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowLineageReason {
-    /// `DIRECT_SOURCE_CONCRETE`
-    DirectSourceConcrete,
-    /// `TABLE_UPSTREAM_CONCRETE`
-    TableUpstreamConcrete,
-    /// `RELATION_UPSTREAM_CONCRETE`
-    RelationUpstreamConcrete,
-    /// `UNKNOWN_SCHEMA`
-    UnknownSchema,
-    /// `DUPLICATE_OUTPUT_NAME`
-    DuplicateOutputName,
-    /// `DUPLICATE_GROUP_KEY`
-    DuplicateGroupKey,
-    /// `UNAVAILABLE_AGGREGATE_OR_GROUPED_FACT`
-    UnavailableAggregateOrGroupedFact,
-    /// `INVALID_AGGREGATE_OR_GROUPED_OUTPUT`
-    InvalidAggregateOrGroupedOutput,
-    /// `AGGREGATE_OR_GROUPED_DEFERRED`
-    AggregateOrGroupedDeferred,
-    /// `CONFLICTING_AGGREGATE_OR_GROUPED_FACTS`
-    ConflictingAggregateOrGroupedFacts,
-    /// `UNAVAILABLE_WINDOW_RESULT_FACT`
-    UnavailableWindowResultFact,
-    /// `INVALID_WINDOW_OUTPUT`
-    InvalidWindowOutput,
-    /// `WINDOW_RESULT_DEFERRED`
-    WindowResultDeferred,
-    /// `CONFLICTING_WINDOW_RESULT_FACTS`
-    ConflictingWindowResultFacts,
-    /// `AUTHORED_JOIN_DEFERRED`
-    AuthoredJoinDeferred,
-    /// `DEFERRED_PHASE48_BEHAVIOR`
-    DeferredPhase48Behavior,
-    /// `UNRESOLVED_RELATION_BLOCKED`
-    UnresolvedRelationBlocked,
-    /// `CYCLE_BLOCKED`
-    CycleBlocked,
-    /// `UPSTREAM_UNKNOWN`
-    UpstreamUnknown,
-    /// `UPSTREAM_DEFERRED`
-    UpstreamDeferred,
-    /// `UPSTREAM_BLOCKED`
-    UpstreamBlocked,
-    /// `MISSING_ROW_SCHEMA_STATE`
-    MissingRowSchemaState,
-    /// `MISSING_ROW_SCHEMA`
-    MissingRowSchema,
-    /// `MISSING_UPSTREAM_SCHEMA`
-    MissingUpstreamSchema,
-    /// `MISSING_DEPENDENCY_GRAPH`
-    MissingDependencyGraph,
-}
-impl ProjectRowLineageReason {
-    pub const ALL: &'static [Self] = &[
-        Self::DirectSourceConcrete,
-        Self::TableUpstreamConcrete,
-        Self::RelationUpstreamConcrete,
-        Self::UnknownSchema,
-        Self::DuplicateOutputName,
-        Self::DuplicateGroupKey,
-        Self::UnavailableAggregateOrGroupedFact,
-        Self::InvalidAggregateOrGroupedOutput,
-        Self::AggregateOrGroupedDeferred,
-        Self::ConflictingAggregateOrGroupedFacts,
-        Self::UnavailableWindowResultFact,
-        Self::InvalidWindowOutput,
-        Self::WindowResultDeferred,
-        Self::ConflictingWindowResultFacts,
-        Self::AuthoredJoinDeferred,
-        Self::DeferredPhase48Behavior,
-        Self::UnresolvedRelationBlocked,
-        Self::CycleBlocked,
-        Self::UpstreamUnknown,
-        Self::UpstreamDeferred,
-        Self::UpstreamBlocked,
-        Self::MissingRowSchemaState,
-        Self::MissingRowSchema,
-        Self::MissingUpstreamSchema,
-        Self::MissingDependencyGraph,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DirectSourceConcrete => "direct_source_concrete",
-            Self::TableUpstreamConcrete => "table_upstream_concrete",
-            Self::RelationUpstreamConcrete => "relation_upstream_concrete",
-            Self::UnknownSchema => "unknown_schema",
-            Self::DuplicateOutputName => "duplicate_output_name",
-            Self::DuplicateGroupKey => "duplicate_group_key",
-            Self::UnavailableAggregateOrGroupedFact => "unavailable_aggregate_or_grouped_fact",
-            Self::InvalidAggregateOrGroupedOutput => "invalid_aggregate_or_grouped_output",
-            Self::AggregateOrGroupedDeferred => "aggregate_grouped_deferred",
-            Self::ConflictingAggregateOrGroupedFacts => "conflicting_aggregate_or_grouped_facts",
-            Self::UnavailableWindowResultFact => "unavailable_window_result_fact",
-            Self::InvalidWindowOutput => "invalid_window_output",
-            Self::WindowResultDeferred => "window_result_deferred",
-            Self::ConflictingWindowResultFacts => "conflicting_window_result_facts",
-            Self::AuthoredJoinDeferred => "authored_join_deferred",
-            Self::DeferredPhase48Behavior => "deferred_phase48_behavior",
-            Self::UnresolvedRelationBlocked => "unresolved_relation_blocked",
-            Self::CycleBlocked => "cycle_blocked",
-            Self::UpstreamUnknown => "upstream_unknown",
-            Self::UpstreamDeferred => "upstream_deferred",
-            Self::UpstreamBlocked => "upstream_blocked",
-            Self::MissingRowSchemaState => "missing_row_schema_state",
-            Self::MissingRowSchema => "missing_row_schema",
-            Self::MissingUpstreamSchema => "missing_upstream_schema",
-            Self::MissingDependencyGraph => "missing_dependency_graph",
-        }
-    }
-}
-impl PartialOrd for ProjectRowLineageReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowLineageReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/row_lineage.py:40`
+    ProjectRowLineageReason {
+        /// `DIRECT_SOURCE_CONCRETE`
+        DirectSourceConcrete = "direct_source_concrete",
+        /// `TABLE_UPSTREAM_CONCRETE`
+        TableUpstreamConcrete = "table_upstream_concrete",
+        /// `RELATION_UPSTREAM_CONCRETE`
+        RelationUpstreamConcrete = "relation_upstream_concrete",
+        /// `UNKNOWN_SCHEMA`
+        UnknownSchema = "unknown_schema",
+        /// `DUPLICATE_OUTPUT_NAME`
+        DuplicateOutputName = "duplicate_output_name",
+        /// `DUPLICATE_GROUP_KEY`
+        DuplicateGroupKey = "duplicate_group_key",
+        /// `UNAVAILABLE_AGGREGATE_OR_GROUPED_FACT`
+        UnavailableAggregateOrGroupedFact = "unavailable_aggregate_or_grouped_fact",
+        /// `INVALID_AGGREGATE_OR_GROUPED_OUTPUT`
+        InvalidAggregateOrGroupedOutput = "invalid_aggregate_or_grouped_output",
+        /// `AGGREGATE_OR_GROUPED_DEFERRED`
+        AggregateOrGroupedDeferred = "aggregate_grouped_deferred",
+        /// `CONFLICTING_AGGREGATE_OR_GROUPED_FACTS`
+        ConflictingAggregateOrGroupedFacts = "conflicting_aggregate_or_grouped_facts",
+        /// `UNAVAILABLE_WINDOW_RESULT_FACT`
+        UnavailableWindowResultFact = "unavailable_window_result_fact",
+        /// `INVALID_WINDOW_OUTPUT`
+        InvalidWindowOutput = "invalid_window_output",
+        /// `WINDOW_RESULT_DEFERRED`
+        WindowResultDeferred = "window_result_deferred",
+        /// `CONFLICTING_WINDOW_RESULT_FACTS`
+        ConflictingWindowResultFacts = "conflicting_window_result_facts",
+        /// `AUTHORED_JOIN_DEFERRED`
+        AuthoredJoinDeferred = "authored_join_deferred",
+        /// `DEFERRED_PHASE48_BEHAVIOR`
+        DeferredPhase48Behavior = "deferred_phase48_behavior",
+        /// `UNRESOLVED_RELATION_BLOCKED`
+        UnresolvedRelationBlocked = "unresolved_relation_blocked",
+        /// `CYCLE_BLOCKED`
+        CycleBlocked = "cycle_blocked",
+        /// `UPSTREAM_UNKNOWN`
+        UpstreamUnknown = "upstream_unknown",
+        /// `UPSTREAM_DEFERRED`
+        UpstreamDeferred = "upstream_deferred",
+        /// `UPSTREAM_BLOCKED`
+        UpstreamBlocked = "upstream_blocked",
+        /// `MISSING_ROW_SCHEMA_STATE`
+        MissingRowSchemaState = "missing_row_schema_state",
+        /// `MISSING_ROW_SCHEMA`
+        MissingRowSchema = "missing_row_schema",
+        /// `MISSING_UPSTREAM_SCHEMA`
+        MissingUpstreamSchema = "missing_upstream_schema",
+        /// `MISSING_DEPENDENCY_GRAPH`
+        MissingDependencyGraph = "missing_dependency_graph",
     }
 }
 
-/// py: `_project/row_lineage.py:70`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowLineageSegmentKind {
-    /// `SOURCE_FIELD`
-    SourceField,
-    /// `UPSTREAM_FIELD`
-    UpstreamField,
-    /// `OUTPUT_FIELD`
-    OutputField,
-    /// `LET_BINDING`
-    LetBinding,
-    /// `RELATION_INPUT`
-    RelationInput,
-}
-impl ProjectRowLineageSegmentKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SourceField,
-        Self::UpstreamField,
-        Self::OutputField,
-        Self::LetBinding,
-        Self::RelationInput,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SourceField => "source_field",
-            Self::UpstreamField => "upstream_field",
-            Self::OutputField => "output_field",
-            Self::LetBinding => "let_binding",
-            Self::RelationInput => "relation_input",
-        }
-    }
-}
-impl PartialOrd for ProjectRowLineageSegmentKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowLineageSegmentKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/row_lineage.py:70`
+    ProjectRowLineageSegmentKind {
+        /// `SOURCE_FIELD`
+        SourceField = "source_field",
+        /// `UPSTREAM_FIELD`
+        UpstreamField = "upstream_field",
+        /// `OUTPUT_FIELD`
+        OutputField = "output_field",
+        /// `LET_BINDING`
+        LetBinding = "let_binding",
+        /// `RELATION_INPUT`
+        RelationInput = "relation_input",
     }
 }
 
-/// py: `_project/row_lineage.py:80`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowLineageFactKind {
-    /// `DIRECT_PROJECTION`
-    DirectProjection,
-    /// `RENAMED_PROJECTION`
-    RenamedProjection,
-    /// `COMPUTED_EXPRESSION`
-    ComputedExpression,
-    /// `LET_OUTPUT`
-    LetOutput,
-    /// `LET_EXPRESSION`
-    LetExpression,
-    /// `TRANSITIVE_DEPENDENCY`
-    TransitiveDependency,
-    /// `AGGREGATE_ARGUMENT`
-    AggregateArgument,
-    /// `AGGREGATE_RELATION_INPUT`
-    AggregateRelationInput,
-    /// `WINDOW_RELATION_INPUT`
-    WindowRelationInput,
-    /// `WINDOW_ARGUMENT`
-    WindowArgument,
-    /// `WINDOW_DEFAULT`
-    WindowDefault,
-    /// `WINDOW_PARTITION`
-    WindowPartition,
-    /// `WINDOW_ORDER`
-    WindowOrder,
-}
-impl ProjectRowLineageFactKind {
-    pub const ALL: &'static [Self] = &[
-        Self::DirectProjection,
-        Self::RenamedProjection,
-        Self::ComputedExpression,
-        Self::LetOutput,
-        Self::LetExpression,
-        Self::TransitiveDependency,
-        Self::AggregateArgument,
-        Self::AggregateRelationInput,
-        Self::WindowRelationInput,
-        Self::WindowArgument,
-        Self::WindowDefault,
-        Self::WindowPartition,
-        Self::WindowOrder,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DirectProjection => "direct_projection",
-            Self::RenamedProjection => "renamed_projection",
-            Self::ComputedExpression => "computed_expression",
-            Self::LetOutput => "let_output",
-            Self::LetExpression => "let_expression",
-            Self::TransitiveDependency => "transitive_dependency",
-            Self::AggregateArgument => "aggregate_argument",
-            Self::AggregateRelationInput => "aggregate_relation_input",
-            Self::WindowRelationInput => "window_relation_input",
-            Self::WindowArgument => "window_argument",
-            Self::WindowDefault => "window_default",
-            Self::WindowPartition => "window_partition",
-            Self::WindowOrder => "window_order",
-        }
-    }
-}
-impl PartialOrd for ProjectRowLineageFactKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowLineageFactKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/row_lineage.py:80`
+    ProjectRowLineageFactKind {
+        /// `DIRECT_PROJECTION`
+        DirectProjection = "direct_projection",
+        /// `RENAMED_PROJECTION`
+        RenamedProjection = "renamed_projection",
+        /// `COMPUTED_EXPRESSION`
+        ComputedExpression = "computed_expression",
+        /// `LET_OUTPUT`
+        LetOutput = "let_output",
+        /// `LET_EXPRESSION`
+        LetExpression = "let_expression",
+        /// `TRANSITIVE_DEPENDENCY`
+        TransitiveDependency = "transitive_dependency",
+        /// `AGGREGATE_ARGUMENT`
+        AggregateArgument = "aggregate_argument",
+        /// `AGGREGATE_RELATION_INPUT`
+        AggregateRelationInput = "aggregate_relation_input",
+        /// `WINDOW_RELATION_INPUT`
+        WindowRelationInput = "window_relation_input",
+        /// `WINDOW_ARGUMENT`
+        WindowArgument = "window_argument",
+        /// `WINDOW_DEFAULT`
+        WindowDefault = "window_default",
+        /// `WINDOW_PARTITION`
+        WindowPartition = "window_partition",
+        /// `WINDOW_ORDER`
+        WindowOrder = "window_order",
     }
 }
 

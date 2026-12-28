@@ -25,102 +25,37 @@ fn value_error(message: &str) -> PyError {
     }
 }
 
-/// py: `_project/module_exports.py:29`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleExportEntryOrigin {
-    /// `LOCAL_DECLARATION`
-    LocalDeclaration,
-    /// `EXPLICIT_REEXPORT`
-    ExplicitReexport,
-}
-impl ProjectModuleExportEntryOrigin {
-    pub const ALL: &'static [Self] = &[Self::LocalDeclaration, Self::ExplicitReexport];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LocalDeclaration => "local_declaration",
-            Self::ExplicitReexport => "explicit_reexport",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleExportEntryOrigin {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleExportEntryOrigin {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_exports.py:29`
+    ProjectModuleExportEntryOrigin {
+        /// `LOCAL_DECLARATION`
+        LocalDeclaration = "local_declaration",
+        /// `EXPLICIT_REEXPORT`
+        ExplicitReexport = "explicit_reexport",
     }
 }
 
-/// py: `_project/module_exports.py:36`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectImportedBindingCandidateProof {
-    /// `EXPLICIT_NAMED_IMPORT`
-    ExplicitNamedImport,
-}
-impl ProjectImportedBindingCandidateProof {
-    pub const ALL: &'static [Self] = &[Self::ExplicitNamedImport];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ExplicitNamedImport => "explicit_named_import",
-        }
-    }
-}
-impl PartialOrd for ProjectImportedBindingCandidateProof {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectImportedBindingCandidateProof {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_exports.py:36`
+    ProjectImportedBindingCandidateProof {
+        /// `EXPLICIT_NAMED_IMPORT`
+        ExplicitNamedImport = "explicit_named_import",
     }
 }
 
-/// py: `_project/module_exports.py:42`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleExportIssueStatus {
-    /// `UNRESOLVED_EXPORT_BINDING`
-    UnresolvedExportBinding,
-    /// `AMBIGUOUS_LOCAL_DECLARATION`
-    AmbiguousLocalDeclaration,
-    /// `AMBIGUOUS_CANDIDATE_SET`
-    AmbiguousCandidateSet,
-    /// `INELIGIBLE_OR_INCONSISTENT_CANDIDATE`
-    IneligibleOrInconsistentCandidate,
-    /// `DUPLICATE_SOURCE_REQUEST`
-    DuplicateSourceRequest,
-}
-impl ProjectModuleExportIssueStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::UnresolvedExportBinding,
-        Self::AmbiguousLocalDeclaration,
-        Self::AmbiguousCandidateSet,
-        Self::IneligibleOrInconsistentCandidate,
-        Self::DuplicateSourceRequest,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::UnresolvedExportBinding => "unresolved_export_binding",
-            Self::AmbiguousLocalDeclaration => "ambiguous_local_declaration",
-            Self::AmbiguousCandidateSet => "ambiguous_candidate_set",
-            Self::IneligibleOrInconsistentCandidate => "ineligible_or_inconsistent_candidate",
-            Self::DuplicateSourceRequest => "duplicate_source_request",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleExportIssueStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleExportIssueStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_exports.py:42`
+    ProjectModuleExportIssueStatus {
+        /// `UNRESOLVED_EXPORT_BINDING`
+        UnresolvedExportBinding = "unresolved_export_binding",
+        /// `AMBIGUOUS_LOCAL_DECLARATION`
+        AmbiguousLocalDeclaration = "ambiguous_local_declaration",
+        /// `AMBIGUOUS_CANDIDATE_SET`
+        AmbiguousCandidateSet = "ambiguous_candidate_set",
+        /// `INELIGIBLE_OR_INCONSISTENT_CANDIDATE`
+        IneligibleOrInconsistentCandidate = "ineligible_or_inconsistent_candidate",
+        /// `DUPLICATE_SOURCE_REQUEST`
+        DuplicateSourceRequest = "duplicate_source_request",
     }
 }
 

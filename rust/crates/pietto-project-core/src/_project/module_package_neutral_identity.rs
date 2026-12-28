@@ -48,193 +48,69 @@ pub const _LAYERED_DIGEST_HEX_LENGTH: i64 = 64;
 /// py: `_project/module_package_neutral_identity.py:53`
 pub const _LAYERED_DIGEST_HEX_ALPHABET: &str = "0123456789abcdef";
 
-/// py: `_project/module_package_neutral_identity.py:55`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLayeredOwnerKind {
-    /// `LOCAL_PROJECT_ROOT`
-    LocalProjectRoot,
-    /// `LOCAL_MODULE`
-    LocalModule,
-}
-impl ProjectLayeredOwnerKind {
-    pub const ALL: &'static [Self] = &[Self::LocalProjectRoot, Self::LocalModule];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::LocalProjectRoot => "local_project_root",
-            Self::LocalModule => "local_module",
-        }
-    }
-}
-impl PartialOrd for ProjectLayeredOwnerKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLayeredOwnerKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_package_neutral_identity.py:55`
+    ProjectLayeredOwnerKind {
+        /// `LOCAL_PROJECT_ROOT`
+        LocalProjectRoot = "local_project_root",
+        /// `LOCAL_MODULE`
+        LocalModule = "local_module",
     }
 }
 
-/// py: `_project/module_package_neutral_identity.py:62`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLayeredAssetKind {
-    /// `MODULE_SOURCE`
-    ModuleSource,
-    /// `NOMINAL_DECLARATION`
-    NominalDeclaration,
-}
-impl ProjectLayeredAssetKind {
-    pub const ALL: &'static [Self] = &[Self::ModuleSource, Self::NominalDeclaration];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ModuleSource => "module_source",
-            Self::NominalDeclaration => "nominal_declaration",
-        }
-    }
-}
-impl PartialOrd for ProjectLayeredAssetKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLayeredAssetKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_package_neutral_identity.py:62`
+    ProjectLayeredAssetKind {
+        /// `MODULE_SOURCE`
+        ModuleSource = "module_source",
+        /// `NOMINAL_DECLARATION`
+        NominalDeclaration = "nominal_declaration",
     }
 }
 
-/// py: `_project/module_package_neutral_identity.py:69`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLayeredAvailability {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `DEFERRED`
-    Deferred,
-    /// `BLOCKED`
-    Blocked,
-    /// `ABSENT`
-    Absent,
-    /// `AMBIGUOUS`
-    Ambiguous,
-}
-impl ProjectLayeredAvailability {
-    pub const ALL: &'static [Self] = &[
-        Self::Concrete,
-        Self::Unknown,
-        Self::Deferred,
-        Self::Blocked,
-        Self::Absent,
-        Self::Ambiguous,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-            Self::Absent => "absent",
-            Self::Ambiguous => "ambiguous",
-        }
-    }
-}
-impl PartialOrd for ProjectLayeredAvailability {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLayeredAvailability {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_package_neutral_identity.py:69`
+    ProjectLayeredAvailability {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `DEFERRED`
+        Deferred = "deferred",
+        /// `BLOCKED`
+        Blocked = "blocked",
+        /// `ABSENT`
+        Absent = "absent",
+        /// `AMBIGUOUS`
+        Ambiguous = "ambiguous",
     }
 }
 
-/// py: `_project/module_package_neutral_identity.py:80`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLayeredLoaderReadiness {
-    /// `READY`
-    Ready,
-    /// `BLOCKED`
-    Blocked,
-}
-impl ProjectLayeredLoaderReadiness {
-    pub const ALL: &'static [Self] = &[Self::Ready, Self::Blocked];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Blocked => "blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectLayeredLoaderReadiness {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLayeredLoaderReadiness {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_package_neutral_identity.py:80`
+    ProjectLayeredLoaderReadiness {
+        /// `READY`
+        Ready = "ready",
+        /// `BLOCKED`
+        Blocked = "blocked",
     }
 }
 
-/// py: `_project/module_package_neutral_identity.py:87`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLayeredLoaderReadinessReason {
-    /// `TRUSTED_LOCAL_SOURCE_RESOLVED`
-    TrustedLocalSourceResolved,
-    /// `MODULE_CYCLE_BLOCKED`
-    ModuleCycleBlocked,
-}
-impl ProjectLayeredLoaderReadinessReason {
-    pub const ALL: &'static [Self] = &[Self::TrustedLocalSourceResolved, Self::ModuleCycleBlocked];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::TrustedLocalSourceResolved => "trusted_local_source_resolved",
-            Self::ModuleCycleBlocked => "module_cycle_blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectLayeredLoaderReadinessReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLayeredLoaderReadinessReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_package_neutral_identity.py:87`
+    ProjectLayeredLoaderReadinessReason {
+        /// `TRUSTED_LOCAL_SOURCE_RESOLVED`
+        TrustedLocalSourceResolved = "trusted_local_source_resolved",
+        /// `MODULE_CYCLE_BLOCKED`
+        ModuleCycleBlocked = "module_cycle_blocked",
     }
 }
 
-/// py: `_project/module_package_neutral_identity.py:94`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLayeredDigestAlgorithm {
-    /// `SHA256_OPENED_BYTES`
-    Sha256OpenedBytes,
-}
-impl ProjectLayeredDigestAlgorithm {
-    pub const ALL: &'static [Self] = &[Self::Sha256OpenedBytes];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Sha256OpenedBytes => "sha256_opened_bytes",
-        }
-    }
-}
-impl PartialOrd for ProjectLayeredDigestAlgorithm {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLayeredDigestAlgorithm {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_package_neutral_identity.py:94`
+    ProjectLayeredDigestAlgorithm {
+        /// `SHA256_OPENED_BYTES`
+        Sha256OpenedBytes = "sha256_opened_bytes",
     }
 }
 

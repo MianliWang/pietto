@@ -59,34 +59,15 @@ fn _same_joined(a: Option<&Joined>, b: Option<&Joined>) -> bool {
     }
 }
 
-/// py: `_project/project_joined_row_filter.py:40`
-///
-/// Whether one concrete joined row has an authored WHERE stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedRowFilterKind {
-    /// `ABSENT`
-    Absent,
-    /// `AUTHORED_WHERE`
-    AuthoredWhere,
-}
-impl ProjectJoinedRowFilterKind {
-    pub const ALL: &'static [Self] = &[Self::Absent, Self::AuthoredWhere];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Absent => "absent",
-            Self::AuthoredWhere => "authored_where",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedRowFilterKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedRowFilterKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_row_filter.py:40`
+    ///
+    /// Whether one concrete joined row has an authored WHERE stage.
+    ProjectJoinedRowFilterKind {
+        /// `ABSENT`
+        Absent = "absent",
+        /// `AUTHORED_WHERE`
+        AuthoredWhere = "authored_where",
     }
 }
 
@@ -147,31 +128,13 @@ pub static _SQL_ROW_RETENTION_EFFECTS: LazyLock<Vec<Arc<ProjectJoinedRowRetentio
         .collect()
     });
 
-/// py: `_project/project_joined_row_filter.py:88`
-///
-/// The exact duplicate-preserving input relation semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedRowMultiplicity {
-    /// `BAG`
-    Bag,
-}
-impl ProjectJoinedRowMultiplicity {
-    pub const ALL: &'static [Self] = &[Self::Bag];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Bag => "bag",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedRowMultiplicity {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedRowMultiplicity {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_row_filter.py:88`
+    ///
+    /// The exact duplicate-preserving input relation semantics.
+    ProjectJoinedRowMultiplicity {
+        /// `BAG`
+        Bag = "bag",
     }
 }
 
@@ -433,41 +396,17 @@ impl ProjectConcreteJoinedRowFilter {
     }
 }
 
-/// py: `_project/project_joined_row_filter.py:264`
-///
-/// Closed Slice-8 blocker families.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectJoinedRowFilterNonConcreteReason {
-    /// `NAMESPACE_EXPRESSION_NON_CONCRETE`
-    NamespaceExpressionNonConcrete,
-    /// `INVALID_PREDICATE_CONTEXT`
-    InvalidPredicateContext,
-    /// `KNOWN_NON_BOOL_PREDICATE`
-    KnownNonBoolPredicate,
-}
-impl ProjectJoinedRowFilterNonConcreteReason {
-    pub const ALL: &'static [Self] = &[
-        Self::NamespaceExpressionNonConcrete,
-        Self::InvalidPredicateContext,
-        Self::KnownNonBoolPredicate,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NamespaceExpressionNonConcrete => "namespace_expression_non_concrete",
-            Self::InvalidPredicateContext => "invalid_predicate_context",
-            Self::KnownNonBoolPredicate => "known_non_bool_predicate",
-        }
-    }
-}
-impl PartialOrd for ProjectJoinedRowFilterNonConcreteReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectJoinedRowFilterNonConcreteReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_joined_row_filter.py:264`
+    ///
+    /// Closed Slice-8 blocker families.
+    ProjectJoinedRowFilterNonConcreteReason {
+        /// `NAMESPACE_EXPRESSION_NON_CONCRETE`
+        NamespaceExpressionNonConcrete = "namespace_expression_non_concrete",
+        /// `INVALID_PREDICATE_CONTEXT`
+        InvalidPredicateContext = "invalid_predicate_context",
+        /// `KNOWN_NON_BOOL_PREDICATE`
+        KnownNonBoolPredicate = "known_non_bool_predicate",
     }
 }
 

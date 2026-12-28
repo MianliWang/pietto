@@ -50,191 +50,75 @@ use crate::_project::project_sql_plan_verification::ProjectSQLPlanVerification;
 type Ref = Arc<ProjectSQLPlanRef>;
 type Profile = Arc<StaticCapabilityProfile>;
 
-/// py: `_project/project_sql_plan_target_assessment.py:58`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TargetInputIssue {
-    /// `PROFILE_MISSING`
-    ProfileMissing,
-    /// `TARGET_MISMATCH`
-    TargetMismatch,
-    /// `COMPOSITION_BLOCKED`
-    CompositionBlocked,
-    /// `CATALOG_UNMAPPED`
-    CatalogUnmapped,
-    /// `CATALOG_TARGET_MISMATCH`
-    CatalogTargetMismatch,
-}
-impl TargetInputIssue {
-    pub const ALL: &'static [Self] = &[
-        Self::ProfileMissing,
-        Self::TargetMismatch,
-        Self::CompositionBlocked,
-        Self::CatalogUnmapped,
-        Self::CatalogTargetMismatch,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ProfileMissing => "explicit_target_profile_missing",
-            Self::TargetMismatch => "profile_target_family_or_release_mismatch",
-            Self::CompositionBlocked => "profile_composition_blocked",
-            Self::CatalogUnmapped => "no_plan_extension_selector_mapping",
-            Self::CatalogTargetMismatch => "catalog_database_family_or_release_mismatch",
-        }
-    }
-}
-impl PartialOrd for TargetInputIssue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for TargetInputIssue {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_target_assessment.py:58`
+    TargetInputIssue {
+        /// `PROFILE_MISSING`
+        ProfileMissing = "explicit_target_profile_missing",
+        /// `TARGET_MISMATCH`
+        TargetMismatch = "profile_target_family_or_release_mismatch",
+        /// `COMPOSITION_BLOCKED`
+        CompositionBlocked = "profile_composition_blocked",
+        /// `CATALOG_UNMAPPED`
+        CatalogUnmapped = "no_plan_extension_selector_mapping",
+        /// `CATALOG_TARGET_MISMATCH`
+        CatalogTargetMismatch = "catalog_database_family_or_release_mismatch",
     }
 }
 
-/// py: `_project/project_sql_plan_target_assessment.py:349`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AspectOutcome {
-    /// `SATISFIED`
-    Satisfied,
-    /// `NEGATIVE`
-    Negative,
-    /// `ABSENT`
-    Absent,
-    /// `UNKNOWN`
-    Unknown,
-    /// `CONFLICT`
-    Conflict,
-    /// `UNMAPPED`
-    Unmapped,
-    /// `INAPPLICABLE`
-    Inapplicable,
-    /// `INPUT_UNRESOLVED`
-    InputUnresolved,
-    /// `NOT_ASSESSED`
-    NotAssessed,
-}
-impl AspectOutcome {
-    pub const ALL: &'static [Self] = &[
-        Self::Satisfied,
-        Self::Negative,
-        Self::Absent,
-        Self::Unknown,
-        Self::Conflict,
-        Self::Unmapped,
-        Self::Inapplicable,
-        Self::InputUnresolved,
-        Self::NotAssessed,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Satisfied => "satisfied_exact_subproposition",
-            Self::Negative => "exact_negative",
-            Self::Absent => "complete_provider_domain_absent",
-            Self::Unknown => "incomplete_lookup_unknown",
-            Self::Conflict => "conflicting_facts",
-            Self::Unmapped => "unmapped_proposition",
-            Self::Inapplicable => "inapplicable_declared_evidence",
-            Self::InputUnresolved => "explicit_input_unresolved",
-            Self::NotAssessed => "not_assessed",
-        }
-    }
-}
-impl PartialOrd for AspectOutcome {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for AspectOutcome {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_target_assessment.py:349`
+    AspectOutcome {
+        /// `SATISFIED`
+        Satisfied = "satisfied_exact_subproposition",
+        /// `NEGATIVE`
+        Negative = "exact_negative",
+        /// `ABSENT`
+        Absent = "complete_provider_domain_absent",
+        /// `UNKNOWN`
+        Unknown = "incomplete_lookup_unknown",
+        /// `CONFLICT`
+        Conflict = "conflicting_facts",
+        /// `UNMAPPED`
+        Unmapped = "unmapped_proposition",
+        /// `INAPPLICABLE`
+        Inapplicable = "inapplicable_declared_evidence",
+        /// `INPUT_UNRESOLVED`
+        InputUnresolved = "explicit_input_unresolved",
+        /// `NOT_ASSESSED`
+        NotAssessed = "not_assessed",
     }
 }
 
-/// py: `_project/project_sql_plan_target_assessment.py:361`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AssessmentPosture {
-    /// `NOT_ASSESSED`
-    NotAssessed,
-    /// `INCOMPLETE`
-    Incomplete,
-    /// `SATISFIED`
-    Satisfied,
-}
-impl AssessmentPosture {
-    pub const ALL: &'static [Self] = &[Self::NotAssessed, Self::Incomplete, Self::Satisfied];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NotAssessed => "not_assessed",
-            Self::Incomplete => "incomplete_requirement_assessment",
-            Self::Satisfied => "complete_requirements_satisfied",
-        }
-    }
-}
-impl PartialOrd for AssessmentPosture {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for AssessmentPosture {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_target_assessment.py:361`
+    AssessmentPosture {
+        /// `NOT_ASSESSED`
+        NotAssessed = "not_assessed",
+        /// `INCOMPLETE`
+        Incomplete = "incomplete_requirement_assessment",
+        /// `SATISFIED`
+        Satisfied = "complete_requirements_satisfied",
     }
 }
 
-/// py: `_project/project_sql_plan_target_assessment.py:677`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TargetAssessmentIssue {
-    /// `ROOTS`
-    Roots,
-    /// `STRUCTURE`
-    Structure,
-    /// `MAPPING`
-    Mapping,
-    /// `EVIDENCE`
-    Evidence,
-    /// `OUTCOMES`
-    Outcomes,
-    /// `INDEXES`
-    Indexes,
-    /// `SUMMARY`
-    Summary,
-}
-impl TargetAssessmentIssue {
-    pub const ALL: &'static [Self] = &[
-        Self::Roots,
-        Self::Structure,
-        Self::Mapping,
-        Self::Evidence,
-        Self::Outcomes,
-        Self::Indexes,
-        Self::Summary,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Roots => "target_assessment_roots",
-            Self::Structure => "target_assessment_structure",
-            Self::Mapping => "target_assessment_mapping",
-            Self::Evidence => "target_assessment_evidence",
-            Self::Outcomes => "target_assessment_outcomes",
-            Self::Indexes => "target_assessment_indexes",
-            Self::Summary => "target_assessment_summary",
-        }
-    }
-}
-impl PartialOrd for TargetAssessmentIssue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for TargetAssessmentIssue {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_target_assessment.py:677`
+    TargetAssessmentIssue {
+        /// `ROOTS`
+        Roots = "target_assessment_roots",
+        /// `STRUCTURE`
+        Structure = "target_assessment_structure",
+        /// `MAPPING`
+        Mapping = "target_assessment_mapping",
+        /// `EVIDENCE`
+        Evidence = "target_assessment_evidence",
+        /// `OUTCOMES`
+        Outcomes = "target_assessment_outcomes",
+        /// `INDEXES`
+        Indexes = "target_assessment_indexes",
+        /// `SUMMARY`
+        Summary = "target_assessment_summary",
     }
 }
 

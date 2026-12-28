@@ -51,99 +51,39 @@ pub fn _readonly_mapping<Key: Clone + std::hash::Hash + Eq, Value: Clone>(
     values.cloned().unwrap_or_default()
 }
 
-/// py: `_project/let_scope_facts.py:68`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLetScopeFactsStatus {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `DEFERRED`
-    Deferred,
-    /// `BLOCKED`
-    Blocked,
-    /// `ABSENT`
-    Absent,
-}
-impl ProjectLetScopeFactsStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::Concrete,
-        Self::Unknown,
-        Self::Deferred,
-        Self::Blocked,
-        Self::Absent,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-            Self::Absent => "absent",
-        }
-    }
-}
-impl PartialOrd for ProjectLetScopeFactsStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLetScopeFactsStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/let_scope_facts.py:68`
+    ProjectLetScopeFactsStatus {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `DEFERRED`
+        Deferred = "deferred",
+        /// `BLOCKED`
+        Blocked = "blocked",
+        /// `ABSENT`
+        Absent = "absent",
     }
 }
 
-/// py: `_project/let_scope_facts.py:78`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectLetScopeFactsReason {
-    /// `NO_LET_CLAUSE`
-    NoLetClause,
-    /// `UPSTREAM_CONCRETE`
-    UpstreamConcrete,
-    /// `UPSTREAM_UNKNOWN`
-    UpstreamUnknown,
-    /// `UPSTREAM_DEFERRED`
-    UpstreamDeferred,
-    /// `UPSTREAM_BLOCKED`
-    UpstreamBlocked,
-    /// `LET_DIAGNOSTICS_SUPPRESSED`
-    LetDiagnosticsSuppressed,
-    /// `MISSING_OR_UNKNOWN_VALUE_TYPE`
-    MissingOrUnknownValueType,
-}
-impl ProjectLetScopeFactsReason {
-    pub const ALL: &'static [Self] = &[
-        Self::NoLetClause,
-        Self::UpstreamConcrete,
-        Self::UpstreamUnknown,
-        Self::UpstreamDeferred,
-        Self::UpstreamBlocked,
-        Self::LetDiagnosticsSuppressed,
-        Self::MissingOrUnknownValueType,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NoLetClause => "no_let_clause",
-            Self::UpstreamConcrete => "upstream_concrete",
-            Self::UpstreamUnknown => "upstream_unknown",
-            Self::UpstreamDeferred => "upstream_deferred",
-            Self::UpstreamBlocked => "upstream_blocked",
-            Self::LetDiagnosticsSuppressed => "let_diagnostics_suppressed",
-            Self::MissingOrUnknownValueType => "missing_or_unknown_value_type",
-        }
-    }
-}
-impl PartialOrd for ProjectLetScopeFactsReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectLetScopeFactsReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/let_scope_facts.py:78`
+    ProjectLetScopeFactsReason {
+        /// `NO_LET_CLAUSE`
+        NoLetClause = "no_let_clause",
+        /// `UPSTREAM_CONCRETE`
+        UpstreamConcrete = "upstream_concrete",
+        /// `UPSTREAM_UNKNOWN`
+        UpstreamUnknown = "upstream_unknown",
+        /// `UPSTREAM_DEFERRED`
+        UpstreamDeferred = "upstream_deferred",
+        /// `UPSTREAM_BLOCKED`
+        UpstreamBlocked = "upstream_blocked",
+        /// `LET_DIAGNOSTICS_SUPPRESSED`
+        LetDiagnosticsSuppressed = "let_diagnostics_suppressed",
+        /// `MISSING_OR_UNKNOWN_VALUE_TYPE`
+        MissingOrUnknownValueType = "missing_or_unknown_value_type",
     }
 }
 

@@ -1,6 +1,6 @@
 # Identity-hashed (ptr Hash/Eq, Python object identity) types whose lazy caches or locks never change a key.
 ignore-interior-mutability = [
-    "pietto_plan::_project::project_sql_plan::ProjectSQLPlanRef",
+    "pietto_plan::_project::project_sql_plan::records::ProjectSQLPlanRef",
     "pietto_emit::_project::project_sql_emission_contract::BoundSource",
     "pietto_semantic::semantic::expressions::LetValues",
     "pietto_project_core::_project::project_current_joins::ProjectCurrentBinaryJoin",

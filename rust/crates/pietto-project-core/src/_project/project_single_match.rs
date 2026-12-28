@@ -40,141 +40,53 @@ use crate::py::{
     DefinitionOrValuesRelationDefEtcab6652, ProjectJoinConditionSetOrProjectJoinConditionCompletion,
 };
 
-/// py: `_project/project_single_match.py:33`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSingleMatchScope {
-    /// `DIRECT_BINARY`
-    DirectBinary,
-    /// `PATH_HOP`
-    PathHop,
-    /// `WHOLE_PATH`
-    WholePath,
-}
-impl ProjectSingleMatchScope {
-    pub const ALL: &'static [Self] = &[Self::DirectBinary, Self::PathHop, Self::WholePath];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::DirectBinary => "direct_binary",
-            Self::PathHop => "path_hop",
-            Self::WholePath => "whole_path",
-        }
-    }
-}
-impl PartialOrd for ProjectSingleMatchScope {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSingleMatchScope {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_single_match.py:33`
+    ProjectSingleMatchScope {
+        /// `DIRECT_BINARY`
+        DirectBinary = "direct_binary",
+        /// `PATH_HOP`
+        PathHop = "path_hop",
+        /// `WHOLE_PATH`
+        WholePath = "whole_path",
     }
 }
 
-/// py: `_project/project_single_match.py:39`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSingleMatchUnit {
-    /// `ACTUAL_MATCHED_BAG_OCCURRENCE`
-    ActualMatchedBagOccurrence,
-}
-impl ProjectSingleMatchUnit {
-    pub const ALL: &'static [Self] = &[Self::ActualMatchedBagOccurrence];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ActualMatchedBagOccurrence => "actual_matched_bag_occurrence",
-        }
-    }
-}
-impl PartialOrd for ProjectSingleMatchUnit {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSingleMatchUnit {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_single_match.py:39`
+    ProjectSingleMatchUnit {
+        /// `ACTUAL_MATCHED_BAG_OCCURRENCE`
+        ActualMatchedBagOccurrence = "actual_matched_bag_occurrence",
     }
 }
 
-/// py: `_project/project_single_match.py:43`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSingleMatchState {
-    /// `PROVED`
-    Proved,
-    /// `LEGAL_UNPROVED`
-    LegalUnproved,
-    /// `INVALID`
-    Invalid,
-}
-impl ProjectSingleMatchState {
-    pub const ALL: &'static [Self] = &[Self::Proved, Self::LegalUnproved, Self::Invalid];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Proved => "proved",
-            Self::LegalUnproved => "legal_unproved",
-            Self::Invalid => "invalid",
-        }
-    }
-}
-impl PartialOrd for ProjectSingleMatchState {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSingleMatchState {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_single_match.py:43`
+    ProjectSingleMatchState {
+        /// `PROVED`
+        Proved = "proved",
+        /// `LEGAL_UNPROVED`
+        LegalUnproved = "legal_unproved",
+        /// `INVALID`
+        Invalid = "invalid",
     }
 }
 
-/// py: `_project/project_single_match.py:49`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSingleMatchProofKind {
-    /// `RELATIONSHIP`
-    Relationship,
-    /// `REFINEMENT`
-    Refinement,
-    /// `MATCHED_KEY`
-    MatchedKey,
-    /// `WHOLE_PATH`
-    WholePath,
-    /// `RIGHT_LIMIT`
-    RightLimit,
-    /// `RIGHT_GLOBAL`
-    RightGlobal,
-}
-impl ProjectSingleMatchProofKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Relationship,
-        Self::Refinement,
-        Self::MatchedKey,
-        Self::WholePath,
-        Self::RightLimit,
-        Self::RightGlobal,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Relationship => "relationship",
-            Self::Refinement => "refinement",
-            Self::MatchedKey => "matched_key",
-            Self::WholePath => "whole_path",
-            Self::RightLimit => "right_limit",
-            Self::RightGlobal => "right_global",
-        }
-    }
-}
-impl PartialOrd for ProjectSingleMatchProofKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSingleMatchProofKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_single_match.py:49`
+    ProjectSingleMatchProofKind {
+        /// `RELATIONSHIP`
+        Relationship = "relationship",
+        /// `REFINEMENT`
+        Refinement = "refinement",
+        /// `MATCHED_KEY`
+        MatchedKey = "matched_key",
+        /// `WHOLE_PATH`
+        WholePath = "whole_path",
+        /// `RIGHT_LIMIT`
+        RightLimit = "right_limit",
+        /// `RIGHT_GLOBAL`
+        RightGlobal = "right_global",
     }
 }
 

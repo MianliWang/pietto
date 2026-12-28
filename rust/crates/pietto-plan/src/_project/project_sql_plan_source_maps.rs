@@ -160,193 +160,79 @@ pub const _KNOWN_NODES: &[NodeKind] = &[
     NodeKind::Script,
 ];
 
-/// py: `_project/project_sql_plan_source_maps.py:141`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLSourceNature {
-    /// `SYNTAX_CORRESPONDENCE`
-    SyntaxCorrespondence,
-    /// `GENERATED`
-    Generated,
-}
-impl ProjectSQLSourceNature {
-    pub const ALL: &'static [Self] = &[Self::SyntaxCorrespondence, Self::Generated];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SyntaxCorrespondence => "syntax_correspondence",
-            Self::Generated => "generated_structure",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLSourceNature {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLSourceNature {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_source_maps.py:141`
+    ProjectSQLSourceNature {
+        /// `SYNTAX_CORRESPONDENCE`
+        SyntaxCorrespondence = "syntax_correspondence",
+        /// `GENERATED`
+        Generated = "generated_structure",
     }
 }
 
-/// py: `_project/project_sql_plan_source_maps.py:214`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLSourceAssociationKind {
-    /// `CAUSE`
-    Cause,
-    /// `EXPRESSION_BODY`
-    ExpressionBody,
-    /// `FIELD_DECLARATION`
-    FieldDeclaration,
-    /// `TYPE_REFERENCE`
-    TypeReference,
-    /// `REFERENCED_DECLARATION`
-    ReferencedDeclaration,
-    /// `IMPORT`
-    Import,
-    /// `EXPORT`
-    Export,
-    /// `CONNECTOR`
-    Connector,
-    /// `EFFECTIVE_WINDOW`
-    EffectiveWindow,
-    /// `WINDOW_COMPONENT`
-    WindowComponent,
-    /// `NAMED_WINDOW`
-    NamedWindow,
-    /// `PREDICATE_CALL`
-    PredicateCall,
-    /// `PREDICATE_BODY`
-    PredicateBody,
-    /// `PREDICATE_ARGUMENT`
-    PredicateArgument,
-    /// `NORMALIZED_EXPRESSION`
-    NormalizedExpression,
-    /// `ANY_EXPANSION`
-    AnyExpansion,
-    /// `ANY_VALUE_EXPANSION`
-    AnyValueExpansion,
-    /// `GENERATED_PREDICATE_CALL`
-    GeneratedPredicateCall,
-    /// `GENERATED_PREDICATE_ARGUMENT`
-    GeneratedPredicateArgument,
-}
-impl ProjectSQLSourceAssociationKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Cause,
-        Self::ExpressionBody,
-        Self::FieldDeclaration,
-        Self::TypeReference,
-        Self::ReferencedDeclaration,
-        Self::Import,
-        Self::Export,
-        Self::Connector,
-        Self::EffectiveWindow,
-        Self::WindowComponent,
-        Self::NamedWindow,
-        Self::PredicateCall,
-        Self::PredicateBody,
-        Self::PredicateArgument,
-        Self::NormalizedExpression,
-        Self::AnyExpansion,
-        Self::AnyValueExpansion,
-        Self::GeneratedPredicateCall,
-        Self::GeneratedPredicateArgument,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Cause => "authored_cause",
-            Self::ExpressionBody => "expression_body",
-            Self::FieldDeclaration => "field_declaration",
-            Self::TypeReference => "type_reference",
-            Self::ReferencedDeclaration => "referenced_declaration",
-            Self::Import => "import_item",
-            Self::Export => "export_item",
-            Self::Connector => "source_connector",
-            Self::EffectiveWindow => "effective_to_authored_window",
-            Self::WindowComponent => "authored_or_inherited_window_component",
-            Self::NamedWindow => "named_window_declaration",
-            Self::PredicateCall => "relationship_predicate_call",
-            Self::PredicateBody => "relationship_predicate_body",
-            Self::PredicateArgument => "relationship_predicate_argument",
-            Self::NormalizedExpression => "normalized_expression",
-            Self::AnyExpansion => "existence_generator_expansion",
-            Self::AnyValueExpansion => "existence_value_expansion",
-            Self::GeneratedPredicateCall => "relationship_predicate_generated_call",
-            Self::GeneratedPredicateArgument => "relationship_predicate_generated_argument",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLSourceAssociationKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLSourceAssociationKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_source_maps.py:214`
+    ProjectSQLSourceAssociationKind {
+        /// `CAUSE`
+        Cause = "authored_cause",
+        /// `EXPRESSION_BODY`
+        ExpressionBody = "expression_body",
+        /// `FIELD_DECLARATION`
+        FieldDeclaration = "field_declaration",
+        /// `TYPE_REFERENCE`
+        TypeReference = "type_reference",
+        /// `REFERENCED_DECLARATION`
+        ReferencedDeclaration = "referenced_declaration",
+        /// `IMPORT`
+        Import = "import_item",
+        /// `EXPORT`
+        Export = "export_item",
+        /// `CONNECTOR`
+        Connector = "source_connector",
+        /// `EFFECTIVE_WINDOW`
+        EffectiveWindow = "effective_to_authored_window",
+        /// `WINDOW_COMPONENT`
+        WindowComponent = "authored_or_inherited_window_component",
+        /// `NAMED_WINDOW`
+        NamedWindow = "named_window_declaration",
+        /// `PREDICATE_CALL`
+        PredicateCall = "relationship_predicate_call",
+        /// `PREDICATE_BODY`
+        PredicateBody = "relationship_predicate_body",
+        /// `PREDICATE_ARGUMENT`
+        PredicateArgument = "relationship_predicate_argument",
+        /// `NORMALIZED_EXPRESSION`
+        NormalizedExpression = "normalized_expression",
+        /// `ANY_EXPANSION`
+        AnyExpansion = "existence_generator_expansion",
+        /// `ANY_VALUE_EXPANSION`
+        AnyValueExpansion = "existence_value_expansion",
+        /// `GENERATED_PREDICATE_CALL`
+        GeneratedPredicateCall = "relationship_predicate_generated_call",
+        /// `GENERATED_PREDICATE_ARGUMENT`
+        GeneratedPredicateArgument = "relationship_predicate_generated_argument",
     }
 }
 
-/// py: `_project/project_sql_plan_source_maps.py:236`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLPositionAvailability {
-    /// `COMPLETE`
-    Complete,
-    /// `PARTIAL`
-    Partial,
-    /// `UNAVAILABLE`
-    Unavailable,
-}
-impl ProjectSQLPositionAvailability {
-    pub const ALL: &'static [Self] = &[Self::Complete, Self::Partial, Self::Unavailable];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-            Self::Unavailable => "unavailable",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLPositionAvailability {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLPositionAvailability {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_source_maps.py:236`
+    ProjectSQLPositionAvailability {
+        /// `COMPLETE`
+        Complete = "complete",
+        /// `PARTIAL`
+        Partial = "partial",
+        /// `UNAVAILABLE`
+        Unavailable = "unavailable",
     }
 }
 
-/// py: `_project/project_sql_plan_source_maps.py:318`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLSourceEndpointKind {
-    /// `ORIGIN`
-    Origin,
-    /// `SUBJECT`
-    Subject,
-}
-impl ProjectSQLSourceEndpointKind {
-    pub const ALL: &'static [Self] = &[Self::Origin, Self::Subject];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Origin => "origin_ref",
-            Self::Subject => "subject_ref",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLSourceEndpointKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLSourceEndpointKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_source_maps.py:318`
+    ProjectSQLSourceEndpointKind {
+        /// `ORIGIN`
+        Origin = "origin_ref",
+        /// `SUBJECT`
+        Subject = "subject_ref",
     }
 }
 
@@ -2263,63 +2149,27 @@ pub fn build_project_sql_source_map(
     })
 }
 
-/// py: `_project/project_sql_plan_source_maps.py:1300`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLSourceMapIssue {
-    /// `PLAN`
-    Plan,
-    /// `ROOTS`
-    Roots,
-    /// `ORIGINS`
-    Origins,
-    /// `SITES`
-    Sites,
-    /// `ASSOCIATIONS`
-    Associations,
-    /// `POSITIONS`
-    Positions,
-    /// `LINKS`
-    Links,
-    /// `INDEXES`
-    Indexes,
-    /// `STRUCTURE`
-    Structure,
-}
-impl ProjectSQLSourceMapIssue {
-    pub const ALL: &'static [Self] = &[
-        Self::Plan,
-        Self::Roots,
-        Self::Origins,
-        Self::Sites,
-        Self::Associations,
-        Self::Positions,
-        Self::Links,
-        Self::Indexes,
-        Self::Structure,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Plan => "plan_request",
-            Self::Roots => "source_map_roots",
-            Self::Origins => "origin_correspondence",
-            Self::Sites => "authored_source_sites",
-            Self::Associations => "source_associations",
-            Self::Positions => "source_positions",
-            Self::Links => "antecedent_endpoints",
-            Self::Indexes => "source_map_indexes",
-            Self::Structure => "source_map_structure",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLSourceMapIssue {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLSourceMapIssue {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_source_maps.py:1300`
+    ProjectSQLSourceMapIssue {
+        /// `PLAN`
+        Plan = "plan_request",
+        /// `ROOTS`
+        Roots = "source_map_roots",
+        /// `ORIGINS`
+        Origins = "origin_correspondence",
+        /// `SITES`
+        Sites = "authored_source_sites",
+        /// `ASSOCIATIONS`
+        Associations = "source_associations",
+        /// `POSITIONS`
+        Positions = "source_positions",
+        /// `LINKS`
+        Links = "antecedent_endpoints",
+        /// `INDEXES`
+        Indexes = "source_map_indexes",
+        /// `STRUCTURE`
+        Structure = "source_map_structure",
     }
 }
 

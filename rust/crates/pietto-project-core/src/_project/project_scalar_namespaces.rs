@@ -159,37 +159,17 @@ impl ProjectJoinedLetOccurrence {
     }
 }
 
-/// py: `_project/project_scalar_namespaces.py:135`
-///
-/// The Slice-5 portion of the joined-query namespace lattice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectScalarNamespaceStage {
-    /// `POST_JOIN_INPUT`
-    PostJoinInput,
-    /// `LET_BINDING`
-    LetBinding,
-    /// `POST_LET`
-    PostLet,
-}
-impl ProjectScalarNamespaceStage {
-    pub const ALL: &'static [Self] = &[Self::PostJoinInput, Self::LetBinding, Self::PostLet];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::PostJoinInput => "post_join_input",
-            Self::LetBinding => "let_binding",
-            Self::PostLet => "post_let",
-        }
-    }
-}
-impl PartialOrd for ProjectScalarNamespaceStage {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectScalarNamespaceStage {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_scalar_namespaces.py:135`
+    ///
+    /// The Slice-5 portion of the joined-query namespace lattice.
+    ProjectScalarNamespaceStage {
+        /// `POST_JOIN_INPUT`
+        PostJoinInput = "post_join_input",
+        /// `LET_BINDING`
+        LetBinding = "let_binding",
+        /// `POST_LET`
+        PostLet = "post_let",
     }
 }
 

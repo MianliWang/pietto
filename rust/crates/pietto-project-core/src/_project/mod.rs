@@ -1,5 +1,7 @@
 //! Mirror of `pietto._project` (`src/pietto/_project/__init__.py`, 3 lines; Pietto 191f0eed).
 
+mod str_enum;
+
 pub mod aggregate_grouped_clause_facts;
 pub mod aggregate_grouped_dependency_lineage;
 pub mod aggregate_grouped_persistence;

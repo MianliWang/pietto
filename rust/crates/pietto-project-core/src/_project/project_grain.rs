@@ -64,165 +64,61 @@ macro_rules! all_eq {
     };
 }
 
-/// py: `_project/project_grain.py:48`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectGrainBasisState {
-    /// `FACTORIZED`
-    Factorized,
-    /// `GLOBAL`
-    Global,
-    /// `UNKNOWN`
-    Unknown,
-    /// `CONFLICT`
-    Conflict,
-}
-impl ProjectGrainBasisState {
-    pub const ALL: &'static [Self] = &[
-        Self::Factorized,
-        Self::Global,
-        Self::Unknown,
-        Self::Conflict,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Factorized => "factorized",
-            Self::Global => "global",
-            Self::Unknown => "unknown",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-impl PartialOrd for ProjectGrainBasisState {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectGrainBasisState {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_grain.py:48`
+    ProjectGrainBasisState {
+        /// `FACTORIZED`
+        Factorized = "factorized",
+        /// `GLOBAL`
+        Global = "global",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `CONFLICT`
+        Conflict = "conflict",
     }
 }
 
-/// py: `_project/project_grain.py:57`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectGrainOriginKind {
-    /// `SOURCE_ROW_DOMAIN`
-    SourceRowDomain,
-    /// `GROUPED_RESULT`
-    GroupedResult,
-    /// `GLOBAL_AGGREGATE`
-    GlobalAggregate,
-    /// `DISTINCT_QUOTIENT`
-    DistinctQuotient,
-    /// `SET_ALTERNATIVES`
-    SetAlternatives,
-    /// `SET_QUOTIENT`
-    SetQuotient,
-    /// `SET_SUBSET`
-    SetSubset,
-}
-impl ProjectGrainOriginKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SourceRowDomain,
-        Self::GroupedResult,
-        Self::GlobalAggregate,
-        Self::DistinctQuotient,
-        Self::SetAlternatives,
-        Self::SetQuotient,
-        Self::SetSubset,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SourceRowDomain => "source_row_domain",
-            Self::GroupedResult => "grouped_result",
-            Self::GlobalAggregate => "global_aggregate",
-            Self::DistinctQuotient => "distinct_quotient",
-            Self::SetAlternatives => "set_alternatives",
-            Self::SetQuotient => "set_quotient",
-            Self::SetSubset => "set_subset",
-        }
-    }
-}
-impl PartialOrd for ProjectGrainOriginKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectGrainOriginKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_grain.py:57`
+    ProjectGrainOriginKind {
+        /// `SOURCE_ROW_DOMAIN`
+        SourceRowDomain = "source_row_domain",
+        /// `GROUPED_RESULT`
+        GroupedResult = "grouped_result",
+        /// `GLOBAL_AGGREGATE`
+        GlobalAggregate = "global_aggregate",
+        /// `DISTINCT_QUOTIENT`
+        DistinctQuotient = "distinct_quotient",
+        /// `SET_ALTERNATIVES`
+        SetAlternatives = "set_alternatives",
+        /// `SET_QUOTIENT`
+        SetQuotient = "set_quotient",
+        /// `SET_SUBSET`
+        SetSubset = "set_subset",
     }
 }
 
-/// py: `_project/project_grain.py:69`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectGrainFactorKind {
-    /// `SOURCE_DOMAIN`
-    SourceDomain,
-    /// `GROUP_DOMAIN`
-    GroupDomain,
-    /// `DISTINCT_DOMAIN`
-    DistinctDomain,
-    /// `SET_DOMAIN`
-    SetDomain,
-    /// The rows of one finished relation that a JOIN makes.
-    RelationDomain,
-}
-impl ProjectGrainFactorKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SourceDomain,
-        Self::GroupDomain,
-        Self::DistinctDomain,
-        Self::SetDomain,
-        Self::RelationDomain,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SourceDomain => "source_domain",
-            Self::GroupDomain => "group_domain",
-            Self::DistinctDomain => "distinct_domain",
-            Self::SetDomain => "set_domain",
-            Self::RelationDomain => "relation_domain",
-        }
-    }
-}
-impl PartialOrd for ProjectGrainFactorKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectGrainFactorKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_grain.py:69`
+    ProjectGrainFactorKind {
+        /// `SOURCE_DOMAIN`
+        SourceDomain = "source_domain",
+        /// `GROUP_DOMAIN`
+        GroupDomain = "group_domain",
+        /// `DISTINCT_DOMAIN`
+        DistinctDomain = "distinct_domain",
+        /// `SET_DOMAIN`
+        SetDomain = "set_domain",
+        /// The rows of one finished relation that a JOIN makes.
+        RelationDomain = "relation_domain",
     }
 }
 
-/// py: `_project/project_grain.py:78`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectOptionalGrainFactorReadiness {
-    /// `NOT_CONSTRUCTIBLE_BEFORE_LOGICAL_JOIN`
-    NotConstructibleBeforeLogicalJoin,
-}
-impl ProjectOptionalGrainFactorReadiness {
-    pub const ALL: &'static [Self] = &[Self::NotConstructibleBeforeLogicalJoin];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NotConstructibleBeforeLogicalJoin => "not_constructible_before_logical_join",
-        }
-    }
-}
-impl PartialOrd for ProjectOptionalGrainFactorReadiness {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectOptionalGrainFactorReadiness {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_grain.py:78`
+    ProjectOptionalGrainFactorReadiness {
+        /// `NOT_CONSTRUCTIBLE_BEFORE_LOGICAL_JOIN`
+        NotConstructibleBeforeLogicalJoin = "not_constructible_before_logical_join",
     }
 }
 
@@ -1135,32 +1031,13 @@ impl ProjectConcreteGrainOrigin {
     }
 }
 
-/// py: `_project/project_grain.py:811`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectNonConcreteGrainOriginKind {
-    /// `SOURCE_ROW_DOMAIN`
-    SourceRowDomain,
-    /// `AGGREGATE_CONTEXT`
-    AggregateContext,
-}
-impl ProjectNonConcreteGrainOriginKind {
-    pub const ALL: &'static [Self] = &[Self::SourceRowDomain, Self::AggregateContext];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SourceRowDomain => "source_row_domain",
-            Self::AggregateContext => "aggregate_context",
-        }
-    }
-}
-impl PartialOrd for ProjectNonConcreteGrainOriginKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectNonConcreteGrainOriginKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_grain.py:811`
+    ProjectNonConcreteGrainOriginKind {
+        /// `SOURCE_ROW_DOMAIN`
+        SourceRowDomain = "source_row_domain",
+        /// `AGGREGATE_CONTEXT`
+        AggregateContext = "aggregate_context",
     }
 }
 

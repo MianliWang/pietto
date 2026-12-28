@@ -127,3 +127,32 @@ fn test_combined_cycle_is_invalid_and_invalid_result_cannot_form_bundle() {
         "Only VERIFIED"
     );
 }
+
+#[test]
+fn verification_issues_follow_one_pass_in_declaration_order() {
+    use pietto_qbir::_project::project_query_block_ir_verification::{
+        ProjectIRQueryBlockVerificationIssue as Issue,
+        ProjectIRQueryBlockVerificationIssueKind::{Allocation, RootContinuity},
+        ProjectIRQueryBlockVerificationStatus as Status,
+    };
+    let built = roots_of("aggregate");
+    let result = built.verify(&built.snapshot);
+    let issue = |kind| {
+        Arc::new(Issue {
+            kind,
+            coordinate: None,
+        })
+    };
+    let check = |first, second| {
+        replace!(
+            result,
+            status = Status::Invalid,
+            issues = vec![issue(first), issue(second)]
+        )
+        .__post_init__()
+    };
+    assert!(check(RootContinuity, Allocation).is_ok());
+    for (first, second) in [(Allocation, RootContinuity), (Allocation, Allocation)] {
+        assert_py_err!(check(first, second), ValueError, "one fixed ordered pass");
+    }
+}

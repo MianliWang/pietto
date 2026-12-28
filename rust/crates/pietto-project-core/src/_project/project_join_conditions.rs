@@ -76,31 +76,6 @@ use crate::py::{
     ProjectRowFieldOrProjectJoinConditionFieldEtc1f7dc7 as AnySourceField,
 };
 
-/// A Python `StrEnum` with its member values (`ALL`, `value`, ordered by value).
-macro_rules! str_enum {
-    ($(#[$m:meta])* $name:ident { $($variant:ident = $value:literal),* $(,)? }) => {
-        $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $name { $( $variant, )* }
-        impl $name {
-            pub const ALL: &'static [Self] = &[$( Self::$variant, )*];
-            pub fn value(self) -> &'static str {
-                match self { $( Self::$variant => $value, )* }
-            }
-        }
-        impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for $name {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.value().cmp(other.value())
-            }
-        }
-    };
-}
-
 pyvalue::identity_eq!(
     ProjectJoinConditionEnvironment,
     ProjectJoinConditionField,
@@ -113,7 +88,7 @@ pyvalue::identity_eq!(
     ProjectJoinConditionCompletion
 );
 
-str_enum! {
+crate::project_str_enum! {
     /// py: `_project/project_join_conditions.py:91` — condition evaluation
     /// scopes reserved by the Phase-62 architecture.
     ProjectRelationshipConditionScope {
@@ -124,7 +99,7 @@ str_enum! {
     }
 }
 
-str_enum! {
+crate::project_str_enum! {
     /// py: `_project/project_join_conditions.py:100`
     ProjectRelationshipMinimumBound {
         ZeroAllowed = "zero_allowed",
@@ -132,7 +107,7 @@ str_enum! {
     }
 }
 
-str_enum! {
+crate::project_str_enum! {
     /// py: `_project/project_join_conditions.py:105`
     ProjectRelationshipMaximumBound {
         AtMostZero = "at_most_zero",
@@ -141,7 +116,7 @@ str_enum! {
     }
 }
 
-str_enum! {
+crate::project_str_enum! {
     /// py: `_project/project_join_conditions.py:130`
     ProjectJoinConditionState {
         Ready = "ready",
@@ -150,7 +125,7 @@ str_enum! {
     }
 }
 
-str_enum! {
+crate::project_str_enum! {
     /// py: `_project/project_join_conditions.py:136`
     ProjectJoinReferenceState {
         Resolved = "resolved",

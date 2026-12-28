@@ -123,79 +123,35 @@ pub const LET_NESTING_CODE: &str = "PIE-S2360";
 /// py: `_project/module_relation_resolution.py:143`
 pub const LET_NESTING_LIMIT: i64 = 16;
 
-/// py: `_project/module_relation_resolution.py:146`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleRelationResolutionIssueStatus {
-    /// `AMBIGUOUS_LOCAL_RELATION_NAME`
-    AmbiguousLocalRelationName,
-    /// `UNKNOWN_RELATION_REFERENCE`
-    UnknownRelationReference,
-    /// `UNKNOWN_DIRECT_FIELD`
-    UnknownDirectField,
-    /// `LOCAL_RELATION_CYCLE`
-    LocalRelationCycle,
-    /// `MODULE_GRAPH_CYCLE_BLOCKED`
-    ModuleGraphCycleBlocked,
-    /// `MODULE_DIAGNOSTIC_BLOCKED`
-    ModuleDiagnosticBlocked,
-    /// `TYPE_SOURCE_DIAGNOSTIC_BLOCKED`
-    TypeSourceDiagnosticBlocked,
-    /// `LET_RELATION_NAME_COLLISION`
-    LetRelationNameCollision,
-    /// `LET_RELATION_UNREAD`
-    LetRelationUnread,
-    /// `LET_RELATION_NESTING_LIMIT`
-    LetRelationNestingLimit,
-    /// `UNKNOWN_RELATION_EXPRESSION_READ`
-    UnknownRelationExpressionRead,
-    /// `RELATION_EXPRESSION_READ_POSITION`
-    RelationExpressionReadPosition,
-    /// `UNKNOWN_JOIN_INPUT`
-    UnknownJoinInput,
-}
-impl ProjectModuleRelationResolutionIssueStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::AmbiguousLocalRelationName,
-        Self::UnknownRelationReference,
-        Self::UnknownDirectField,
-        Self::LocalRelationCycle,
-        Self::ModuleGraphCycleBlocked,
-        Self::ModuleDiagnosticBlocked,
-        Self::TypeSourceDiagnosticBlocked,
-        Self::LetRelationNameCollision,
-        Self::LetRelationUnread,
-        Self::LetRelationNestingLimit,
-        Self::UnknownRelationExpressionRead,
-        Self::RelationExpressionReadPosition,
-        Self::UnknownJoinInput,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::AmbiguousLocalRelationName => "ambiguous_local_relation_name",
-            Self::UnknownRelationReference => "unknown_relation_reference",
-            Self::UnknownDirectField => "unknown_direct_field",
-            Self::LocalRelationCycle => "local_relation_cycle",
-            Self::ModuleGraphCycleBlocked => "module_graph_cycle_blocked",
-            Self::ModuleDiagnosticBlocked => "module_diagnostic_blocked",
-            Self::TypeSourceDiagnosticBlocked => "type_source_diagnostic_blocked",
-            Self::LetRelationNameCollision => "let_relation_name_collision",
-            Self::LetRelationUnread => "let_relation_unread",
-            Self::LetRelationNestingLimit => "let_relation_nesting_limit",
-            Self::UnknownRelationExpressionRead => "unknown_relation_expression_read",
-            Self::RelationExpressionReadPosition => "relation_expression_read_position",
-            Self::UnknownJoinInput => "unknown_join_input",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleRelationResolutionIssueStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleRelationResolutionIssueStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_relation_resolution.py:146`
+    ProjectModuleRelationResolutionIssueStatus {
+        /// `AMBIGUOUS_LOCAL_RELATION_NAME`
+        AmbiguousLocalRelationName = "ambiguous_local_relation_name",
+        /// `UNKNOWN_RELATION_REFERENCE`
+        UnknownRelationReference = "unknown_relation_reference",
+        /// `UNKNOWN_DIRECT_FIELD`
+        UnknownDirectField = "unknown_direct_field",
+        /// `LOCAL_RELATION_CYCLE`
+        LocalRelationCycle = "local_relation_cycle",
+        /// `MODULE_GRAPH_CYCLE_BLOCKED`
+        ModuleGraphCycleBlocked = "module_graph_cycle_blocked",
+        /// `MODULE_DIAGNOSTIC_BLOCKED`
+        ModuleDiagnosticBlocked = "module_diagnostic_blocked",
+        /// `TYPE_SOURCE_DIAGNOSTIC_BLOCKED`
+        TypeSourceDiagnosticBlocked = "type_source_diagnostic_blocked",
+        /// `LET_RELATION_NAME_COLLISION`
+        LetRelationNameCollision = "let_relation_name_collision",
+        /// `LET_RELATION_UNREAD`
+        LetRelationUnread = "let_relation_unread",
+        /// `LET_RELATION_NESTING_LIMIT`
+        LetRelationNestingLimit = "let_relation_nesting_limit",
+        /// `UNKNOWN_RELATION_EXPRESSION_READ`
+        UnknownRelationExpressionRead = "unknown_relation_expression_read",
+        /// `RELATION_EXPRESSION_READ_POSITION`
+        RelationExpressionReadPosition = "relation_expression_read_position",
+        /// `UNKNOWN_JOIN_INPUT`
+        UnknownJoinInput = "unknown_join_input",
     }
 }
 
@@ -207,71 +163,31 @@ pub const _UNKNOWN_READ_ISSUE_STATUSES: &[ProjectModuleRelationResolutionIssueSt
     ProjectModuleRelationResolutionIssueStatus::UnknownRelationExpressionRead,
 ];
 
-/// py: `_project/module_relation_resolution.py:172`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectExpressionBlockPosition {
-    /// `FROM`
-    From,
-    /// `JOIN_ON`
-    JoinOn,
-    /// `LET`
-    Let,
-    /// `WHERE`
-    Where,
-    /// `GROUP_BY`
-    GroupBy,
-    /// `SELECT`
-    Select,
-    /// `SATISFYING`
-    Satisfying,
-    /// `WINDOW`
-    Window,
-    /// `QUALIFY`
-    Qualify,
-    /// `ORDER_BY`
-    OrderBy,
-    /// `LIMIT`
-    Limit,
-}
-impl ProjectExpressionBlockPosition {
-    pub const ALL: &'static [Self] = &[
-        Self::From,
-        Self::JoinOn,
-        Self::Let,
-        Self::Where,
-        Self::GroupBy,
-        Self::Select,
-        Self::Satisfying,
-        Self::Window,
-        Self::Qualify,
-        Self::OrderBy,
-        Self::Limit,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::From => "from",
-            Self::JoinOn => "join_on",
-            Self::Let => "let",
-            Self::Where => "where",
-            Self::GroupBy => "group_by",
-            Self::Select => "select",
-            Self::Satisfying => "satisfying",
-            Self::Window => "window",
-            Self::Qualify => "qualify",
-            Self::OrderBy => "order_by",
-            Self::Limit => "limit",
-        }
-    }
-}
-impl PartialOrd for ProjectExpressionBlockPosition {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectExpressionBlockPosition {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_relation_resolution.py:172`
+    ProjectExpressionBlockPosition {
+        /// `FROM`
+        From = "from",
+        /// `JOIN_ON`
+        JoinOn = "join_on",
+        /// `LET`
+        Let = "let",
+        /// `WHERE`
+        Where = "where",
+        /// `GROUP_BY`
+        GroupBy = "group_by",
+        /// `SELECT`
+        Select = "select",
+        /// `SATISFYING`
+        Satisfying = "satisfying",
+        /// `WINDOW`
+        Window = "window",
+        /// `QUALIFY`
+        Qualify = "qualify",
+        /// `ORDER_BY`
+        OrderBy = "order_by",
+        /// `LIMIT`
+        Limit = "limit",
     }
 }
 

@@ -661,35 +661,15 @@ impl ProjectModuleGraph {
     }
 }
 
-/// py: `_project/module_graph.py:728`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleDiagnosticOrigin {
-    /// `GRAPH`
-    Graph,
-    /// `EXPORT`
-    Export,
-    /// `BINDING`
-    Binding,
-}
-impl ProjectModuleDiagnosticOrigin {
-    pub const ALL: &'static [Self] = &[Self::Graph, Self::Export, Self::Binding];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Graph => "graph",
-            Self::Export => "export",
-            Self::Binding => "binding",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleDiagnosticOrigin {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleDiagnosticOrigin {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_graph.py:728`
+    ProjectModuleDiagnosticOrigin {
+        /// `GRAPH`
+        Graph = "graph",
+        /// `EXPORT`
+        Export = "export",
+        /// `BINDING`
+        Binding = "binding",
     }
 }
 

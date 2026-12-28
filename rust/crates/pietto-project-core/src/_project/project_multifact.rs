@@ -65,223 +65,81 @@ use pietto_project_base::moved::_project::project_compiled_verification::need;
 use pietto_semantic::semantic::join_rows::{JoinSide, OrphanRows};
 use pyvalue::PyError;
 
-/// py: `_project/project_multifact.py:65`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectFactJoinInputSide {
-    /// `LEFT`
-    Left,
-    /// `RIGHT`
-    Right,
-}
-impl ProjectFactJoinInputSide {
-    pub const ALL: &'static [Self] = &[Self::Left, Self::Right];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-        }
-    }
-}
-impl PartialOrd for ProjectFactJoinInputSide {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectFactJoinInputSide {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_multifact.py:65`
+    ProjectFactJoinInputSide {
+        /// `LEFT`
+        Left = "left",
+        /// `RIGHT`
+        Right = "right",
     }
 }
 
-/// py: `_project/project_multifact.py:70`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectCommonGrainStatus {
-    /// `UNIQUE`
-    Unique,
-    /// `AMBIGUOUS`
-    Ambiguous,
-    /// `NONE`
-    None,
-    /// `UNKNOWN`
-    Unknown,
-    /// `CONFLICT`
-    Conflict,
-}
-impl ProjectCommonGrainStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::Unique,
-        Self::Ambiguous,
-        Self::None,
-        Self::Unknown,
-        Self::Conflict,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Unique => "unique",
-            Self::Ambiguous => "ambiguous",
-            Self::None => "none",
-            Self::Unknown => "unknown",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-impl PartialOrd for ProjectCommonGrainStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectCommonGrainStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_multifact.py:70`
+    ProjectCommonGrainStatus {
+        /// `UNIQUE`
+        Unique = "unique",
+        /// `AMBIGUOUS`
+        Ambiguous = "ambiguous",
+        /// `NONE`
+        None = "none",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `CONFLICT`
+        Conflict = "conflict",
     }
 }
 
-/// py: `_project/project_multifact.py:78`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectActualGrainAuthorityKind {
-    /// `FACT_LOCALITY`
-    FactLocality,
-    /// `JOIN_LEFT_INPUT`
-    JoinLeftInput,
-    /// `JOIN_RIGHT_INPUT`
-    JoinRightInput,
-    /// `JOIN_SOURCE_SLICE`
-    JoinSourceSlice,
-    /// `JOIN_OUTPUT`
-    JoinOutput,
-}
-impl ProjectActualGrainAuthorityKind {
-    pub const ALL: &'static [Self] = &[
-        Self::FactLocality,
-        Self::JoinLeftInput,
-        Self::JoinRightInput,
-        Self::JoinSourceSlice,
-        Self::JoinOutput,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::FactLocality => "fact_locality",
-            Self::JoinLeftInput => "join_left_input",
-            Self::JoinRightInput => "join_right_input",
-            Self::JoinSourceSlice => "join_source_slice",
-            Self::JoinOutput => "join_output",
-        }
-    }
-}
-impl PartialOrd for ProjectActualGrainAuthorityKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectActualGrainAuthorityKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_multifact.py:78`
+    ProjectActualGrainAuthorityKind {
+        /// `FACT_LOCALITY`
+        FactLocality = "fact_locality",
+        /// `JOIN_LEFT_INPUT`
+        JoinLeftInput = "join_left_input",
+        /// `JOIN_RIGHT_INPUT`
+        JoinRightInput = "join_right_input",
+        /// `JOIN_SOURCE_SLICE`
+        JoinSourceSlice = "join_source_slice",
+        /// `JOIN_OUTPUT`
+        JoinOutput = "join_output",
     }
 }
 
-/// py: `_project/project_multifact.py:86`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectMultiFactStructuralAlignment {
-    /// `EXACTLY_ALIGNED`
-    ExactlyAligned,
-    /// `STRUCTURALLY_ALIGNABLE`
-    StructurallyAlignable,
-    /// `REAGGREGATION_REQUIRED`
-    ReaggregationRequired,
-    /// `AMBIGUOUS_PATH`
-    AmbiguousPath,
-    /// `INSUFFICIENT_EVIDENCE`
-    InsufficientEvidence,
-    /// `INCOMPATIBLE`
-    Incompatible,
-}
-impl ProjectMultiFactStructuralAlignment {
-    pub const ALL: &'static [Self] = &[
-        Self::ExactlyAligned,
-        Self::StructurallyAlignable,
-        Self::ReaggregationRequired,
-        Self::AmbiguousPath,
-        Self::InsufficientEvidence,
-        Self::Incompatible,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ExactlyAligned => "exactly_aligned",
-            Self::StructurallyAlignable => "structurally_alignable",
-            Self::ReaggregationRequired => "reaggregation_required",
-            Self::AmbiguousPath => "ambiguous_path",
-            Self::InsufficientEvidence => "insufficient_evidence",
-            Self::Incompatible => "incompatible",
-        }
-    }
-}
-impl PartialOrd for ProjectMultiFactStructuralAlignment {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectMultiFactStructuralAlignment {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_multifact.py:86`
+    ProjectMultiFactStructuralAlignment {
+        /// `EXACTLY_ALIGNED`
+        ExactlyAligned = "exactly_aligned",
+        /// `STRUCTURALLY_ALIGNABLE`
+        StructurallyAlignable = "structurally_alignable",
+        /// `REAGGREGATION_REQUIRED`
+        ReaggregationRequired = "reaggregation_required",
+        /// `AMBIGUOUS_PATH`
+        AmbiguousPath = "ambiguous_path",
+        /// `INSUFFICIENT_EVIDENCE`
+        InsufficientEvidence = "insufficient_evidence",
+        /// `INCOMPATIBLE`
+        Incompatible = "incompatible",
     }
 }
 
-/// py: `_project/project_multifact.py:95`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectMultiFactMultiplicityRisk {
-    /// `FANOUT_RISK`
-    FanoutRisk,
-    /// `CROSS_FACT_MULTIPLICATION`
-    CrossFactMultiplication,
-}
-impl ProjectMultiFactMultiplicityRisk {
-    pub const ALL: &'static [Self] = &[Self::FanoutRisk, Self::CrossFactMultiplication];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::FanoutRisk => "fanout_risk",
-            Self::CrossFactMultiplication => "cross_fact_multiplication",
-        }
-    }
-}
-impl PartialOrd for ProjectMultiFactMultiplicityRisk {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectMultiFactMultiplicityRisk {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_multifact.py:95`
+    ProjectMultiFactMultiplicityRisk {
+        /// `FANOUT_RISK`
+        FanoutRisk = "fanout_risk",
+        /// `CROSS_FACT_MULTIPLICATION`
+        CrossFactMultiplication = "cross_fact_multiplication",
     }
 }
 
-/// py: `_project/project_multifact.py:100`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectMultiFactRequirement {
-    /// `AGGREGATE_ALGEBRA_REQUIRED`
-    AggregateAlgebraRequired,
-}
-impl ProjectMultiFactRequirement {
-    pub const ALL: &'static [Self] = &[Self::AggregateAlgebraRequired];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::AggregateAlgebraRequired => "aggregate_algebra_required",
-        }
-    }
-}
-impl PartialOrd for ProjectMultiFactRequirement {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectMultiFactRequirement {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_multifact.py:100`
+    ProjectMultiFactRequirement {
+        /// `AGGREGATE_ALGEBRA_REQUIRED`
+        AggregateAlgebraRequired = "aggregate_algebra_required",
     }
 }
 

@@ -40,84 +40,33 @@ use crate::_project::project_multifact::{
 };
 use crate::_project::project_relationship_uses::ProjectJoinUseState;
 
-/// py: `_project/project_phase62_verification.py:64`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectPhase62VerificationStatus {
-    /// `VERIFIED`
-    Verified,
-    /// `INVALID`
-    Invalid,
-}
-impl ProjectPhase62VerificationStatus {
-    pub const ALL: &'static [Self] = &[Self::Verified, Self::Invalid];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Verified => "verified",
-            Self::Invalid => "invalid",
-        }
-    }
-}
-impl PartialOrd for ProjectPhase62VerificationStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectPhase62VerificationStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_phase62_verification.py:64`
+    ProjectPhase62VerificationStatus {
+        /// `VERIFIED`
+        Verified = "verified",
+        /// `INVALID`
+        Invalid = "invalid",
     }
 }
 
-/// py: `_project/project_phase62_verification.py:69`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectPhase62VerificationIssueKind {
-    /// `ROOT_COHERENCE`
-    RootCoherence,
-    /// `BASE_PROJECT_IR`
-    BaseProjectIr,
-    /// `JOIN_REGION_COMPLETENESS`
-    JoinRegionCompleteness,
-    /// `MULTIFACT_CATALOG`
-    MultifactCatalog,
-    /// `MULTIFACT_LOCALITY`
-    MultifactLocality,
-    /// `MULTIFACT_ALIGNMENT`
-    MultifactAlignment,
-    /// `COMBINED_ACTUAL_USE_CYCLE`
-    CombinedActualUseCycle,
-}
-impl ProjectPhase62VerificationIssueKind {
-    pub const ALL: &'static [Self] = &[
-        Self::RootCoherence,
-        Self::BaseProjectIr,
-        Self::JoinRegionCompleteness,
-        Self::MultifactCatalog,
-        Self::MultifactLocality,
-        Self::MultifactAlignment,
-        Self::CombinedActualUseCycle,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::RootCoherence => "root_coherence",
-            Self::BaseProjectIr => "base_project_ir",
-            Self::JoinRegionCompleteness => "join_region_completeness",
-            Self::MultifactCatalog => "multifact_catalog",
-            Self::MultifactLocality => "multifact_locality",
-            Self::MultifactAlignment => "multifact_alignment",
-            Self::CombinedActualUseCycle => "combined_actual_use_cycle",
-        }
-    }
-}
-impl PartialOrd for ProjectPhase62VerificationIssueKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectPhase62VerificationIssueKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_phase62_verification.py:69`
+    ProjectPhase62VerificationIssueKind {
+        /// `ROOT_COHERENCE`
+        RootCoherence = "root_coherence",
+        /// `BASE_PROJECT_IR`
+        BaseProjectIr = "base_project_ir",
+        /// `JOIN_REGION_COMPLETENESS`
+        JoinRegionCompleteness = "join_region_completeness",
+        /// `MULTIFACT_CATALOG`
+        MultifactCatalog = "multifact_catalog",
+        /// `MULTIFACT_LOCALITY`
+        MultifactLocality = "multifact_locality",
+        /// `MULTIFACT_ALIGNMENT`
+        MultifactAlignment = "multifact_alignment",
+        /// `COMBINED_ACTUAL_USE_CYCLE`
+        CombinedActualUseCycle = "combined_actual_use_cycle",
     }
 }
 
@@ -774,129 +723,49 @@ pub fn verify_project_phase62(
     Arc::new(result)
 }
 
-/// py: `_project/project_phase62_verification.py:666`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectPhase62AnalysisKind {
-    /// `COMBINED_REVERSE_USE_INDEX`
-    CombinedReverseUseIndex,
-    /// `COMBINED_TOPOLOGICAL_ORDER`
-    CombinedTopologicalOrder,
-    /// `FACT_LOCALITY_INDEX`
-    FactLocalityIndex,
-    /// `MULTIFACT_ALIGNMENT_INDEX`
-    MultifactAlignmentIndex,
-}
-impl ProjectPhase62AnalysisKind {
-    pub const ALL: &'static [Self] = &[
-        Self::CombinedReverseUseIndex,
-        Self::CombinedTopologicalOrder,
-        Self::FactLocalityIndex,
-        Self::MultifactAlignmentIndex,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::CombinedReverseUseIndex => "combined_reverse_use_index",
-            Self::CombinedTopologicalOrder => "combined_topological_order",
-            Self::FactLocalityIndex => "fact_locality_index",
-            Self::MultifactAlignmentIndex => "multifact_alignment_index",
-        }
-    }
-}
-impl PartialOrd for ProjectPhase62AnalysisKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectPhase62AnalysisKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_phase62_verification.py:666`
+    ProjectPhase62AnalysisKind {
+        /// `COMBINED_REVERSE_USE_INDEX`
+        CombinedReverseUseIndex = "combined_reverse_use_index",
+        /// `COMBINED_TOPOLOGICAL_ORDER`
+        CombinedTopologicalOrder = "combined_topological_order",
+        /// `FACT_LOCALITY_INDEX`
+        FactLocalityIndex = "fact_locality_index",
+        /// `MULTIFACT_ALIGNMENT_INDEX`
+        MultifactAlignmentIndex = "multifact_alignment_index",
     }
 }
 
-/// py: `_project/project_phase62_verification.py:673`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectPhase62ChangeDomain {
-    /// `BASE_TOPOLOGY`
-    BaseTopology,
-    /// `BASE_SEMANTICS`
-    BaseSemantics,
-    /// `RELATIONSHIP_USE_AUTHORITY`
-    RelationshipUseAuthority,
-    /// `JOIN_TOPOLOGY`
-    JoinTopology,
-    /// `JOIN_SEMANTICS`
-    JoinSemantics,
-    /// `JOIN_PROPERTIES`
-    JoinProperties,
-    /// `MULTIFACT_LOCALITY`
-    MultifactLocality,
-    /// `MULTIFACT_ALIGNMENT`
-    MultifactAlignment,
-    /// `ESTIMATES`
-    Estimates,
-}
-impl ProjectPhase62ChangeDomain {
-    pub const ALL: &'static [Self] = &[
-        Self::BaseTopology,
-        Self::BaseSemantics,
-        Self::RelationshipUseAuthority,
-        Self::JoinTopology,
-        Self::JoinSemantics,
-        Self::JoinProperties,
-        Self::MultifactLocality,
-        Self::MultifactAlignment,
-        Self::Estimates,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::BaseTopology => "base_topology",
-            Self::BaseSemantics => "base_semantics",
-            Self::RelationshipUseAuthority => "relationship_use_authority",
-            Self::JoinTopology => "join_topology",
-            Self::JoinSemantics => "join_semantics",
-            Self::JoinProperties => "join_properties",
-            Self::MultifactLocality => "multifact_locality",
-            Self::MultifactAlignment => "multifact_alignment",
-            Self::Estimates => "estimates",
-        }
-    }
-}
-impl PartialOrd for ProjectPhase62ChangeDomain {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectPhase62ChangeDomain {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_phase62_verification.py:673`
+    ProjectPhase62ChangeDomain {
+        /// `BASE_TOPOLOGY`
+        BaseTopology = "base_topology",
+        /// `BASE_SEMANTICS`
+        BaseSemantics = "base_semantics",
+        /// `RELATIONSHIP_USE_AUTHORITY`
+        RelationshipUseAuthority = "relationship_use_authority",
+        /// `JOIN_TOPOLOGY`
+        JoinTopology = "join_topology",
+        /// `JOIN_SEMANTICS`
+        JoinSemantics = "join_semantics",
+        /// `JOIN_PROPERTIES`
+        JoinProperties = "join_properties",
+        /// `MULTIFACT_LOCALITY`
+        MultifactLocality = "multifact_locality",
+        /// `MULTIFACT_ALIGNMENT`
+        MultifactAlignment = "multifact_alignment",
+        /// `ESTIMATES`
+        Estimates = "estimates",
     }
 }
 
-/// py: `_project/project_phase62_verification.py:685`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectPhase62VerificationRequirement {
-    /// `RERUN_REQUIRED`
-    RerunRequired,
-}
-impl ProjectPhase62VerificationRequirement {
-    pub const ALL: &'static [Self] = &[Self::RerunRequired];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::RerunRequired => "rerun_required",
-        }
-    }
-}
-impl PartialOrd for ProjectPhase62VerificationRequirement {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectPhase62VerificationRequirement {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_phase62_verification.py:685`
+    ProjectPhase62VerificationRequirement {
+        /// `RERUN_REQUIRED`
+        RerunRequired = "rerun_required",
     }
 }
 

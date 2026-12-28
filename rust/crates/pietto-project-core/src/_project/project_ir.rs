@@ -626,41 +626,14 @@ impl ProjectIRStructuralUseOccurrence {
     }
 }
 
-/// py: `_project/project_ir.py:434`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRRelationConstructionState {
-    Concrete,
-    Unknown,
-    Deferred,
-    Blocked,
-    Ambiguous,
-}
-impl ProjectIRRelationConstructionState {
-    pub const ALL: &'static [Self] = &[
-        Self::Concrete,
-        Self::Unknown,
-        Self::Deferred,
-        Self::Blocked,
-        Self::Ambiguous,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-            Self::Ambiguous => "ambiguous",
-        }
-    }
-}
-impl PartialOrd for ProjectIRRelationConstructionState {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRRelationConstructionState {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir.py:434`
+    ProjectIRRelationConstructionState {
+        Concrete = "concrete",
+        Unknown = "unknown",
+        Deferred = "deferred",
+        Blocked = "blocked",
+        Ambiguous = "ambiguous",
     }
 }
 

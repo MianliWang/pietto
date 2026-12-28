@@ -57,107 +57,33 @@ use crate::py::{
 };
 use pietto_semantic::semantic::relation_limits::{MAX_RELATION_LIMIT, resolved_limit};
 
-/// py: `_project/project_ir_verification.py:110`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRVerificationStatus {
-    Verified,
-    Invalid,
-}
-impl ProjectIRVerificationStatus {
-    pub const ALL: &'static [Self] = &[Self::Verified, Self::Invalid];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Verified => "verified",
-            Self::Invalid => "invalid",
-        }
-    }
-}
-impl PartialOrd for ProjectIRVerificationStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRVerificationStatus {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_verification.py:110`
+    ProjectIRVerificationStatus {
+        Verified = "verified",
+        Invalid = "invalid",
     }
 }
 
-/// py: `_project/project_ir_verification.py:117`; declaration order is the fixed pass order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRVerificationIssueKind {
-    SnapshotScope,
-    RefCoordinate,
-    StructuralEndpoint,
-    InputSlotAttachment,
-    FragmentComposition,
-    OperatorLegality,
-    OperatorFlow,
-    CrossRelationEndpoint,
-    RowCompatibility,
-    PropertyAttachment,
-    PropertyTransfer,
-    EffectAttachment,
-    NonConcreteTerminal,
-    EvaluationContext,
-    ActualUseCycle,
-    ProvenanceReachability,
-}
-impl ProjectIRVerificationIssueKind {
-    pub const ALL: &'static [Self] = &[
-        Self::SnapshotScope,
-        Self::RefCoordinate,
-        Self::StructuralEndpoint,
-        Self::InputSlotAttachment,
-        Self::FragmentComposition,
-        Self::OperatorLegality,
-        Self::OperatorFlow,
-        Self::CrossRelationEndpoint,
-        Self::RowCompatibility,
-        Self::PropertyAttachment,
-        Self::PropertyTransfer,
-        Self::EffectAttachment,
-        Self::NonConcreteTerminal,
-        Self::EvaluationContext,
-        Self::ActualUseCycle,
-        Self::ProvenanceReachability,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::SnapshotScope => "snapshot_scope",
-            Self::RefCoordinate => "ref_coordinate",
-            Self::StructuralEndpoint => "structural_endpoint",
-            Self::InputSlotAttachment => "input_slot_attachment",
-            Self::FragmentComposition => "fragment_composition",
-            Self::OperatorLegality => "operator_legality",
-            Self::OperatorFlow => "operator_flow",
-            Self::CrossRelationEndpoint => "cross_relation_endpoint",
-            Self::RowCompatibility => "row_compatibility",
-            Self::PropertyAttachment => "property_attachment",
-            Self::PropertyTransfer => "property_transfer",
-            Self::EffectAttachment => "effect_attachment",
-            Self::NonConcreteTerminal => "non_concrete_terminal",
-            Self::EvaluationContext => "evaluation_context",
-            Self::ActualUseCycle => "actual_use_cycle",
-            Self::ProvenanceReachability => "provenance_reachability",
-        }
-    }
-    /// `tuple(ProjectIRVerificationIssueKind).index(self)`
-    pub fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|item| *item == self)
-            .unwrap_or_default()
-    }
-}
-impl PartialOrd for ProjectIRVerificationIssueKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRVerificationIssueKind {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_verification.py:117`; declaration order is the fixed pass order.
+    indexed ProjectIRVerificationIssueKind {
+        SnapshotScope = "snapshot_scope",
+        RefCoordinate = "ref_coordinate",
+        StructuralEndpoint = "structural_endpoint",
+        InputSlotAttachment = "input_slot_attachment",
+        FragmentComposition = "fragment_composition",
+        OperatorLegality = "operator_legality",
+        OperatorFlow = "operator_flow",
+        CrossRelationEndpoint = "cross_relation_endpoint",
+        RowCompatibility = "row_compatibility",
+        PropertyAttachment = "property_attachment",
+        PropertyTransfer = "property_transfer",
+        EffectAttachment = "effect_attachment",
+        NonConcreteTerminal = "non_concrete_terminal",
+        EvaluationContext = "evaluation_context",
+        ActualUseCycle = "actual_use_cycle",
+        ProvenanceReachability = "provenance_reachability",
     }
 }
 
@@ -2084,46 +2010,18 @@ pub fn verify_project_ir_stage(
     Arc::new(result)
 }
 
-macro_rules! str_enum {
-    ($(#[$m:meta])* $name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
-        $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum $name { $($variant),+ }
-        impl $name {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
-            pub fn value(self) -> &'static str {
-                match self { $(Self::$variant => $value),+ }
-            }
-            /// `tuple(<enum>).index(self)`
-            pub fn index(self) -> usize {
-                Self::ALL.iter().position(|item| *item == self).unwrap_or_default()
-            }
-        }
-        impl PartialOrd for $name {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for $name {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.value().cmp(other.value())
-            }
-        }
-    };
-}
-
-str_enum!(
+crate::project_str_enum! {
     /// py: `_project/project_ir_verification.py:1947`
-    ProjectIRAnalysisKind {
+    indexed ProjectIRAnalysisKind {
         ReverseUseIndex = "reverse_use_index",
         TopologicalOrder = "topological_order",
         Reachability = "reachability",
         SemanticEquivalenceCandidates = "semantic_equivalence_candidates",
     }
-);
-str_enum!(
+}
+crate::project_str_enum! {
     /// py: `_project/project_ir_verification.py:1956`
-    ProjectIRChangeDomain {
+    indexed ProjectIRChangeDomain {
         Topology = "topology",
         OperatorSemantics = "operator_semantics",
         OutputSemantics = "output_semantics",
@@ -2133,13 +2031,13 @@ str_enum!(
         Provenance = "provenance",
         Estimates = "estimates",
     }
-);
-str_enum!(
+}
+crate::project_str_enum! {
     /// py: `_project/project_ir_verification.py:1969`
-    ProjectIRVerificationRequirement {
+    indexed ProjectIRVerificationRequirement {
         RerunRequired = "rerun_required",
     }
-);
+}
 
 /// py: `_project/project_ir_verification.py:1976`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2179,9 +2077,9 @@ impl ProjectIRReachabilityEntry {
     }
 }
 
-str_enum!(
+crate::project_str_enum! {
     /// py: `_project/project_ir_verification.py:2012`
-    ProjectIRSemanticDimension {
+    indexed ProjectIRSemanticDimension {
         SchemaTypes = "schema_types",
         Values = "values",
         BagMultiplicity = "bag_multiplicity",
@@ -2194,15 +2092,15 @@ str_enum!(
         RequiredCapabilities = "required_capabilities",
         ProvenanceTraceability = "provenance_traceability",
     }
-);
-str_enum!(
+}
+crate::project_str_enum! {
     /// py: `_project/project_ir_verification.py:2028`
-    ProjectIRSemanticDimensionStatus {
+    indexed ProjectIRSemanticDimensionStatus {
         Evidenced = "evidenced",
         Incompatible = "incompatible",
         NotProven = "not_proven",
     }
-);
+}
 
 /// py: `_project/project_ir_verification.py:2037`
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2211,14 +2109,14 @@ pub struct ProjectIRSemanticDimensionAssessment {
     pub status: ProjectIRSemanticDimensionStatus,
 }
 
-str_enum!(
+crate::project_str_enum! {
     /// py: `_project/project_ir_verification.py:2050`
-    ProjectIRSemanticEquivalenceStatus {
+    indexed ProjectIRSemanticEquivalenceStatus {
         KnownIncompatible = "known_incompatible",
         CandidateNotDisproven = "candidate_not_disproven",
         RewriteEquivalenceProven = "rewrite_equivalence_proven",
     }
-);
+}
 
 /// The equivalence status the dimension statuses imply (py: lines 2088 and 2427).
 fn equivalence_status(
@@ -2264,13 +2162,13 @@ impl ProjectIRSemanticEquivalenceAssessment {
     }
 }
 
-str_enum!(
+crate::project_str_enum! {
     /// py: `_project/project_ir_verification.py:2105`
-    ProjectIRRewriteReadinessStatus {
+    indexed ProjectIRRewriteReadinessStatus {
         Admissible = "admissible",
         Blocked = "blocked",
     }
-);
+}
 
 /// py: `_project/project_ir_verification.py:2113`
 #[derive(Clone, PartialEq, Eq)]

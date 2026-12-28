@@ -43,43 +43,17 @@ use crate::_project::project_ir::py_eq;
 use crate::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
 use pyvalue::PyError;
 
-/// py: `_project/project_row_keys.py:44`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRelationshipConstraintScopeKind {
-    /// `UNCONDITIONAL_ON_EXACT_ROW_OUTPUT`
-    UnconditionalOnExactRowOutput,
-    /// `UNDER_PREDICATE`
-    UnderPredicate,
-    /// `UNDER_POLICY`
-    UnderPolicy,
-    /// `UNDER_MATCH_CONTEXT`
-    UnderMatchContext,
-}
-impl ProjectRelationshipConstraintScopeKind {
-    pub const ALL: &'static [Self] = &[
-        Self::UnconditionalOnExactRowOutput,
-        Self::UnderPredicate,
-        Self::UnderPolicy,
-        Self::UnderMatchContext,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::UnconditionalOnExactRowOutput => "unconditional_on_exact_row_output",
-            Self::UnderPredicate => "under_predicate",
-            Self::UnderPolicy => "under_policy",
-            Self::UnderMatchContext => "under_match_context",
-        }
-    }
-}
-impl PartialOrd for ProjectRelationshipConstraintScopeKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRelationshipConstraintScopeKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:44`
+    ProjectRelationshipConstraintScopeKind {
+        /// `UNCONDITIONAL_ON_EXACT_ROW_OUTPUT`
+        UnconditionalOnExactRowOutput = "unconditional_on_exact_row_output",
+        /// `UNDER_PREDICATE`
+        UnderPredicate = "under_predicate",
+        /// `UNDER_POLICY`
+        UnderPolicy = "under_policy",
+        /// `UNDER_MATCH_CONTEXT`
+        UnderMatchContext = "under_match_context",
     }
 }
 
@@ -124,61 +98,23 @@ pub const _BLOCKED_SOURCE_STATUSES: &[ProjectTypeSourceResolutionIssueStatus] = 
     ProjectTypeSourceResolutionIssueStatus::ModuleDiagnosticBlocked,
 ];
 
-/// py: `_project/project_row_keys.py:96`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectUniqueNullPolicy {
-    /// `NULLS_DISTINCT`
-    NullsDistinct,
-    /// `NULLS_NOT_DISTINCT`
-    NullsNotDistinct,
-}
-impl ProjectUniqueNullPolicy {
-    pub const ALL: &'static [Self] = &[Self::NullsDistinct, Self::NullsNotDistinct];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::NullsDistinct => "nulls_distinct",
-            Self::NullsNotDistinct => "nulls_not_distinct",
-        }
-    }
-}
-impl PartialOrd for ProjectUniqueNullPolicy {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectUniqueNullPolicy {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:96`
+    ProjectUniqueNullPolicy {
+        /// `NULLS_DISTINCT`
+        NullsDistinct = "nulls_distinct",
+        /// `NULLS_NOT_DISTINCT`
+        NullsNotDistinct = "nulls_not_distinct",
     }
 }
 
-/// py: `_project/project_row_keys.py:103`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowUniquenessStrength {
-    /// `STRICT`
-    Strict,
-    /// `LAX`
-    Lax,
-}
-impl ProjectRowUniquenessStrength {
-    pub const ALL: &'static [Self] = &[Self::Strict, Self::Lax];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Strict => "strict",
-            Self::Lax => "lax",
-        }
-    }
-}
-impl PartialOrd for ProjectRowUniquenessStrength {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowUniquenessStrength {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:103`
+    ProjectRowUniquenessStrength {
+        /// `STRICT`
+        Strict = "strict",
+        /// `LAX`
+        Lax = "lax",
     }
 }
 
@@ -203,227 +139,87 @@ pub fn resolved_uniqueness_strength(
     )
 }
 
-/// py: `_project/project_row_keys.py:127`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectConstraintEvidenceOrigin {
-    /// `AUTHORED_CONTRACT`
-    AuthoredContract,
-    /// `CATALOG_CONSTRAINT`
-    CatalogConstraint,
-    /// `DERIVED_THEOREM`
-    DerivedTheorem,
-    /// `RUNTIME_OBSERVATION`
-    RuntimeObservation,
-    /// `UNVERIFIED_HINT`
-    UnverifiedHint,
-}
-impl ProjectConstraintEvidenceOrigin {
-    pub const ALL: &'static [Self] = &[
-        Self::AuthoredContract,
-        Self::CatalogConstraint,
-        Self::DerivedTheorem,
-        Self::RuntimeObservation,
-        Self::UnverifiedHint,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::AuthoredContract => "authored_contract",
-            Self::CatalogConstraint => "catalog_constraint",
-            Self::DerivedTheorem => "derived_theorem",
-            Self::RuntimeObservation => "runtime_observation",
-            Self::UnverifiedHint => "unverified_hint",
-        }
-    }
-}
-impl PartialOrd for ProjectConstraintEvidenceOrigin {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectConstraintEvidenceOrigin {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:127`
+    ProjectConstraintEvidenceOrigin {
+        /// `AUTHORED_CONTRACT`
+        AuthoredContract = "authored_contract",
+        /// `CATALOG_CONSTRAINT`
+        CatalogConstraint = "catalog_constraint",
+        /// `DERIVED_THEOREM`
+        DerivedTheorem = "derived_theorem",
+        /// `RUNTIME_OBSERVATION`
+        RuntimeObservation = "runtime_observation",
+        /// `UNVERIFIED_HINT`
+        UnverifiedHint = "unverified_hint",
     }
 }
 
-/// py: `_project/project_row_keys.py:137`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectConstraintEvidenceTrust {
-    /// `TRUSTED`
-    Trusted,
-    /// `UNTRUSTED`
-    Untrusted,
-    /// `CONFLICT`
-    Conflict,
-}
-impl ProjectConstraintEvidenceTrust {
-    pub const ALL: &'static [Self] = &[Self::Trusted, Self::Untrusted, Self::Conflict];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Trusted => "trusted",
-            Self::Untrusted => "untrusted",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-impl PartialOrd for ProjectConstraintEvidenceTrust {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectConstraintEvidenceTrust {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:137`
+    ProjectConstraintEvidenceTrust {
+        /// `TRUSTED`
+        Trusted = "trusted",
+        /// `UNTRUSTED`
+        Untrusted = "untrusted",
+        /// `CONFLICT`
+        Conflict = "conflict",
     }
 }
 
-/// py: `_project/project_row_keys.py:145`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectConstraintEnforcementPosture {
-    /// `MODEL_CONTRACT`
-    ModelContract,
-    /// `CATALOG_ENFORCED`
-    CatalogEnforced,
-    /// `RUNTIME_OBSERVED`
-    RuntimeObserved,
-}
-impl ProjectConstraintEnforcementPosture {
-    pub const ALL: &'static [Self] = &[
-        Self::ModelContract,
-        Self::CatalogEnforced,
-        Self::RuntimeObserved,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::ModelContract => "model_contract",
-            Self::CatalogEnforced => "catalog_enforced",
-            Self::RuntimeObserved => "runtime_observed",
-        }
-    }
-}
-impl PartialOrd for ProjectConstraintEnforcementPosture {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectConstraintEnforcementPosture {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:145`
+    ProjectConstraintEnforcementPosture {
+        /// `MODEL_CONTRACT`
+        ModelContract = "model_contract",
+        /// `CATALOG_ENFORCED`
+        CatalogEnforced = "catalog_enforced",
+        /// `RUNTIME_OBSERVED`
+        RuntimeObserved = "runtime_observed",
     }
 }
 
-/// py: `_project/project_row_keys.py:153`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowKeyConstructionState {
-    /// `CONCRETE`
-    Concrete,
-    /// `UNKNOWN`
-    Unknown,
-    /// `DEFERRED`
-    Deferred,
-    /// `BLOCKED`
-    Blocked,
-    /// `AMBIGUOUS`
-    Ambiguous,
-}
-impl ProjectRowKeyConstructionState {
-    pub const ALL: &'static [Self] = &[
-        Self::Concrete,
-        Self::Unknown,
-        Self::Deferred,
-        Self::Blocked,
-        Self::Ambiguous,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Concrete => "concrete",
-            Self::Unknown => "unknown",
-            Self::Deferred => "deferred",
-            Self::Blocked => "blocked",
-            Self::Ambiguous => "ambiguous",
-        }
-    }
-}
-impl PartialOrd for ProjectRowKeyConstructionState {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowKeyConstructionState {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:153`
+    ProjectRowKeyConstructionState {
+        /// `CONCRETE`
+        Concrete = "concrete",
+        /// `UNKNOWN`
+        Unknown = "unknown",
+        /// `DEFERRED`
+        Deferred = "deferred",
+        /// `BLOCKED`
+        Blocked = "blocked",
+        /// `AMBIGUOUS`
+        Ambiguous = "ambiguous",
     }
 }
 
-/// py: `_project/project_row_keys.py:163`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectRowKeyFailureReason {
-    /// `INVALID_UNIQUE_DECLARATION`
-    InvalidUniqueDeclaration,
-    /// `UNRESOLVED_SOURCE_SHAPE`
-    UnresolvedSourceShape,
-    /// `AMBIGUOUS_SOURCE_SHAPE`
-    AmbiguousSourceShape,
-    /// `BLOCKED_SOURCE_SHAPE`
-    BlockedSourceShape,
-    /// `UNKNOWN_SOURCE_ROW`
-    UnknownSourceRow,
-    /// `DEFERRED_SOURCE_ROW`
-    DeferredSourceRow,
-    /// `BLOCKED_SOURCE_ROW`
-    BlockedSourceRow,
-    /// `MISSING_SOURCE_SEMANTIC_AUTHORITY`
-    MissingSourceSemanticAuthority,
-    /// `CONFLICTING_SOURCE_SEMANTIC_AUTHORITY`
-    ConflictingSourceSemanticAuthority,
-    /// `MISSING_DETERMINANT_AUTHORITY`
-    MissingDeterminantAuthority,
-    /// `CONFLICTING_DETERMINANT_AUTHORITY`
-    ConflictingDeterminantAuthority,
-}
-impl ProjectRowKeyFailureReason {
-    pub const ALL: &'static [Self] = &[
-        Self::InvalidUniqueDeclaration,
-        Self::UnresolvedSourceShape,
-        Self::AmbiguousSourceShape,
-        Self::BlockedSourceShape,
-        Self::UnknownSourceRow,
-        Self::DeferredSourceRow,
-        Self::BlockedSourceRow,
-        Self::MissingSourceSemanticAuthority,
-        Self::ConflictingSourceSemanticAuthority,
-        Self::MissingDeterminantAuthority,
-        Self::ConflictingDeterminantAuthority,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::InvalidUniqueDeclaration => "invalid_unique_declaration",
-            Self::UnresolvedSourceShape => "unresolved_source_shape",
-            Self::AmbiguousSourceShape => "ambiguous_source_shape",
-            Self::BlockedSourceShape => "blocked_source_shape",
-            Self::UnknownSourceRow => "unknown_source_row",
-            Self::DeferredSourceRow => "deferred_source_row",
-            Self::BlockedSourceRow => "blocked_source_row",
-            Self::MissingSourceSemanticAuthority => "missing_source_semantic_authority",
-            Self::ConflictingSourceSemanticAuthority => "conflicting_source_semantic_authority",
-            Self::MissingDeterminantAuthority => "missing_determinant_authority",
-            Self::ConflictingDeterminantAuthority => "conflicting_determinant_authority",
-        }
-    }
-}
-impl PartialOrd for ProjectRowKeyFailureReason {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectRowKeyFailureReason {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_row_keys.py:163`
+    ProjectRowKeyFailureReason {
+        /// `INVALID_UNIQUE_DECLARATION`
+        InvalidUniqueDeclaration = "invalid_unique_declaration",
+        /// `UNRESOLVED_SOURCE_SHAPE`
+        UnresolvedSourceShape = "unresolved_source_shape",
+        /// `AMBIGUOUS_SOURCE_SHAPE`
+        AmbiguousSourceShape = "ambiguous_source_shape",
+        /// `BLOCKED_SOURCE_SHAPE`
+        BlockedSourceShape = "blocked_source_shape",
+        /// `UNKNOWN_SOURCE_ROW`
+        UnknownSourceRow = "unknown_source_row",
+        /// `DEFERRED_SOURCE_ROW`
+        DeferredSourceRow = "deferred_source_row",
+        /// `BLOCKED_SOURCE_ROW`
+        BlockedSourceRow = "blocked_source_row",
+        /// `MISSING_SOURCE_SEMANTIC_AUTHORITY`
+        MissingSourceSemanticAuthority = "missing_source_semantic_authority",
+        /// `CONFLICTING_SOURCE_SEMANTIC_AUTHORITY`
+        ConflictingSourceSemanticAuthority = "conflicting_source_semantic_authority",
+        /// `MISSING_DETERMINANT_AUTHORITY`
+        MissingDeterminantAuthority = "missing_determinant_authority",
+        /// `CONFLICTING_DETERMINANT_AUTHORITY`
+        ConflictingDeterminantAuthority = "conflicting_determinant_authority",
     }
 }
 

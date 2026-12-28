@@ -168,84 +168,33 @@ pub fn condition_field_keys(
     Ok(result)
 }
 
-/// py: `_project/project_sql_plan_joins.py:128`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLJoinPortKind {
-    /// `MATCH`
-    Match,
-    /// `OUTPUT`
-    Output,
-}
-impl ProjectSQLJoinPortKind {
-    pub const ALL: &'static [Self] = &[Self::Match, Self::Output];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Match => "match",
-            Self::Output => "output",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLJoinPortKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLJoinPortKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_joins.py:128`
+    ProjectSQLJoinPortKind {
+        /// `MATCH`
+        Match = "match",
+        /// `OUTPUT`
+        Output = "output",
     }
 }
 
-/// py: `_project/project_sql_plan_joins.py:133`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLJoinRows {
-    /// `MATCHED_PAIRS`
-    MatchedPairs,
-    /// `LEFT_PRESERVED`
-    LeftPreserved,
-    /// `CARTESIAN_PAIRS`
-    CartesianPairs,
-    /// `RIGHT_PRESERVED`
-    RightPreserved,
-    /// `BOTH_PRESERVED`
-    BothPreserved,
-    /// `LEFT_EXISTS`
-    LeftExists,
-    /// `LEFT_NOT_EXISTS`
-    LeftNotExists,
-}
-impl ProjectSQLJoinRows {
-    pub const ALL: &'static [Self] = &[
-        Self::MatchedPairs,
-        Self::LeftPreserved,
-        Self::CartesianPairs,
-        Self::RightPreserved,
-        Self::BothPreserved,
-        Self::LeftExists,
-        Self::LeftNotExists,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::MatchedPairs => "matched_pairs",
-            Self::LeftPreserved => "left_preserved",
-            Self::CartesianPairs => "cartesian_pairs",
-            Self::RightPreserved => "right_preserved",
-            Self::BothPreserved => "both_preserved",
-            Self::LeftExists => "left_exists",
-            Self::LeftNotExists => "left_not_exists",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLJoinRows {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLJoinRows {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_joins.py:133`
+    ProjectSQLJoinRows {
+        /// `MATCHED_PAIRS`
+        MatchedPairs = "matched_pairs",
+        /// `LEFT_PRESERVED`
+        LeftPreserved = "left_preserved",
+        /// `CARTESIAN_PAIRS`
+        CartesianPairs = "cartesian_pairs",
+        /// `RIGHT_PRESERVED`
+        RightPreserved = "right_preserved",
+        /// `BOTH_PRESERVED`
+        BothPreserved = "both_preserved",
+        /// `LEFT_EXISTS`
+        LeftExists = "left_exists",
+        /// `LEFT_NOT_EXISTS`
+        LeftNotExists = "left_not_exists",
     }
 }
 
@@ -436,59 +385,25 @@ pub struct ProjectSQLSingleMatchProof {
 }
 pyvalue::identity_eq!(ProjectSQLSingleMatchProof);
 
-/// py: `_project/project_sql_plan_joins.py:276`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLJoinDemandKind {
-    /// `JOIN_ROWS`
-    JoinRows,
-    /// `MATCH_INPUT`
-    MatchInput,
-    /// `MATCH_FIELD`
-    MatchField,
-    /// `OUTPUT_FIELD`
-    OutputField,
-    /// `RELATIONSHIP_EQUALITY`
-    RelationshipEquality,
-    /// `POST_MATCH_SCOPE`
-    PostMatchScope,
-    /// `SINGLE_MATCH`
-    SingleMatch,
-    /// `PROOF_CONTEXT`
-    ProofContext,
-}
-impl ProjectSQLJoinDemandKind {
-    pub const ALL: &'static [Self] = &[
-        Self::JoinRows,
-        Self::MatchInput,
-        Self::MatchField,
-        Self::OutputField,
-        Self::RelationshipEquality,
-        Self::PostMatchScope,
-        Self::SingleMatch,
-        Self::ProofContext,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::JoinRows => "join_rows",
-            Self::MatchInput => "match_input",
-            Self::MatchField => "match_field",
-            Self::OutputField => "output_field",
-            Self::RelationshipEquality => "relationship_equality",
-            Self::PostMatchScope => "post_match_scope",
-            Self::SingleMatch => "single_match",
-            Self::ProofContext => "proof_context",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLJoinDemandKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLJoinDemandKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_joins.py:276`
+    ProjectSQLJoinDemandKind {
+        /// `JOIN_ROWS`
+        JoinRows = "join_rows",
+        /// `MATCH_INPUT`
+        MatchInput = "match_input",
+        /// `MATCH_FIELD`
+        MatchField = "match_field",
+        /// `OUTPUT_FIELD`
+        OutputField = "output_field",
+        /// `RELATIONSHIP_EQUALITY`
+        RelationshipEquality = "relationship_equality",
+        /// `POST_MATCH_SCOPE`
+        PostMatchScope = "post_match_scope",
+        /// `SINGLE_MATCH`
+        SingleMatch = "single_match",
+        /// `PROOF_CONTEXT`
+        ProofContext = "proof_context",
     }
 }
 

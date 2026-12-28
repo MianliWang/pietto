@@ -60,88 +60,35 @@ pub const _COLLISION_ISSUE_STATUSES: &[ProjectModuleBindingIssueStatus] = &[
     ProjectModuleBindingIssueStatus::ImportBindingCollision,
 ];
 
-/// py: `_project/module_resolution.py:68`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectModuleTypeReferenceRole {
-    /// `TYPE_ALIAS_BASE`
-    TypeAliasBase,
-    /// `SHAPE_FIELD_TYPE`
-    ShapeFieldType,
-}
-impl ProjectModuleTypeReferenceRole {
-    pub const ALL: &'static [Self] = &[Self::TypeAliasBase, Self::ShapeFieldType];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::TypeAliasBase => "type_alias_base",
-            Self::ShapeFieldType => "shape_field_type",
-        }
-    }
-}
-impl PartialOrd for ProjectModuleTypeReferenceRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectModuleTypeReferenceRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_resolution.py:68`
+    ProjectModuleTypeReferenceRole {
+        /// `TYPE_ALIAS_BASE`
+        TypeAliasBase = "type_alias_base",
+        /// `SHAPE_FIELD_TYPE`
+        ShapeFieldType = "shape_field_type",
     }
 }
 
-/// py: `_project/module_resolution.py:75`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectTypeSourceResolutionIssueStatus {
-    /// `AMBIGUOUS_LOCAL_TYPE_NAME`
-    AmbiguousLocalTypeName,
-    /// `AMBIGUOUS_LOCAL_SOURCE_NAME`
-    AmbiguousLocalSourceName,
-    /// `UNKNOWN_TYPE_REFERENCE`
-    UnknownTypeReference,
-    /// `TYPE_ALIAS_CYCLE`
-    TypeAliasCycle,
-    /// `UNKNOWN_SOURCE_SHAPE_REFERENCE`
-    UnknownSourceShapeReference,
-    /// `INCOMPATIBLE_SOURCE_SHAPE_KIND`
-    IncompatibleSourceShapeKind,
-    /// `MODULE_GRAPH_CYCLE_BLOCKED`
-    ModuleGraphCycleBlocked,
-    /// `MODULE_DIAGNOSTIC_BLOCKED`
-    ModuleDiagnosticBlocked,
-}
-impl ProjectTypeSourceResolutionIssueStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::AmbiguousLocalTypeName,
-        Self::AmbiguousLocalSourceName,
-        Self::UnknownTypeReference,
-        Self::TypeAliasCycle,
-        Self::UnknownSourceShapeReference,
-        Self::IncompatibleSourceShapeKind,
-        Self::ModuleGraphCycleBlocked,
-        Self::ModuleDiagnosticBlocked,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::AmbiguousLocalTypeName => "ambiguous_local_type_name",
-            Self::AmbiguousLocalSourceName => "ambiguous_local_source_name",
-            Self::UnknownTypeReference => "unknown_type_reference",
-            Self::TypeAliasCycle => "type_alias_cycle",
-            Self::UnknownSourceShapeReference => "unknown_source_shape_reference",
-            Self::IncompatibleSourceShapeKind => "incompatible_source_shape_kind",
-            Self::ModuleGraphCycleBlocked => "module_graph_cycle_blocked",
-            Self::ModuleDiagnosticBlocked => "module_diagnostic_blocked",
-        }
-    }
-}
-impl PartialOrd for ProjectTypeSourceResolutionIssueStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectTypeSourceResolutionIssueStatus {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/module_resolution.py:75`
+    ProjectTypeSourceResolutionIssueStatus {
+        /// `AMBIGUOUS_LOCAL_TYPE_NAME`
+        AmbiguousLocalTypeName = "ambiguous_local_type_name",
+        /// `AMBIGUOUS_LOCAL_SOURCE_NAME`
+        AmbiguousLocalSourceName = "ambiguous_local_source_name",
+        /// `UNKNOWN_TYPE_REFERENCE`
+        UnknownTypeReference = "unknown_type_reference",
+        /// `TYPE_ALIAS_CYCLE`
+        TypeAliasCycle = "type_alias_cycle",
+        /// `UNKNOWN_SOURCE_SHAPE_REFERENCE`
+        UnknownSourceShapeReference = "unknown_source_shape_reference",
+        /// `INCOMPATIBLE_SOURCE_SHAPE_KIND`
+        IncompatibleSourceShapeKind = "incompatible_source_shape_kind",
+        /// `MODULE_GRAPH_CYCLE_BLOCKED`
+        ModuleGraphCycleBlocked = "module_graph_cycle_blocked",
+        /// `MODULE_DIAGNOSTIC_BLOCKED`
+        ModuleDiagnosticBlocked = "module_diagnostic_blocked",
     }
 }
 

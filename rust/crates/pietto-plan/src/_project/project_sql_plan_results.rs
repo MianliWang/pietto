@@ -56,67 +56,27 @@ pub const _KNOWN_DEFINITIONS: &[pietto_ast::ast_nodes::NodeKind] = {
     ]
 };
 
-/// py: `_project/project_sql_plan_results.py:121`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLResultKind {
-    /// `DISTINCT`
-    Distinct,
-    /// `ORDER`
-    Order,
-    /// `LIMIT`
-    Limit,
-}
-impl ProjectSQLResultKind {
-    pub const ALL: &'static [Self] = &[Self::Distinct, Self::Order, Self::Limit];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Distinct => "distinct",
-            Self::Order => "relation_ordering",
-            Self::Limit => "limit",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLResultKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLResultKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_results.py:121`
+    ProjectSQLResultKind {
+        /// `DISTINCT`
+        Distinct = "distinct",
+        /// `ORDER`
+        Order = "relation_ordering",
+        /// `LIMIT`
+        Limit = "limit",
     }
 }
 
-/// py: `_project/project_sql_plan_results.py:127`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLResultPortRole {
-    /// `PROJECTION`
-    Projection,
-    /// `INPUT`
-    Input,
-    /// `OUTPUT`
-    Output,
-}
-impl ProjectSQLResultPortRole {
-    pub const ALL: &'static [Self] = &[Self::Projection, Self::Input, Self::Output];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Projection => "projection",
-            Self::Input => "input",
-            Self::Output => "output",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLResultPortRole {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLResultPortRole {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_results.py:127`
+    ProjectSQLResultPortRole {
+        /// `PROJECTION`
+        Projection = "projection",
+        /// `INPUT`
+        Input = "input",
+        /// `OUTPUT`
+        Output = "output",
     }
 }
 
@@ -381,71 +341,31 @@ pub enum Witness {
     ),
 }
 
-/// py: `_project/project_sql_plan_results.py:280`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectSQLResultDemandKind {
-    /// `BOUNDARY`
-    Boundary,
-    /// `PORT`
-    Port,
-    /// `DISTINCT`
-    Distinct,
-    /// `COMPARISON`
-    Comparison,
-    /// `ORDER`
-    Order,
-    /// `ORDER_ITEM`
-    OrderItem,
-    /// `EXPRESSION`
-    Expression,
-    /// `USE`
-    Use,
-    /// `HIDDEN`
-    Hidden,
-    /// `LIMIT`
-    Limit,
-    /// `EXPORT`
-    Export,
-}
-impl ProjectSQLResultDemandKind {
-    pub const ALL: &'static [Self] = &[
-        Self::Boundary,
-        Self::Port,
-        Self::Distinct,
-        Self::Comparison,
-        Self::Order,
-        Self::OrderItem,
-        Self::Expression,
-        Self::Use,
-        Self::Hidden,
-        Self::Limit,
-        Self::Export,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Boundary => "result_scope_and_membership",
-            Self::Port => "result_value_representation",
-            Self::Distinct => "visible_row_quotient",
-            Self::Comparison => "field_equivalence_nulls_and_type_sources",
-            Self::Order => "relation_order_scope",
-            Self::OrderItem => "order_direction_nulls_and_ties",
-            Self::Expression => "order_expression_type_and_operands",
-            Self::Use => "order_value_use",
-            Self::Hidden => "pending_strict_fd_order_realization",
-            Self::Limit => "static_row_count_upper_bound",
-            Self::Export => "canonical_result_image",
-        }
-    }
-}
-impl PartialOrd for ProjectSQLResultDemandKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectSQLResultDemandKind {
-    /// A StrEnum orders as its str value.
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+pietto_project_core::project_str_enum! {
+    /// py: `_project/project_sql_plan_results.py:280`
+    ProjectSQLResultDemandKind {
+        /// `BOUNDARY`
+        Boundary = "result_scope_and_membership",
+        /// `PORT`
+        Port = "result_value_representation",
+        /// `DISTINCT`
+        Distinct = "visible_row_quotient",
+        /// `COMPARISON`
+        Comparison = "field_equivalence_nulls_and_type_sources",
+        /// `ORDER`
+        Order = "relation_order_scope",
+        /// `ORDER_ITEM`
+        OrderItem = "order_direction_nulls_and_ties",
+        /// `EXPRESSION`
+        Expression = "order_expression_type_and_operands",
+        /// `USE`
+        Use = "order_value_use",
+        /// `HIDDEN`
+        Hidden = "pending_strict_fd_order_realization",
+        /// `LIMIT`
+        Limit = "static_row_count_upper_bound",
+        /// `EXPORT`
+        Export = "canonical_result_image",
     }
 }
 

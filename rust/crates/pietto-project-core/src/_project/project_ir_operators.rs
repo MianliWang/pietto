@@ -39,50 +39,17 @@ use crate::_project::project_ir_properties::{
 use crate::py::DefinitionOrValuesRelationDefEtcab6652;
 use pietto_semantic::semantic::relation_limits::_is_valid_limit;
 
-/// py: `_project/project_ir_operators.py:56`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRLogicalOperatorKind {
-    RelationInput,
-    RowFilter,
-    GroupAggregate,
-    ResultFilter,
-    WindowEvaluation,
-    FinalProjection,
-    RelationOrdering,
-    Limit,
-}
-impl ProjectIRLogicalOperatorKind {
-    pub const ALL: &'static [Self] = &[
-        Self::RelationInput,
-        Self::RowFilter,
-        Self::GroupAggregate,
-        Self::ResultFilter,
-        Self::WindowEvaluation,
-        Self::FinalProjection,
-        Self::RelationOrdering,
-        Self::Limit,
-    ];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::RelationInput => "relation_input",
-            Self::RowFilter => "row_filter",
-            Self::GroupAggregate => "group_aggregate",
-            Self::ResultFilter => "result_filter",
-            Self::WindowEvaluation => "window_evaluation",
-            Self::FinalProjection => "final_projection",
-            Self::RelationOrdering => "relation_ordering",
-            Self::Limit => "limit",
-        }
-    }
-}
-impl PartialOrd for ProjectIRLogicalOperatorKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRLogicalOperatorKind {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_operators.py:56`
+    ProjectIRLogicalOperatorKind {
+        RelationInput = "relation_input",
+        RowFilter = "row_filter",
+        GroupAggregate = "group_aggregate",
+        ResultFilter = "result_filter",
+        WindowEvaluation = "window_evaluation",
+        FinalProjection = "final_projection",
+        RelationOrdering = "relation_ordering",
+        Limit = "limit",
     }
 }
 
@@ -464,29 +431,11 @@ pub fn _same_property_semantics(
     }
 }
 
-/// py: `_project/project_ir_operators.py:363`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ProjectIRRowShapeCompatibilityStatus {
-    Satisfied,
-    NotSatisfied,
-}
-impl ProjectIRRowShapeCompatibilityStatus {
-    pub const ALL: &'static [Self] = &[Self::Satisfied, Self::NotSatisfied];
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Satisfied => "satisfied",
-            Self::NotSatisfied => "not_satisfied",
-        }
-    }
-}
-impl PartialOrd for ProjectIRRowShapeCompatibilityStatus {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for ProjectIRRowShapeCompatibilityStatus {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.value().cmp(other.value())
+crate::project_str_enum! {
+    /// py: `_project/project_ir_operators.py:363`
+    ProjectIRRowShapeCompatibilityStatus {
+        Satisfied = "satisfied",
+        NotSatisfied = "not_satisfied",
     }
 }
 
