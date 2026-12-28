@@ -7,6 +7,10 @@ use pietto_diag::generated::pietto_parser as grammar;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
+#[path = "clauses.rs"]
+mod clauses;
+use clauses::Clauses;
+
 const MAX_FIELDS: usize = 64;
 
 struct Field {
@@ -96,43 +100,64 @@ impl Grants {
         } else {
             "Omits SQL."
         };
+        let mut properties = clauses::properties(&self.dimensions, &self.measures);
+        properties["dimensions"] = schema(&self.dimensions, 0);
+        properties["measures"] = schema(&self.measures, 1);
         json!({"tools":[
             {"name":"describe",
-             "description":"Check the fixed model projection and list its permitted labels. Never executes SQL.",
-             "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+             "description":"Check granted labels without SQL. Omitted lists select all grants of that role. Never executes SQL.",
+             "inputSchema":{"type":"object","properties":{
+                 "dimensions":properties["dimensions"],"measures":properties["measures"]
+             },"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"openWorldHint":false}},
             {"name":"compile_request",
-             "description":format!("Compile selected model fields and return per-request additivity. {disclosure} Never executes SQL."),
-             "inputSchema":{"type":"object","properties":{
-                 "dimensions":schema(&self.dimensions, 0),
-                 "measures":schema(&self.measures, 1)
-             },"required":["measures"],"additionalProperties":false},
+             "description":format!("Compile selected model fields with optional filters, ordering and keyset pagination. Return per-request additivity. {disclosure} Never executes SQL."),
+             "inputSchema":{"type":"object","properties":properties,
+                 "required":["measures"],"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"openWorldHint":false}}
         ]})
     }
 
-    pub(super) fn select(&self, name: &str, args: &Map<String, Value>) -> Option<Selection<'_>> {
-        if name == "describe" && args.is_empty() {
-            return Some(Selection {
-                dimensions: self.dimensions.iter().collect(),
-                measures: self.measures.iter().collect(),
-            });
-        }
-        if name != "compile_request"
-            || args
-                .keys()
-                .any(|k| !matches!(k.as_str(), "dimensions" | "measures"))
-        {
+    pub(super) fn select(
+        &self,
+        name: &str,
+        args: &Map<String, Value>,
+        model: &str,
+    ) -> Option<Selection<'_>> {
+        let describe = match name {
+            "describe" => true,
+            "compile_request" => false,
+            _ => return None,
+        };
+        if args.keys().any(|k| match k.as_str() {
+            "dimensions" | "measures" => false,
+            "where" | "having" | "order_by" | "limit" | "after" => describe,
+            _ => true,
+        }) {
             return None;
         }
         let dimensions = match args.get("dimensions") {
             Some(items) => choose(&self.dimensions, items)?,
+            None if describe => self.dimensions.iter().collect(),
             None => vec![],
         };
-        let measures = choose(&self.measures, args.get("measures")?)?;
-        (!measures.is_empty()).then_some(Selection {
+        let measures = match args.get("measures") {
+            Some(items) => choose(&self.measures, items)?,
+            None if describe => self.measures.iter().collect(),
+            None => return None,
+        };
+        if measures.is_empty() {
+            return None;
+        }
+        let clauses = if describe {
+            Clauses::default()
+        } else {
+            Clauses::parse(args, model, &self.dimensions, &dimensions, &measures)?
+        };
+        Some(Selection {
             dimensions,
             measures,
+            clauses,
         })
     }
 }
@@ -156,6 +181,7 @@ fn choose<'a>(fields: &'a [Field], items: &Value) -> Option<Vec<&'a Field>> {
 pub(super) struct Selection<'a> {
     dimensions: Vec<&'a Field>,
     measures: Vec<&'a Field>,
+    clauses: Clauses<'a>,
 }
 
 impl Selection<'_> {
@@ -166,10 +192,13 @@ impl Selection<'_> {
 
     fn checked(&self, target: &Target, name: &str) -> Option<Value> {
         let items = |fields: &[&Field]| fields.iter().map(|f| f.item()).collect::<Vec<_>>();
-        let request = json!({
+        let mut request = json!({
             "format":"pietto.request.v1", "module":target.module, "model":target.model,
             "dimensions":items(&self.dimensions), "measures":items(&self.measures),
         });
+        request
+            .as_object_mut()?
+            .extend(self.clauses.request.clone());
         let (mut summary, doc) = context::compile_request(
             &target.project,
             &target.dialect,
@@ -199,6 +228,9 @@ impl Selection<'_> {
             return None;
         }
         let outputs = self.outputs(&doc["measures"]["outputs"])?;
+        if !self.clauses.accepts_cursor(columns) {
+            return Some(json!({"status":"INVALID_ARGUMENTS"}));
+        }
         summary["model"] = json!(target.model);
         summary["dimensions"] = json!(labels(&self.dimensions));
         if name == "describe" {

@@ -1,5 +1,5 @@
 //! Real stdio transcripts with a fixed project. No MCP SDK or database.
-use pietto_review::input;
+use pietto_review::{context, input};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -353,6 +353,59 @@ fn orders() -> Command {
     cmd
 }
 
+fn compile_model(id: i64, arguments: Value) -> Value {
+    modern(
+        id,
+        "tools/call",
+        json!({"name":"compile_request","arguments":arguments}),
+    )
+}
+
+fn compare_model_page(cmd: &mut Command, root: &std::path::Path, dialect: &str) {
+    // A separate request written in Pietto uses the original field path for
+    // the row filter and the output names for both group predicates.
+    let request = json!({
+        "format":"pietto.request.v1","module":"models.pietto","model":"orders",
+        "dimensions":["country = customer.nation.n_name"],
+        "measures":["total = order_total","order_share","n = order_count"],
+        "where":[r#"orders.o_orderpriority == "Very \"high\" \\ 新""#],
+        "having":["n > 0",r#"n < 3 or (n == 3 and (country > "Åland" or country is None))"#],
+        "order_by":["n desc nulls first","country asc nulls last"],"limit":5
+    });
+    let (_, expected) = context::compile_request(
+        root.to_str().unwrap(),
+        dialect,
+        "contract.json",
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(expected["status"], "VERIFIED", "{expected}");
+    let args = json!({
+        "dimensions":["country"], "measures":["total","order_share","n"],
+        "where":[{"field":"priority","op":"eq","value":"Very \"high\" \\ 新"}],
+        "having":[{"field":"n","op":"gt","value":0}],
+        "order_by":[{"field":"n","direction":"desc","nulls":"first"},{"field":"country"}],
+        "limit":5, "after":{"country":"Åland","n":3}
+    });
+    cmd.args([
+        "--dimension",
+        "priority=o_orderpriority",
+        "--measure",
+        "n=order_count",
+        "--measure",
+        "order_share",
+        "--details",
+    ]);
+    let out = exchange(cmd, transcript(&[compile_model(1, args)]).as_bytes());
+    let actual = structured(&out[0]);
+    assert_eq!(actual["status"], "VERIFIED", "{dialect}: {actual}");
+    assert_eq!(actual["sql"], expected["sql"], "{dialect}");
+    let outputs = expected["measures"]["outputs"].as_array().unwrap().iter()
+        .map(|x| json!({"output":x["output"],"additive":x["additive"],"overlap_keys":x["overlap_keys"]}))
+        .collect::<Vec<_>>();
+    assert_eq!(actual["measures"]["outputs"], Value::Array(outputs));
+}
+
 #[test]
 fn model_calls_keep_the_selection_order_and_each_contributing_branch() {
     let wire = transcript(&[
@@ -382,6 +435,19 @@ fn model_calls_keep_the_selection_order_and_each_contributing_branch() {
         json!(["mode"])
     );
     assert_eq!(tools[1]["inputSchema"]["additionalProperties"], false);
+    let fields = &tools[1]["inputSchema"]["properties"];
+    assert_eq!(
+        fields["where"]["items"]["oneOf"][0]["properties"]["field"]["enum"],
+        json!(["mode"])
+    );
+    assert_eq!(
+        fields["having"]["items"]["oneOf"][1]["properties"]["field"]["enum"],
+        json!(["order_total", "qty", "order_share"])
+    );
+    assert_eq!(
+        fields["after"]["propertyNames"]["enum"],
+        json!(["mode", "order_total", "qty", "order_share"])
+    );
     let catalog = structured(&out[1]);
     assert_eq!(catalog["status"], "CHECKED");
     assert_eq!(catalog["model"], "orders");
@@ -476,7 +542,47 @@ fn model_grants_bind_paths_roles_and_dialect_across_protocols() {
                 "{dialect}: {res}"
             );
         }
+        compare_model_page(&mut cmd, &root, dialect);
     }
+    // Model requests check the entire project. A separate query can block
+    // every grant without disclosing its file, name or source in the result.
+    let other = root.join("private.pietto");
+    std::fs::write(
+        &other,
+        r#"from "binding.pietto" import source orders
+query private_page:
+    from orders
+    select o_orderkey, o_totalprice
+    order by o_totalprice
+    limit 10
+"#,
+    )
+    .unwrap();
+    let blocked = exchange(
+        model("duckdb")
+            .current_dir(&root)
+            .args(["--measure", "total=order_total", "--details"]),
+        transcript(&[
+            modern(1, "tools/call", json!({"name":"describe"})),
+            modern(
+                2,
+                "tools/call",
+                json!({"name":"compile_request","arguments":{"measures":["total"]}}),
+            ),
+        ])
+        .as_bytes(),
+    );
+    assert_eq!(blocked.len(), 2);
+    for response in &blocked {
+        let report = structured(response);
+        assert_eq!(report["status"], "BLOCKED");
+        assert_eq!(report["diagnostics"][0]["code"], "PIE-S2389");
+        assert_eq!(report["diagnostics"][0]["location"]["line"], 5);
+        for hidden in ["private", "o_totalprice", "SELECT ", "document"] {
+            assert!(!response.to_string().contains(hidden));
+        }
+    }
+    std::fs::remove_file(other).unwrap();
     std::fs::write(root.join("contract.json"), b"not_a_contract").unwrap();
     let broken = exchange(
         model("duckdb")
@@ -498,6 +604,190 @@ fn model_grants_bind_paths_roles_and_dialect_across_protocols() {
         assert!(!json!(broken).to_string().contains(hidden));
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn model_filters_use_authorized_paths_and_keep_request_metadata() {
+    let args = json!({
+        "dimensions":["mode"], "measures":["qty","order_total","order_share"],
+        "where":[{"field":"country","op":"is_not_null"}],
+        "having":[{"field":"qty","op":"ge","value":{"decimal":"2.50"}}],
+        "order_by":[{"field":"mode","direction":"desc"}], "limit":2, "after":{"mode":"AIR"}
+    });
+    let wire = format!(
+        "{READY}{}\n",
+        json!({"jsonrpc":"2.0","method":"tools/call","id":2,
+        "params":{"name":"compile_request","arguments":args}})
+    );
+    let out = exchange(
+        orders().args(["--dimension", "country=customer.nation.n_name"]),
+        wire.as_bytes(),
+    );
+    let page = structured(&out[1]);
+    assert_eq!(page["status"], "VERIFIED", "{page}");
+    assert_eq!(
+        page["measures"]["outputs"],
+        json!([
+            {"output":"qty","additive":true,"overlap_keys":[]},
+            {"output":"order_total","additive":false,"overlap_keys":["mode"]},
+            {"output":"order_share","additive":false,"overlap_keys":["mode"]},
+            {"output":"order_share","additive":true,"overlap_keys":[]}
+        ])
+    );
+    for word in [
+        "country",
+        "customer",
+        "AIR",
+        "2.50",
+        "SELECT ",
+        "document",
+        "l_shipmode",
+    ] {
+        assert!(!out[1].to_string().contains(word), "{word}");
+    }
+
+    // The first label below introduces a let called order_month. WHERE on
+    // the second label must still read the model's date, never the name.
+    let mut cmd = model("postgres");
+    let project = cmd.get_current_dir().unwrap().to_owned();
+    cmd.args([
+        "--dimension",
+        "order_month=customer.nation.n_name",
+        "--dimension",
+        "month=order_month",
+        "--measure",
+        "order_count",
+        "--details",
+    ]);
+    let args = json!({"dimensions":["order_month"],"measures":["order_count"],
+        "where":[{"field":"month","op":"ge","value":"2023-01-01"}]});
+    let out = exchange(&mut cmd, transcript(&[compile_model(1, args)]).as_bytes());
+    let request = json!({"format":"pietto.request.v1","module":"models.pietto","model":"orders",
+        "dimensions":["order_month = customer.nation.n_name"],"measures":["order_count"],
+        "where":[r#"orders.order_month >= "2023-01-01""#]});
+    let (_, doc) = context::compile_request(
+        project.canonicalize().unwrap().to_str().unwrap(),
+        "postgres",
+        "contract.json",
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(doc["status"], "VERIFIED");
+    assert_eq!(structured(&out[0])["sql"], doc["sql"]);
+}
+
+#[test]
+fn pages_require_a_group_order_and_preserve_compiler_refusals() {
+    let wire = transcript(&[
+        compile_model(
+            1,
+            json!({"dimensions":["mode"],"measures":["order_total"],
+            "order_by":[{"field":"order_total"}],"limit":5}),
+        ),
+        compile_model(
+            2,
+            json!({"measures":["order_total"],
+            "where":[{"field":"mode","op":"eq","value":"AIR"}]}),
+        ),
+        compile_model(
+            3,
+            json!({"dimensions":["id"],"measures":["order_total"],
+            "order_by":[{"field":"id"}],"after":{"id":null},"limit":1}),
+        ),
+        compile_model(
+            4,
+            json!({"dimensions":["mode"],"measures":["order_total"],
+            "order_by":[{"field":"mode","nulls":"first"}],"after":{"mode":null},"limit":1}),
+        ),
+        compile_model(
+            5,
+            json!({"dimensions":["mode"],"measures":["order_total"],
+            "order_by":[{"field":"mode"}],"after":{"mode":null},"limit":1}),
+        ),
+    ]);
+    let out = exchange(
+        orders().args(["--dimension", "id=o_orderkey", "--details"]),
+        wire.as_bytes(),
+    );
+    for (i, code) in ["PIE-S2389", "PIE-S2906"].iter().enumerate() {
+        let report = structured(&out[i]);
+        assert_eq!(report["status"], "BLOCKED", "{report}");
+        assert_eq!(report["diagnostics"][0]["code"], *code);
+        assert!(!out[i].to_string().contains("AIR"));
+    }
+    assert_eq!(structured(&out[2])["status"], "INVALID_ARGUMENTS");
+    for response in &out[..3] {
+        assert!(structured(response).get("sql").is_none());
+    }
+    for response in &out[3..] {
+        assert_eq!(structured(response)["status"], "VERIFIED");
+    }
+    assert_ne!(structured(&out[3])["sql"], structured(&out[4])["sql"]);
+}
+
+#[test]
+fn structured_clauses_reject_unknown_fields_options_values_and_incomplete_cursors() {
+    let invalid = [
+        json!({"where":[{"field":"private","op":"eq","value":1}]}),
+        json!({"where":[{"field":"lines.l_shipmode","op":"eq","value":"AIR"}]}),
+        json!({"where":[{"field":"qty","op":"eq","value":1}]}),
+        json!({"where":[{"field":"mode","op":"eq","value":null}]}),
+        json!({"where":[{"field":"mode","op":"eq","value":"private\nlimit 1"}]}),
+        json!({"where":[{"field":"mode","op":"eq","value":"x","expr":"private"}]}),
+        json!({"where":[{"field":"mode","op":"is_null","value":"private"}]}),
+        json!({"where":[{"field":"mode","op":"private","value":1}]}),
+        json!({"where":vec![json!({"field":"mode","op":"is_null"});33]}),
+        json!({"having":[{"field":"order_share","op":"gt","value":1}]}),
+        json!({"having":[{"field":"mode","op":"eq","value":"AIR"}]}),
+        json!({"having":[{"field":"qty","op":"eq","value":1.2}]}),
+        json!({"having":[{"field":"qty","op":"eq","value":{"decimal":"2) or private"}}]}),
+        json!({"having":[{"field":"qty","op":"ne","value":{"decimal":"2","type":"private"}}]}),
+        json!({"dimensions":[],"having":[{"field":"qty","op":"gt","value":0}]}),
+        json!({"order_by":[{"field":"mode","direction":"desc private"}]}),
+        json!({"order_by":[{"field":"mode","nulls":"private"}]}),
+        json!({"order_by":[{"field":"mode","raw":"private"}]}),
+        json!({"order_by":[{"field":"mode"},{"field":"mode","direction":"desc"}]}),
+        json!({"order_by":[{"field":"order_total"}]}),
+        json!({"limit":-1}),
+        json!({"limit":0.5}),
+        json!({"limit":"1"}),
+        json!({"limit":u64::MAX}),
+        json!({"offset":1}),
+        json!({"after":{"mode":"AIR"}}),
+        json!({"after":{},"limit":2}),
+        json!({"after":{"mode":[]},"limit":2}),
+        json!({"after":{"mode":"AIR"},"limit":0}),
+        json!({"after":{"private":null},"limit":2}),
+        json!({"after":{"mode":"AIR","qty":2},"limit":2}),
+        json!({"order_by":[{"field":"qty"}],"after":{"qty":2},"limit":1}),
+        json!({"order_by":[{"field":"mode"},{"field":"qty"}],"after":{"mode":"AIR"},"limit":1}),
+    ];
+    let calls = invalid
+        .into_iter()
+        .enumerate()
+        .map(|(i, patch)| {
+            let mut args =
+                json!({"dimensions":["mode"],"measures":["qty"],"order_by":[{"field":"mode"}]});
+            args.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            compile_model(i as i64, args)
+        })
+        .collect::<Vec<_>>();
+    for batch in calls.chunks(8) {
+        let out = exchange(orders().arg("--details"), transcript(batch).as_bytes());
+        assert_eq!(out.len(), batch.len());
+        for (response, call) in out.iter().zip(batch) {
+            assert_eq!(
+                structured(response)["status"],
+                "INVALID_ARGUMENTS",
+                "{call}"
+            );
+            for word in ["private", "lines.", "AIR", "SELECT ", "document"] {
+                assert!(!response.to_string().contains(word));
+            }
+        }
+    }
 }
 
 #[test]
@@ -640,6 +930,74 @@ fn model_errors_keep_their_codes_and_a_soft_keyword_remains_a_label() {
 }
 
 #[test]
+fn describe_checks_a_subset_even_if_the_full_combination_is_blocked() {
+    let inputs = [
+        json!({}),
+        json!({"measures":["total"]}),
+        json!({"dimensions":[],"measures":["total","quantity"]}),
+        json!({"measures":[]}),
+        json!({"dimensions":["total"]}),
+        json!({"measures":["quantity","quantity"]}),
+        json!({"measures":["order_total"]}),
+        json!({"limit":1}),
+        json!({"where":[]}),
+        json!({"after":{}}),
+    ];
+    let mut calls = vec![modern(1, "tools/list", json!({}))];
+    for args in inputs {
+        calls.push(modern(
+            2,
+            "tools/call",
+            json!({"name":"describe","arguments":args}),
+        ));
+    }
+    let out = exchange(
+        model("postgres").args([
+            "--dimension",
+            "mode=lines.l_shipmode",
+            "--measure",
+            "quantity=lines.line_quantity",
+            "--measure",
+            "total=order_total",
+            "--measure",
+            "unavailable=private_missing",
+            "--details",
+        ]),
+        transcript(&calls).as_bytes(),
+    );
+    let tool = &out[0]["result"]["tools"][0];
+    assert_eq!(tool["name"], "describe");
+    let fields = &tool["inputSchema"]["properties"];
+    assert_eq!(
+        fields["measures"]["items"]["enum"],
+        json!(["quantity", "total", "unavailable"])
+    );
+    assert!(fields.get("where").is_none());
+    assert_eq!(structured(&out[1])["status"], "BLOCKED");
+    assert_eq!(structured(&out[2])["status"], "CHECKED");
+    assert_eq!(structured(&out[2])["dimensions"], json!(["mode"]));
+    assert_eq!(structured(&out[2])["measures"], json!(["total"]));
+    assert_eq!(structured(&out[3])["status"], "CHECKED");
+    assert_eq!(structured(&out[3])["dimensions"], json!([]));
+    assert_eq!(
+        structured(&out[3])["measures"],
+        json!(["total", "quantity"])
+    );
+    for response in &out[4..] {
+        assert_eq!(structured(response)["status"], "INVALID_ARGUMENTS");
+    }
+    for hidden in [
+        "private_missing",
+        "order_total",
+        "lines.",
+        "SELECT ",
+        "models.pietto",
+    ] {
+        assert!(!json!(&out).to_string().contains(hidden));
+    }
+}
+
+#[test]
 fn model_grants_bound_the_catalog_and_a_measure_only_grant_has_no_dimensions() {
     let wire = transcript(&[
         modern(1, "tools/list", json!({})),
@@ -659,6 +1017,11 @@ fn model_grants_bound_the_catalog_and_a_measure_only_grant_has_no_dimensions() {
     let mut cmd = model("postgres");
     cmd.args(["--measure", "total=order_total"]);
     let out = exchange(&mut cmd, wire.as_bytes());
+    assert!(
+        out[0]["result"]["tools"][1]["inputSchema"]["properties"]
+            .get("after")
+            .is_none()
+    );
     assert_eq!(
         out[0]["result"]["tools"][1]["inputSchema"]["properties"]["dimensions"]["maxItems"],
         0

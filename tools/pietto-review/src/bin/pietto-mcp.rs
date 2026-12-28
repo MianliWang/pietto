@@ -330,7 +330,8 @@ impl Session {
                         .unwrap_or(&empty)
                         .as_object()
                         .ok_or(PARAMS)?;
-                    let Some(selection) = target.grants.select(name, arguments) else {
+                    let Some(selection) = target.grants.select(name, arguments, &target.model)
+                    else {
                         return Ok(tool_result(json!({"status":"INVALID_ARGUMENTS"})));
                     };
                     if !self.admit_call(Instant::now()) {

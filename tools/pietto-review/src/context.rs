@@ -148,10 +148,11 @@ fn code(value: &Value) -> Option<&str> {
         b'B' => (1000..=1008).contains(&number),
         b'I' => number == 1000,
         b'P' => matches!(number, 1000 | 1003..=1009 | 1011..=1012),
+        // PIE-S2114 and PIE-S2116 are single-file diagnostics.
         b'S' => matches!(number,
-            2001..=2006 | 2102..=2107 | 2110..=2113 | 2202 | 2301..=2388 |
-            2391..=2392 | 2395..=2399 | 2401..=2402 | 2501..=2504 |
-            2601..=2604 | 2701..=2708 | 2801..=2807 | 2901..=2909),
+            2001..=2006 | 2102..=2107 | 2110..=2113 | 2115 | 2117 | 2202 |
+            2301..=2399 | 2401..=2403 | 2501..=2504 | 2601..=2604 |
+            2701..=2708 | 2801..=2808 | 2901..=2909),
         _ => false,
     };
     known.then_some(text)
@@ -500,6 +501,22 @@ query order_totals:
     fn check_doc(diags: Value) -> Value {
         json!({"schema_version":2,"command":"check","mode":"project","ok":true,
             "diagnostics":diags,"cli_errors":[]})
+    }
+    #[test]
+    fn project_codes_preserve_their_slots_among_withheld_diagnostics() {
+        let codes = [2114, 2115, 2116, 2117, 2390, 2393, 2394, 2403, 2808, 2809];
+        let rows = codes.map(|id| json!({"code":format!("PIE-S{id}"),"message":"private"}));
+        let mut truncated = false;
+        let summary = items(&rows, &mut truncated);
+        assert!(!truncated);
+        for (i, id) in codes.iter().enumerate() {
+            let expected = if matches!(id, 2114 | 2116 | 2809) {
+                Value::Null
+            } else {
+                rows[i]["code"].clone()
+            };
+            assert_eq!(summary[i], json!({"code":expected,"location":{}}));
+        }
     }
     #[test]
     fn unfamiliar_fields_do_not_escape_and_lists_are_bounded() {

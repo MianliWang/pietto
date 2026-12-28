@@ -87,15 +87,19 @@ each request.
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"compile_request","arguments":{"measures":["order_total"]}}}
 ```
 
-* `describe` checks the complete granted combination against the current
-  project and contract. On `CHECKED` it lists the model and permitted labels
-  in grant order. Incompatible combinations can be blocked even when a
-  smaller selection compiles.
+* `describe` checks a combination against the current project and contract.
+  By default it checks all grants in launch order. To inspect a subset,
+  pass `dimensions` or `measures` in the desired order. An omitted list
+  keeps all grants for that role. For example, when the full combination
+  is blocked, try `{"dimensions":[],"measures":["order_total"]}` to check
+  just the total. A `CHECKED` result covers only the requested combination.
+  At least one measure is required. This tool accepts no filter or page
+  options and never returns SQL, even with `--details`.
 * `compile_request` takes a nonempty list of measure labels and an optional
   list of dimension labels. Select each label once, in output order within
-  its role. The server constructs a `pietto.request.v1` internally. It
-  rejects client-supplied paths outside the label set, expressions, filters,
-  extra keys, role changes and raw requests.
+  its role. The server translates [structured options](#filter-sort-and-page-a-model)
+  to [`pietto.request.v1`](../../docs/spec/request-v1.md). It rejects paths,
+  expressions, extra keys, role changes and raw requests from the client.
 * Read every entry of `measures.outputs` in a `VERIFIED` result. For call 3,
   `qty` is additive. `order_total` has `additive: false` and
   `overlap_keys: ["mode"]` because an order can span modes. `order_share`
@@ -105,6 +109,68 @@ each request.
   full document. In model mode `--details` adds SQL only to verified
   `compile_request` results. SQL can reveal physical names, predicates and
   literals. Allow it only for clients trusted with those details.
+
+### Filter, sort and page a model
+
+Add `--dimension number=o_orderkey` to the model launch above. After the
+legacy handshake, ask for one shipping method at a time. These examples
+use the [sample orders](../../docs/models.md#check-the-numbers).
+
+```jsonl
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"compile_request","arguments":{"dimensions":["mode"],"measures":["qty","order_share"],"where":[{"field":"number","op":"gt","value":0}],"having":[{"field":"qty","op":"ge","value":{"decimal":"1.00"}}],"order_by":[{"field":"mode"}],"limit":1}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"compile_request","arguments":{"dimensions":["mode"],"measures":["qty","order_share"],"where":[{"field":"number","op":"gt","value":0}],"having":[{"field":"qty","op":"ge","value":{"decimal":"1.00"}}],"order_by":[{"field":"mode"}],"limit":1,"after":{"mode":"AIR"}}}}
+```
+
+The server compiles each page independently. It never sees rows or
+issues a cursor. On these data the first query would give AIR with a
+share of 0.5. The second would give RAIL with 0.75. The denominator
+remains 200 on both pages. The filter on quantity and the page boundary
+apply to groups **after** the total over orders.
+
+| Option | Accepted input |
+| --- | --- |
+| `where` | Up to 32 row conditions on granted dimension labels, including unselected ones. The compiler can refuse a path to many rows (`PIE-S2906`). |
+| `having` | Up to 32 group conditions on selected measures. A condition requires a selected dimension. |
+| `order_by` | An array of objects with a selected `field`, optional `direction` (`asc` or `desc`) and optional `nulls` (`first` or `last`). Defaults are `asc` and `last`. Use each label at most once. |
+| `limit` | Integer from 0 through 9223372036854775807. A limit that could cut tied rows is blocked with `PIE-S2389`. |
+| `after` | Last row's values keyed by **every** sort label, with no other keys. Select at least one dimension, sort by all selected dimensions, use at most eight sort keys and give a positive limit. Additional sort keys can be selected measures. |
+
+All conditions must hold. Give each a `field`, an `op` (`eq`, `ne`, `lt`,
+`le`, `gt` or `ge`) and one literal `value`. Use `is_null` or `is_not_null`
+without `value` to test for a missing value. A literal is a signed 64-bit
+integer, a Boolean, text of up to 1024 Unicode characters without control
+characters or line and paragraph separators, or an exact decimal such as
+`{"decimal":"-12.50"}`. The decimal takes up to 65 digits, an optional
+leading minus and an optional fraction. Use text for a date, for example
+`"1995-01-05"`. JSON floating-point numbers are refused. The compiler
+checks the comparison against the field.
+
+To continue, keep the same project, bindings, data snapshot, filters,
+selection and order. Supply the last row's sort values without rounding.
+Use JSON `null` for a missing value on a nullable key. Cursor keys must
+have a supported exact scalar type (`Int`, `Decimal`, `Bool`, `Text`,
+`Date`, `Timestamp` or `UUID`) and a comparison the compiler accepts.
+Use stable values between pages. A change of data or a time-dependent
+expression can move rows across the boundary. `offset` is not accepted.
+
+For the CLI and Python, the second page above corresponds to this
+ordinary request. The extra `having` condition keeps the later keys,
+including a possible null after AIR in ascending order.
+
+```json
+{
+  "format":"pietto.request.v1","module":"models.pietto","model":"orders",
+  "dimensions":["mode = lines.l_shipmode"],"measures":["qty = lines.line_quantity","order_share"],
+  "where":["orders.o_orderkey > 0"],
+  "having":["qty >= Decimal(\"1.00\")","mode > \"AIR\" or mode is None"],
+  "order_by":["mode asc nulls last"],"limit":1
+}
+```
+
+Save it as `page.json` in the repository root. Compile with
+`pietto emit-sql --project examples/models --request page.json --dialect postgres --emission-contract contract.json`
+or call `pietto.compiler.compile_request("examples/models", request="page.json", dialect="postgres", emission_contract="contract.json")`.
+Only MCP translates the structured conditions and `after` object.
 
 ## Try the protocol
 
@@ -155,7 +221,10 @@ produce `PIE-B1003`. Read the returned limitation and blocker together.
 The summary carries the CLI exit code, counts, recognized compiler
 diagnostic codes and severities, and numeric source positions. File
 names are withheld, so positions alone cannot identify which file to
-edit. Recognized blockers may include a fixed compiler `detail`. If the
+edit. Both model tools check the entire project. For example, a query
+elsewhere whose sort keys cannot determine which rows a limit keeps
+can block even a one-measure request with `PIE-S2389`. Recognized
+blockers may include a fixed compiler `detail`. If the
 CLI reported input errors, `cli_errors` gives their kinds in order.
 Unrecognized codes and kinds appear as null. An unrecognized detail
 is omitted. See the local CLI for
