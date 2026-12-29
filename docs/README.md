@@ -58,6 +58,7 @@ integers while its sum exceeds the result type.
 ## Develop and verify
 
 [Build and test](development.md) · [Product architecture](architecture/product-architecture-v1.md)
+· [Zero-cost SQL lowering](architecture/zero-cost-lowering-v1.md)
 · [Identity](architecture/identity-and-authority-laws-v1.md)
 · [Layering](architecture/layering-and-coupling-laws-v1.md)
 · [Workload governance](architecture/ci-workload-governance-v1.md)

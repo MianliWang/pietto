@@ -82,6 +82,10 @@ Follow one changed example across the product. Write the expected result
 from the contract before following the implementation. A shared helper can
 give two callers the same wrong answer.
 
+For a [lowering rule that removes work](architecture/zero-cost-lowering-v1.md#check-both-sides-of-the-proof),
+pair the example with one that withdraws a single premise. Check the
+fallback and the observable result independently of the generated SQL.
+
 | When this changes | Check the downstream behavior | Keep in step |
 | --- | --- | --- |
 | Grammar, types or diagnostics | File and project checks, editor diagnostics, exact ranges and a refusal | Language examples, grammar outputs and editor vocabulary |

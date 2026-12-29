@@ -62,6 +62,11 @@ layer is implemented today. Current phase ownership and implementation state
 remain with the [roadmap](../roadmap.md), [status](../status.md), published
 phase contracts, live Git, and natural exact-head CI.
 
+Authors control choices that can change answers, failures or trust.
+The compiler may remove work only within those commitments. The
+[rules for zero-cost SQL lowering](zero-cost-lowering-v1.md) describe
+which evidence a rewrite can use and how to verify it.
+
 ## Result and interchange flow
 
 ```text
