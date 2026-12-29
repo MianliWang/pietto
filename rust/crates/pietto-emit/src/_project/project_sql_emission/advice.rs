@@ -11,6 +11,7 @@ use crate::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use crate::_project::project_sql_emission_rendering::{mysql_repeated_read, render_join_variant};
 use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
 use pietto_ast::ast_nodes::AuthoredJoinKind;
+use pietto_ir::ir::model::OrderDirectionIR;
 use pietto_sql::sql::null_order::{NullOrderDialect, null_order_sql};
 use sha2::{Digest, Sha256};
 
@@ -376,22 +377,26 @@ fn order_index(base: &EmissionArtifactBase, units: &[Unit]) -> Option<Value> {
             return None;
         }
         let column = quote(&field.column, mysql);
-        let dir = match item.direction.as_str() {
-            "asc" => "ASC",
-            "desc" => "DESC",
+        let direction = match item.direction.as_str() {
+            "asc" => OrderDirectionIR::Asc,
+            "desc" => OrderDirectionIR::Desc,
             _ => return None,
         };
         let nullable = !real.nullable_false() && !body.scan.body.tested_not_none(&base.arena, read);
-        let nulls = null_order_sql(dialect, dir == "DESC", item.nulls.is_first(), nullable);
-        if let Some(test) = nulls.test {
-            let direction = if test.ends_with(" DESC") {
-                "DESC"
-            } else {
-                "ASC"
-            };
-            keys.push(string(format!("({column} IS NULL) {direction}")));
+        let nulls = null_order_sql(
+            dialect,
+            direction == OrderDirectionIR::Desc,
+            item.nulls.is_first(),
+            nullable,
+        );
+        if let Some(test) = nulls.test_direction() {
+            keys.push(string(format!("({column} IS NULL) {}", test.value())));
         }
-        keys.push(string(format!("{column} {dir}{}", nulls.place)));
+        keys.push(string(format!(
+            "{column} {}{}",
+            direction.value(),
+            nulls.suffix()
+        )));
     }
     if keys.is_empty() || keys.len() > if mysql { 16 } else { 32 } {
         return None;

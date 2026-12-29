@@ -31,7 +31,6 @@ use pietto_plan::_project::project_sql_emission_parameters::{
     DecimalValue, NativeUse, PyValue, SQLParameter, ValueNode, value_nodes,
 };
 use pietto_plan::_project::project_sql_plan::Raised;
-use pietto_sql::sql::null_order::NullPlace;
 
 use crate::_project::project_execution_binding_verification::{
     UseOwner, artifact_arguments, use_owner,
@@ -758,7 +757,7 @@ impl Renderer<'_, '_> {
     }
 
     fn order(&mut self, item: &Order) -> Result<(), Raised> {
-        let NullPlace { test, place } = item.order.place(self.family == "mysql");
+        let (test, place) = item.order.place(self.family == "mysql").sql_parts();
         self.expression(Some(&item.value))?;
         if let Some(test) = test {
             self.emit(&format!("{test}, "))?;

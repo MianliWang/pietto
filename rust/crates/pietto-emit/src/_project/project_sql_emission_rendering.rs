@@ -79,7 +79,7 @@ pub use pietto_sql::sql::mysql_render::{
 };
 pub use pietto_sql::sql::mysql_zeros::{Kept, ZeroTest, reads_in_order};
 use pietto_sql::sql::mysql_zeros::{Operand, digits_test, range_test, zero_test};
-use pietto_sql::sql::null_order::{NullOrderDialect, NullPlace, null_order_sql};
+use pietto_sql::sql::null_order::{NullOrderDialect, null_order_sql};
 use pietto_sql::sql::render::ONE_ZERO;
 use pietto_sql::sql::server_limits::{
     APART, MAX_COPIES, MAX_NESTING, cuts, excess, size, value_spaces,

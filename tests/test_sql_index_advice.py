@@ -133,10 +133,16 @@ source payments: Payment = {dialect}.table("app.payments")
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
 @pytest.mark.parametrize(
-    "order", ["asc", "desc", "asc nulls first", "desc nulls first"]
+    ("order", "pg_suffix", "mysql_test"),
+    [
+        ("asc", "", "ASC"),
+        ("desc", " NULLS LAST", None),
+        ("asc nulls first", " NULLS FIRST", None),
+        ("desc nulls first", "", "DESC"),
+    ],
 )
 def test_order_keys_follow_the_physical_column_and_null_placement(
-    tmp_path, dialect, order
+    tmp_path, dialect, order, pg_suffix, mysql_test
 ):
     code, contract = payments(dialect, "query", order)
     root = project.write(tmp_path, {"main.pietto": code}, contract)
@@ -151,20 +157,21 @@ def test_order_keys_follow_the_physical_column_and_null_placement(
         "payments",
     )
     direction = order.split()[0].upper()
-    first = "first" in order
     if dialect == "mysql":
         expected = [f"`amount_cents` {direction}", "`id` ASC"]
-        if first == (direction == "DESC"):
-            expected.insert(0, f"(`amount_cents` IS NULL) {direction}")
+        if mysql_test:
+            expected.insert(0, f"(`amount_cents` IS NULL) {mysql_test}")
+        # Only the query leaves the ascending direction of the test implicit.
+        prefix = {
+            None: "",
+            "ASC": "`t0`.`c1` IS NULL, ",
+            "DESC": "`t0`.`c1` IS NULL DESC, ",
+        }
+        keys_sql = f"{prefix[mysql_test]}`t0`.`c1` {direction}, `t0`.`c2` ASC"
     else:
-        end = (
-            ""
-            if first == (direction == "DESC")
-            else " NULLS FIRST"
-            if first
-            else " NULLS LAST"
-        )
-        expected = [f'"amount_cents" {direction}{end}', '"id" ASC']
+        expected = [f'"amount_cents" {direction}{pg_suffix}', '"id" ASC']
+        keys_sql = f'"t0"."c1" {direction}{pg_suffix}, "t0"."c2" ASC'
+    assert doc["sql"].endswith(f"ORDER BY {keys_sql} LIMIT 10")
     assert item["keys"] == expected
     assert item["applies_when"] and item["counterexample"]
     module = root / "main.pietto"
@@ -172,10 +179,10 @@ def test_order_keys_follow_the_physical_column_and_null_placement(
         code.replace("    select", "    where n is not None\n    select"),
         encoding="utf-8",
     )
-    keys = emit(root, dialect=dialect, index_advice=True)["index_advice"]["candidates"][
-        0
-    ]["keys"]
+    filtered = emit(root, dialect=dialect, index_advice=True)
+    keys = filtered["index_advice"]["candidates"][0]["keys"]
     assert len(keys) == 2 and all("NULL" not in k for k in keys)
+    assert "NULL" not in filtered["sql"].rsplit(" ORDER BY ", 1)[-1]
     module.write_text(code.replace("    limit 10\n", ""), encoding="utf-8")
     assert not emit(root, dialect=dialect, index_advice=True)["index_advice"][
         "candidates"

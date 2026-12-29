@@ -5503,7 +5503,7 @@ impl Renderer<'_> {
                 let place =
                     null_order_sql(NullOrderDialect::Written, descending, key.nulls_first, true);
                 let word = if descending { " DESC" } else { " ASC" };
-                format!("{word}{}", place.place)
+                format!("{word}{}", place.suffix())
             });
             if std::ptr::eq(items, self.ast.order_by.as_slice()) && wrapped(self.ast) {
                 self.outer_key(position, key);

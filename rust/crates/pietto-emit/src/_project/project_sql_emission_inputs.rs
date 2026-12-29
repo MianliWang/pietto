@@ -74,7 +74,7 @@ pub(super) fn key_named_as_output(ast: &Ast, unit: &Unit, alias: &str) -> bool {
             first,
             nullable,
         );
-        null_tests |= place.test.is_some();
+        null_tests |= place.test_direction().is_some();
     };
     let own = match unit {
         Unit::Row(body) => {

@@ -26,11 +26,47 @@ pub enum NullOrderDialect {
 
 /// The SQL that places `None` beside one sort key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NullPlace {
-    /// MySQL: what makes the key, written once more before it, a sort key that places NULL.
-    pub test: Option<&'static str>,
-    /// What follows the key's direction.
-    pub place: &'static str,
+pub enum NullPlace {
+    /// The plain key already sorts correctly.
+    Native,
+    /// An explicit `NULLS FIRST`.
+    First,
+    /// An explicit `NULLS LAST`.
+    Last,
+    /// A separate sort key on `key IS NULL`.
+    Test(OrderDirectionIR),
+}
+
+impl NullPlace {
+    /// Direction of the auxiliary key when one is required.
+    #[must_use]
+    pub const fn test_direction(self) -> Option<OrderDirectionIR> {
+        match self {
+            Self::Test(dir) => Some(dir),
+            Self::Native | Self::First | Self::Last => None,
+        }
+    }
+
+    /// Placement following the main key's direction.
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::First => " NULLS FIRST",
+            Self::Last => " NULLS LAST",
+            Self::Native | Self::Test(_) => "",
+        }
+    }
+
+    /// Render the auxiliary comparison, if any, and the suffix of the main key.
+    #[must_use]
+    pub const fn sql_parts(self) -> (Option<&'static str>, &'static str) {
+        let test = match self.test_direction() {
+            Some(OrderDirectionIR::Desc) => Some(" IS NULL DESC"),
+            Some(OrderDirectionIR::Asc) => Some(" IS NULL"),
+            None => None,
+        };
+        (test, self.suffix())
+    }
 }
 
 /// How a target sorts by a key with `None` last, or first for `nulls_first`.
@@ -44,26 +80,26 @@ pub const fn null_order_sql(
     nulls_first: bool,
     may_be_none: bool,
 ) -> NullPlace {
-    let (mut test, mut place) = (None, "");
     match dialect {
         NullOrderDialect::MySql if may_be_none && nulls_first == descending => {
-            test = Some(if descending {
-                " IS NULL DESC"
+            NullPlace::Test(if descending {
+                OrderDirectionIR::Desc
             } else {
-                " IS NULL"
-            });
+                OrderDirectionIR::Asc
+            })
         }
-        NullOrderDialect::MySql => {}
-        NullOrderDialect::PostgreSql if !may_be_none || nulls_first == descending => {}
+        NullOrderDialect::MySql => NullPlace::Native,
+        NullOrderDialect::PostgreSql if !may_be_none || nulls_first == descending => {
+            NullPlace::Native
+        }
         NullOrderDialect::PostgreSql | NullOrderDialect::Written => {
-            place = if nulls_first {
-                " NULLS FIRST"
+            if nulls_first {
+                NullPlace::First
             } else {
-                " NULLS LAST"
-            };
+                NullPlace::Last
+            }
         }
     }
-    NullPlace { test, place }
 }
 
 pub(crate) fn key_order(
@@ -84,7 +120,7 @@ pub(crate) fn key_order(
 /// Whether `item` sorts by a test for NULL before its key.
 pub(crate) fn order_key_test(dialect: NullOrderDialect, item: &OrderItemIR) -> bool {
     key_order(dialect, &item.expression, item.direction, item.nulls_first)
-        .test
+        .test_direction()
         .is_some()
 }
 
@@ -98,7 +134,7 @@ pub(crate) fn order_key_sql(
     direction: OrderDirectionIR,
     nulls_first: bool,
 ) -> SqlResultOf<String> {
-    let NullPlace { test, place } = key_order(dialect, key, direction, nulls_first);
+    let (test, place) = key_order(dialect, key, direction, nulls_first).sql_parts();
     let test = match test {
         None => String::new(),
         Some(test) if nested || matches!(key, ExpressionIR::FieldRefIR(_)) => {
@@ -244,8 +280,7 @@ mod tests {
             (true, true, "", Some(" IS NULL DESC"), " NULLS FIRST"),
         ] {
             let order = |dialect, may_be_none| {
-                let order = null_order_sql(dialect, descending, nulls_first, may_be_none);
-                (order.test, order.place)
+                null_order_sql(dialect, descending, nulls_first, may_be_none).sql_parts()
             };
             assert_eq!(order(PostgreSql, true), (None, postgres));
             assert_eq!(order(MySql, true), (mysql, ""));

@@ -98,7 +98,7 @@ fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
 fn order_words(direction: OrderDirectionIR, nulls_first: bool) -> String {
     let descending = direction == OrderDirectionIR::Desc;
     let order = null_order_sql(NullOrderDialect::Written, descending, nulls_first, true);
-    format!("{}{}", direction.value(), order.place)
+    format!("{}{}", direction.value(), order.suffix())
 }
 
 fn null_literal(expression: &ExpressionIR) -> bool {

@@ -95,7 +95,7 @@ pub fn _value(tag: &str, value: &PyValue) -> bool {
 pub fn sort_order(descending: bool, nulls_first: bool) -> String {
     let direction = if descending { " DESC" } else { " ASC" };
     let order = null_order_sql(NullOrderDialect::Written, descending, nulls_first, true);
-    format!("{direction}{}", order.place)
+    format!("{direction}{}", order.suffix())
 }
 
 /// py: `_project/project_duckdb_sql.py:49`

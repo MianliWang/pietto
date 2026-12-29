@@ -308,8 +308,8 @@ pub(super) fn sort_key(
     } else {
         NullOrderDialect::PostgreSql
     };
-    let NullPlace { test, place } =
-        null_order_sql(dialect, direction == " DESC", nulls_first, !never_none);
+    let (test, place) =
+        null_order_sql(dialect, direction == " DESC", nulls_first, !never_none).sql_parts();
     if let Some(test) = test {
         key(w)?;
         w.syntax(&format!("{test}, "), "order_null_prefix", reference)?;

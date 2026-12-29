@@ -2390,7 +2390,7 @@ impl Reader<'_> {
             Key {
                 key: key.clone(),
                 order,
-                null: place.test.is_some(),
+                null: place.test_direction().is_some(),
             }
         };
         let grouped = |key: &ExpressionIR| Key {

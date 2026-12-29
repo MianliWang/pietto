@@ -16,7 +16,6 @@ use pietto_emit::_project::project_sql_emission_rows::{
 use pietto_plan::_project::project_sql_emission_parameters::{NativeUse, PyValue};
 use pietto_plan::_project::project_sql_plan::Raised;
 use pietto_project_base::_project::project_verification_scope::entry;
-use pietto_sql::sql::null_order::NullPlace;
 use pyvalue::PyInt;
 
 use crate::_project::project_execution_binding_verification::{artifact_arguments, use_owner};
@@ -130,7 +129,7 @@ impl Out {
         self.text(&format!("CAST({value}{suffix}"))
     }
     fn key(&mut self, name: &str, order: KeyOrder) -> Result<(), Raised> {
-        let NullPlace { test, place } = order.place(!self.postgres);
+        let (test, place) = order.place(!self.postgres).sql_parts();
         self.identifier(name)?;
         if let Some(test) = test {
             self.text(&format!("{test}, "))?;

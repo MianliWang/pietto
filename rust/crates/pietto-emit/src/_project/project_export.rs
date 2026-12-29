@@ -1004,7 +1004,10 @@ pub(super) fn model_description(model: &Model) -> Option<String> {
             nulls.is_first(),
             !matches!(member(column, "nullable"), Value::Bool(false)),
         );
-        keys.push(format!("{key} {direction}{}", place.place.to_lowercase()));
+        keys.push(format!(
+            "{key} {direction}{}",
+            place.suffix().to_lowercase()
+        ));
     }
     let order = description(&keys, text);
     let sets = model.grouping_sets.as_ref().map(|found| {
