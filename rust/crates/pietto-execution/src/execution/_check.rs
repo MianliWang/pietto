@@ -459,6 +459,7 @@ fn sqlite_facts(
         counts: Vec::new(),
         joined: false,
         relations: 0,
+        recursive_relation: None,
     }))
 }
 

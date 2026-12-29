@@ -1402,6 +1402,7 @@ fn execution_matches_the_oracle() {
                     "sqlite" => _sqlite::_bound(
                         &SQLiteExecutionFacts {
                             relations: 0,
+                            recursive_relation: None,
                             counts: Vec::new(),
                             sources: vec![],
                             sql: String::new(),

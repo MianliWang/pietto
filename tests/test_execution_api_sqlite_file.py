@@ -2641,7 +2641,7 @@ def test_the_checks_and_a_statement_read_one_set_of_rows_of_a_view(
 def _views(
     root: Path, body: str, sources: dict[str, dict[str, str]]
 ) -> execution.CompiledQuery:
-    """A query over sources that each name a view, with the fields given."""
+    """A query over named SQLite tables or views with the given fields."""
     header, entries = "", []
     for name, fields in sources.items():
         listed = "".join(f"    {field}: {kind}\n" for field, kind in fields.items())
@@ -2659,6 +2659,129 @@ def _views(
         dialect="sqlite",
         emission_contract="contract.json",
     )
+
+
+_SEEDS = "CREATE TABLE seeds(id INTEGER) STRICT;"
+_EDGES = "CREATE TABLE edges(src INTEGER, dst INTEGER) STRICT;"
+_VERTEX = ("vertex", "int64", True)
+
+
+def _walk(
+    root: Path, seed: str = "seeds", mode: str = "distinct"
+) -> execution.CompiledQuery:
+    return _views(
+        root,
+        f"""    let walk:
+        recursive union {mode}:
+            anchor {seed}.id
+            step edges.src, edges.dst
+    from walk
+    select vertex{", depth" if mode != "distinct" else ""}
+""",
+        {
+            seed: {"id": "Int | None"},
+            "edges": {"src": "Int | None", "dst": "Int | None"},
+        },
+    )
+
+
+@pytest.fixture(scope="module")
+def table_closure(tmp_path_factory: pytest.TempPathFactory) -> execution.CompiledQuery:
+    return _walk(tmp_path_factory.mktemp("walk") / "p")
+
+
+@NATIVE
+@pytest.mark.parametrize("empty", (False, True), ids=("cycle", "empty"))
+def test_table_walk_runs_from_a_file(
+    tmp_path: Path, table_closure: execution.CompiledQuery, empty: bool
+) -> None:
+    """ALL preserves duplicate paths. DISTINCT visits each vertex once, including NULL."""
+    path = tmp_path / "graph.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(_SEEDS + _EDGES)
+        if not empty:
+            db.executescript(
+                "INSERT INTO seeds VALUES (1), (1);"
+                "INSERT INTO edges VALUES (1,2), (2,1), (2,NULL), (NULL,3);"
+            )
+    before = path.read_bytes()
+    if not empty:
+        paths = _walk(tmp_path / "paths", mode="all limit 2")
+        _judged(
+            _handle(paths, path, parameters={}),
+            [(1, 0), (2, 1), (1, 2), (None, 2)] * 2,
+            (_VERTEX, ("depth", "int64", False)),
+            ordered=False,
+        )
+    _judged(
+        _handle(table_closure, path, parameters={}),
+        [] if empty else [(1,), (2,), (None,)],
+        (_VERTEX,),
+        ordered=False,
+    )
+    assert path.read_bytes() == before
+
+
+@NATIVE
+@pytest.mark.parametrize(
+    ("tables", "relation", "field"),
+    [
+        (_EDGES, "seeds", None),
+        (_SEEDS, "edges", None),
+        (_SEEDS + _EDGES.replace(", dst INTEGER", ""), "edges", "dst"),
+    ],
+    ids=("missing-anchor", "missing-step", "missing-destination"),
+)
+def test_table_walk_requires_both_sources_even_without_a_seed(
+    tmp_path: Path,
+    table_closure: execution.CompiledQuery,
+    tables: str,
+    relation: str,
+    field: str | None,
+) -> None:
+    path = tmp_path / "empty.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(tables)
+    failed = _failed(_handle(table_closure, path, parameters={}))
+    failure = failed.failure
+    detail = "source_column_missing" if field else "source_relation_missing"
+    assert (failure.code, failure.detail) == ("PIE-R2007", detail)
+    assert (failure.relation, failure.field) == (("main", relation), field)
+    assert failed.outcome is not None and failed.outcome.rows == 0
+
+
+@NATIVE
+def test_table_walk_reads_a_source_named_visited(tmp_path: Path) -> None:
+    """A table or view with the generated relation's name is still a checked source."""
+    plain = _views(
+        tmp_path / "plain",
+        "    from visited\n    select id\n",
+        {"visited": {"id": "Int | None"}},
+    )
+    query = api.reloaded(_walk(tmp_path / "p", seed="visited"))
+    bad = _database(
+        tmp_path / "bad.db", (), "CREATE TABLE visited(id TEXT) STRICT", _EDGES
+    )
+    failure = _failed(_handle(query, bad, parameters={})).failure
+    assert (failure.code, failure.detail) == (
+        "PIE-R2007",
+        "source_column_type_mismatch",
+    )
+    assert (failure.relation, failure.field) == (("main", "visited"), "id")
+    for kind in ("TABLE", "VIEW"):
+        path = _database(
+            tmp_path / f"{kind}.db",
+            (),
+            f"CREATE {kind} visited AS SELECT id FROM seeds",
+            _SEEDS,
+            _EDGES,
+            "INSERT INTO seeds VALUES (4)",
+            "INSERT INTO edges VALUES (4, 5)",
+        )
+        _judged(_handle(plain, path, parameters={}), [(4,)], (("id", "int64", True),))
+        _judged(
+            _handle(query, path, parameters={}), [(4,), (5,)], (_VERTEX,), ordered=False
+        )
 
 
 LOTS = (

@@ -871,6 +871,13 @@ pub struct SQLiteOperand {
 }
 
 impl SQLiteSet {
+    /// The internal relation of the source-backed DISTINCT traversal. Bounded walks
+    /// have ordinary, non-recursive operands.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    fn recursive_relation(&self) -> Option<&'static str> {
+        (self.operation == SetOperationKind::RecursiveUnion).then_some("visited")
+    }
+
     /// Whether it compares its rows, which only UNION ALL does not.
     #[must_use]
     pub fn compares(&self) -> bool {
@@ -940,6 +947,15 @@ impl SQLiteSelect {
         (self.relations.iter())
             .map(|relation| &relation.select)
             .chain([self])
+    }
+
+    /// Each recursive compound uses the same local name. Execution asks only
+    /// after the statement and its rendered SQL have verified together.
+    #[must_use]
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    pub fn recursive_relation(&self) -> Option<&'static str> {
+        self.selects()
+            .find_map(|select| select.set.as_ref()?.recursive_relation())
     }
 
     /// The UNION ALL that the SELECT reads. SQLite writes a reader into each of its operands, if it
@@ -5631,11 +5647,12 @@ impl Renderer<'_> {
     /// their ALL forms each operand numbers its copies of a row: the n-th copy of one stands
     /// for the n-th of another. EXCEPT ALL takes away the copies of all operands but the first,
     /// which one number counts.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
     fn compound(&mut self, set: &SQLiteSet) {
-        let recursive = set.operation == SetOperationKind::RecursiveUnion;
-        if recursive {
+        let recursive = set.recursive_relation();
+        if let Some(name) = recursive {
             self.emit("WITH RECURSIVE ", "syntax", "clause", set.subject);
-            self.emit(&quoted("visited"), "identifier", "relation", set.subject);
+            self.emit(&quoted(name), "identifier", "relation", set.subject);
             self.emit(" AS (", "syntax", "clause", set.subject);
         }
         let word = match set.operation {
@@ -5670,7 +5687,7 @@ impl Renderer<'_> {
             }
             self.operand(set, operand, at + 1, set.numbers() && !together);
         }
-        if recursive {
+        if let Some(name) = recursive {
             self.emit(") SELECT ", "syntax", "clause", set.subject);
             for (i, column) in set.columns.iter().enumerate() {
                 if i > 0 {
@@ -5684,7 +5701,7 @@ impl Renderer<'_> {
                 );
             }
             self.emit(" FROM ", "syntax", "clause", set.subject);
-            self.emit(&quoted("visited"), "identifier", "relation", set.subject);
+            self.emit(&quoted(name), "identifier", "relation", set.subject);
             return;
         }
         if apart && set.all {
@@ -5736,6 +5753,7 @@ impl Renderer<'_> {
         self.emit(&quoted(name), "identifier", "table", source);
     }
 
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
     fn operand(&mut self, set: &SQLiteSet, operand: &SQLiteOperand, alias: usize, numbered: bool) {
         // SQLite sorts the rows of an operand to compare them.
         let apart = if set.compares() {
@@ -5749,7 +5767,7 @@ impl Renderer<'_> {
             if at > 0 {
                 self.emit(", ", "syntax", "separator", operand.subject);
             }
-            if set.operation == SetOperationKind::RecursiveUnion && at == 1 {
+            if set.recursive_relation().is_some() && at == 1 {
                 // Consume the edge key below. Its value must never distinguish visited rows.
                 self.emit("NULL", "literal", "literal", value.subject());
             } else {
@@ -5769,20 +5787,15 @@ impl Renderer<'_> {
             let input = input.clone();
             self.table(&input.table, alias, input.source);
         }
-        if set.operation == SetOperationKind::RecursiveUnion
+        if let Some(name) = set.recursive_relation()
             && alias == 2
             && let Some(E::SQLiteColumn(key)) = operand.values.get(1)
             && let Some(vertex) = set.columns.first()
         {
             self.emit(" INNER JOIN ", "syntax", "clause", operand.subject);
-            self.emit(
-                &quoted("visited"),
-                "identifier",
-                "relation",
-                operand.subject,
-            );
+            self.emit(&quoted(name), "identifier", "relation", operand.subject);
             self.emit(" ON ", "syntax", "clause", operand.subject);
-            self.derived("visited", &positional(vertex.position), operand.subject);
+            self.derived(name, &positional(vertex.position), operand.subject);
             self.emit(" = ", "syntax", "operator", operand.subject);
             self.column(key);
         }

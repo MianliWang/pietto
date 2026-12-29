@@ -1600,6 +1600,89 @@ fn armed(react: fn(&Arc<Mutex<AttemptState>>) -> bool) -> (Patch, Patch) {
     )
 }
 
+/// A recursive CTE belongs to one statement, including on a deadline during its execution.
+#[test]
+fn a_walk_releases_its_recursive_relation_on_success_and_interrupt() {
+    use pietto_execution::execution::_handle::_handle;
+    use rusqlite::ffi::{SQLITE_READ, SQLITE_RECURSIVE, SQLITE_SELECT};
+
+    fn callbacks(attempt: &SQLiteAttempt, active: bool) {
+        let name = attempt
+            .facts
+            .recursive_relation
+            .expect("a recursive relation");
+        let inner = Some(name);
+        let admits = |action, inner, arg1, arg2, database| {
+            let call = AuthCall {
+                action,
+                inner,
+                arg1,
+                arg2,
+                database,
+            };
+            SQLiteAttempt::_authorize(&attempt.state, &attempt.facts, &call)
+        };
+        let (source, field, main) = (Some("orders"), Some("id"), Some("main"));
+        for action in [SQLITE_SELECT, SQLITE_RECURSIVE] {
+            assert_eq!(admits(action, inner, None, None, None), active);
+            assert!(!admits(action, Some("other"), None, None, None));
+            assert!(!admits(action, inner, source, None, None));
+            assert!(!admits(action, inner, None, field, None));
+            assert!(!admits(action, inner, None, None, main));
+        }
+        // Even a checked column is read by its source SELECT, never by the recursion.
+        assert!(!admits(SQLITE_READ, inner, source, field, main));
+    }
+    thread_local! {
+        static OBSERVED: Cell<bool> = const { Cell::new(false) };
+    }
+    fn reading(attempt: &SQLiteAttempt) {
+        if locked(&attempt.state).recursive_relation.is_some() {
+            callbacks(attempt, true);
+            OBSERVED.set(true);
+        }
+    }
+
+    let _build = measured_build();
+    let tmp = scratch("walk");
+    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
+    let body = "query q:
+    let walk:
+        recursive union distinct:
+            anchor orders.id
+            step orders.id, orders.amount
+    from walk
+    select n = count()
+";
+    let query = compiled(&tmp.join("p"), body, &contract(&[orders(&[])]), HEADER);
+    let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("verified"));
+    for interrupt in [false, true] {
+        let limits = ExecutionLimits::default()
+            .verified()
+            .unwrap_or_else(|_| panic!("limits"));
+        let attempt = Arc::new(SQLiteAttempt::new(
+            facts.clone(),
+            PyStr::from(path.to_str().expect("UTF-8")),
+            vec![],
+            limits,
+        ));
+        let handle = _handle(attempt.clone(), "sqlite_file");
+        callbacks(&attempt, false);
+        if interrupt {
+            let _armed = armed(|state| locked(state).recursive_relation.is_some());
+            assert_eq!(failed(&handle).failure.code, "PIE-R3001");
+            assert_eq!(handle.outcome().transaction, "ROLLBACK_ACK");
+        } else {
+            let _read = patch("SQLiteAttempt._checkpoint", reading as fn(&SQLiteAttempt));
+            judged(&handle, &["6"], &[("n", "int64", false)], false);
+            assert!(OBSERVED.get());
+            assert_eq!(handle.outcome().transaction, "COMMIT_ACK");
+        }
+        assert!(locked(&attempt.state).recursive_relation.is_none());
+        callbacks(&attempt, false);
+    }
+}
+
 /// tests/test_execution_api_sqlite_file.py::test_the_deadline_interrupts_a_running_statement
 #[test]
 fn test_the_deadline_interrupts_a_running_statement() {

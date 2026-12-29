@@ -2472,7 +2472,14 @@ the functions `count`, `min`, `max`, `avg`, `sum`, `row_number`, `rank`,
 reports to the authorizer; the PRAGMA statements of steps 3 and 4, with no
 argument, a source's name or, for `index_xinfo`, the name of an index that
 `index_list` listed for a source, until the statement runs;
-and the transaction's `BEGIN`, `COMMIT` and `ROLLBACK`. Everything else is
+and the transaction's `BEGIN`, `COMMIT` and `ROLLBACK`.
+
+The authorizer allows the compiler's recursive step only for a verified
+statement that uses [`recursive union distinct` over source columns](../language.md#recursive-relation-lets).
+It makes this decision separately for the query in step 5 and for each
+violation count and optional sample in [`check()`](../execution.md#data-checks).
+Permission ends with that statement and grants no additional access to
+source tables, columns or views. Everything else is
 denied, `ATTACH`, writes and any access through a view or trigger included,
 where the name that SQLite gives of one is not that of such a relation, which
 the statement reads in its place. While the attempt reads [a view](#views), the

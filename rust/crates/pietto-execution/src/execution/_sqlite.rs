@@ -425,6 +425,8 @@ pub struct SQLiteExecutionFacts {
     pub joined: bool,
     /// How many relations the statement's `WITH` holds.
     pub relations: usize,
+    /// The local CTE of a verified recursive compound, never a source or view.
+    pub recursive_relation: Option<&'static str>,
 }
 
 fn get<'v>(value: &'v Json, key: &str) -> Result<&'v Json, PlanRaised> {
@@ -545,6 +547,7 @@ pub fn _source_table(
 ///
 /// # Errors
 /// `ValueError("BINDING_ARTIFACT")`, or what reading the verified artifact raises.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>, PlanRaised> {
     let binding = || PlanRaised::value_error("BINDING_ARTIFACT");
     let Template::SQLite(template) = template else {
@@ -638,6 +641,7 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
             .collect(),
         joined: !plan.joins.is_empty(),
         relations: artifact.ast.relations.len(),
+        recursive_relation: artifact.ast.recursive_relation(),
     }))
 }
 
@@ -836,6 +840,7 @@ pub(crate) fn prepare_checks(
         counts: Vec::new(),
         joined: false,
         relations: relations.unwrap_or_default(),
+        recursive_relation: None,
     });
     let mut attempt = SQLiteAttempt::new(facts, path, Vec::new(), limits);
     attempt.checks = Some(Arc::new(CheckRun::new(rules, samples)));
@@ -908,6 +913,8 @@ pub struct AttemptState {
     pub checking: bool,
     /// Whether the attempt runs the rules of `check()`.
     pub checks: bool,
+    /// Only while executing the particular query, rule count or sample that owns it.
+    pub recursive_relation: Option<&'static str>,
     pub indexes: Vec<String>,
     /// What the view that is being read names; None while no view is.
     pub view: Option<ViewReads>,
@@ -1119,6 +1126,7 @@ impl SQLiteAttempt {
                 interrupt: None,
                 checking: true,
                 checks: false,
+                recursive_relation: None,
                 indexes: vec![],
                 view: None,
                 below: BTreeSet::new(),
@@ -1209,6 +1217,7 @@ impl SQLiteAttempt {
         lock(state).cancel_requested
     }
     /// py: line 433: Defence 3, allow or `SQLITE_DENY`, never `SQLITE_IGNORE`.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
     pub fn _authorize(
         state: &Shared,
         facts: &SQLiteExecutionFacts,
@@ -1239,6 +1248,15 @@ impl SQLiteAttempt {
             }
             names.insert(name);
             return true;
+        }
+        // SQLite reports the compound's SELECTs and recursion under its local name.
+        // The anchor and edge reads still go through the ordinary source checks.
+        if call.inner.is_some() && call.inner == s.recursive_relation {
+            return !s.checking
+                && matches!(call.action, ffi::SQLITE_SELECT | ffi::SQLITE_RECURSIVE)
+                && first.is_none()
+                && second.is_none()
+                && database.is_none();
         }
         drop(guard); // the rest locks the state again
         // SQLite names a relation of the statement where it compiles one and where it reads only
@@ -1952,6 +1970,30 @@ impl SQLiteAttempt {
         }
         Ok(())
     }
+    /// Only this verified statement owns its recursive relation. In particular,
+    /// a check's count and sample do not lend it to other rules in the session.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    fn execute_statement<T>(
+        &self,
+        session: &pietto_drivers::sqlite::Session<'_>,
+        facts: &SQLiteExecutionFacts,
+        arguments: &[pietto_drivers::Value],
+        read: impl FnOnce(&mut pietto_drivers::sqlite::Cursor<'_>) -> T,
+    ) -> Result<T, pietto_drivers::sqlite::SqliteError> {
+        struct Active<'a>(&'a Shared);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                lock(self.0).recursive_relation = None;
+            }
+        }
+        // The authorizer itself takes this lock during prepare and reprepare.
+        let _active = facts.recursive_relation.map(|name| {
+            lock(&self.state).recursive_relation = Some(name);
+            Active(&self.state)
+        });
+        session.execute(&facts.sql, arguments, read)
+    }
+
     /// The rules of `check()` in turn, in the attempt's one read transaction, which this ends.
     fn _checks(
         &self,
@@ -1966,8 +2008,8 @@ impl SQLiteAttempt {
                 self._checkpoint()?;
                 self._check_facts(session, statement, &mut facts)?;
                 let facts = &statement.facts;
-                let rows = session
-                    .execute(&facts.sql, &[], |cursor| cursor.fetchmany(most))
+                let rows = self
+                    .execute_statement(session, facts, &[], |cursor| cursor.fetchmany(most))
                     .map_err(sqlite_raised)?
                     .map_err(|error| match (error.sqlite_errorcode, &facts.sources[..]) {
                         // A text that is no UTF-8, in a sample of a field that is no text.
@@ -2498,8 +2540,8 @@ impl SQLiteAttempt {
         let arguments = (self._arguments.iter())
             .map(argument)
             .collect::<Result<Vec<_>, _>>()?;
-        let read = session
-            .execute(&self.facts.sql, &arguments, |cursor| {
+        let read = self
+            .execute_statement(session, &self.facts, &arguments, |cursor| {
                 let labels = cursor.description().unwrap_or_default();
                 if !labels.iter().eq(result.iter().map(|(label, _, _)| label)) {
                     return Err(Box::new(Raised::new(RESULT_ERROR, "SQLITE_RESULT_CHECK")));

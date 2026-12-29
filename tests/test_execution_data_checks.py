@@ -928,6 +928,82 @@ def test_the_counts_and_samples_are_the_oracles_on_sqlite(
     assert unproven
 
 
+def test_sqlite_counts_and_samples_a_walk_beside_an_ordinary_check(
+    tmp_path: Path, sqlite_rules: list[execution.CompiledChecks]
+) -> None:
+    """The walk visits each vertex once. The next check reads every copy of the seed."""
+    graph = """shape Seed:
+    node: Int
+
+shape Edge:
+    src: Int
+    dst: Int
+
+source seeds: Seed = sqlite.table("seeds")
+source edges: Edge = sqlite.table("edges")
+
+query reached:
+    let walk:
+        recursive union distinct:
+            anchor seeds.node
+            step edges.src, edges.dst
+    from walk
+    select vertex
+
+export source seeds, query reached
+"""
+    rules = """from "graph.pietto" import source seeds, query reached
+
+check small_vertices:
+    from reached
+    ensure vertex < 2
+
+check small_seeds:
+    from seeds
+    ensure node < 2
+"""
+    root = checked.write(
+        tmp_path / "p",
+        {"graph.pietto": graph, "rules.pietto": rules},
+        checked.contract(
+            "sqlite",
+            checked.source("sqlite", "graph.pietto", "seeds", {"node": "Int"}),
+            checked.source(
+                "sqlite", "graph.pietto", "edges", {"src": "Int", "dst": "Int"}
+            ),
+        ),
+    )
+    checks = _checks(root, "sqlite", module="rules.pietto")
+    for seed in (1, 2):
+        path = tmp_path / f"walk-{seed}.db"
+        with contextlib.closing(sqlite3.connect(path)) as database:
+            database.executescript(
+                "CREATE TABLE seeds(node INTEGER NOT NULL);"
+                "CREATE TABLE edges(src INTEGER NOT NULL, dst INTEGER NOT NULL);"
+                "INSERT INTO edges VALUES (1, 2), (1, 2), (2, 3), (3, 1);"
+            )
+            database.executemany("INSERT INTO seeds VALUES (?)", [(seed,)] * 3)
+            database.commit()
+        access = execution.SQLiteFileInput(path)
+        report = _run(checks, access, "sqlite_file", samples=2)
+        vertices, seeds = report.results
+        assert report.status == "FAILED"
+        assert vertices.failure is seeds.failure is None
+        assert (vertices.status, vertices.violations) == ("FAILED", 2)
+        assert vertices.sample_columns == ("vertex",)
+        assert Counter(vertices.samples) == Counter([(2,), (3,)])
+        if seed == 1:
+            assert (seeds.status, seeds.violations, seeds.samples) == ("PASSED", 0, ())
+        else:
+            assert (seeds.status, seeds.violations) == ("FAILED", 3)
+            assert seeds.sample_columns == ("node",)
+            assert seeds.samples == ((2,), (2,))
+            # A count-only attempt never prepares either sample statement.
+            counts = _run(checks, access, "sqlite_file", samples=0)
+            assert [r.violations for r in counts.results] == [2, 3]
+            assert all(r.failure is None and r.samples == () for r in counts.results)
+
+
 @pytest.mark.parametrize("sources", [("wide", "narrow"), ("narrow", "wide")])
 @pytest.mark.parametrize("target", ["duckdb", "sqlite"])
 def test_two_sources_over_one_relation_rely_each_on_their_own_declaration(
