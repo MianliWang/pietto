@@ -113,7 +113,13 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         Ok(match columns {
             Some(detail) => {
                 let location = Arc::clone(&named.location);
-                Some(Arc::new(EditorUse { location, detail: detail.into(), lines: Vec::new(), target: None }))
+                Some(Arc::new(EditorUse {
+                    location,
+                    detail: detail.into(),
+                    lines: Vec::new(),
+                    target: None,
+                    hint: None,
+                }))
             }
             None => found,
         })

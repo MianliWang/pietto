@@ -23,7 +23,8 @@ From the freeze release `0.2.3` the surfaces of this contract stay alpha:
 The [source fields of outputs, their references and the premises of tables and
 queries](#column-lineage), [contract help](#contract-help), the
 [digits of `Decimal` results](#digits-of-decimal-results) and [number
-fixes](#number-fixes), which came later, are alpha too.
+fixes](#number-fixes) and the [optional editor features](#optional-editor-features)
+are alpha too.
 A `0.2.x` release may change the capabilities that `initialize` advertises for
 them, what completion offers, the text of a hover, the details of a
 symbol, and which code actions there are and their titles. Formatting always follows `pietto fmt`: its edit gives the bytes that
@@ -591,7 +592,66 @@ no path, and at a position past the end of its document.
 
 Groups 1–4 change only with the grammar's keywords and the core catalog,
 which ED.03 does not change; group 5 changes with the buffer, and group 0 with
-the buffer and the last facts. Signature help and rename are not provided.
+the buffer and the last facts.
+
+## Optional editor features
+
+Each provider uses [LSP 3.17](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)
+with UTF-16 positions and the current document owner. The server advertises
+each independently. A method outside the negotiated set receives `-32601`.
+These features do not change diagnostic publication or the accepted source
+language. No request here applies edits, emits SQL or opens a database.
+
+| Client capability under `textDocument` | Provider and requests | Result |
+| --- | --- | --- |
+| `signatureHelp` | `signatureHelpProvider`, `textDocument/signatureHelp` | Triggers `(` and `,`, retrigger `)`. Signatures and the active argument of a recognized call, or `null`. |
+| `inlayHint` | `inlayHintProvider`, `textDocument/inlayHint` | Labels in the requested range from current checked facts. No edits or resolve request. |
+| `semanticTokens` with full requests and relative format | `semanticTokensProvider`, `textDocument/semanticTokens/full` | A legend limited to supported token types and a full stream of non-overlapping, single-line tokens. No modifiers, range requests or deltas. |
+| `rename.prepareSupport` and `workspace.workspaceEdit.documentChanges` | `renameProvider` with `prepareProvider`, `textDocument/prepareRename` and `textDocument/rename` | The exact word range and placeholder, then a checked `WorkspaceEdit`. Either step can return `null`. |
+
+Signature help scans the current buffer up to the cursor, including
+incomplete calls. It distinguishes nested argument lists, strings and
+comments. The catalog supplies built-in signatures. A local declaration
+or a resolved module supplies a `def` or `relationship` header. Ambiguous
+names and unknown qualifications give no signature. A signature is a
+candidate for the call at that position, not a type-check result.
+
+Hints and tokens use current information only. A type label follows a
+resolved name and carries the available digits and nullability. A measure
+read with overlap keys carries `non-additive` for that read. A different
+grouping or a total of the same measure can lack the label. Conflicting
+hints at a position are omitted. The preferred token types are
+`piettoMeasure`, `piettoDimension`, `piettoPath` and `piettoConstant`.
+Clients may instead offer `function`, `property`, `namespace` and `variable`
+respectively. Only clients offering `piettoUnresolved` receive that token,
+and only for a name located by a current diagnostic.
+
+### Rename checks
+
+The server requires a complete, successful single-file or project analysis
+without package dependencies and an unambiguous document and binding.
+It follows exact occurrences of `let`, field, output and table declarations
+and the names that implicit projections carry forward. An explicit alias
+with its own spelling keeps that spelling. Column lineage alone does not
+establish a shared name. The server rejects an unchanged name, a lexer word,
+an invalid identifier or an edit that exceeds the source byte limit.
+
+For a project, rename reopens the selected modules through the project
+reader with the current editor overlays. It compares the text and uses
+with the snapshot, then checks the proposed overlays together. The module
+set, target identities, occurrence roles and rebased locations must still
+agree, including for words the edit leaves alone. A collision or a changed
+reader makes the whole request fail. These additional checks run on rename.
+They are outside the snapshot lookup costs of hover and definition.
+
+Open documents have their LSP version in `documentChanges`. An unopened
+module can receive edits only with both `rename.honorsChangeAnnotations`
+and `workspace.workspaceEdit.changeAnnotationSupport`. Such a client gets
+a confirmation annotation (`needsConfirmation`) on every edit. Closed
+files use `version: null`. The client must review the current contents
+before applying a proposal, since a file can change after the server reads
+it. No contract, request, dependency, physical relation or external caller
+is renamed by the server.
 
 ## Digits of `Decimal` results
 
@@ -811,7 +871,7 @@ array formats. Definition uses `Location`, so no location-link capability is
 required. Workspace symbols are always `SymbolInformation[]` with a full
 `Location`, so no `workspace.symbol.resolveSupport` is required.
 
-No signature help, rename, completion resolve,
+No completion resolve,
 range or on-type formatting, symbol, link or code action resolve, model view,
 capability matrix, SQL preview change, execution, or workspace mutation by the
 server is included.

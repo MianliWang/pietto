@@ -981,6 +981,8 @@ pub struct _EditorSnapshot {
     /// `tables`
     pub tables: Arc<Tables>,
     fixes: Fixes,
+    unresolved: features::Unresolved,
+    editable: bool,
 }
 
 /// A request held while an analysis it waits for is pending: id, method, document URI (or the
@@ -993,6 +995,7 @@ struct Held {
     uri: PyStr,
     at: Option<Range>,
     declaration: bool,
+    new_name: Option<String>,
     epoch: i64,
 }
 
@@ -1071,6 +1074,7 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     creates_files: bool,
     /// The client registers more documents to send the events of.
     registers: bool,
+    features: features::Support,
     /// The contract files, relative to a root, whose events the client was asked to send, and the
     /// id of the request that it has not answered yet, with whether that is the last one: code
     /// actions wait for it.
@@ -1224,6 +1228,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             code_actions: false,
             creates_files: false,
             registers: false,
+            features: features::Support::default(),
             registered: Vec::new(),
             registering: None,
             documents: IndexMap::new(),
@@ -1355,15 +1360,16 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 self._send(&reply(held.id, result))?;
             }
             self._send(&reply(id, Value::Null))
-        } else if name == "textDocument/completion" {
+        } else if name == "textDocument/completion" || (name == "textDocument/signatureHelp" && self.features.signature)
+        {
             // Answered at once: what the last good analysis of the document knows of the place,
             // the static vocabulary and the identifiers of the open buffer but the one being
             // typed. A refused document's text is no longer the editor's buffer.
             let uri = _get(_field(params, &["textDocument"]), "uri");
             match (uri, _position(params)) {
                 (Some(Value::Str(uri)), Some(position)) => {
-                    let result = self._completion(uri, &position)?;
-                    self._send(&reply(id, Value::Array(result)))
+                    let result = self._assist(uri, &position, name == "textDocument/signatureHelp")?;
+                    self._send(&reply(id, result))
                 }
                 _ => self._error(Some(id), -32602, "Invalid params"),
             }
@@ -1386,7 +1392,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 | "textDocument/documentSymbol"
                 | "textDocument/documentLink"
                 | "textDocument/codeAction"
-        ) {
+        ) || self.features.supports(name)
+        {
             self._editor_request(id, name, params)
         } else {
             let mut message = PyStr::from("Method not found: ");
@@ -1460,7 +1467,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             Some(Value::Bool(true))
         );
         self.state = State::Running;
-        let capabilities = _object(vec![
+        let mut providers = vec![
             ("positionEncoding", text("utf-16")),
             ("textDocumentSync", _object(vec![("openClose", Value::Bool(true)), ("change", int(1))])),
             ("completionProvider", _object(vec![("triggerCharacters", Value::Array(vec![text(".")]))])),
@@ -1472,7 +1479,9 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             ("workspaceSymbolProvider", Value::Bool(true)),
             ("documentLinkProvider", _object(vec![("resolveProvider", Value::Bool(false))])),
             ("codeActionProvider", Value::Bool(true)),
-        ]);
+        ];
+        self.features = features::Support::negotiate(params, &mut providers);
+        let capabilities = _object(providers);
         let server_info = _object(vec![("name", text("pietto")), ("version", text(&self.version))]);
         self._send(&reply(request_id, _object(vec![("capabilities", capabilities), ("serverInfo", server_info)])))?;
         self.dirty.extend((0..count).map(_Key::Root));
@@ -1668,10 +1677,12 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                     let tables = Arc::new(Tables::from([(document.path.clone(), table.clone())]));
                     #[cfg(test)]
                     seam::step("_EditorSnapshot", true, "");
-                    if !diagnostics.iter().any(|diagnostic| diagnostic.severity == Severity::Error) {
+                    let editable = !diagnostics.iter().any(|diagnostic| diagnostic.severity == Severity::Error);
+                    if editable {
                         self._keep((unit, uri), (&facts, true), &tables, &Arc::default());
                     }
                     let mut fixes = Vec::new();
+                    let mut unresolved = features::Unresolved::new();
                     let diagnostics = diagnostics
                         .iter()
                         .map(|diagnostic| {
@@ -1684,13 +1695,15 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                             });
                             let related: Vec<Value> = related.collect::<Result<_, PyError>>()?;
                             let shown = _lsp_diagnostic(diagnostic, &range, &related);
+                            self.features.track_unknown(&mut unresolved, &document.path, &table, diagnostic)?;
                             fixes.extend(quick_fixes(diagnostic, range, &shown, &table)?);
                             Ok(shown)
                         })
                         .collect::<Result<_, PyError>>()?;
                     let facts = IndexMap::from([(document.path.clone(), facts)]);
                     let fixes = Fixes::from([(document.path.clone(), fixes)]);
-                    self.snapshots.insert(unit.clone(), _EditorSnapshot { epoch, facts, tables, fixes });
+                    self.snapshots
+                        .insert(unit.clone(), _EditorSnapshot { epoch, facts, tables, fixes, unresolved, editable });
                     self._publish(uri, unit.clone(), document.path.clone(), diagnostics, document.version.clone())?;
                     self._sweep()?;
                 }
@@ -1846,7 +1859,17 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             key != unit || path.as_ref().is_some_and(|path| path_counts.get(path) == Some(&1))
         });
         // `_publish_root` adds the quick fixes with the ranges of the diagnostics that it shows.
-        self.snapshots.insert(unit.clone(), _EditorSnapshot { epoch, facts, tables, fixes: Fixes::new() });
+        self.snapshots.insert(
+            unit.clone(),
+            _EditorSnapshot {
+                editable: checked.editable && facts.len() == report.paths.len(),
+                epoch,
+                facts,
+                tables,
+                fixes: Fixes::new(),
+                unresolved: features::Unresolved::new(),
+            },
+        );
     }
 
     fn _publish_root(
@@ -1862,6 +1885,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             report.iter().flat_map(|report| &report.paths).map(|path| (_join(&root, path), Vec::new())).collect();
         let mut root_errors: Vec<String> = Vec::new();
         let mut fixes = Fixes::new();
+        let mut unresolved = features::Unresolved::new();
         match report {
             None => root_errors.push("project error: project_root: Project root could not be pinned.".to_owned()),
             Some(report) => {
@@ -1892,6 +1916,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                     let table = self._table(&root, report, &target, &mut tables);
                     let range = table.range(&diagnostic.location)?;
                     let shown = _lsp_diagnostic(diagnostic, &range, &related);
+                    self.features.track_unknown(&mut unresolved, &Some(target.clone()), table, diagnostic)?;
                     let offered = quick_fixes(diagnostic, range, &shown, table)?;
                     fixes.entry(Some(target.clone())).or_default().extend(offered);
                     found.entry(target).or_default().push(shown);
@@ -1928,6 +1953,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         }
         if let Some(snapshot) = self.snapshots.get_mut(&_Key::Root(index)) {
             snapshot.fixes = fixes;
+            snapshot.unresolved = unresolved;
         }
         let mut message = root_errors.join("\n");
         if !root_errors.is_empty() && is_file(&config) {
@@ -2123,10 +2149,13 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             return self._error(Some(request_id), -32602, "Invalid params");
         };
         let at = match method {
-            "textDocument/hover" | "textDocument/definition" | "textDocument/references" => {
-                _position(params).map(|position| Some(Range { start: position, end: position }))
-            }
+            "textDocument/hover"
+            | "textDocument/definition"
+            | "textDocument/references"
+            | "textDocument/prepareRename"
+            | "textDocument/rename" => _position(params).map(|position| Some(Range { start: position, end: position })),
             "textDocument/codeAction" => _range(params).map(Some),
+            "textDocument/inlayHint" => _range(params).filter(|range| range.start <= range.end).map(Some),
             _ => Some(None),
         };
         let declaration = match _get(_field(params, &["context"]), "includeDeclaration") {
@@ -2136,6 +2165,17 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let (Some(at), Some(declaration)) = (at, declaration) else {
             return self._error(Some(request_id), -32602, "Invalid params");
         };
+        let new_name = if method == "textDocument/rename" {
+            let Some(Value::Str(name)) = _get(params, "newName") else {
+                return self._error(Some(request_id), -32602, "Invalid params");
+            };
+            let Some(name) = name.as_str() else {
+                return self._error(Some(request_id), -32602, "Invalid params");
+            };
+            Some(name.to_owned())
+        } else {
+            None
+        };
         if method == "textDocument/codeAction" {
             if !self._wants_quick_fixes(params) {
                 return self._send(&reply(request_id, Value::Array(Vec::new())));
@@ -2143,7 +2183,15 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             self._register_contracts()?;
         }
         let epoch = self.epoch(&_Key::File(uri.clone()));
-        self._answer(Held { id: request_id, method: method.to_owned(), uri: uri.clone(), at, declaration, epoch })
+        self._answer(Held {
+            id: request_id,
+            method: method.to_owned(),
+            uri: uri.clone(),
+            at,
+            declaration,
+            new_name,
+            epoch,
+        })
     }
 
     /// py: `_answer`: answer from the current snapshot, or hold the request while an analysis
@@ -2188,6 +2236,21 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             return self._code_actions(&owner, snapshot, (&path, uri), range).map(Some);
         }
         let facts = snapshot.and_then(|snapshot| snapshot.facts.get(&path));
+        if method == "textDocument/semanticTokens/full" {
+            let Some(snapshot) = snapshot else { return none() };
+            let Some(table) = snapshot.tables.get(&path) else { return none() };
+            let errors = snapshot.unresolved.get(&path).map(Vec::as_slice).unwrap_or_default();
+            return self.features.tokens(facts.map(Arc::as_ref), table, errors).map(Some);
+        }
+        if method == "textDocument/inlayHint" {
+            let table = snapshot.and_then(|snapshot| snapshot.tables.get(&path));
+            let (Some(facts), Some(table), Some(at)) = (facts, table, &request.at) else { return none() };
+            return features::hints(facts, table, at).map(Some);
+        }
+        if matches!(method, "textDocument/prepareRename" | "textDocument/rename") {
+            let (Some(snapshot), Some(at)) = (snapshot, &request.at) else { return none() };
+            return self.rename(&owner, snapshot, uri, &at.start, request.new_name.as_deref()).map(Some);
+        }
         // A word that the current analysis cannot name, as every one of a document with an error,
         // answers from the last analysis that could.
         let earlier = |at: &Position| {
@@ -2273,7 +2336,15 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let _step = seam::Step::enter("_answer_symbols", "");
         if !self.dirty.is_empty() {
             let method = "workspace/symbol".to_owned();
-            self.held.push(Held { id: request_id, method, uri: query, at: None, declaration: false, epoch: 0 });
+            self.held.push(Held {
+                id: request_id,
+                method,
+                uri: query,
+                at: None,
+                declaration: false,
+                new_name: None,
+                epoch: 0,
+            });
             return Ok(());
         }
         let wanted = _ascii_lower(&query);
@@ -2425,7 +2496,14 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             }
             ("textDocument/hover", EditorValue::Use(found)) => _hover(found, self.hover_plaintext, tables)?,
             ("textDocument/definition", EditorValue::Use(found)) => _definition(found, tables, uri)?,
-            ("textDocument/hover" | "textDocument/definition", _) => Value::Null,
+            (
+                "textDocument/hover"
+                | "textDocument/definition"
+                | "textDocument/prepareRename"
+                | "textDocument/rename"
+                | "textDocument/semanticTokens/full",
+                _,
+            ) => Value::Null,
             // A document link, references, code action or workspace symbol request without a snapshot.
             _ => Value::Array(Vec::new()),
         })
@@ -2703,6 +2781,7 @@ fn _root_editor_use(item: &EditorUse, root: &PurePath) -> Arc<EditorUse> {
         location: Arc::new(_root_location(&item.location, root)),
         detail: Arc::clone(&item.detail),
         lines: item.lines.clone(),
+        hint: item.hint.clone(),
         target: item.target.as_ref().map(|target| Arc::new(_root_editor_declaration(target, root))),
     })
 }
@@ -2714,6 +2793,7 @@ fn _root_editor_declaration(item: &EditorDeclaration, root: &PurePath) -> Editor
         kind: item.kind,
         detail: item.detail.clone(),
         connector: item.connector.clone(),
+        role: item.role,
     }
 }
 
@@ -2974,7 +3054,9 @@ pub(crate) mod seam {
 
 mod contract;
 mod earlier;
+mod features;
 mod fixes;
+mod rename;
 
 #[cfg(test)]
 mod forge_l5fp_front1;

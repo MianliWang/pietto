@@ -18,6 +18,7 @@ use pietto_semantic::semantic::model::EffectiveNullability;
 use crate::_editor_completion::_token_at;
 
 pub mod behind;
+pub(crate) mod signature;
 
 const ENUM_MEMBER: i64 = pietto_project::_editor_names::ENUM_MEMBER;
 
@@ -137,13 +138,15 @@ fn lines(text: &[char]) -> Vec<Line> {
             if declares {
                 depth = 0;
             }
+            // A closing delimiter at the start of a physical line still belongs
+            // to the call or declaration that opened it.
+            let continued = !fresh || depth != 0;
             match token.text.as_str() {
                 "(" | "[" => depth += 1,
                 ")" | "]" => depth = depth.saturating_sub(1),
                 _ => {}
             }
-            let opened = usize::from(matches!(token.text.as_str(), "(" | "["));
-            match lines.last_mut().filter(|_| !fresh || depth > opened) {
+            match lines.last_mut().filter(|_| continued) {
                 Some(line) => line.tokens.push(token),
                 None => lines.push(Line { indent: at - start, start, tokens: vec![token] }),
             }

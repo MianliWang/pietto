@@ -353,13 +353,35 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         true
     }
 
-    /// The completion list at `at` of the open document at `uri`.
-    pub(super) fn _completion(&self, uri: &PyStr, at: &Position) -> Result<Vec<Value>, PyError> {
+    /// Both typing aids can answer while the current statement is still incomplete.
+    pub(super) fn _assist(&self, uri: &PyStr, at: &Position, signature: bool) -> Result<Value, PyError> {
         let document = self.documents.get(uri).filter(|document| !document.refused);
         let text = document.map(|document| document.text.as_str());
         let path = document.and_then(|document| document.path.clone());
         let owner = self._owner(uri, path.as_ref())?;
         let earlier = owner.as_ref().and_then(|owner| self.earlier.get(&(owner.clone(), path.clone())));
+        if signature {
+            let imported = |written: &str| {
+                let owner @ _Key::Root(index) = owner.as_ref()? else { return None };
+                let snapshot = self.snapshots.get(owner)?;
+                let target = match earlier {
+                    Some(earlier) => self._imported(owner, earlier, written)?,
+                    None => _join(&self.roots[*index], &PyStr::from(written)),
+                };
+                // Even when the caller is incomplete, a checked sibling can
+                // supply a header. Never show it once its own buffer has changed.
+                let key = Some(target.clone());
+                let facts = snapshot.facts.get(&key)?;
+                let uri = self._uri(&target).ok()?;
+                if self._owner(&uri, Some(&target)).ok()?.as_ref() != Some(owner)
+                    || self._lines_now(owner, &uri, &target)?.lines != snapshot.tables.get(&key)?.lines
+                {
+                    return None;
+                }
+                Some(Arc::clone(&facts.scope))
+            };
+            return Ok(text.and_then(|source| features::signature(source, at, &imported)).unwrap_or(Value::Null));
+        }
         let module = |written: &str| {
             let earlier = earlier?;
             earlier.scopes.get(&self._imported(owner.as_ref()?, earlier, written)?).cloned()
@@ -367,7 +389,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let known = earlier.map(|earlier| Known { scope: &earlier.facts.scope, module: &module, text: &earlier.text });
         #[cfg(test)]
         seam::step("completion_items", true, "");
-        Ok(completion_items(text, at.line, at.character, known.as_ref()))
+        Ok(Value::Array(completion_items(text, at.line, at.character, known.as_ref())))
     }
 }
 

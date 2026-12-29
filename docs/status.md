@@ -11,7 +11,7 @@ See the [support matrix](spec/support-matrix-v1.md) for current coverage.
 | Item | State |
 | --- | --- |
 | Repository package and CLI | `0.2.9` public alpha. The same four wheels are available on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.9) and [PyPI](https://pypi.org/project/pietto/0.2.9/). |
-| VS Code extension | [Source at `969f709`](https://github.com/MianliWang/pietto-vscode-extension/commit/969f709427befa69b58e7ac7f5ded36b25f95814) includes model, change and recursive snippets. [CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/52332176234) checked Pietto `0.1.10` through `0.1.12` and `0.2.0` through `0.2.9`, including the Windows host on `0.2.9`. The Marketplace package `0.4.0` predates these snippets. See [editor setup](editor-lsp.md#the-pietto-extension-for-vs-code). |
+| VS Code extension | [Extension `0.5.0` at `e8fc0b5`](https://github.com/MianliWang/pietto-vscode-extension/commit/e8fc0b53edf386dffe37087a49ac68ebf96ababa) supports model navigation and request previews with Pietto `0.2.9`. Index advice and the [optional editor features](editor-lsp.md#optional-editor-features) need a newer compiler. See [editor setup](editor-lsp.md#the-pietto-extension-for-vs-code) and the [tested versions](spec/support-matrix-v1.md#features-by-target). |
 
 ## Recent milestones
 

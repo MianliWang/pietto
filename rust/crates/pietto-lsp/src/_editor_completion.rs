@@ -25,7 +25,7 @@ const _CONTEXTUAL: &[&str] = &["model"];
 /// py: `_editor_completion.py:60`
 pub const _BOOLEANS: &[&str] = &["True", "False"];
 
-fn is_identifier(word: &str) -> bool {
+pub(crate) fn is_identifier(word: &str) -> bool {
     let mut chars = word.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')

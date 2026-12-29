@@ -168,6 +168,9 @@ pub struct ProjectDiagnosticsReport {
 pub struct ProjectEditorDiagnostics {
     pub report: Arc<ProjectDiagnosticsReport>,
     pub facts: IndexMap<PyStr, Arc<EditorFacts>>,
+    /// A complete check of the selected modules, with no dependency package.
+    /// A partial pass can offer navigation, but cannot certify a multi-file edit.
+    pub editable: bool,
 }
 
 /// One import statement of a module as the editor check reads it: its target and spans.
@@ -354,7 +357,19 @@ pub fn editor_diagnostics(
             related.insert(Arc::clone(item), locations.clone());
         }
     }
+    let editable = passes.len() == 1
+        && errors.is_empty()
+        && !_has_errors(&diagnostics)
+        && not_checked.is_empty()
+        && paths.len() == texts.len()
+        && paths.len() == facts_by_path.len()
+        && last
+            .parse
+            .package_compilation
+            .as_ref()
+            .is_none_or(|tree| matches!(tree.packages.as_slice(), [package] if package.root));
     Arc::new(ProjectEditorDiagnostics {
+        editable,
         report: Arc::new(ProjectDiagnosticsReport {
             errors,
             paths,

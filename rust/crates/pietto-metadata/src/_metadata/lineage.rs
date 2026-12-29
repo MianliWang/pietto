@@ -1907,10 +1907,12 @@ impl<'a> LineageBuilder<'a> {
             cx.select_item = false;
             let location = location_of(ast, item.raw(), place);
             let name_location = output_name_location(ast, item, place);
-            if let Some(alias) = &ast.get(item).alias {
+            if let (Some(alias), Some(location)) = (&ast.get(item).alias, &name_location) {
+                // The explicit alias ends before its expression. In `id = a.id + 1`
+                // only the first `id` declares this output, even for its own editor word.
                 let from = start(ast, item.raw());
-                self.word(&cx.place, item.raw(), alias, from, |at| Names::Output {
-                    introduced: at.clone(),
+                self.word(&cx.place, item.raw(), alias, from, |_| Names::Output {
+                    introduced: written_at(alias, location),
                     value: expression.raw(),
                 });
             }

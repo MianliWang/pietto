@@ -41,7 +41,8 @@ use pietto_syntax::tokens::{LPAREN, RPAREN};
 use pyvalue::PyStr;
 
 use crate::_editor_facts::{
-    _declaration, _display, _location, EditorDeclaration, EditorUse, authored_declarations,
+    _declaration, _display, _location, EditorDeclaration, EditorHint, EditorRole, EditorUse,
+    authored_declarations,
 };
 use crate::_editor_models::{
     EditorMember, EditorMemberKind, EditorModel, MeasurePlans, ModelPlace, member_title,
@@ -120,6 +121,9 @@ pub struct EditorScope {
     pub names: Vec<Arc<EditorName>>,
     /// The keyword and name of each of `names` that another module can import.
     pub exports: Vec<(&'static str, String)>,
+    /// By the exported token of each table import, the immediate exporting module
+    /// and the name inherited locally, if the author wrote no `as`.
+    pub table_imports: BTreeMap<(i64, i64), (PyStr, Option<String>)>,
     /// The `let`s, relation `let`s and parameters of each table and query, by its name.
     pub locals: BTreeMap<String, Vec<Arc<EditorName>>>,
     /// Each model of the check: a path of one can lead to the relation of another.
@@ -486,6 +490,12 @@ impl<'a> EditorNames<'a> {
                 format!("member {name} of model {}", owner.unwrap_or_default())
             }
         };
+        let role = match known.map(|(_, member)| &member.kind) {
+            Some(CatalogMemberKind::Path { .. }) => EditorRole::Path,
+            Some(CatalogMemberKind::Dimension { .. }) => EditorRole::Dimension,
+            Some(CatalogMemberKind::Measure { .. }) => EditorRole::Measure,
+            None => EditorRole::Other,
+        };
         let shown = match known {
             Some((model, member)) => match &member.kind {
                 CatalogMemberKind::Path { .. } => {
@@ -523,6 +533,7 @@ impl<'a> EditorNames<'a> {
                 name,
                 8,
                 title,
+                role,
             )
         };
         let mut targets = self.fields.borrow_mut();
@@ -858,7 +869,7 @@ impl<'a> EditorNames<'a> {
             Node::LetRelationDef(local) => {
                 let title = format!("let {}", local.name);
                 let location = _location(ast, node, path.as_ref());
-                Some(binding(location, &local.name, 13, title))
+                Some(binding(location, &local.name, 13, title, EditorRole::Let))
             }
             _ => _declaration(ast, node, path.as_ref()),
         };
@@ -908,7 +919,13 @@ impl<'a> EditorNames<'a> {
             let ast = self.checked.ast;
             let name = &ast.get(field).name;
             let location = _location(ast, field.raw(), self.path(place).as_ref());
-            binding(location, name, 8, format!("field {name}"))
+            binding(
+                location,
+                name,
+                8,
+                format!("field {name}"),
+                EditorRole::Field,
+            )
         };
         Arc::clone(
             (self.fields.borrow_mut())
@@ -917,16 +934,17 @@ impl<'a> EditorNames<'a> {
         )
     }
 
-    /// The word at `at` in `place` as the place that introduces a name.
+    /// An implicit output can come from the last component of a qualified
+    /// expression. Carry the declaration's role through to every use.
     fn introduced(
         &self,
         place: &Place,
         at: &At,
-        last: bool,
+        role: EditorRole,
         title: String,
     ) -> Option<Arc<EditorDeclaration>> {
-        let location = self.placed(place, at, last)?;
-        Some(binding(location, &at.text, 13, title))
+        let location = self.placed(place, at, role == EditorRole::Output)?;
+        Some(binding(location, &at.text, 13, title, role))
     }
 
     /// The enum's member `name`.
@@ -942,7 +960,7 @@ impl<'a> EditorNames<'a> {
         let named = text.and_then(|text| text.find(&named, false));
         let target = named.and_then(|named| {
             let at = self.within(found.node, name, past(named));
-            self.introduced(&found.place, &at, false, detail.clone())
+            self.introduced(&found.place, &at, EditorRole::Other, detail.clone())
         });
         (detail.into(), target)
     }
@@ -1010,7 +1028,7 @@ impl<'a> EditorNames<'a> {
                 relation,
             } => {
                 let title = format!("row {}", introduced.text);
-                let target = self.introduced(place, introduced, false, title);
+                let target = self.introduced(place, introduced, EditorRole::Other, title);
                 ((self.row(text, relation.as_ref()), None), target)
             }
             Names::Field(leaf) => {
@@ -1034,7 +1052,7 @@ impl<'a> EditorNames<'a> {
                 let target = match relation.introduced(*output) {
                     Some(Introduced::At(location)) => {
                         let at = written_at(named, &location);
-                        self.introduced(&relation.place, &at, true, title.clone())
+                        self.introduced(&relation.place, &at, EditorRole::Output, title.clone())
                     }
                     Some(Introduced::Field(leaf)) => {
                         (self.leaf(&leaf)).map(|(field, place)| self.field_target(field, &place))
@@ -1050,8 +1068,9 @@ impl<'a> EditorNames<'a> {
             }
             Names::Element(introduced) => {
                 let title = format!("field {text}");
-                let target = (introduced.as_ref())
-                    .and_then(|at| self.introduced(place, at, false, format!("row {}", at.text)));
+                let target = (introduced.as_ref()).and_then(|at| {
+                    self.introduced(place, at, EditorRole::Other, format!("row {}", at.text))
+                });
                 (titled(title, here(None)), target)
             }
             Names::Output {
@@ -1059,7 +1078,7 @@ impl<'a> EditorNames<'a> {
                 value: written,
             } => {
                 let title = format!("output {text}");
-                let target = self.introduced(place, introduced, true, title.clone());
+                let target = self.introduced(place, introduced, EditorRole::Output, title.clone());
                 let column = target.as_ref().and_then(|target| {
                     let at = &target.location;
                     columns.get(&(at.line, at.column)).cloned()
@@ -1071,7 +1090,7 @@ impl<'a> EditorNames<'a> {
                 value: written,
             } => {
                 let title = format!("let {text}");
-                let target = self.introduced(place, introduced, false, title.clone());
+                let target = self.introduced(place, introduced, EditorRole::Let, title.clone());
                 (titled(title, value(*written)), target)
             }
             Names::Parameter(name) => {
@@ -1079,12 +1098,12 @@ impl<'a> EditorNames<'a> {
                 let declared = Some(self.written(place, ast.get(parameter).r#type));
                 let title = format!("parameter {name}");
                 let at = self.within(parameter.raw(), name, self.start(parameter.raw()));
-                let target = self.introduced(place, &at, false, title.clone());
+                let target = self.introduced(place, &at, EditorRole::Other, title.clone());
                 (titled(title, here(declared)), target)
             }
             Names::Window(introduced) => {
                 let title = format!("window {text}");
-                let target = self.introduced(place, introduced, false, title.clone());
+                let target = self.introduced(place, introduced, EditorRole::Other, title.clone());
                 ((title.into(), None), target)
             }
         };
@@ -1163,6 +1182,7 @@ fn binding(
     name: &str,
     kind: i64,
     detail: String,
+    role: EditorRole,
 ) -> Arc<EditorDeclaration> {
     Arc::new(EditorDeclaration {
         location,
@@ -1170,6 +1190,7 @@ fn binding(
         kind,
         detail,
         connector: None,
+        role,
     })
 }
 
@@ -1274,14 +1295,36 @@ impl<'a> EditorNames<'a> {
             }
             // The names before a measure begin at the same place.
             let site = (word.place.module.clone(), self.start(word.node));
-            let plan =
-                (self.checked.measures.get(&site)).filter(|_| detail.starts_with("measure "));
+            let role = target.as_ref().map(|declared| declared.role);
+            let plan = self
+                .checked
+                .measures
+                .get(&site)
+                .filter(|_| role == Some(EditorRole::Measure));
             if let Some(location) = self.placed(&word.place, &word.at, false) {
+                // The output column already includes any outer-join nullability and
+                // the precision of the final expression. Use its exact authored name.
+                let output = columns.get(&(location.line, location.column));
+                let item =
+                    matches!(word.names, Names::Item { item, .. } if item.raw() == word.node);
+                let typed = output.or_else(|| read.get(&word.node).filter(|_| introduces || item));
+                let value_type = typed
+                    .filter(|(name, _)| !name.is_empty())
+                    .map(|(name, none)| Arc::from(shown_type(name, *none)));
+                let overlaps = plan.is_some_and(|plan| plan.overlaps);
+                let hint = (value_type.is_some() || overlaps).then_some(EditorHint {
+                    value_type,
+                    overlaps,
+                });
                 out.push(EditorUse {
                     location,
                     detail,
-                    lines: plan.cloned().into_iter().collect(),
+                    lines: plan
+                        .map(|plan| Arc::clone(&plan.text))
+                        .into_iter()
+                        .collect(),
                     target,
+                    hint,
                 });
             }
         }
@@ -1372,6 +1415,7 @@ impl<'a> EditorNames<'a> {
                 location,
                 detail,
                 lines: Vec::new(),
+                hint: None,
                 target,
             });
         }
@@ -1399,11 +1443,12 @@ impl<'a> EditorNames<'a> {
         out: &mut Vec<EditorUse>,
     ) {
         let at = self.within(node, text, from);
-        if let Some(target) = self.introduced(place, &at, false, title) {
+        if let Some(target) = self.introduced(place, &at, EditorRole::Other, title) {
             out.push(EditorUse {
                 location: Arc::clone(&target.location),
                 detail,
                 lines: Vec::new(),
+                hint: None,
                 target: Some(target),
             });
         }
@@ -1501,6 +1546,7 @@ impl<'a> EditorNames<'a> {
                             location: Arc::clone(&target.location),
                             detail: shown.0,
                             lines: Vec::new(),
+                            hint: None,
                             target: shown.1,
                         });
                     }
@@ -1535,6 +1581,7 @@ impl<'a> EditorNames<'a> {
                         location: _location(ast, callee.raw(), path.as_ref()),
                         detail,
                         lines: Vec::new(),
+                        hint: None,
                         target: None,
                     });
                 }
@@ -1803,7 +1850,7 @@ impl<'a> EditorNames<'a> {
             let title = format!("parameter {name}");
             let written = self.written_type(place, ast.get(*id).r#type);
             let at = self.within(id.raw(), name, self.start(id.raw()));
-            let target = self.introduced(place, &at, false, title.clone());
+            let target = self.introduced(place, &at, EditorRole::Other, title.clone());
             return Some((titled(&title, Some(written)), target));
         }
         if let Some((_, row)) = self.row_parameter(place, name, scope) {
@@ -1830,7 +1877,7 @@ impl<'a> EditorNames<'a> {
         let shape = &ast.get(*id).shape_name;
         let shape = self.checked.facts.lookup(place, Namespace::Type, shape);
         let at = self.within(id.raw(), name, self.start(id.raw()));
-        let target = self.introduced(place, &at, false, format!("row {name}"));
+        let target = self.introduced(place, &at, EditorRole::Other, format!("row {name}"));
         let shown = (self.row(name, shape.as_ref()), target);
         Some((shape, shown))
     }
@@ -1863,11 +1910,12 @@ impl<'a> EditorNames<'a> {
                 from,
                 to: (change.span().end_line, change.span().end_column),
             };
-            if let Some(target) = self.introduced(place, &at, false, title.clone()) {
+            if let Some(target) = self.introduced(place, &at, EditorRole::Other, title.clone()) {
                 out.push(EditorUse {
                     location: Arc::clone(&target.location),
                     detail: title.into(),
                     lines: Vec::new(),
+                    hint: None,
                     target: Some(target),
                 });
             }
@@ -1888,7 +1936,7 @@ impl<'a> EditorNames<'a> {
         // The word that gives a table or column its name in the block.
         let word = |name: &Name, title: String, detail: Arc<str>, out: &mut Vec<EditorUse>| {
             let at = name_at(name);
-            let target = self.introduced(place, &at, false, title);
+            let target = self.introduced(place, &at, EditorRole::Other, title);
             self.add(place, &at, (detail, target.clone()), out);
             target
         };

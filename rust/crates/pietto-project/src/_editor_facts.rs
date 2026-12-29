@@ -6,7 +6,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{Ast, Id, ImportStatement, Node, NodeId, NodeKind, Script, Span};
+use pietto_ast::ast_nodes::{
+    Ast, Id, ImportStatement, ModuleDeclarationKind, Node, NodeId, NodeKind, Script, Span,
+};
 use pietto_diag::errors::SourceLocation;
 use pietto_metadata::_metadata::lineage::{
     FileFacts, Leaf, LineageBuilder, Place, Relation, Target, file_relations, member_fields,
@@ -31,6 +33,21 @@ use crate::_editor_names::{
     list_text,
 };
 
+/// Authored roles that an editor needs to distinguish even when the outline uses
+/// the same symbol kind. No client should have to parse the wording of a hover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EditorRole {
+    Other,
+    Let,
+    Field,
+    Output,
+    Table,
+    Constant,
+    Path,
+    Dimension,
+    Measure,
+}
+
 /// py: `_editor_facts.py:27`: one declaration location and display value detached from
 /// semantic state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,6 +58,7 @@ pub struct EditorDeclaration {
     pub detail: String,
     /// Native only: a source's database family and the string its connector is called with.
     pub connector: Option<(&'static str, String)>,
+    pub role: EditorRole,
 }
 
 /// py: `_editor_facts.py:37`: one exact authored use, never a name-based approximation.
@@ -53,6 +71,14 @@ pub struct EditorUse {
     /// premises of a relation.
     pub lines: Vec<Arc<str>>,
     pub target: Option<Arc<EditorDeclaration>>,
+    /// Type of a binding or output, and any proven overlap at this particular read.
+    pub hint: Option<EditorHint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EditorHint {
+    pub value_type: Option<Arc<str>>,
+    pub overlaps: bool,
 }
 
 impl EditorUse {
@@ -290,6 +316,7 @@ pub fn declarations(
             name: change.name().to_owned(),
             kind: 5,
             detail: format!("change {}", change.name()),
+            role: EditorRole::Other,
             connector: None,
             location: _span_location(change.span(), path),
         })
@@ -359,6 +386,17 @@ pub fn _declaration(
         name: name.to_owned(),
         kind,
         detail: format!("{} {name}", _kind(ast, definition)),
+        role: match ast.node(definition) {
+            Node::TableDef(_) => EditorRole::Table,
+            Node::BlockRelationDef(node) if node.kind == ModuleDeclarationKind::Table => {
+                EditorRole::Table
+            }
+            Node::SetRelationDef(node) if node.kind == ModuleDeclarationKind::Table => {
+                EditorRole::Table
+            }
+            Node::ConstantDef(_) => EditorRole::Constant,
+            _ => EditorRole::Other,
+        },
         connector: match ast.node(definition) {
             Node::SourceDef(source) => match connector_target(ast, source.connector) {
                 (Some(family), Some(text)) => Some((family, text)),

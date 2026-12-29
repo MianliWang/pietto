@@ -2509,13 +2509,17 @@ def test_the_name_of_a_table_or_query_shows_the_rules_it_relies_on(
 class Editing(ProcessClient):
     """A session over the files of ``root``: each edit waits for its diagnostics."""
 
-    def __init__(self, root: Path, *roots: Path) -> None:
+    def __init__(
+        self, root: Path, *roots: Path, capabilities: Message | None = None
+    ) -> None:
         super().__init__()
         self.root = root
         self.texts: dict[str, str] = {}
         self.version = 0
         message = init(*roots)
-        message["params"]["capabilities"] = EDITS_FILES
+        message["params"]["capabilities"] = (
+            EDITS_FILES if capabilities is None else capabilities
+        )
         self.send(message, notify("initialized"))
 
     def edit(self, name: str, text: str) -> list[str]:
@@ -2739,6 +2743,580 @@ def clauses_project(root: Path) -> None:
     )
     for name, text in CLAUSES.items():
         (root / name).write_text(text, encoding="utf-8")
+
+
+TYPED_EDITOR: Message = {
+    "textDocument": {
+        "signatureHelp": {},
+        "inlayHint": {},
+        "semanticTokens": {
+            "requests": {"full": {"delta": True}},
+            "formats": ["relative"],
+            "tokenTypes": [
+                "piettoMeasure",
+                "piettoDimension",
+                "piettoPath",
+                "piettoConstant",
+                "piettoUnresolved",
+            ],
+            "tokenModifiers": [],
+        },
+        "rename": {"prepareSupport": True, "honorsChangeAnnotations": True},
+    },
+    "workspace": {
+        "workspaceEdit": {"documentChanges": True, "changeAnnotationSupport": {}}
+    },
+}
+
+
+def test_only_negotiated_editor_methods_are_available(tmp_path: Path) -> None:
+    methods = (
+        "signatureHelp",
+        "inlayHint",
+        "semanticTokens/full",
+        "prepareRename",
+        "rename",
+    )
+    requests = [notify(f"textDocument/{method}") for method in methods]
+    assert [item["code"] for item in answers([], [], requests)] == [-32601] * len(
+        methods
+    )
+    for client_caps, code in [
+        (TYPED_EDITOR, -32602),
+        (
+            {
+                "textDocument": {
+                    "semanticTokens": {
+                        "requests": {"full": False},
+                        "formats": ["relative"],
+                        "tokenTypes": ["function"],
+                    },
+                    "rename": {"prepareSupport": True},
+                }
+            },
+            -32601,
+        ),
+    ]:
+        client = Editing(tmp_path, capabilities=client_caps)
+        for number, request in enumerate(requests, 1):
+            client.send(request | {"id": number})
+        while len([m for m in client.received if "id" in m]) < len(methods) + 1:
+            assert client.receive() is not None
+        assert client.finish() == 0
+        assert [response(client.received, n)["error"]["code"] for n in range(1, 6)] == [
+            code
+        ] * len(methods)
+
+
+def test_signature_help_uses_the_incomplete_call_and_keeps_nested_commas(
+    tmp_path: Path,
+) -> None:
+    clauses_project(tmp_path)
+    client = Editing(tmp_path, tmp_path, capabilities=TYPED_EDITOR)
+    name = "main.pietto"
+    assert client.edit(name, CLAUSES[name]) == []
+    for line, start, label in [
+        ("inner join", "orders, c)", "relationship Buyer(o: Order, c: Customer)"),
+        ("let share", "orders.amount", "def doubled(value: Decimal) -> Decimal"),
+    ]:
+        answer = client.ask("signatureHelp", name, spot(CLAUSES[name], line, start))
+        assert answer["activeParameter"] == 0
+        assert answer["signatures"][0]["label"] == label
+
+    def at_end(source: str) -> Any:
+        # The current text need not parse or contain any import of the old text.
+        client.edit(name, source)
+        lines = source.split("\n")
+        return client.ask(
+            "signatureHelp",
+            name,
+            {
+                "line": len(lines) - 1,
+                "character": len(lines[-1].encode("utf-16-le")) // 2,
+            },
+        )
+
+    incomplete = CLAUSES[name].split("twice(orders.amount)")[0] + "twice("
+    assert (
+        at_end(incomplete)["signatures"][0]["label"]
+        == "def doubled(value: Decimal) -> Decimal"
+    )
+    client.edit(
+        "models.pietto",
+        CLAUSES["models.pietto"].replace("Decimal) -> Decimal", "Float) -> Float"),
+    )
+    assert (
+        at_end(incomplete)["signatures"][0]["label"]
+        == "def doubled(value: Float) -> Float"
+    )
+    assert (
+        at_end("postgres.table(")["signatures"][0]["label"]
+        == "postgres.table(name: Text)"
+    )
+    answer = at_end('quantile(\n    round("🍏,(", 2), ')
+    assert answer["activeParameter"] == 1
+    assert [p["label"] for p in answer["signatures"][1]["parameters"]] == [
+        "x: Decimal(p, s)",
+        "q: Float",
+    ]
+    answer = at_end("round((1 + 2), 3, ")
+    assert answer["activeParameter"] == 2
+    form = answer["signatures"][answer["activeSignature"]]
+    assert form["parameters"][2]["label"].startswith("mode: Text")
+
+    # A closing parenthesis on its own line still belongs to the declaration.
+    source = (
+        "def same_label(\n    x: Text,\n    y: Text\n) -> Bool:\n"
+        "    return x == y\n\ndef example() -> Bool:\n"
+        '    return same_label("🍏", "A")\n'
+    ).replace("\n", "\r\n")
+    assert client.edit(name, source) == []
+    for cursor, parameter in [(",", 0), (' "A"', 1)]:
+        at = spot(source, "return same_label", cursor)
+        answer = client.ask("signatureHelp", name, at)
+        assert answer["activeParameter"] == parameter
+        assert answer["signatures"][0]["parameters"] == [
+            {"label": "x: Text"},
+            {"label": "y: Text"},
+        ]
+
+    # The editor inserted the closing parenthesis before the next argument.
+    draft = "round(\n    12,\n    )"
+    client.edit(name, draft)
+    close = spot(draft, "    )", ")")
+    answer = client.ask("signatureHelp", name, close)
+    assert answer["activeParameter"] == 1
+    form = answer["signatures"][answer["activeSignature"]]
+    assert form["parameters"][1]["label"].startswith("digits: Int")
+    after = close | {"character": close["character"] + 1}
+    assert client.ask("signatureHelp", name, after) is None
+
+    local = "def cost(x: Decimal(12, 2), y: Int) -> Int:\n    return y\n"
+    answer = at_end(local + "    cost([1, 2], ")
+    assert answer["activeParameter"] == 1
+    assert answer["signatures"][0]["parameters"] == [
+        {"label": "x: Decimal(12, 2)"},
+        {"label": "y: Int"},
+    ]
+    for source in (
+        'round("a,',
+        "# round(",
+        "round(1)",
+        "no_such_function(",
+        "unknown.round(",
+        "def cost(",
+        local + local + "    cost(",
+        local + "    cost(1, 2,\n    ",
+        "round([1), ",
+    ):
+        assert at_end(source) is None
+    assert client.finish() == 0
+
+
+def semantic_words(client: Editing, name: str) -> list[tuple[str, str]]:
+    """Decode the relative UTF-16 token stream against the actual open buffer."""
+    capabilities = response(client.received, 0)["result"]["capabilities"]
+    legend = capabilities["semanticTokensProvider"]["legend"]["tokenTypes"]
+    data = client.request("semanticTokens/full", name)["data"]
+    assert len(data) % 5 == 0
+    lines = client.texts[name].splitlines()
+    line = column = past = 0
+    words = []
+    for offset in range(0, len(data), 5):
+        down, over, size, kind, modifiers = data[offset : offset + 5]
+        assert down >= 0 and over >= 0 and size > 0 and modifiers == 0
+        line += down
+        column = over if down else column + over
+        assert down or column >= past
+        past = column + size
+        raw = lines[line].encode("utf-16-le")[column * 2 : past * 2]
+        assert len(raw) == size * 2
+        words.append((raw.decode("utf-16-le"), legend[kind]))
+    return words
+
+
+def test_annotations_keep_the_type_and_overlap_of_each_read(tmp_path: Path) -> None:
+    source = measures.schema("postgres") + measures.MODELS + OVER_MODELS
+    name = "orders.pietto"
+    client = Editing(tmp_path, capabilities=TYPED_EDITOR)
+    assert client.edit(name, source) == []
+    words = semantic_words(client, name)
+    assert ("order_month", "piettoDimension") in words
+    assert ("lines", "piettoPath") in words
+    assert ("order_total", "piettoMeasure") in words
+    start = {"line": 0, "character": 0}
+    end = {"line": len(source.splitlines()), "character": 0}
+    whole = {"start": start, "end": end}
+    hints = client.request("inlayHint", name, range=whole)
+    by_line = {item["position"]["line"]: item["label"] for item in hints}
+    labels = {
+        line.strip(): by_line[i]
+        for i, line in enumerate(source.splitlines())
+        if i in by_line
+    }
+    assert labels["let month = order_month"].startswith(": Date")
+    assert labels["avg_order = order_total / order_count"].endswith(" | None")
+    normal = labels["orders.order_total"]
+    assert normal.startswith(": Decimal(")
+    assert labels["order_total = sum(o_totalprice)"] == normal
+    assert labels["order_total"] == normal + " · non-additive"
+    position = hints[-1]["position"]
+    assert (
+        client.request("inlayHint", name, range={"start": start, "end": position})
+        == hints[:-1]
+    )
+    assert (
+        client.request("inlayHint", name, range={"start": position, "end": end})
+        == hints[-1:]
+    )
+    assert client.finish() == 0
+
+
+def test_tokens_follow_current_diagnostics_without_colouring_old_names(
+    tmp_path: Path,
+) -> None:
+    client = Editing(tmp_path, capabilities=TYPED_EDITOR)
+    name = "active.pietto"
+    file = "\ufeffcap: Int = 9\n" + SINGLE.replace(
+        "nope_u is None", "id is not None"
+    ).replace('email == "x"', 'email == "🍏" and cap > 0')
+    # Both positions are UTF-16, including a visible BOM and a surrogate pair.
+    client.edit(name, file)
+    assert semantic_words(client, name) == [("cap", "piettoConstant")] * 2
+    capabilities = response(client.received, 0)["result"]["capabilities"]
+    legend = capabilities["semanticTokensProvider"]["legend"]["tokenTypes"]
+    for expression, code in [
+        ("users.missing", "PIE-S2102"),
+        ("users . missing", "PIE-S2102"),
+        ("missing(cap)", "PIE-S2103"),
+        ("missing(\n            cap  # unrelated\n        )", "PIE-S2103"),
+    ]:
+        source = file.replace("cap > 0", expression + " > 0")
+        assert client.edit(name, source) == [code]
+        # One UTF-16 token for the failed lookup, even when its diagnostic
+        # includes the qualifier or spans the arguments and a comment.
+        at = spot(source, "🍏", "missing")
+        assert client.request("semanticTokens/full", name)["data"] == [
+            at["line"],
+            at["character"],
+            len("missing"),
+            legend.index("piettoUnresolved"),
+            0,
+        ]
+        assert (
+            client.request(
+                "inlayHint",
+                name,
+                range={
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 100, "character": 0},
+                },
+            )
+            == []
+        )
+    client.edit(name, file)
+    assert semantic_words(client, name) == [("cap", "piettoConstant")] * 2
+    assert client.finish() == 0
+
+
+RENAME_TABLE = """shape A:
+    id: Int
+    price: Decimal(12, 2) | None
+    pk = unique(id)
+
+source a: A = postgres.table("shop.a")
+
+table sales:
+    from a
+    select id, price
+"""
+
+RENAME_QUERY = """query q:
+    from sales
+    let unit = sales.id + 1
+    select unit, money = price, ident = id
+"""
+
+
+def changed_source(text: str, edits: list[Message]) -> str:
+    """Apply an ordered list of single-line editor edits in UTF-16 units."""
+    lines = text.splitlines(keepends=True)
+    previous = (len(lines), 0)
+    for edit in reversed(edits):
+        start, end = edit["range"]["start"], edit["range"]["end"]
+        line = start["line"]
+        assert line == end["line"] and (line, end["character"]) <= previous
+        previous = (line, start["character"])
+        old = lines[line].encode("utf-16-le")
+        before, after = old[: 2 * start["character"]], old[2 * end["character"] :]
+        new = edit["newText"].encode("utf-16-le")
+        lines[line] = (before + new + after).decode("utf-16-le")
+    return "".join(lines)
+
+
+def test_rename_rechecks_every_binding_and_uses_buffer_versions(tmp_path: Path) -> None:
+    session = Editing(tmp_path, capabilities=TYPED_EDITOR)
+    name = "shop.pietto"
+    source = "\ufeff" + RENAME_TABLE + "\n" + RENAME_QUERY
+    source += '\nquery other:\n    from sales\n    let unit = id\n    select label = "🍏unit", unit\n'
+    source = source.replace("select unit,", 'select tag = "🍏unit", unit,').replace(
+        "\n", "\r\n"
+    )
+    assert session.edit(name, source) == []
+    at = spot(source, "let unit = sales", "unit")
+    prepare = session.ask("prepareRename", name, at)
+    assert prepare["range"]["start"] == at
+    assert prepare["placeholder"] == "unit"
+    answer = session.request("rename", name, position=at, newName="gross")
+    assert answer["changeAnnotations"]["pietto.rename"]["needsConfirmation"]
+    [document] = answer["documentChanges"]
+    assert document["textDocument"] == {"uri": (tmp_path / name).as_uri(), "version": 1}
+    assert all(e["annotationId"] == "pietto.rename" for e in document["edits"])
+    assert changed_source(source, document["edits"]) == source.replace(
+        "let unit = sales", "let gross = sales"
+    ).replace('", unit,', '", gross,')
+    for refused in [
+        "",
+        "unit",
+        "id",
+        "from",
+        "two words",
+        "unit.member",
+        "bad\n",
+        "💡",
+        "x" * (1 << 19),  # multiple uses take the resulting file over its byte limit
+    ]:
+        assert session.request("rename", name, position=at, newName=refused) is None
+    other = (tmp_path / name).as_uri().replace("shop.pietto", "%73hop.pietto")
+    session.send(opened(other, source, 1))
+    assert session.ask("prepareRename", name, at) is None
+    assert session.request("rename", name, position=at, newName="gross") is None
+    session.send(closed(other))
+    assert session.ask("prepareRename", name, at) == prepare
+    assert session.edit(name, source.replace("sales.id + 1", "undefined")) == [
+        "PIE-S2102"
+    ]
+    assert session.ask("prepareRename", name, at) is None
+    assert session.request("rename", name, position=at, newName="gross") is None
+    assert not (tmp_path / name).exists()
+    assert session.finish() == 0
+
+
+def test_rename_separates_a_same_named_output_from_its_input(tmp_path: Path) -> None:
+    session = Editing(tmp_path, capabilities=TYPED_EDITOR)
+    name = "shop.pietto"
+    base = RENAME_TABLE.replace("select id,", "select id = a.id + 1,")
+    source = base + "\n" + RENAME_QUERY
+    assert session.edit(name, source) == []
+
+    def renamed(at: Message) -> str:
+        answer = session.request("rename", name, position=at, newName="sku")
+        [document] = answer["documentChanges"]
+        return changed_source(source, document["edits"])
+
+    output = (
+        base.replace("select id =", "select sku =")
+        + "\n"
+        + re.sub(r"\bid\b", "sku", RENAME_QUERY)
+    )
+    assert renamed(spot(source, "select id =", "id")) == output
+    assert renamed(spot(source, "sales.id", "id")) == output
+    field = (
+        source.replace("id: Int", "sku: Int")
+        .replace("unique(id)", "unique(sku)")
+        .replace("a.id +", "a.sku +")
+    )
+    assert renamed(spot(source, "id: Int", "id")) == field
+    right = spot(source, "select id =", "a.id")
+    right["character"] += len("a.")
+    assert renamed(right) == field
+    assert session.finish() == 0
+
+
+@pytest.mark.parametrize("open_table", [False, True])
+def test_rename_follows_only_bound_imports_and_implicit_outputs(
+    tmp_path: Path, open_table: bool
+) -> None:
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    a, b = "base.pietto", "query.pietto"
+    base = RENAME_TABLE + "\nexport table sales\n"
+    query = (
+        'from "base.pietto" import table sales as basket\n\n'
+        + RENAME_QUERY.replace("sales", "basket")
+    )
+    for filename, text in [(a, base), (b, query)]:
+        (tmp_path / filename).write_text(text, encoding="utf-8")
+    session = Editing(tmp_path, tmp_path, capabilities=TYPED_EDITOR)
+    if open_table:
+        base = "# unsaved\n" + base
+        assert session.edit(a, base) == []
+    assert session.edit(b, query) == []
+    versions = {a: 1 if open_table else None, b: 2 if open_table else 1}
+
+    def rename(at: Message, target: str) -> dict[str, str]:
+        answer = session.request("rename", b, position=at, newName=target)
+        changed = {}
+        for item in answer["documentChanges"]:
+            doc = item["textDocument"]
+            filename = Path(doc["uri"]).name
+            assert doc["version"] == versions[filename]
+            changed[filename] = changed_source(
+                {a: base, b: query}[filename], item["edits"]
+            )
+        return changed
+
+    assert rename(spot(query, "import table", "sales"), "sold") == {
+        a: base.replace("sales", "sold"),
+        b: query.replace("sales", "sold"),
+    }
+    assert session.ask("prepareRename", b, spot(query, "from basket", "basket")) is None
+    at = spot(query, "basket.id", "id")
+    assert rename(at, "product_id") == {
+        a: re.sub(r"\bid\b", "product_id", base),
+        b: re.sub(r"\bid\b", "product_id", query),
+    }
+    assert session.request("rename", b, position=at, newName="price") is None
+    # A closed file on disk no longer holds the text in the last analysis.
+    (tmp_path / a).write_text("# changed outside\n" + base, encoding="utf-8")
+    result = session.request("rename", b, position=at, newName="product_id")
+    assert bool(result) == open_table
+    assert (tmp_path / b).read_text(encoding="utf-8") == query
+    assert session.finish() == 0
+
+
+@pytest.mark.parametrize("alias", [None, "sales", "basket"])
+def test_table_rename_stops_at_an_explicit_alias_even_after_reexport(
+    tmp_path: Path, alias: str | None
+) -> None:
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    original = 'from "base.pietto" import table sales'
+    local = alias or "sales"
+    suffix = f" as {alias}" if alias else ""
+    restore = " as sales" if local != "sales" else ""
+    texts = {
+        "base.pietto": RENAME_TABLE + "\nexport table sales\n",
+        "middle.pietto": f"{original}{suffix}\nexport table {local}\n",
+        "next.pietto": (
+            f'from "middle.pietto" import table {local}{restore}\nexport table sales\n'
+        ),
+        "read.pietto": 'from "next.pietto" import table sales\n' + RENAME_QUERY,
+    }
+    for filename, source in texts.items():
+        (tmp_path / filename).write_text(source, encoding="utf-8")
+    session = Editing(tmp_path, tmp_path, capabilities=TYPED_EDITOR)
+    for filename in ("middle.pietto", "read.pietto"):
+        assert session.edit(filename, texts[filename]) == []
+    middle = texts["middle.pietto"]
+    at = spot(middle, "import table", "sales")
+    answer = session.request("rename", "middle.pietto", position=at, newName="sold")
+    changed = {}
+    for doc in answer["documentChanges"]:
+        filename = Path(doc["textDocument"]["uri"]).name
+        changed[filename] = changed_source(texts[filename], doc["edits"])
+    if alias:
+        assert changed == {
+            "base.pietto": texts["base.pietto"].replace("sales", "sold"),
+            "middle.pietto": middle.replace("sales", "sold", 1),
+        }
+        for filename, position in [
+            ("middle.pietto", {"line": 0, "character": len(original + " as ")}),
+            ("read.pietto", spot(texts["read.pietto"], "from sales", "sales")),
+        ]:
+            assert session.ask("prepareRename", filename, position) is None
+            assert (
+                session.request("rename", filename, position=position, newName="sold")
+                is None
+            )
+    else:
+        assert changed == {f: s.replace("sales", "sold") for f, s in texts.items()}
+    assert session.finish() == 0
+
+
+def test_rename_without_annotations_needs_every_affected_document_open(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    a, b = "base.pietto", "reader.pietto"
+    base = RENAME_TABLE + "\nexport table sales\n"
+    query = (
+        'from "base.pietto" import table sales\n\n'
+        "table projected:\n    from sales\n    select id, amount = price\n\n"
+        "query totals:\n    from projected\n    select projected.id, amount\n"
+    )
+    (tmp_path / a).write_text(base, encoding="utf-8")
+    (tmp_path / b).write_text(query, encoding="utf-8")
+    session = Editing(
+        tmp_path,
+        tmp_path,
+        capabilities={
+            "textDocument": {"rename": {"prepareSupport": True}},
+            "workspace": {"workspaceEdit": {"documentChanges": True}},
+        },
+    )
+    assert session.edit(b, query) == []
+    at = spot(query, "select projected.id", "id")
+    assert session.ask("prepareRename", b, at) is None
+    assert session.request("rename", b, position=at, newName="sku") is None
+    assert session.edit(a, base) == []
+    assert session.ask("prepareRename", b, at)["placeholder"] == "id"
+    answer = session.request("rename", b, position=at, newName="sku")
+    assert "changeAnnotations" not in answer
+    changed = {}
+    for item in answer["documentChanges"]:
+        assert item["textDocument"]["version"] is not None
+        filename = Path(item["textDocument"]["uri"]).name
+        assert all("annotationId" not in edit for edit in item["edits"])
+        changed[filename] = changed_source(session.texts[filename], item["edits"])
+    assert changed == {
+        a: re.sub(r"\bid\b", "sku", base),
+        b: re.sub(r"\bid\b", "sku", query),
+    }
+    assert session.finish() == 0
+
+
+def test_standard_token_types_are_negotiated_per_role(tmp_path: Path) -> None:
+    name = "orders.pietto"
+    session = Editing(
+        tmp_path,
+        capabilities={
+            "textDocument": {
+                "semanticTokens": {
+                    "requests": {"full": True},
+                    "formats": ["relative"],
+                    "tokenTypes": ["property", "function"],
+                    "tokenModifiers": [],
+                }
+            }
+        },
+    )
+    source = measures.schema("postgres") + measures.MODELS + OVER_MODELS
+    assert session.edit(name, source) == []
+    words = semantic_words(session, name)
+    assert ("order_month", "property") in words
+    assert ("order_total", "function") in words
+    assert all(
+        kind in {"property", "function"} and word != "lines" for word, kind in words
+    )
+    assert session.finish() == 0
+
+
+def test_package_dependencies_never_receive_rename_edits(tmp_path: Path) -> None:
+    root = tmp_path / "shop"
+    package_root(root)
+    session = Editing(root, root, capabilities=TYPED_EDITOR)
+    assert session.edit("main.pietto", ROOT_MAIN) == []
+    at = spot(ROOT_MAIN, "        id", "id")
+    assert session.ask("prepareRename", "main.pietto", at) is None
+    assert (
+        session.request("rename", "main.pietto", position=at, newName="number") is None
+    )
+    assert session.finish() == 0
 
 
 def test_every_name_of_every_clause_has_its_type_and_its_declaration(

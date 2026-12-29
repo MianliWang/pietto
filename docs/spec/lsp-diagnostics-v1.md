@@ -4,7 +4,8 @@
 whose editor features are alpha ([Stability](#stability)). This page specifies
 its diagnostic protocol; [editor facts v1](lsp-editor-facts-v1.md) specifies
 hover, definition, references, document symbols, workspace symbols, document
-links, code actions, formatting and completion. Neither contract adds
+links, code actions, formatting, completion and
+[optional editor features](lsp-editor-facts-v1.md#optional-editor-features). Neither contract adds
 an editor facts format, a CLI JSON command, or any compiler semantics.
 
 The server checks a document or project for editor diagnostics and facts,
@@ -12,7 +13,7 @@ formats an open buffer, completes the names that a place can read, a fixed
 vocabulary and the identifiers of the open buffer, and answers a code action at a `source` with
 the edit that writes its [emission contract
 entry](lsp-editor-facts-v1.md#contract-help), which the client applies. It has
-no signature help, rename, range or on-type formatting, SQL
+no range or on-type formatting, SQL
 preview, execution, package, compiled-build or configuration-update
 operation, and sends no `workspace/applyEdit` request. A request for an
 unsupported method receives JSON-RPC `-32601` after initialization.
@@ -97,6 +98,9 @@ A later release adds `"codeActionProvider": true`, for the
 [column lineage](lsp-editor-facts-v1.md#column-lineage). From `0.2.9`,
 `completionProvider` is `{"triggerCharacters": ["."]}`: a dot asks for the
 [columns of the input before it](lsp-editor-facts-v1.md#names-of-the-place).
+Clients can negotiate signature help, inlay hints, full semantic tokens and
+rename separately. A client that requests none receives none of these
+providers. The servers in the published wheels through `0.2.9` omit them.
 
 ## Initialization and roots
 
@@ -271,9 +275,9 @@ the ordinary English list form.
 The server reads and analyzes input for diagnostics and detached editor facts. It
 does not write documents or files, open database connections, emit SQL,
 compile, package, execute, discover a workspace root, or use editor text as
-trusted bytes. Formatting proposes one edit of an open buffer, and a code
-action one edit of the contract file that `pietto.toml` names; the server
-applies neither. A selected project still applies its normal source-selection,
+trusted bytes. Formatting, code actions and rename return proposed edits.
+Only a client can apply them. Rename checks the edited sources in memory.
+A selected project still applies its normal source-selection,
 read, parse, semantic, and import rules to every non-overlay input.
 
 The fact requests use detached facts from the same analysis, formatting uses

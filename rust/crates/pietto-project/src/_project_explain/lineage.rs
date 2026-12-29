@@ -806,7 +806,24 @@ pub fn editor_facts(
         };
         let words = spoken.remove(&module.place.module).unwrap_or_default();
         let relations = relations.remove(path).unwrap_or_default();
-        let (uses, scope) = names.module(module, &words, &relations);
+        let (uses, mut scope) = names.module(module, &words, &relations);
+        let bindings = semantic.module_bindings.iter();
+        for environment in bindings.flat_map(|set| set.find_module_path(path)) {
+            for binding in &environment.bindings {
+                if binding.identity.declaration_kind == ProjectSymbolKind::Table {
+                    let item = ast.get(binding.request.source_item);
+                    let span = &item.exported_name_span;
+                    let inherited = item
+                        .local_name
+                        .is_none()
+                        .then(|| item.exported_name.clone());
+                    scope.table_imports.insert(
+                        (i64::from(span.line), i64::from(span.column)),
+                        (binding.target_module_path.clone(), inherited),
+                    );
+                }
+            }
+        }
         facts.uses = uses;
         facts.scope = Arc::new(scope);
         facts.add_lineage(&relations, declared.remove(path).unwrap_or_default());

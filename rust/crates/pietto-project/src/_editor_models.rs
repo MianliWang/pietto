@@ -72,7 +72,15 @@ pub struct EditorModel {
 }
 
 /// How the query computes each measure that it reads, by the module and the start of the read.
-pub type MeasurePlans = HashMap<(Option<PyStr>, Mark), Arc<str>>;
+pub type MeasurePlans = HashMap<(Option<PyStr>, Mark), MeasurePlan>;
+
+/// Multiple reads can share a label. Overlap is a property of a read under the
+/// query's grouping, never of a measure declaration alone.
+#[derive(Clone, Debug)]
+pub struct MeasurePlan {
+    pub text: Arc<str>,
+    pub overlaps: bool,
+}
 
 /// The model's relation and its keys, then its members.
 #[must_use]
@@ -167,7 +175,7 @@ pub(crate) fn measure_plans(
         // Each names all the keys, and most reads of a query have one plan.
         let mut known: HashSet<Arc<str>> = HashSet::new();
         for (place, read) in query.measures.iter().enumerate() {
-            let mut plan = measure_plan(query, &proofs, (place, read), first);
+            let (mut plan, mut overlaps) = measure_plan(query, &proofs, (place, read), first);
             plan.extend(total.iter().flat_map(|total| ["\n", total]));
             let plan = known.get(plan.as_str()).cloned().unwrap_or_else(|| {
                 let plan: Arc<str> = plan.into();
@@ -177,10 +185,19 @@ pub(crate) fn measure_plans(
             let site = at((read.site.line, read.site.column));
             // A share is one read of the groups and one of a total.
             let plan = match found.get(&site).filter(|_| total.is_some()) {
-                Some(groups) => format!("{groups}\n{plan}").into(),
+                Some(groups) => {
+                    overlaps |= groups.overlaps;
+                    format!("{}\n{plan}", groups.text).into()
+                }
                 None => plan,
             };
-            found.insert(site, plan);
+            found.insert(
+                site,
+                MeasurePlan {
+                    text: plan,
+                    overlaps,
+                },
+            );
         }
     }
     for (read, held) in reads.totals.iter().flat_map(|query| &query.shared) {
@@ -218,7 +235,7 @@ fn measure_plan(
     proofs: &QueryProofs,
     (place, read): (usize, &MeasureRead),
     first: usize,
-) -> String {
+) -> (String, bool) {
     // The relations whose rows it counts, by the inputs of its aggregates, and how each is reached.
     let relation = |binding: &str| {
         let way = query.paths.iter().find(|path| path.binding == binding);
@@ -271,8 +288,9 @@ fn measure_plan(
     text.push('\n');
     text.push_str(&computed);
     let keys = proofs.overlap_keys(query, place);
+    let overlaps = !keys.is_empty();
     let sums = matches!(read.aggregate.as_deref(), Some("sum" | "count"));
-    if !keys.is_empty() {
+    if overlaps {
         let of: IndexSet<&str> = bindings.iter().map(|binding| relation(binding)).collect();
         let of: Vec<&str> = of.into_iter().collect();
         let keys: Vec<&str> = keys.into_iter().map(String::as_str).collect();
@@ -284,7 +302,7 @@ fn measure_plan(
     } else if sums && !query.keys.is_empty() {
         text.push_str("\nadditive");
     }
-    text
+    (text, overlaps)
 }
 
 fn proof_text(key: &KeyProof) -> String {

@@ -7,14 +7,15 @@ the open buffer as `pietto fmt` formats a file, completes the names that a
 place can read, Pietto keywords and builtin names, repairs a refused number with
 a [quick fix](#quick-fixes), and drafts a source's
 [emission contract entry](#contract-entries-for-a-source) from a catalog
-snapshot. Backend refusals (`PIE-B...`) still appear only in
+snapshot. A client can also request [signature help, inlay hints, semantic
+highlighting and rename](#optional-editor-features). Backend refusals (`PIE-B...`) still appear only in
 `pietto emit-sql`.
 
 The protocol, lifecycle, full-document synchronization, UTF-16 position,
 project-overlay, conflict, diagnostic, resource, and trust rules are the
-[LSP diagnostics v1](spec/lsp-diagnostics-v1.md) contract. In
-particular, it has no signature help, rename, SQL preview or execution
-feature. From the freeze release `0.2.3` that protocol is frozen, while the
+[LSP diagnostics v1](spec/lsp-diagnostics-v1.md) contract. SQL preview uses
+the CLI separately. The server never runs SQL.
+From the freeze release `0.2.3` that protocol is frozen, while the
 editor features below, partial project analysis and the editor-only messages
 stay alpha, as its [stability section](spec/lsp-diagnostics-v1.md#stability)
 states.
@@ -230,6 +231,41 @@ The names of the file are in the list so that they are still suggested. Words
 of other open files, which VS Code's word-based suggestions can offer, are
 not.
 
+## Optional editor features
+
+These alpha features need a server built after the published `0.2.9`
+wheel and a client that asks for them during initialization. Check the
+advertised capabilities when two builds have the same version number.
+
+- **Signature help.** Type `round(` or `quantile(` to see the parameter
+  list. A comma advances the active parameter of that call. Commas inside
+  nested calls and strings do not. The server can show a `def` or
+  `relationship` signature from a local declaration or a resolved import
+  while the call is incomplete. A signature does not prove that a call will
+  type-check.
+- **Inlay hints.** Turn on inlay hints in your editor to see types beside
+  `let` names, selected outputs and model members. A type can include
+  `Decimal` digits or `| None`. A `non-additive` label belongs to that
+  measure read. For example, a single order can contribute to several
+  shipping modes. Summing their subtotals can count the order twice.
+  Check the overlap keys in the measure's hover before adding subtotals.
+- **Semantic highlighting.** A theme can distinguish measures, dimensions,
+  model paths, constants and unresolved names. Exact colors depend on the
+  client and theme. Diagnostics still explain any error.
+- **Rename.** Start on a `let` name, field, named output or table. The
+  server follows the binding through imports and implicit output names.
+  For example, changing a field in `select id` can also rename the result
+  column. An explicit `select item = id` keeps `item`. The server checks
+  the proposed buffers together and refuses a collision, changed binding,
+  incomplete analysis or project with package dependencies. It cannot
+  update callers outside the checked files, including JSON contracts,
+  model requests, database objects and downstream code. Review affected
+  names before applying the edits in your editor. When a client cannot
+  request confirmation for unopened files, open all affected modules first.
+
+The [protocol details](spec/lsp-editor-facts-v1.md#optional-editor-features)
+describe the required client capabilities and when the server declines a request.
+
 ## Quick fixes
 
 A diagnostic about a number, a time zone, a word of Python or a subtotal whose repair needs no
@@ -377,21 +413,31 @@ cases without a quick fix.
 
 ## The Pietto extension for VS Code
 
-The [extension source](https://github.com/MianliWang/pietto-vscode-extension/commit/969f709427befa69b58e7ac7f5ded36b25f95814)
-uses the [vocabulary file](#the-vocabulary-file-alpha) and tests the grammar
-against compiler examples. It adds highlighting for models, paths, checks,
-grouping sets and explicit NULL ordering. Its `model` snippet needs Pietto
-`0.2.9`. Its `change` and `recursive` snippets need `0.2.7` or later.
-[CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/52332176234)
-exercised the Windows host with `0.2.9`.
+The [Pietto extension](https://marketplace.visualstudio.com/items?itemName=MianliWang.pietto-vscode-extension)
+and the compiler have separate versions. In extension
+[`0.5.0`](https://github.com/MianliWang/pietto-vscode-extension/blob/e8fc0b53edf386dffe37087a49ac68ebf96ababa/README.md),
+use **Pietto: Select Python Interpreter** in a trusted workspace. Hover over
+the Pietto status item to check which server features are available.
 
-The Marketplace package `0.4.0` predates these snippets. To try them,
-[build the extension at the tested revision](https://github.com/MianliWang/pietto-vscode-extension/blob/969f709427befa69b58e7ac7f5ded36b25f95814/README.md).
-The server still comes from the
-Pietto installation selected by the user. The answers in every relation, the
-types in hovers, the completion of columns and the dot as its trigger all come
-from the server through the standard protocol, so any version of the
-extension shows them with a Pietto that has them; its settings do not change.
+With the published Pietto `0.2.9` wheel, use **Pietto: Select Explicit
+Project Root** to select the folder containing `pietto.toml`. Open
+**Pietto Models** to browse the saved catalog. Save pending edits before
+clicking a model or member to open its declaration. A refresh invalidates
+the old entries. Open a saved request and run **Pietto: Preview Model
+Request SQL** to review the SQL and measure metadata without executing it.
+
+The `pietto.sqlDialect` setting covers PostgreSQL, MySQL, SQLite and, for
+projects, DuckDB. Use the CLI or Python with a [source build for warehouse
+SQL](spec/warehouse-sql-v1.md) for Snowflake, BigQuery, Trino or Redshift.
+Index advice and the [optional editor features](#optional-editor-features)
+also require a compiler built after `0.2.9`. The latter depend on what the
+client and server negotiate.
+
+The extension uses the [vocabulary file](#the-vocabulary-file-alpha) and
+tests the grammar against compiler examples. Its `model` snippet needs
+Pietto `0.2.9`. The `change` and `recursive` snippets need `0.2.7` or later.
+[Extension CI](https://github.com/MianliWang/pietto-vscode-extension/actions/runs/52589708857)
+exercised the Windows host with `0.2.9`.
 
 ### Earlier extension checks
 
