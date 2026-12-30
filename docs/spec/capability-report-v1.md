@@ -147,8 +147,8 @@ blockers contribute to one verdict. Empty arrays are present.
 
 ## Limits
 
-For [offline warehouse targets](warehouse-sql-v1.md), available in a
-source build after 0.2.9, execution and result reading both report
+For the [offline warehouse targets](warehouse-sql-v1.md) added in
+0.2.10, execution and result reading both report
 `unsupported`. They report `unknown` for the other targets. The command neither
 executes SQL nor reads results. It has no platform qualification input.
 Consult the [support matrix](support-matrix-v1.md) separately. Use

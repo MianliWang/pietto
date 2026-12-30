@@ -3390,8 +3390,8 @@ shape User:
 source users: User = postgres.table("public.users")
 ```
 
-For [offline warehouse SQL](spec/warehouse-sql-v1.md), a local build after
-0.2.9 accepts `snowflake.table`, `bigquery.table`, `trino.table` and
+For [offline warehouse SQL](spec/warehouse-sql-v1.md), Pietto 0.2.10
+accepts `snowflake.table`, `bigquery.table`, `trino.table` and
 `redshift.table` in single files and explicit-module projects. Each takes a
 nonempty string literal. A single file admits up to three components for
 these connectors. For example, `bigquery.table("example-project.shop.sales")`
@@ -7384,7 +7384,7 @@ requires an inclusive maximum depth. Every matching edge for every incoming
 row contributes a row. Duplicate anchors and parallel edges count. Cycles
 can grow the result quickly. Write `order by` to request a result order.
 
-The source build after `0.2.9` adds text and tuple keys, paths, distances,
+Pietto `0.2.10` adds text and tuple keys, paths, distances,
 single-file bounded table walks and ordinary single-file `explain`.
 
 Write all `anchor` lines before the `step` lines. A step lists the source

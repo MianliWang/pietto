@@ -6,6 +6,7 @@ Phase82 freeze, are in the [archive](release-notes-archive.md), unchanged,
 with every heading and anchor. [Upgrading](upgrading.md) lists the changes
 since `0.2.2` in one place, each with the release that made it.
 
+[0.2.10](#incremental-compilation-graph-distances-and-warehouse-sql--0210) ·
 [0.2.9](#models-project-sessions-and-sql-migration--029) ·
 [0.2.8](#reliable-mysql-answers-and-wider-sql-coverage--028) ·
 [0.2.7](#reviewing-changes-and-migrating-reports--027) ·
@@ -13,6 +14,717 @@ since `0.2.2` in one place, each with the release that made it.
 [0.2.5](#the-package-compilation-public-alpha-release-notes--025) ·
 [0.2.4](#the-native-switch-public-alpha-release-notes--024) ·
 [0.2.3](#the-02x-freeze-public-alpha-release-notes--023)
+
+## Incremental compilation, graph distances and warehouse SQL — 0.2.10
+
+**Pietto 0.2.10 is a public alpha.** Before replacing 0.2.9, read the
+[upgrade guide](upgrading.md#moving-from-029-to-0210). Recompile reports from source and
+check the parameter slots if you supply values for recursive queries.
+
+- **Recompile after an edit.** Python's [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing)
+  and the CLI's [`--session`](spec/project-cli-json-v2.md#project-emission-sessions)
+  can reuse analysis and verified plans. In a schema 2 project, changing
+  a filter in a private table can leave a sibling query's plan intact.
+  Queries that read the table pick up the new condition.
+- **Check which totals you can add.** An order can count once in each
+  of two shipping groups. Read [the rollup advice](spec/project-cli-json-v2.md#adding-groups-in-a-model-request)
+  before adding groups. Export a [fixed PostgreSQL report](models.md#export-one-report-at-its-original-grain)
+  to dbt or Cube, or a [limited set of SQLite reports](spec/cube-export-v1.md#sqlite-reports)
+  to Cube.
+- **Compute shortest distances.** For each reachable vertex in a
+  [graph stored in tables](language.md#vertices-from-tables), find its
+  distance from the nearest seed, even on cyclic graphs. To list paths,
+  choose a depth from 0 through 12.
+- **Review a query before running it.** Use `pietto explain FILE` to see
+  which side of a join can gain nulls. Ask for [index advice](spec/index-advice-v1.md)
+  on a PostgreSQL or MySQL project query. For MySQL, `--statistics`
+  can help Pietto choose SQL for text lookups and ASOF joins.
+- **Generate warehouse SQL offline.** Compile read-only queries for
+  [BigQuery, Snowflake, Trino and Redshift](spec/warehouse-sql-v1.md).
+  Try a window with `qualify` to keep the first row of each group.
+  Projects need a matching `offline` contract.
+- **Inspect a report while editing.** Editors can request
+  [type hints and checked renames](editor-lsp.md#optional-editor-features)
+  and send incremental edits. The separate [Linux MCP server](../tools/pietto-review/MCP.md)
+  can compile requests for permitted model members or trace fields
+  of a fixed query with `--details`.
+
+### Upgrading from 0.2.9
+
+- Keep the previous environment for saved jobs and bundles. Compare
+  the new SQL and query plans on representative PostgreSQL, MySQL or
+  SQLite data. Source ranges and proof records can change.
+- With `bind-safe` on PostgreSQL or MySQL, compiler-generated walk
+  depths and filters now stay in SQL. Match values to the new
+  [`query.slots`](execution.md#values) for each statement.
+- When [importing SQL or dbt reports](import.md), choose which rows
+  should survive a tie at a limit. Check exact results for averages
+  and division if the review flags `quotient_places`.
+- If you maintain an MCP client, check [protocol errors](../tools/pietto-review/MCP.md#try-the-protocol).
+  Missing metadata on a 2026-07-28 request now returns `-32602`. A legacy
+  tool call before the initialized notification returns `-32600`.
+
+### Offline index advice and MySQL lookup estimates
+
+For one project query or table, `emit-sql --index-advice` and
+`compile_sql(index_advice=True)` can add a verified statement's candidate
+index keys, conditions and counterexamples to the PostgreSQL or MySQL JSON
+result. The compiler neither connects to a database nor creates indexes.
+
+An explicit `--statistics` JSON string or `statistics=` argument can add
+a native equality alongside an exact MySQL text comparison, including its
+source ranges and any existing statement safeguards. This requires `v2`
+and preserved literals. A mismatched or unhelpful snapshot keeps the SQL.
+Invalid snapshots and incompatible options are rejected. Both options
+are alpha. Omitting them preserves ordinary documents and SQL.
+
+### Independent Windows and Linux ARM comparisons
+
+On each push, the Windows and Linux ARM comparisons can start as soon as
+their own wheel and the Linux x86-64 comparison results are ready. The
+Windows SQL test shard also spreads adjacent cases across its four workers.
+The same tests, release checks and wheel targets apply. Pietto's commands,
+SQL, diagnostics and accepted inputs are unchanged.
+
+### Three requests for the same order amount
+
+The [model quick start](models.md#try-models-in-15-minutes) compares the
+additivity of orders and lines by nation, by shipping method and overall.
+Use the example requests with the existing CLI or Python API offline.
+
+### Smaller native builds
+
+Release builds use one code generation unit for six packages. SQL import,
+contract handling and their shared SQL parser also use size optimization.
+This changes the native binary and build identity. The package contents,
+platforms, dependencies and Python ABI are unchanged by these settings.
+
+### Recompile a project in one process
+
+Python's `pietto.compiler.ProjectSession` can reuse unchanged modules,
+whole-project semantic analysis, IR and a bounded set of verified plans.
+When a batch selects more than eight tables and queries, later items can
+still use cached plans without displacing the first eight on every pass.
+Each call reopens inputs and verifies package manifests and dependency
+pins.
+
+With `pietto emit-sql --project ROOT --format json --session`, keep the
+arguments fixed and write one `compile` line per request. Each response
+is a complete JSON document, including a blocked or rejected compilation.
+Ordinary invocations and plain Python paths retain no session state.
+
+### Project compilation and verification
+
+The compiler now shares the declarations behind project report values and
+checks query-block issues in declaration order without building a separate
+list of positions. It extends one list of completed outputs in dependency
+order. Each JOIN retains the producers visible at its own position.
+Expression checks borrow diagnostics and follow `let` aliases without
+copying their names. SQL plan verification borrows the references it
+checks for each demand. Report order, diagnostics and emitted SQL stay
+the same.
+
+### Smaller source and test inputs
+
+Large Rust test vectors use the existing compressed fixture format.
+The test readers restore the original bytes before comparing outputs.
+Identity-based Rust values share the same pointer equality and hashing
+implementation. Neither the test data nor the decoder adds a wheel dependency.
+
+### Smaller SQL emission code
+
+The SQLite emitter shares one stable sort across its plan lists. It uses
+the existing traversal that visits each definition once and keeps the
+original order of entries within a definition. SQLite parameter validation
+checks first uses in rendering order without storing a second list.
+The renderer reuses the join order and column origins computed for each
+SELECT. MySQL replay now shares one check for single-use operations.
+It counts repeated references in the same record as separate uses.
+The compiler checks fixed storage and domain fields directly, including
+their types and the absence of extra fields.
+These changes preserve the SQL, diagnostics and accepted inputs.
+
+On Linux x86-64 with Rust 1.100.0, the combined `.text*` sections of the
+unlinked `pietto-emit` and `pietto-semantic` release libraries went from
+19,398,212 to 18,735,641 bytes in an isolated comparison. Linking and
+compression determine the final wheel size.
+
+### When a retained column is evaluated
+
+The [language guide](language.md#columns-that-nothing-reads) corrects
+the example of an unread integer division under `--literal-policy bind-safe`.
+The SQL keeps the parameter slot. PostgreSQL and MySQL can skip the division
+when only another column is selected. The generated SQL is unchanged.
+
+### How the compiler justifies removing work
+
+The [lowering guide](architecture/zero-cost-lowering-v1.md) explains
+which facts can justify a simpler query and how to test what happens
+when a premise no longer holds. Language and target support are unchanged.
+
+### Consistent null ordering in SQL and index advice
+
+SQL generation and index advice now read the same structured decision
+about null placement. Generated SQL, index keys and diagnostics are
+unchanged.
+
+### Signatures, type hints, semantic highlighting and rename
+
+Editors can negotiate four more alpha features with `pietto lsp`.
+[Signature help and inlay hints](editor-lsp.md#optional-editor-features)
+show call parameters, inferred types and when a measure read is
+non-additive. Semantic tokens distinguish model members and constants.
+Rename proposes checked edits for local names, fields, outputs and tables.
+Ambiguous, incomplete or package-dependent scopes get no rename.
+Clients that do not request these features keep their existing providers.
+
+### Model requests over local MCP
+
+The separate Linux `pietto-mcp` review tool can serve one model with
+launcher-specified measure and dimension paths. Clients can list the
+granted labels and compile a subset, retaining per-request additivity and
+overlap keys for each contributing branch. Unknown labels, role changes,
+duplicate selections and client-supplied options are rejected. SQL is
+available only for successful requests with `--details`. The existing
+fixed-query mode and the installed wheel keep their separate interfaces.
+
+### Project diagnostics in MCP summaries
+
+The standalone Linux `pietto-mcp` tool now preserves the project
+diagnostic codes for tied rows, grouping sets, double rounding, tests
+of a sum for `None` and invalid checks. For example, a project error
+that blocks a model request can now show `PIE-S2389` where its code was
+`null`. The summary still withholds file names and message text.
+
+### Filter, sort and page authorized model requests
+
+The standalone Linux `pietto-mcp` tool accepts structured `where`, `having`,
+`order_by`, `limit` and `after` options on `compile_request`. Row filters
+use granted dimensions and group filters use selected measures. To
+continue from a row, include every group dimension in the sort order
+and supply all sort values. The page boundary applies after totals.
+Raw expressions and offsets are refused. SQL stays hidden by default.
+The `describe` tool can check a subset of the granted labels without
+returning SQL, even if the full combination is blocked.
+The CLI and Python continue to accept ordinary `pietto.request.v1`
+documents.
+
+### Reachable vertices from tables
+
+In single-file PostgreSQL, MySQL and SQLite queries and in
+explicit-module PostgreSQL, MySQL, DuckDB and SQLite projects,
+`recursive union distinct` now accepts a seed column and a pair of edge
+columns from sources declared in the same file. For a single `Int` or
+`Int | None` key, a recursive CTE returns each reachable `vertex`
+once, even across cycles or parallel edges. NULL appears at most once
+and never matches an edge. MySQL can fail a long walk at its session
+recursion limit. The compiler leaves that setting unchanged.
+
+Compile a single file with `pietto emit-sql`. The project CLI and Python
+API use the same source checks and SQL.
+
+### Small pages of a backward inner asof JOIN
+
+For a single-file PostgreSQL or MySQL query over two source tables, Pietto
+can now select the first orders with a matching price before computing the
+latest price per order. It uses the earliest time per key to count matches.
+Orders with no price use no place on the page. The final JOIN and limit
+retain the treatment of ties and NULLs. The optimization covers pages of
+up to 1,000 rows ordered by integer fields of the earlier table, with
+integer equality keys, field projections and at most a nonfailing filter
+on that table. [Backward asof JOIN](language.md#backward-asof-join) gives
+the conditions and timings. No new syntax or refusal applies.
+
+### MySQL membership tests under `materialization=off`
+
+For a project query over plain source fields, MySQL SQL can read a
+one-column `Int` relation through `SELECT DISTINCT` when a nullable
+`not in` or a membership test in a result or under `or` would otherwise
+scan it repeatedly. This retains NULLs, empty inputs and the original
+rows for other readers. For a nested `any` over such a filtered relation,
+Pietto can also compare the inner `EXISTS` with zero to let MySQL hash
+the outer equality. Both forms keep the statement's correctness settings.
+The [conditions and timings](language.md#mysql-tests-stored-together)
+include a case where the indexed plan took longer. No new syntax or
+refusal applies.
+
+### MySQL window compilation
+
+File queries reuse the rendered window clause and release single-use
+window text before writing the select list. Both window strategies keep
+their checks against the statement budget. SQL, diagnostics and the
+64 MiB statement limit are unchanged.
+
+### MySQL text lookup costs from offline counts
+
+For a named project query or table, an explicit `--statistics` snapshot
+or `compile_sql(statistics=...)` can select the native lookup for a small
+left table, repeated probes or a selective integer range. The decision
+now accounts for the cost of filtered probes and a tighter bound on
+the number of matching pairs under the native collation. It keeps the
+baseline if the selected left rows outnumber distinct non-null right
+keys or if the whole left table has more than twice as many rows as
+those keys. These checks reduce the risk of MySQL scanning the right
+index first when the left filter has no index. Both the binary
+equality and the original filter remain.
+
+The v1 snapshot fields and the formula for the reported pair bound
+are unchanged. The new cutoffs can change the selected SQL, source
+ranges and advice reason. Without a snapshot, ordinary SQL and advice
+stay unchanged. The existing statement and document limits still apply.
+A newly eligible candidate can increase the size of a requested report.
+If even the baseline with that report exceeds `artifact_bytes`, emission
+returns `PIE-B1007`.
+
+### SQLite lookups in a single file
+
+A query that reads a join and a group by two different integer fields
+can bound the second lookup by the group's keys. A non-null unique
+key can also avoid a one-row minimum or maximum, or narrow a count
+to the group for one requested row. Some pages and counts keep both
+keys in a different order. See [SQLite tables and queries](language.md#sqlite-tables-queries-and-relation-lets)
+for the conditions, including the effect of a false uniqueness declaration.
+The SQL text can change. The syntax and refusal rules stay the same.
+
+### Reachable vertices on the SQLite file route
+
+In an explicit-module project, `sqlite_file` now runs verified queries
+that use [`recursive union distinct` over source columns](language.md#recursive-relation-lets).
+Previously, `execute()` could fail with `PIE-R3003` (`engine_call_failed:23`).
+[`check()`](execution.md#data-checks) can also count and sample violations
+over such a query. Each statement is authorized separately. The SQL and
+the checks on source tables, columns and views are unchanged.
+
+### Four offline SQL targets
+
+Use `--dialect snowflake`, `bigquery`, `trino` or `redshift` for a
+read-only table or query, in a single file or an explicit-module project.
+Project compilation in the CLI and Python requires a matching `offline`
+contract. A verified result uses `pietto.warehouse-sql.v1`. The
+[example and limits](spec/warehouse-sql-v1.md) cover joins, grouping,
+ordering, checked integer totals, date and decimal comparisons, membership,
+conditionals, literal graph walks and direct model measures. The read-only
+MCP server accepts these targets for query and authorized model compilation.
+Execution, result reading, data-rule SQL and changes remain unavailable on
+these targets.
+
+File and project usage messages list the new targets. File errors after
+argument parsing now also show the existing `--rewrite-rules` option.
+
+### Bounded walks and graph explanations in a single file
+
+PostgreSQL, MySQL and SQLite files can now read table columns in
+[`recursive union all limit N`](language.md#recursive-relation-lets)
+for N from 0 through 12. The result keeps every visit and its `depth`.
+At zero, the query returns only the seeds and still requires access to
+the edge fields.
+
+In an otherwise supported single file whose relation lets are all
+recursive, `pietto explain` now describes the written walks. The
+[metadata document](spec/semantic-metadata-artifact-v1.md#recursive-walks) adds
+`metadata.walks` for these files. Use `explain --lineage` to trace the
+source fields.
+
+### Model output types and contribution scope in MCP
+
+The standalone Linux `pietto-mcp` tool adds `columns` to a successful
+`describe` of the selected model fields. Each entry gives the public
+label, logical type, decimal parameters where applicable and nullability.
+`compile_request` adds `scope` to each entry of `measures.outputs`.
+Keep repeated entries for the same output. A contribution can belong
+to the current group or a global total. Several branches can share
+that scope. SQL stays hidden by default.
+The [model example](../tools/pietto-review/MCP.md#read-the-selected-types-and-contributions)
+shows why quantities can add across groups even when order amounts overlap.
+
+### Integer expressions and ranking in offline warehouse SQL
+
+Single files and projects targeting Snowflake, BigQuery, Trino and
+Redshift now compile conditional integer totals, an integer column
+with a constant `coalesce` fallback, integer addition, subtraction and
+multiplication with proved ranges, and ordered `row_number`, `rank`
+and `dense_rank` projections. The compiler still refuses ambiguous
+row numbering. Redshift `rank` requires a proved input size within
+signed 32-bit range. See the [examples and limits](spec/warehouse-sql-v1.md).
+Run `python -I scripts/verify_warehouse_sql.py` with the checkout's wheel
+to compare the file and project outputs on local synthetic data. These
+targets remain offline and compile-only.
+
+### Recompile a selected query after a private edit
+
+Python's `compile_sql` with a `ProjectSession` and the equivalent
+`emit-sql --session` command can reuse semantic analysis, IR and a verified
+plan across edits outside the selected module and its imports. In a
+schema-2 project, this can include renaming a field in a private query
+that only projects input fields. The compiler still checks the changed
+module, reads every selected file and reports each current source digest
+and size. It also avoids binding the same imports twice when checking a
+project with models. SQL, diagnostics and document formats are unchanged.
+
+### SQLite paging and integer bounds
+
+On a [SQLite project page](spec/sqlite-project-v1.md#sql), a sort key
+that cannot be null can omit `NULLS FIRST` or `NULLS LAST`. A short page
+of one table can use a key the statement already requires when every omitted
+sort column is still selected. The full order stays when a different scan
+could skip a failing check.
+
+Grouping by bounded integer or Boolean columns can now prove that a reader's
+integer sum fits. In both single files and projects, when the dividend is
+always smaller in magnitude than the divisor, its remainder preserves the
+dividend's range. This can eliminate a redundant division check. SQL text
+and byte ranges can change. The syntax, results, source checks and refusal
+rules stay the same.
+
+### MySQL project queries with a short asof page or nested `any`
+
+For an [inner asof JOIN](language.md#backward-asof-join) of two sources,
+Pietto can now count the first orders with a matching price before computing
+the latest price for each. This covers unfiltered field projections ordered
+by integer fields that include a key of the earlier table, with integer
+equality keys and a limit of 1 to 1,000. The final limit still counts rows,
+including tied latest prices. Grouping prices can cost more on small inputs.
+The [project SQL document](spec/project-cli-json-v2.md#emit-sql-result)
+adds ranges for the early order and limit.
+
+The [nested `any` lookup](language.md#mysql-tests-stored-together) now
+recognizes both orders of the two `and` terms and both directions of each
+integer equality. It keeps the authored order, membership set and statement
+settings. This can avoid scanning a source for every outer row. An indexed
+lookup can still be faster on some distributions.
+
+### Export one model member by key
+
+`export-dbt` and `export-cube` accept
+`--module MODULE --name MODEL --fixed-member MEMBER`. This produces a
+verified PostgreSQL report of a measure at its model key, the fields
+of a named strict key, or a path's matched and unmatched endpoints.
+The metadata includes the generated request and its original measure
+plan. The [examples](models.md#export-one-report-at-its-original-grain)
+cover composite keys, measures without time dimensions and shares of
+a total. Ordinary exports keep their reusable members and omissions.
+
+### Native builds and test data
+
+The Linux DuckDB job builds the driver and execution tests together
+so the two packages share a single set of dependencies. It retains
+both unit suites, the pending and oracle tests and the existing Arrow
+integration selection. The job starts a new build cache. CI now omits
+duplicate hard links to Pietto binaries from the third-party cache. It
+can also omit loose DuckDB C++ objects already packed in static libraries.
+Release and Gate 2 builds do not use these caches.
+
+Twenty Rust test recordings now use the existing zstd vector reader.
+They occupy 867,563 bytes in a checkout, down from 15,530,606, with
+identical decompressed contents. Four MySQL compilation cases share
+their project, bundle and SQL and keep their own arguments and assertions.
+
+### Text and composite vertices, paths and distances
+
+[Graph walks](language.md#recursive-relation-lets) accept one to four
+components, each consistently `Int` or `Text`. A tuple exposes
+`vertex_1`, `vertex_2` and so on. Text equality is exact. A NULL in any
+component prevents an edge match. Table walks require access to every
+seed and edge field in the walk, even at limit 0 or when selecting only
+`depth`.
+
+Use `all limit N as paths` through depth 12 to retain each visit's
+sequence of vertices, with NULLs after the last step. Use `all limit N
+as distances` to return the minimum depth per reached vertex within the
+bound. For shortest distances across a complete literal graph use
+`distinct as distances`. Offline warehouse dialects accept only integer
+literal graphs.
+
+In PostgreSQL projects, `union all` now preserves a text column's
+collation beside `None`. This lets `lower` and `upper` use that collation
+even when a path has missing steps.
+
+### Test a join on two synthetic SQLite snapshots
+
+The standalone Linux `pietto-import run-federation` command can evaluate
+one inner or left integer equijoin on two local synthetic images. It
+requires a rechecked plan, consistent snapshot and permission evidence,
+and separate approval of the plan and both images by SHA-256. The
+[example](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join)
+shows duplicate matches, null keys and the output column origins.
+The tool reads copies in memory and runs no submitted SQL. It makes
+no network connection or distributed isolation claim.
+
+### Sort grouped reports by an aggregate and review ties
+
+`pietto import convert` and `pietto import dbt` can sort ordinary groups by an aggregate
+outside the displayed columns, such as `ORDER BY sum(amount) DESC`, when the query has no
+`DISTINCT`. For a grouped report where ties can change the rows kept by `LIMIT`,
+`PIE-S2389` can suggest SQL column positions to review. The author still chooses how to
+break ties. See [the worked examples](import.md#choose-which-rows-survive-a-tie).
+
+The text summary also flags the `quotient_places` premise in `review.json` when
+rounding can affect an average or division. [Compare exact results](import.md#compare-the-numbers)
+before deciding whether any difference in precision is acceptable.
+
+### Export one model request to dbt or Cube
+
+`pietto export-dbt` and `pietto export-cube` accept `--request FILE` or
+`--request -` for a fixed-grain PostgreSQL report. The exports preserve
+the verified SQL, output types and request-level measure branches,
+including overlap keys and global totals. dbt gets one SQL model with
+its source dependencies. Cube gets one cube of dimensions, with exact
+decimals and big integers presented as text. The default semantic
+exports keep their existing mappings and omissions. Try the
+[orders and line reports](models.md#export-one-report-at-its-original-grain).
+
+### Costing a short MySQL asof page
+
+A MySQL project can supply [counts for both inputs](spec/index-advice-v1.md#choosing-the-asof-window)
+through `--statistics` or Python's `statistics`. With few orders and many
+prices without a suitable index, the compiler can skip grouping prices
+before the window. The advice then reports `asof_full_window` with reason
+`small_asof_input`. Other matching estimates keep the page with reason
+`asof_page`. Mixing text lookup fields with asof counts gives
+`statistics_input`. Without a snapshot the SQL stays the same.
+
+### Explain project batch cache decisions
+
+The standalone Linux [`pietto-cache` tool](../tools/pietto-review/CACHE.md#explain-a-hit-or-miss)
+accepts `--explain-cache` to show the selected source count, the first
+input change since the session's last eligible success and the reason
+for reuse or recompilation. The option only adds detail to stderr.
+Batch JSON, disk records and the default one-word status stay unchanged.
+
+### Incremental SQL compilation within a module
+
+Named queries and tables in a schema-2 project can share upstream analysis
+and keep their verified plans after edits to private projections in the
+same module or its imports. For example, changing an integer filter can
+leave a sibling query's plan intact even when a chain of private
+projections reads the filtered rows. Selecting one of those readers
+compiles it with the new filter. Python and CLI sessions report the
+current source digests, byte counts and diagnostics.
+
+### Reuse alternating model requests
+
+With a Python `ProjectSession`, switching from one model request to another
+and back can reuse the first analysis and verified plan. This also works
+when a CLI session rereads an edited `--request` file. The two analyses
+share the existing plan budget. Each compilation checks the current project,
+package pins and contract and reports the current request's source locations.
+
+### SQLite lookups by group
+
+A single-file SQLite query that joins on a partition key and keeps the
+first row of each partition can use one `MIN` or `MAX` per group. For
+example, SQLite can read the quantity of the sale with the highest ID
+per customer without numbering all sales. The
+[lookup rules](language.md#sqlite-tables-queries-and-relation-lets)
+require a unique, non-null integer sort key. Both inputs must start
+from the same declared table. The window stays when other ranks are
+needed or a check might fail. The SQL still reads the sort key even
+when the query returns only the customer and quantity.
+
+For a left join that always returns each left row once, SQLite can
+skip building groups that only the join condition reads. The emitted
+SQL keeps the column references for access checks.
+
+### Faster conformance and DuckDB checker tests
+
+The conformance harness indexes cell IDs by input path and reuses
+selector matches across comparisons. Every comparison still checks
+the registered and quarantined rows against their pinned cells.
+
+The DuckDB checker's self-test now gives each fabricated case a fresh
+copy of its unit's honest JSON report. The qualification cases, matcher
+and expected outcomes are unchanged.
+
+### PostgreSQL groups selected by a short list of keys
+
+In files and projects [rule K](language.md#computes-only-what-the-result-needs)
+can copy a list of two to eight integer keys across an inner join before
+grouping, avoiding a second read of the joined table. Selecting one or two
+values of another declared unique integer field can restrict the groups by
+the matching join keys even when those keys repeat. Both forms keep the
+original join and filter. Compare with `--rewrite-rules off` when a few
+keys account for most of the rows. The default SQL, source ranges and
+generated proof records can change.
+
+### Verify the distance calculation in project SQL
+
+PostgreSQL and MySQL [emission documents](spec/project-cli-json-v2.md)
+for `recursive union distinct as distances` identify both reads of the
+previous distance with `walk_distance`. The verifier checks that
+`walk_increment` adds one per edge and `walk_bound` stops expansion at
+the count of distinct endpoint pairs. These checks apply even if the
+query selects only the distance.
+
+Under [`bind-safe`](execution.md#values), PostgreSQL and MySQL
+now keep the compiler's walk depths and filters in SQL. This protects
+both a zero-step walk and an empty graph from changes to `values`.
+Check `query.slots` again if you pass values. You can still bind eligible
+literals in the surrounding query.
+
+The internal SQL plan document now accepts the `contextual_typed_null`
+reason for a verified `None` whose type comes from its context. This
+covers the hidden seed keys of a recursive walk and expressions such
+as `None not in tag_ids` under both literal policies. The NULL stays
+in SQL and takes no binding slot.
+
+### Shortest distances on table graphs
+
+Use [`recursive union distinct as distances`](language.md#vertices-from-tables)
+to find the nearest seed's distance to every reachable vertex. This works
+in PostgreSQL, MySQL and SQLite files and projects, and in DuckDB projects.
+The database counts distinct edges in the same statement. This bounds
+the search even on cyclic graphs. Database resource limits still apply,
+including MySQL's `cte_max_recursion_depth`.
+
+Bounded table walks and paths now accept depths from 0 through 12.
+Use `all limit N as distances` for distances within that bound.
+
+### Inspect joins and local tables in one file
+
+`pietto explain FILE` now describes [written JOINs](spec/semantic-metadata-artifact-v1.md#joined-relations),
+including a WHERE existence test before a later JOIN. In JSON, `inputs`
+lists the row bindings in order. Each field read identifies its input,
+so the two sides of a self-join stay distinct. The `joins` entries show
+the condition's field reads, source locations, which inputs can gain
+NULLs and the time field of an ASOF match. This replaces PIE-I1000 for
+these queries (RG-TOOLS-4).
+
+Closed SELECT lets now appear in `metadata.locals`, each with the name
+of its containing table or query. They can share a block with recursive
+lets, which still appear in `metadata.walks`. The new fields appear only
+where needed. Use `explain --lineage` to trace a column through those
+tables to its sources.
+
+Plain file `explain` still refuses explicit VALUES and set operations.
+Implicit model JOINs and grouping sets still give PIE-I1000.
+
+### Check whether groups can be added
+
+Model requests and the standalone MCP tool now report
+[`measures.rollups`](spec/project-cli-json-v2.md#adding-groups-in-a-model-request)
+for selected measures. The plan identifies disjoint exact sums and counts.
+It explains when to recompute an output, including `Float` sums, and marks
+the numerator and denominator of a ratio. Components can have different
+overlap keys even when they belong to one read. MCP reports their common
+scope across branches and keeps private paths and SQL hidden by default.
+
+### Window filters and dated lookups in warehouse SQL
+
+BigQuery, Snowflake, Trino and Redshift now compile
+[named windows, navigation and moving aggregates](spec/warehouse-sql-v1.md#navigation-aggregates-and-window-filters).
+Use `qualify` to select each group's first rows before sorting and paging.
+For [a keyed ASOF join](spec/warehouse-sql-v1.md#backward-asof-joins)
+on dates, an exact start date belongs to the new interval. A left join
+retains orders without a price. Projects can read [typed query parameters](spec/warehouse-sql-v1.md#query-parameters)
+with one placeholder and byte range per SQL occurrence. Both file and project compilation run
+offline. The checks cover SQL generation and local results only.
+
+### Test multi-table reports on synthetic snapshots
+
+The standalone Linux [federation experiment](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join)
+now accepts two to four approved SQLite inputs. It evaluates inner and
+left integer joins, filters, grouped counts, sums and extrema, and sorts
+projected results. Repeated reads of one relation require identical
+approved bytes. The tool refuses oversized intermediate results and
+possible integer sum overflow. Snapshot coordination remains caller
+attested. No live providers are contacted.
+
+### Export declared dimensions and fixed SQLite reports
+
+`export-dbt` and `export-cube` accept a declared model dimension with
+[`--fixed-member`](spec/request-v1.md#generate-a-report-for-one-member).
+The report keeps the model key beside the value, including nulls.
+
+`export-cube --dialect sqlite` accepts [fixed reports](spec/cube-export-v1.md#sqlite-reports)
+from `--request` or `--fixed-member`. It displays integers, exact decimal
+text, dates and text as string dimensions. Ordered or limited reports,
+other output types, `--time-dimensions` and SQL with reserved template
+characters are refused. PostgreSQL remains the default.
+
+### MCP clients can discover result schemas
+
+The [local review server](../tools/pietto-review/MCP.md#try-the-protocol)
+now negotiates the 2025-06-18 handshake as well as 2025-11-25 and accepts
+2026-07-28 requests independently. Discovery and listing return the
+required private cache metadata for modern clients. Discovery and
+initialization explain the fixed review mode and disclosure level. Each
+tool lists an output schema for successes and failures. SQL and source
+paths stay hidden by default.
+
+Invalid arguments get a fixed correction hint without echoing the input.
+Rate limits report the seconds until a slot opens. A request missing its
+modern metadata returns `-32602`. A legacy tool call before the initialized
+notification returns `-32600`. Both replace the previous `-32002` response.
+The process closes after 4,096 replies, including rejected requests.
+
+### Trace query fields from a local MCP client
+
+With `--query` and `--details`, [pietto-mcp](../tools/pietto-review/MCP.md#trace-query-fields)
+can now trace one output or the whole selected query to logical source
+fields. The `lineage` tool reports value dependencies, row conditions and
+window ordering separately. It checks source without reading an emission
+contract or executing SQL. Model grants and default disclosure stay unchanged.
+
+### String endings and syntax diagnostics
+
+A physical line ending after a backslash now ends the line of a string
+consistently for LF, CRLF and CR. PIE-P1000 marks the opening quote of
+an unterminated string. Use `\n` for a line feed inside a value. An
+unsupported escape reports control characters and invisible marks in
+escaped form.
+
+PIE-P1000 now explains empty query parameter lists, a missing comma
+between typed query parameters, parameters on a table and misplaced
+input aliases. For example, `left join orders as o on ...` points at
+`as` and suggests `let o = orders` followed by `left join o on ...`.
+An indented continuation after an inline list explains how to write a
+block. Valid source keeps its meaning. RG-SYNTAX-1 records the changed
+diagnostic text for malformed declarations in the conformance corpus.
+
+### Send incremental edits from an editor
+
+Editors can opt into [incremental synchronization](editor-lsp.md)
+with `initializationOptions.incrementalSync`. The server applies UTF-16
+range edits in order and checks the resulting buffer. Existing clients
+keep full-document synchronization.
+
+### Recheck cross-database plans offline
+
+The standalone Linux `pietto-import` tool adds `plan-federation` and
+`verify-federation` for the [review-plan subset](../tools/pietto-review/FEDERATION.md).
+It compares independent provider snapshots with the completed review,
+preserves self-join occurrences and records the proposed reads, transfers
+and evaluation. A held review, inconsistent evidence or altered plan
+fails without a partial proposal. A matching plan still needs human
+review. Neither command connects to a database or authorizes execution.
+
+### Additional ARM checks and Windows test scheduling
+
+Linux ARM64 and macOS ARM64 exercise warehouse SQL, recursive queries,
+project sessions, offline statistics and fixed reports on the wheel they
+compare. Linux ARM64 also runs the MCP and import command tests.
+Windows spreads adjacent output-limit cases across existing workers.
+All existing checks, wheel targets and platform qualifications remain
+unchanged.
+
+### Known limitations of 0.2.10
+
+- Check the [support matrix](spec/support-matrix-v1.md) for each
+  interpreter and execution route. Linux arm64 and macOS arm64 remain
+  unverified. Windows qualification covers compilation on CPython 3.13.
+  DuckDB queries require a project.
+- The four warehouse targets have no qualified service version or
+  execution route. For graph walks, they accept only literal graphs
+  with integer vertices.
+- Review generated SQL against your actual keys and data. Incorrect
+  key declarations can change results. Cost estimates can miss skew.
+  Table walks can reach database limits such as MySQL's
+  `cte_max_recursion_depth`.
+- Project sessions keep a bounded set of plans in memory. Each call
+  reopens inputs and verifies package pins. The [Linux review tools](../tools/pietto-review/README.md)
+  require a separate build. Only `pietto-cache` offers reuse of a
+  saved project batch across processes. The federation experiment runs
+  joins only on two to four approved synthetic SQLite snapshots.
 
 ## Models, project sessions and SQL migration — 0.2.9
 

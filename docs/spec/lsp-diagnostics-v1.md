@@ -98,8 +98,8 @@ A later release adds `"codeActionProvider": true`, for the
 [column lineage](lsp-editor-facts-v1.md#column-lineage). From `0.2.9`,
 `completionProvider` is `{"triggerCharacters": ["."]}`: a dot asks for the
 [columns of the input before it](lsp-editor-facts-v1.md#names-of-the-place).
-Clients can negotiate signature help, inlay hints, full semantic tokens and
-rename separately. A client that requests none receives none of these
+In `0.2.10`, clients can negotiate signature help, inlay hints, full semantic
+tokens and rename separately. A client that requests none receives none of these
 providers. The servers in the published wheels through `0.2.9` omit them.
 
 ## Initialization and roots

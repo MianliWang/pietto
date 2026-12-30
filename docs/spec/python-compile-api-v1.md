@@ -127,7 +127,7 @@ documents, and a batch over 64 MiB (`batch_output_limit`).
 
 ## Offline warehouse targets
 
-A build after 0.2.9 accepts `snowflake`, `bigquery`, `trino` and `redshift`
+Pietto 0.2.10 accepts `snowflake`, `bigquery`, `trino` and `redshift`
 for a named table or query, a batch and [model requests](request-v1.md).
 The [warehouse document](warehouse-sql-v1.md#limits-and-artifacts) gives
 SQL and column metadata. The ordinary CLI equality law applies. The
@@ -136,8 +136,7 @@ execution API refuses these dialects.
 ## Incremental parsing
 
 The published 0.2.9 wheel reuses local syntax in schema 2 projects.
-The package, analysis and plan reuse described below requires a source
-build after 0.2.9.
+Pietto 0.2.10 adds the package, analysis and plan reuse described below.
 
 `ProjectSession(project)` is an optional, in-memory project path. Pass the
 same instance to `compile_sql`, `compile_all_sql` and `compile_request`

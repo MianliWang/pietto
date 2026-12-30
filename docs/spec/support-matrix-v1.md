@@ -2,12 +2,17 @@
 
 ## Status
 
-**Pietto 0.2.9 is a public alpha.** The four native wheels are available
-on the [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.9)
-with its [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.9/SHA256SUMS)
-and on [PyPI](https://pypi.org/project/pietto/0.2.9/).
-The [publication record](../releases/0.2.9.md) lists the verified files.
-Pin `pietto==0.2.9` and check `pietto --version`. Without the pin, a
+**Pietto 0.2.10 is a public alpha candidate.** Publication of the four
+native wheels is pending. The planned destinations are the
+[GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.10)
+with its [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.10/SHA256SUMS)
+and [PyPI](https://pypi.org/project/pietto/0.2.10/).
+See [changes in 0.2.10](#changes-in-0210) and the
+[upgrade checklist](../upgrading.md#moving-from-029-to-0210).
+
+The [0.2.9 publication record](../releases/0.2.9.md) lists the last
+verified files. After publication, pin `pietto==0.2.10` and check
+`pietto --version`. Without the pin, a
 machine that cannot use a native wheel may install the older pure Python
 release `0.2.3`.
 
@@ -183,11 +188,11 @@ pin
 as `AttemptFailed` when the attempt opens ([Errors](../execution.md#errors)).
 When an existing extra's pin may move is the compatibility policy's.
 
-## Source builds after 0.2.9
+## Changes in 0.2.10
 
-These additions require a [local build](../development.md#install-from-a-checkout).
-They are absent from the published 0.2.9 wheels. Development checks
-below do not extend the [platform qualifications](#interpreters-and-platforms).
+These additions are in the candidate. The [standalone review tools](#standalone-review-tools)
+require their own Linux build. The development checks below do not
+extend the [platform qualifications](#interpreters-and-platforms).
 
 | Surface | Scope | Evidence and limits |
 | --- | --- | --- |
@@ -242,7 +247,7 @@ separately. They operate outside the installed CLI and Python API.
   SQL and source paths stay hidden by default. The server offers no
   database execution or network listener.
 
-### Offline compilation after 0.2.9
+### Offline warehouse compilation
 
 [Snowflake, BigQuery, Trino and Redshift](warehouse-sql-v1.md) are
 compile-only targets. The CLI accepts a file or a schema 2 project.
@@ -274,8 +279,8 @@ independently tested database engines.
 | [Model measures](../models.md) in project queries, including a [JSON request](request-v1.md) | Alpha. Direct and merged plans and totals (Order reports) | Alpha. Direct and merged plans and totals within the [repeated-read limits](../language.md#mysql-relations-that-a-statement-reads-twice) (Order reports) | Alpha. Direct and merged plans and totals in [stages](duckdb-arrow-route-v1.md#multiple-stages) (Order reports) | Alpha. Direct and [merged plans](sqlite-project-v1.md#measures-of-several-relations) and totals with integer-backed Decimal inputs (Order reports) |
 | [`describe`](semantic-catalog-v1.md) | The models of a file or project, dialect-independent (CI, Gate 2) | as PostgreSQL | as PostgreSQL | as PostgreSQL |
 | [Recursive `let`](../language.md#recursive-relation-lets) over literals | Single file and explicit-module project | Same | Explicit-module project | Same as PostgreSQL |
-| Recursive `let` over source columns, `union distinct` ([source build](#source-builds-after-029)) | Reachability or shortest distances in a single file or explicit-module project | Same, subject to MySQL's recursion limit | Both forms in explicit-module projects only | Same as PostgreSQL |
-| Recursive `let` over source columns, `union all limit` | Explicit-module project, depth 0–8 in 0.2.9. [Source builds](#source-builds-after-029) accept 0–12 in files and projects. | Same | Explicit-module project only, depth 0–8 in 0.2.9 and 0–12 in source builds | Same as PostgreSQL |
+| Recursive `let` over source columns, `union distinct` ([0.2.10](#changes-in-0210)) | Reachability or shortest distances in a single file or explicit-module project | Same, subject to MySQL's recursion limit | Both forms in explicit-module projects only | Same as PostgreSQL |
+| Recursive `let` over source columns, `union all limit` | Explicit-module project, depth 0–8 in 0.2.9. [0.2.10](#changes-in-0210) accepts 0–12 in files and projects. | Same | Explicit-module project only, depth 0–8 in 0.2.9 and 0–12 in 0.2.10 | Same as PostgreSQL |
 | [`numeric` without digits](../project-package.md#numeric-without-digits) | A project checks values against the declared `Decimal(p, s)` on `postgres_rows` and `postgres_adbc`. No receipt covers this storage. | No such storage | No such storage | No such storage |
 | [`Duration`](../language.md#duration-sql) | Single files and projects, returned by `postgres_rows` and `postgres_adbc`; no receipt runs one, and CI replays what a server of this release returned | The same, returned by `mysql_rows` | [Projects](duckdb-arrow-route-v1.md#durations), returned by `duckdb_arrow` (alpha); no receipt runs one | [Single files](../language.md#sqlite-single-files) and [projects](sqlite-project-v1.md#durations), whose results `sqlite_file` returns (alpha); no receipt runs one, and CI runs the SQL of both |
 | [`Instant`](../language.md#instant-sql) and the zone `"UTC"` | Single files and projects, returned by `postgres_rows` and `postgres_adbc`; no receipt runs one, and CI replays what a server of this release returned | The same, returned by `mysql_rows` | [Projects](duckdb-arrow-route-v1.md#instants), returned by `duckdb_arrow` (alpha); no receipt runs one | [Projects](sqlite-project-v1.md#instants), returned by `sqlite_file` (alpha); no receipt runs one, and CI runs the SQL. Single files refuse it |
@@ -283,12 +288,12 @@ independently tested database engines.
 | [`capabilities --project`](capability-report-v1.md) | One schema 2 query and its contract | Same | Same from 0.2.8, usage error on 0.2.7 | Same from 0.2.8, usage error on 0.2.7 |
 | `--rewrite-rules v2`, the default of `emit-sql`, `compile_sql`, `compile_all_sql` and `compile_query` | alpha ([computes only what the result needs](../language.md#computes-only-what-the-result-needs)); files and projects | as PostgreSQL, and [reads a relation once beside its own total](../language.md#one-read-of-a-relation-beside-its-own-total) | the authored statement | the authored statement |
 | `--rewrite-rules v1` of project `emit-sql`, `compile_sql` and `compile_all_sql` | alpha ([rewrite rules](../language.md#rewrite-rules), Rewrites); rule set `v1` holds R1, `not in` as guarded NOT EXISTS reads, and R3, a DISTINCT over distinct input as a plain SELECT | unsupported: BLOCKED `PIE-B1003` `rewrite_rules_not_admitted` | as MySQL | as MySQL |
-| [Cube export](cube-export-v1.md) | Alpha, stdout YAML including [model views](cube-export-v1.md#models) on Linux x86-64 (Cube 1.8). [Fixed reports](#fixed-report-checks) in source builds. | unsupported | unsupported | Unsupported in 0.2.9. Source builds accept [fixed reports only](cube-export-v1.md#sqlite-reports). |
+| [Cube export](cube-export-v1.md) | Alpha, stdout YAML including [model views](cube-export-v1.md#models) on Linux x86-64 (Cube 1.8). [Fixed reports](#fixed-report-checks) in 0.2.10. | unsupported | unsupported | Unsupported in 0.2.9. 0.2.10 accepts [fixed reports only](cube-export-v1.md#sqlite-reports). |
 | [`pietto contract`](contract-snapshot-v1.md) `snapshot-query`, `draft`, `check` | alpha: the catalog query run with `psql` in the pinned image; draft and check of its snapshot (Contract snapshots); draft from a `pg_dump` schema dump (Contract inputs) | alpha: as PostgreSQL, with `mysql` and `mysqldump` | alpha: the query run through DuckDB's Python API (the `duckdb` client is not measured); draft from `EXPORT DATABASE`, dbt artifacts, Arrow IPC and Parquet (Contract inputs) | alpha: the query run through Python's `sqlite3` (the `sqlite3` client is not measured); draft from the text that its `.schema` prints, taken from `sqlite_schema` |
 | [`pietto import`](../import.md) `scan`, `convert`, `dbt`, `compare-contracts`, `compare-results` | alpha: [the forms of its page](../import.md#see-what-converts), seven of ten TPC-H reports among them with the keys of the tables, into a new project or [a module of one](../import.md#add-a-report-to-a-project), checked by tests that compile each converted project (CI, Gate 2); no receipt compares the rows of the original and the converted query. `dbt` reads the artifacts of dbt Core 1.12.8, checked over fixtures that it compiled with dbt-postgres 1.11.0 | alpha: as PostgreSQL; no project of a real dbt-mysql was tried with `dbt` | alpha: as PostgreSQL, without `trim` and `round` of an average or a quotient; `dbt` untried | alpha: as PostgreSQL, with [SQLite's own spelling of days](../import.md#duckdb-and-sqlite), without `round`, set operations and casts to a date, a text or a decimal type; a `Decimal` that the file keeps as an integer or as text is read only where its value does not count; `dbt` refuses the target |
 | Verification of never-`None` fields and keys by `execute()` | By default from the catalog, with `verify="data"` from the data, over `postgres_rows` or `postgres_adbc` (Declared keys) | The same over `mysql_rows` (Declared keys) | Automatic checks of the data, for the fields that the statement reads and the keys on which it relies | The same as on DuckDB |
 | [`compile_checks` and `check`](../execution.md#data-checks) | alpha over `postgres_rows` and `postgres_adbc` (Data checks) | alpha over `mysql_rows` (Data checks) | alpha over `duckdb_arrow` (Data checks) | alpha over `sqlite_file`; a rule outside SQLite's project forms is refused by `compile_checks` (Data checks) |
-| `pietto export-dbt` | alpha ([dbt export](dbt-export-v1.md#status)): on Linux x86-64 with dbt Core `1.12` (dbt-core `1.12.8`, dbt-postgres `1.11.0`), its package parsed and built with the `view` and `table` materializations, in dbt's default mode and under `--warn-error` (dbt 1.12). [Semantic models](dbt-export-v1.md#semantic-models) and metrics were also checked with MetricFlow 0.214.0 on views (dbt semantic models). See [fixed report checks](#fixed-report-checks) for source builds. Another dbt minor or materialization is unverified. Packages are written on Linux and Windows and refused on macOS. | unsupported: the contract must be PostgreSQL's (`emission_contract_schema`) | unsupported: as MySQL | unsupported: as MySQL |
+| `pietto export-dbt` | alpha ([dbt export](dbt-export-v1.md#status)): on Linux x86-64 with dbt Core `1.12` (dbt-core `1.12.8`, dbt-postgres `1.11.0`), its package parsed and built with the `view` and `table` materializations, in dbt's default mode and under `--warn-error` (dbt 1.12). [Semantic models](dbt-export-v1.md#semantic-models) and metrics were also checked with MetricFlow 0.214.0 on views (dbt semantic models). See [fixed report checks](#fixed-report-checks) for 0.2.10. Another dbt minor or materialization is unverified. Packages are written on Linux and Windows and refused on macOS. | unsupported: the contract must be PostgreSQL's (`emission_contract_schema`) | unsupported: as MySQL | unsupported: as MySQL |
 | Execution routes with `compile_query` and `execute` | `postgres_rows`, `postgres_adbc`: qualified ([Execution routes](#execution-routes)) | `mysql_rows`: qualified | `duckdb_arrow`: alpha (DuckDB v10; [status](duckdb-arrow-route-v1.md#status)) | `sqlite_file`: alpha (SQLite native; [status](sqlite-project-v1.md#status)) |
 | Query bundles (`export_bundle`, `load_bundle`) | qualified (Gate 2) | qualified (Gate 2, MySQL witness) | alpha, with the route; not verified: DuckDB v10 predates it | alpha, with the route; not verified: SQLite native predates it |
 | `save`, `save_recoverable`, `recover`, `relay_live` and jobs | alpha (Gate 2; Qualified 3.13 beside it; [saved-result API](../execution.md#saved-result-api)) | not verified: no receipt runs them on MySQL; R2 refuses the forms of [Refusals](#refusals) ([known limitations](../execution.md#known-limitations)) | unsupported: `PIE-R1003` ([DuckDB Arrow route](../execution.md#duckdb-arrow-route)) | unsupported: `PIE-R1003` ([SQLite file route](../execution.md#sqlite-file-route)) |

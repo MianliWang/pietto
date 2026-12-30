@@ -58,7 +58,7 @@ use pyvalue::path::PurePath;
 use pyvalue::{PyStr, pycat};
 
 /// py: `cli.py:54`
-pub const _FALLBACK_VERSION: &str = "0.2.9";
+pub const _FALLBACK_VERSION: &str = "0.2.10";
 /// py: `cli.py:55`
 pub const _EXIT_DIAGNOSTIC_ERROR: i64 = 1;
 /// py: `cli.py:56`

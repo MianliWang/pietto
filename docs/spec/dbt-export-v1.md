@@ -31,7 +31,7 @@ first (EQ1 B), this surface (EQ2 A), ordered statements exported with their
 order keys recorded (EQ3 B′) and, by default, no data tests (EQ4 A)
 ([decision record](../decisions.md)).
 
-The report options require a [source build after 0.2.9](../development.md#install-from-a-checkout).
+Pietto 0.2.10 adds `--request` and `--fixed-member` for fixed reports.
 
 ## Command
 

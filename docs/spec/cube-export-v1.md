@@ -9,7 +9,7 @@ release notes. The [support matrix](support-matrix-v1.md#features-by-target)
 gives the tested versions. Pietto never connects to Cube or a database
 during export.
 
-The report options require a [source build after 0.2.9](../development.md#install-from-a-checkout).
+Pietto 0.2.10 adds `--request` and `--fixed-member` for fixed reports.
 
 ## Command
 

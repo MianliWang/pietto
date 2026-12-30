@@ -5,7 +5,7 @@
 Three orders are worth 100, 50 and 50. A report by shipping method
 shows 100 for AIR, 150 for RAIL and 50 without a method. Can you add
 those rows to get the total? Use the same measure in three requests to
-find out. Start in the repository root with the [0.2.9 wheel](../README.md#install).
+find out. Start in the repository root with the [0.2.10 wheel](../README.md#install).
 All commands below compile or inspect local files. You need no database.
 
 ### 1. Find the row that owns the amount (5 minutes)
@@ -277,8 +277,7 @@ the same division directly in the query would fail on zero.
 
 ### Export one report at its original grain
 
-This section requires a [local build](development.md#install-from-a-checkout)
-after 0.2.9. Use the same project and model declarations as above.
+Use Pietto 0.2.10 with the same project and model declarations as above.
 
 To export a member directly, name its module, model and member. These
 two examples give each order's share of all orders and the endpoints of

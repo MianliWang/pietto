@@ -327,7 +327,7 @@ The [alpha surfaces](compatibility-policy-v1.md#alpha-surfaces) include
 
 ### Project emission sessions
 
-In a source build after 0.2.9, use `--session` once with `emit-sql --project ROOT --format json` to
+In Pietto 0.2.10, use `--session` once with `emit-sql --project ROOT --format json` to
 compile repeatedly in one process. Keep the selector, `--all` or
 `--request FILE` and all other arguments fixed. Leave out `--output`
 and `--request -`. For example, from the repository root run
@@ -545,7 +545,7 @@ reason, or private diagnostic metadata.
 
 ## Emit-SQL Result
 
-A source build after 0.2.9 adds [offline warehouse targets](warehouse-sql-v1.md).
+Pietto 0.2.10 adds [offline warehouse targets](warehouse-sql-v1.md).
 Their verified documents have format `pietto.warehouse-sql.v1`. The
 existing failure and batch envelopes apply. Use `query` or `table` for
 a named selection and `preserve` for literals.

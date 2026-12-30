@@ -2,12 +2,12 @@
 
 ## Status
 
-Pietto 0.2.9 emits DuckDB query SQL for schema 2 and 4 projects. A
+Pietto 0.2.10 emits DuckDB query SQL for schema 2 and 4 projects. A
 single-file query cannot target DuckDB. [Change reports](cli-json-v1.md#emit-change)
 can target DuckDB from a file or a project. Pietto never applies a change.
 
 The alpha [`duckdb_arrow` route](#execute-api) runs one compiled project
-query in memory. Install `pietto[execute-duckdb]==0.2.9`. The wheel
+query in memory. Install `pietto[execute-duckdb]==0.2.10`. The wheel
 includes DuckDB 2.0.1 and the extra installs `pyarrow==27.0.0`.
 A separate Python `duckdb` package has no role in execution.
 

@@ -25,7 +25,7 @@ request in the emission document are kept alpha
 ([alpha surfaces](compatibility-policy-v1.md#alpha-surfaces)): a `0.2.x` release may add members, and
 each change is listed in the release notes.
 
-After 0.2.9 a local build can also emit [offline warehouse SQL](warehouse-sql-v1.md)
+Pietto 0.2.10 can also emit [offline warehouse SQL](warehouse-sql-v1.md)
 for direct model requests in the supported query subset. The same
 `request.sources` and `measures` rules apply.
 

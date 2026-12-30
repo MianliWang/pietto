@@ -309,7 +309,7 @@ the selected backend (`PIE-B1000`) can still refuse it.
 | `command` | string | Always `"emit-sql"` |
 | `ok` | Boolean | Computed using the rules below |
 | `path` | string or null | Input path, or `null` when unavailable |
-| `dialect` | string or null | Selected dialect. A single file accepts `"postgres"`, `"mysql"` or `"sqlite"` and, after 0.2.9, the [four offline warehouse targets](warehouse-sql-v1.md). An unsupported supplied value is preserved |
+| `dialect` | string or null | Selected dialect. A single file accepts `"postgres"`, `"mysql"` or `"sqlite"` and, from 0.2.10, the [four offline warehouse targets](warehouse-sql-v1.md). An unsupported supplied value is preserved |
 | `diagnostics` | array | Ordered parser, semantic, IR, and backend diagnostics |
 | `cli_errors` | array | Handled command, file, dialect, or output errors |
 | `artifacts` | array | SQL artifacts in backend order |

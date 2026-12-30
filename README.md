@@ -7,21 +7,23 @@
 
 [![CI](https://github.com/MianliWang/pietto/actions/workflows/ci.yml/badge.svg)](https://github.com/MianliWang/pietto/actions/workflows/ci.yml)
 ![Python 3.13 and 3.14](https://img.shields.io/badge/Python-3.13%20%7C%203.14-3776AB?logo=python&logoColor=white)
-![Package version 0.2.9](https://img.shields.io/badge/package-0.2.9-6f42c1)
+![Package version 0.2.10](https://img.shields.io/badge/package-0.2.10-6f42c1)
 
 Write typed queries with Python-style indentation. Pietto checks names,
 types and joins that can inflate totals, then emits SQL for PostgreSQL,
-MySQL, DuckDB or SQLite. A build from this checkout also compiles
-[read-only warehouse SQL](docs/spec/warehouse-sql-v1.md) for Snowflake,
-BigQuery, Trino and Redshift. That feature is newer than the 0.2.9 wheels.
+MySQL, DuckDB or SQLite. Pietto also compiles
+[read-only warehouse SQL](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/spec/warehouse-sql-v1.md)
+for Snowflake, BigQuery, Trino and Redshift offline. No live warehouse
+service has been verified.
 
 ## Install
 
-**Version 0.2.9, public alpha.** Install the [PyPI](https://pypi.org/project/pietto/)
-wheel in a standard CPython 3.13 or 3.14 virtual environment.
+**Version 0.2.10, public alpha.** When [PyPI](https://pypi.org/project/pietto/)
+lists the wheel for your platform, install it in a standard CPython
+3.13 or 3.14 virtual environment.
 
 ```bash
-python -m pip install "pietto==0.2.9"
+python -m pip install "pietto==0.2.10"
 pietto --version
 ```
 
@@ -32,8 +34,8 @@ This release has no PyPI source distribution.
 Without the pin, pip may select 0.2.3 on unsupported systems, including
 CPython 3.12 and free-threaded builds such as 3.14t. Windows support covers
 compilation on 3.13 only. The arm64 wheels are unverified.
-Check [platform support](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md#interpreters-and-platforms)
-and [upgrade steps](https://github.com/MianliWang/pietto/blob/main/docs/upgrading.md).
+Check [platform support](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/spec/support-matrix-v1.md#interpreters-and-platforms)
+and [upgrade steps](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/upgrading.md).
 
 ## Quick start
 
@@ -79,37 +81,37 @@ NULLs. With no amounts to sum, the total is 0.
 | 1 | 1200, 800 | 2 | 2000 |
 | 2 | None | 0 | 0 |
 
-[Try two mistakes](https://github.com/MianliWang/pietto/blob/main/examples/README.md#which-customers-should-stay)
+[Try two mistakes](https://github.com/MianliWang/pietto/blob/v0.2.10/examples/README.md#which-customers-should-stay)
 that drop customers or double-count credit.
 
 ## Next steps
 
-- [Try models in 15 minutes](https://github.com/MianliWang/pietto/blob/main/docs/models.md#try-models-in-15-minutes).
+- [Try models in 15 minutes](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/models.md#try-models-in-15-minutes).
   See why orders worth 200 can add up to 300 across shipping methods.
   Compare three requests offline, then compile the correct total.
-- [Run examples](https://github.com/MianliWang/pietto/tree/main/examples) for all four targets,
+- [Run examples](https://github.com/MianliWang/pietto/tree/v0.2.10/examples) for all four targets,
   including finite recursion and `emit-change` for reviewing DDL and DML.
   Pietto never applies those changes.
-- [Browse the guides](https://github.com/MianliWang/pietto/blob/main/docs/README.md)
+- [Browse the guides](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/README.md)
   for project contracts, dialect differences and Python execution. DuckDB
   requires a project. For Arrow, pandas and NumPy together, install
-  `pietto[arrow,interop-pandas,interop-numpy]==0.2.9`.
-  See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/main/docs/interop.md#installing)
+  `pietto[arrow,interop-pandas,interop-numpy]==0.2.10`.
+  See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/interop.md#installing)
   for the combined installation.
-- [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
-  cover model measures, SQL import, project sessions and changes to sums
-  and ordering. Run `pietto migrate --since 0.2.8 --list shop.pietto`
-  to review an older file.
-- [Review tools and MCP server](https://github.com/MianliWang/pietto/tree/main/tools/pietto-review)
+- [Release notes](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/release-notes.md)
+  cover incremental compilation, fixed reports, graph walks and offline
+  warehouse SQL. Recheck parameter slots for recursive queries before
+  supplying values.
+- [Review tools and MCP server](https://github.com/MianliWang/pietto/tree/v0.2.10/tools/pietto-review)
   are Linux experiments built separately from source. The installed
   `pietto import` command can convert supported SQL without those tools.
 
 ## License
 
-Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/main/LICENSE).
+Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/v0.2.10/LICENSE).
 Third-party material in the wheels and the source archive is listed
-in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md),
+in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/v0.2.10/THIRD_PARTY_NOTICES.md),
 with the original license texts in
-[LICENSES/](https://github.com/MianliWang/pietto/tree/main/LICENSES).
+[LICENSES/](https://github.com/MianliWang/pietto/tree/v0.2.10/LICENSES).
 The Pietto logo artwork in `docs/assets/brand/` is © Mianli Wang, all rights
 reserved, and is not covered by the MIT License that applies to the code.

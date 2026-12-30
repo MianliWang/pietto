@@ -1,7 +1,7 @@
 # Status
 
-Start with the [documentation guide](README.md). See the [0.2.9 release
-notes](release-notes.md) and [upgrade checklist](upgrading.md#moving-from-028-to-029).
+Start with the [documentation guide](README.md). See the [0.2.10 release
+notes](release-notes.md) and [upgrade checklist](upgrading.md#moving-from-029-to-0210).
 The [0.2.9 publication record](releases/0.2.9.md) lists the published files,
 checksums and verification results.
 
@@ -10,7 +10,8 @@ See the [support matrix](spec/support-matrix-v1.md) for current coverage.
 
 | Item | State |
 | --- | --- |
-| Repository package and CLI | `0.2.9` public alpha. The same four wheels are available on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.9) and [PyPI](https://pypi.org/project/pietto/0.2.9/). |
+| Repository package and CLI | `0.2.10` public alpha candidate. Publication of the four native wheels is pending. |
+| Latest published package | `0.2.9` public alpha. The same four wheels are available on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.9) and [PyPI](https://pypi.org/project/pietto/0.2.9/). |
 | VS Code extension | [Extension `0.5.0` at `e8fc0b5`](https://github.com/MianliWang/pietto-vscode-extension/commit/e8fc0b53edf386dffe37087a49ac68ebf96ababa) supports model navigation and request previews with Pietto `0.2.9`. Index advice and the [optional editor features](editor-lsp.md#optional-editor-features) need a newer compiler. See [editor setup](editor-lsp.md#the-pietto-extension-for-vs-code) and the [tested versions](spec/support-matrix-v1.md#features-by-target). |
 
 ## Recent milestones
@@ -22,7 +23,7 @@ the conditions for further work.
 | Work | Scope and evidence |
 | --- | --- |
 | Phases 84–87 | `COMPLETED / PUBLISHED` on `main`. See the audits for [package fetch and exports](phases/phase-84/completion-audit.md), [shared dependencies](phases/phase-85/completion-audit.md), [sparse COO](phases/phase-86/completion-audit.md) and [declared-key verification](phases/phase-87/completion-audit.md). |
-| Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. Version 0.2.9 enables [v2 rewrites](language.md#rewrite-rules) by default on PostgreSQL and MySQL. The checkout adds [offline index advice and statistics-based MySQL choices](spec/index-advice-v1.md). Join ordering remains open. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
+| Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. Version 0.2.9 enables [v2 rewrites](language.md#rewrite-rules) by default on PostgreSQL and MySQL. The 0.2.10 candidate adds [offline index advice and statistics-based MySQL choices](spec/index-advice-v1.md). Join ordering remains open. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
 | Phase89 | [Design and measurements](phases/phase-89/route.md) are on `main`. Each physical strategy needs a separate Gate 1 addendum. |
 | Phase90 | The [native implementation](phases/phase-90/completion-audit.md) became the sole compiler in `0.2.4`. |
 | Phases 91 and 93 | [Batch emission](phases/phase-91/completion-audit.md) reduces copying and repeated parsing. [Optional local reuse](../tools/pietto-review/CACHE.md) is separate from installed commands. [Two rewrite laws](phases/phase-93/completion-audit.md) have independent proofs under stated premises. |
@@ -32,11 +33,11 @@ the conditions for further work.
 | Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities, SQL compilation and selection of authorized model fields with per-request additivity. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
 
-## Additions in the source tree after `0.2.9`
+## Additions in the 0.2.10 candidate
 
-Use a [local build](development.md#install-from-a-checkout) for these
-features. The [review tools](../tools/pietto-review/README.md) build
-separately on Linux.
+See the [scope and evidence](spec/support-matrix-v1.md#changes-in-0210).
+The [review tools](../tools/pietto-review/README.md), including the MCP
+server, still require a separate Linux build.
 
 | Work | Scope and limits |
 | --- | --- |

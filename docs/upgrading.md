@@ -1,15 +1,16 @@
-# Upgrading to 0.2.9
+# Upgrading to 0.2.10
 
-Start with the [0.2.9 checklist](#moving-from-028-to-029). From `0.2.7`
-or earlier, also read [0.2.8's](#moving-from-027-to-028). From `0.2.6`
-or earlier, include [0.2.7's](#moving-from-026-to-027). If you use
-`0.2.2` through `0.2.5`, also review the items below it marked with
-versions newer than yours. Alpha releases can break compatibility.
+Start with the [0.2.10 checklist](#moving-from-029-to-0210). If you are
+skipping releases, also read the checklists for each version you skipped,
+including [0.2.9](#moving-from-028-to-029), [0.2.8](#moving-from-027-to-028)
+and [0.2.7](#moving-from-026-to-027). From `0.2.2` through `0.2.5`, also
+review the items below marked with versions newer than yours.
+Alpha releases can break compatibility.
 Check the [support matrix](spec/support-matrix-v1.md) for your platform,
 target and execution route.
 
 Use `pietto --version` in the shell. To identify the package installed for
-a specific Python interpreter, use its package metadata. Pietto 0.2.9
+a specific Python interpreter, use its package metadata. Pietto 0.2.10
 has no `pietto.__version__` attribute.
 
 ```sh
@@ -18,6 +19,42 @@ python -c "from importlib.metadata import version; print(version('pietto'))"
 
 The [release notes](release-notes.md) and
 [archive](release-notes-archive.md) give the full history.
+
+## Moving from 0.2.9 to 0.2.10
+
+Keep the original environment for [bundles and saved jobs](#bundles-saved-jobs-and-processes).
+Test the candidate in a fresh environment. After [publication](status.md),
+pin `pietto==0.2.10` with the [extras](execution.md#install) you use.
+Restart clients, check `pietto --version` and compile again from source.
+
+### Review the SQL and its inputs
+
+- For PostgreSQL and MySQL projects using `bind-safe`, match your values
+  to the new [`query.slots`](execution.md#values). The compiler now keeps
+  the depths and filters it generates for recursive walks in SQL. You can
+  still bind eligible literals in the surrounding query.
+- Compare rows and plans for grouped PostgreSQL queries, MySQL membership
+  tests, short [ASOF pages](language.md#backward-asof-join) and SQLite
+  lookups. Check declared keys against your data. SQL text, byte ranges
+  and proof records can change. If you supply [MySQL statistics](spec/index-advice-v1.md),
+  compare the plan with and without the snapshot.
+- When [importing grouped reports](import.md#choose-which-rows-survive-a-tie),
+  choose which rows to keep when a limit splits a tie. If the review
+  flags `quotient_places`, [compare exact results](import.md#compare-the-numbers)
+  for averages and division.
+
+### Check clients that read compiler output
+
+- In files, `explain` can now describe [joins](spec/semantic-metadata-artifact-v1.md#joined-relations),
+  local tables and recursive walks where it used to return `PIE-I1000`.
+  Check readers of `metadata.locals` and `metadata.walks`. For invalid
+  source, `PIE-P1000` messages and locations can change.
+- Model requests can include [`measures.rollups`](spec/project-cli-json-v2.md#adding-groups-in-a-model-request).
+  Recompute totals when groups overlap. Keep the original grain of a
+  [fixed report](models.md#export-one-report-at-its-original-grain) in dbt or Cube.
+- For the separate [Linux MCP server](../tools/pietto-review/MCP.md#try-the-protocol),
+  handle `-32602` for missing modern request metadata and `-32600` for a
+  legacy tool call before initialization completes. Both used to give `-32002`.
 
 ## Moving from 0.2.8 to 0.2.9
 
@@ -261,8 +298,8 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
 
 - **CPython 3.13 or later (`0.2.4`).** `0.2.4` dropped CPython 3.12, on
   which an installer may silently keep or pick `0.2.3`. Pin the version, as
-  in `python -m pip install "pietto==0.2.9"`, so that an install on an interpreter or
-  platform without a `0.2.9` wheel fails instead
+  in `python -m pip install "pietto==0.2.10"`, so that an install on an interpreter or
+  platform without a `0.2.10` wheel fails instead
   ([installing a release](project-package.md#installing-a-release)).
 - **Four native wheels and no sdist (`0.2.4`).** The wheels are for Linux
   x86-64 and aarch64 with glibc 2.28 or later, macOS arm64 11.0 or later
@@ -287,7 +324,7 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
   `interop-*` extra only its own library, so install an `interop-*` extra
   beside `arrow` ([Python interoperability](interop.md#installing)). Install
   each extra you use again with the new version, for example
-  `python -m pip install "pietto[execute-postgres]==0.2.9"`. `antlr4-python3-runtime`,
+  `python -m pip install "pietto[execute-postgres]==0.2.10"`. `antlr4-python3-runtime`,
   `psycopg`, `psycopg-binary`, `mysql-connector-python` and `duckdb` stay
   installed after an in-place upgrade. Check other packages before
   removing them.
@@ -461,11 +498,13 @@ On DuckDB [one `range` frame](release-notes.md#count-every-row-of-a-duckdb-range
 
 ## Staying on an older release
 
-`pip install "pietto==0.2.8"`, `"pietto==0.2.7"`, `"pietto==0.2.6"`, `"pietto==0.2.5"`, `"pietto==0.2.4"`, `"pietto==0.2.3"` or
+`pip install "pietto==0.2.9"`, `"pietto==0.2.8"`, `"pietto==0.2.7"`, `"pietto==0.2.6"`, `"pietto==0.2.5"`, `"pietto==0.2.4"`, `"pietto==0.2.3"` or
 `"pietto==0.2.2"`, with an extra as in
 `pip install "pietto[execute-postgres]==0.2.5"`, keeps that release's
-behaviour; `0.2.3` is the last release for CPython 3.12. Each release's own
-lists: `0.2.8`'s [checklist](#moving-from-027-to-028), `0.2.7`'s
+behaviour. `0.2.3` is the last release for CPython 3.12.
+
+See the checklists for [0.2.9](#moving-from-028-to-029) and
+[0.2.8](#moving-from-027-to-028), `0.2.7`'s
 [breaking changes](release-notes.md#breaking-changes-and-repairs-against-026)
 and [upgrading steps](release-notes.md#upgrading-from-026), `0.2.6`'s
 [breaking changes](release-notes.md#breaking-changes-and-repairs-against-025)

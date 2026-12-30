@@ -2,18 +2,18 @@
 
 ## Status
 
-Pietto 0.2.9 emits SQL for SQLite 3.53.1 from a schema 2 or 4 project.
+Pietto 0.2.10 emits SQL for SQLite 3.53.1 from a schema 2 or 4 project.
 See [admission](#admission) for project queries, [single files](#single-files)
 for the smaller single-file language and [change reports](cli-json-v1.md#emit-change)
 for SQL that Pietto never runs.
 
 The alpha [`sqlite_file` route](#execution) executes compiled project
-queries on one existing file. Install `pietto[arrow]==0.2.9`. Even a
+queries on one existing file. Install `pietto[arrow]==0.2.10`. Even a
 query that reads only [literal rows](#literal-relations-and-projected-inputs)
 needs a checked file. The route limits the file and its WAL to 128 MiB
 together. Review the [file checks and side effects](#attempt) before use.
 
-| Question | Scope in 0.2.9 |
+| Question | Scope in 0.2.10 |
 | --- | --- |
 | Which engine does the contract name? | SQLite `3.53.1`. A different release gives `PIE-B1003` `target_release_mismatch` at emission. |
 | Which builds were measured? | The [support matrix](support-matrix-v1.md#targets-and-accepted-releases) gives the source ID and distinguishes the interpreter's SQLite for SQL tests from the wheel's SQLite for execution. Both have 46 compile options. Their `COMPILER` entries differ. |
@@ -2274,8 +2274,8 @@ None, else `PIE-R1002` `premise_type_mismatch`), it checks in this order:
 Entering the handle, or the first `next()`, runs these steps within
 `limits.seconds` of its start. Each refusal is `AttemptFailed`:
 
-1. PyArrow matches the `arrow` extra, `pyarrow==27.0.0` in `0.2.9`
-   and `pyarrow==26.0.1` in `0.2.8` (`PIE-R2001`
+1. PyArrow matches the `arrow` extra, `pyarrow==27.0.0` in both `0.2.9`
+   and `0.2.10`, and `pyarrow==26.0.1` in `0.2.8` (`PIE-R2001`
    `dependency_missing`, `PIE-R2002` `pyarrow_version_mismatch`).
 2. Defences 1 and 6 and the file limit: the path, as the operating system
    reads it, is an existing regular file that is not empty and the same file

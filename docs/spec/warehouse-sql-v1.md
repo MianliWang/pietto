@@ -1,6 +1,6 @@
 # Offline SQL for Snowflake, BigQuery, Trino and Redshift
 
-**Source checkout, after 0.2.9.** These four targets compile read-only
+**Pietto 0.2.10.** These four targets compile read-only
 tables and queries. The compiler reads local files and explicit inputs.
 It never opens a warehouse connection, tests a credential, transfers rows
 or submits the result. No service version has been qualified. The
@@ -8,8 +8,8 @@ or submits the result. No service version has been qualified. The
 
 ## Try it
 
-Use a [local build](../development.md#install-from-a-checkout) from this
-checkout. In the [example](../../examples/projects/bigquery/sales.pietto)
+Install the [0.2.10 wheel](../../README.md#install).
+In the [example](../../examples/projects/bigquery/sales.pietto)
 the query `grouped` counts sales with known amounts and finds each
 region's largest amount and total. Run from the repository root.
 

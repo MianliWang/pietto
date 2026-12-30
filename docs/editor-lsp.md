@@ -240,8 +240,8 @@ not.
 
 ## Optional editor features
 
-These alpha features need a server built after the published `0.2.9`
-wheel and a client that asks for them during initialization. Check the
+These alpha features need the Pietto `0.2.10` server and a client that
+asks for them during initialization. Check the
 advertised capabilities when two builds have the same version number.
 
 - **Signature help.** Type `round(` or `quantile(` to see the parameter
@@ -434,11 +434,11 @@ the old entries. Open a saved request and run **Pietto: Preview Model
 Request SQL** to review the SQL and measure metadata without executing it.
 
 The `pietto.sqlDialect` setting covers PostgreSQL, MySQL, SQLite and, for
-projects, DuckDB. Use the CLI or Python with a [source build for warehouse
-SQL](spec/warehouse-sql-v1.md) for Snowflake, BigQuery, Trino or Redshift.
-Index advice and the [optional editor features](#optional-editor-features)
-also require a compiler built after `0.2.9`. The latter depend on what the
-client and server negotiate.
+projects, DuckDB. Use the Pietto `0.2.10` CLI or Python API to compile
+[warehouse SQL](spec/warehouse-sql-v1.md) for Snowflake, BigQuery, Trino
+or Redshift. Pietto `0.2.10` also adds index advice and
+[optional editor features](#optional-editor-features). The latter depend
+on what the client and server negotiate.
 
 The extension uses the [vocabulary file](#the-vocabulary-file-alpha) and
 tests the grammar against compiler examples. Its `model` snippet needs

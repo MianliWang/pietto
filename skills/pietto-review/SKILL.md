@@ -33,9 +33,9 @@ pietto emit-sql --project examples/projects/postgres --module main.pietto \
 
 For an explicit-module project, use `pietto capabilities` with the same
 project arguments as `emit-sql` to distinguish checking from SQL generation.
-The 0.2.9 wheel covers PostgreSQL, MySQL, SQLite and DuckDB. A local build
-after 0.2.9 also covers offline compilation for BigQuery, Snowflake, Trino
-and Redshift. Execution and readback are unsupported on those four.
+The 0.2.10 wheel covers PostgreSQL, MySQL, SQLite and DuckDB. It also
+compiles offline for BigQuery, Snowflake, Trino and Redshift. Execution
+and readback are unsupported on those four.
 With the local MCP tool, use the launcher's fixed selection and the
 available read-only tools. Default summaries omit file names, messages and suggestions.
 When the launcher offers `describe` and `compile_request`, use only the

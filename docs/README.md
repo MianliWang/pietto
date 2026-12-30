@@ -16,7 +16,7 @@ to read the guides, examples and reference in a browser without a server.
 | Move from one file to modules | [Projects and packages](project-package.md) · [Configuration](spec/pietto-config-v1.md) | [Bind a database contract](project-package.md#writing-a-contract-for-an-existing-database) |
 | Recompile after edits | [Incremental compilation and its limits](references/incremental-compilation.md) | Choose among editor synchronization, a project session and the Linux review cache. |
 | Select a database | [One payment report on four targets](payments/README.md) · [Feature overview](capabilities.md) | [Numbers and precision](numeric-types.md) · [Target versions and evidence](spec/support-matrix-v1.md#targets-and-accepted-releases) |
-| Compile warehouse SQL | [BigQuery example](spec/warehouse-sql-v1.md#try-it) · [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md#choose-the-target) | [Offline limits](spec/warehouse-sql-v1.md#limits-and-artifacts), source build only |
+| Compile warehouse SQL | [BigQuery example](spec/warehouse-sql-v1.md#try-it) · [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md#choose-the-target) | [Offline limits](spec/warehouse-sql-v1.md#limits-and-artifacts) · No live service has been verified. |
 | Investigate a refusal | [Check and emission by mode](capabilities.md) | [Check a project query against its target](spec/capability-report-v1.md) |
 | Review an expensive query | [Read candidate index keys](spec/index-advice-v1.md) | [When a MySQL lookup helps](spec/index-advice-v1.md#measurements) |
 | See what a column reads | [Column lineage](spec/lineage-v1.md) · [Readers of a field](project-package.md#column-lineage) | Lineage reports what the check resolved; it reads no database, and an emission contract only for physical names. |
@@ -44,8 +44,8 @@ integers while its sum exceeds the result type.
   The [support matrix](spec/support-matrix-v1.md) distinguishes a published
   file from a tested combination. The [0.2.9 record](releases/0.2.9.md)
   lists the four published wheels, their checksums and the checks they passed.
-- **Current checkout.** [Status](status.md) identifies the last publication.
-  [Pending notes](release-notes.d/) describe changes between releases.
+- **0.2.10 candidate.** [Status](status.md) distinguishes this candidate
+  from the published package. Start with the [upgrade checklist](upgrading.md#moving-from-029-to-0210).
   The Linux [review workspace](../tools/pietto-review/README.md) and
   [review skill](../skills/pietto-review/SKILL.md) are source-only.
 - **Contracts.** Use the [reference index](spec/README.md) and
