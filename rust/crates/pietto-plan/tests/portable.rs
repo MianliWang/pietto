@@ -869,7 +869,7 @@ fn portable_matches_oracle() {
 fn portable_fixture_matches_oracle() {
     let _floats = pietto_syntax::forge_float_literals::read();
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let dump = std::fs::read_to_string(fixtures.join("portable.jsonl")).expect("the fixture");
+    let dump = crate::vectors::stored("portable.jsonl.zst");
     compare(&dump, &|case| {
         let id = text(field(case, "id"));
         let name = id.rsplit_once('#').expect("an owner suffix").0;

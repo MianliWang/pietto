@@ -98,14 +98,7 @@ fn expected(case: &Value) -> String {
 
 #[test]
 fn ipc_frame_matches_oracle() {
-    let path = std::env::var("PIETTO_IPC_FRAME").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/ipc_frame.jsonl"
-        )
-        .into()
-    });
-    let dump = std::fs::read_to_string(&path).expect("the dump");
+    let dump = crate::vectors::oracle_text("PIETTO_IPC_FRAME", "ipc_frame.jsonl.zst");
     let (mut total, mut divergent, mut failures) = (0, 0, Vec::new());
     for line in dump.lines() {
         let case = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

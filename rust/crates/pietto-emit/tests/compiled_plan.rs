@@ -2,7 +2,7 @@
 //! `project_sql_plan.py:5748`), its verifier and the compiled requirement report against the
 //! oracle, over emit's real completion port.
 //!
-//! `tests/fixtures/compiled_plan.jsonl` (`tools/plan/dump_compiled_plan.py --every 10
+//! `tests/vectors/compiled_plan.jsonl.zst` (`tools/plan/dump_compiled_plan.py --every 10
 //! --max-bytes 40000`) holds golden compiled payloads with each step's outcome and the plan
 //! rendered as lines; `PIETTO_COMPILED_PLAN=<file>` runs a full dump instead. Each cell derives
 //! the unbound template (`derive_compiled_semantics(root, ())`), builds the IR and the plan,
@@ -431,10 +431,7 @@ fn cell(record: &Value) -> Vec<String> {
 
 #[test]
 fn compiled_plan_matches_the_oracle() {
-    let fixture = match std::env::var("PIETTO_COMPILED_PLAN") {
-        Ok(path) => std::fs::read_to_string(path).expect("vectors"),
-        Err(_) => include_str!("fixtures/compiled_plan.jsonl").to_owned(),
-    };
+    let fixture = crate::vectors::oracle_text("PIETTO_COMPILED_PLAN", "compiled_plan.jsonl.zst");
     // A cell that reaches a port body another lane has not ported yet (`todo!()`) waits: it is
     // counted by the panic's location, not failed.
     static PANICKED_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);

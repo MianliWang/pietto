@@ -64,14 +64,7 @@ fn errors_of(errors: &[Arc<c::InputError>]) -> Vec<(String, String, Option<Strin
 
 #[test]
 fn contract_checks_match_oracle() {
-    let path = std::env::var("PIETTO_CONTRACT_CHECKS").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/contract_checks.jsonl"
-        )
-        .to_owned()
-    });
-    let text = std::fs::read_to_string(&path).expect("cases");
+    let text = crate::vectors::oracle_text("PIETTO_CONTRACT_CHECKS", "contract_checks.jsonl.zst");
     let mut owners: IndexMap<(PyStr, String), Vec<i64>> = IndexMap::new();
     owners.insert(("m/a".into(), "s1".into()), vec![1]);
     owners.insert(("m/a".into(), "s2".into()), vec![2]);

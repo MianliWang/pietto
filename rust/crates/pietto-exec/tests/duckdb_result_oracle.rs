@@ -2,7 +2,6 @@
 //! `project_execution_reader.bind_duckdb_result` against the oracle: the cases of
 //! `tools/exec1/dump_duckdb_result.py` (oracle 191f0eed, PyArrow 26.0.1).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -270,8 +269,7 @@ fn batch_of(columns: &[Column], rows: &[&[Value]], schema: &Arc<Schema>) -> Reco
 
 #[test]
 fn duckdb_result_matches_the_oracle() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/duckdb_result.jsonl");
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::stored("duckdb_result.jsonl.zst");
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for line in data.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("JSON");

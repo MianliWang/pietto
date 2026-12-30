@@ -290,11 +290,7 @@ fn native_bindings_match_the_oracle() {
             .collect::<Vec<_>>()
     })
     .collect();
-    let path = std::env::var("PIETTO_NATIVE_BINDING").map_or_else(
-        |_| manifest.join("tests/fixtures/native_binding.jsonl"),
-        PathBuf::from,
-    );
-    let data = std::fs::read_to_string(path).expect("fixture");
+    let data = crate::vectors::oracle_text("PIETTO_NATIVE_BINDING", "native_binding.jsonl.zst");
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("native_binding");
     let _ = std::fs::remove_dir_all(&base);
     let (mut cases, mut failures) = (0, Vec::new());
@@ -1688,8 +1684,7 @@ fn execution_payloads_match_the_oracle() {
             .collect::<Vec<_>>()
     })
     .collect();
-    let data =
-        std::fs::read_to_string(manifest.join("tests/fixtures/payloads.jsonl")).expect("fixture");
+    let data = crate::vectors::stored("payloads.jsonl.zst");
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("payloads");
     let _ = std::fs::remove_dir_all(&base);
     let access = |family: &str| {

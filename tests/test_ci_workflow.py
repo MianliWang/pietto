@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -296,11 +297,10 @@ def test_native_checks_lint_test_duckdb_and_run_the_parse_oracle() -> None:
             'cargo test --locked --manifest-path "$manifest" --all-targets\n',
         ),
         "native_duckdb": (
-            "cargo test --locked -p pietto-drivers --features duckdb --lib --test duckdb_pending\n",
-            "cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle\n",
-            "cargo test --locked -p pietto-execution --features duckdb --lib\n",
-            "cargo test --locked -p pietto-execution --features duckdb --test integration "
-            "forge_l5fp_exec3::test_execution_api_duckdb_arrow\n",
+            "cargo test --locked -p pietto-drivers -p pietto-execution --features duckdb "
+            "--lib --test duckdb_pending --test duckdb_oracle\n",
+            "cargo test --locked -p pietto-drivers -p pietto-execution --features duckdb "
+            "--test integration forge_l5fp_exec3::test_execution_api_duckdb_arrow\n",
         ),
         "native_oracle": (
             "run: cargo test --locked -p pietto-cli-core --test portable_paths\n",
@@ -564,7 +564,7 @@ def test_native_builds_restore_two_cache_layers_that_no_pull_request_saves() -> 
     # Windows wheel restores the push's.
     assert names == {
         "native_lint": "lint",
-        "native_duckdb": "duckdb-o1",
+        "native_duckdb": "duckdb-o1-joint",
         "native_oracle": "oracle",
         "native_wheel_linux": "wheel-${{ env.IMAGE }}",
         "native_wheel": "wheel",
@@ -655,9 +655,79 @@ def test_native_builds_restore_two_cache_layers_that_no_pull_request_saves() -> 
         assert line in steps[4]
     # The tests' scratch under rust/target/tmp leaves before the third-party layer is saved.
     assert "\n        rm -rf rust/target/tmp  #" in steps[2]
+    trim = steps[2].index('"$PY" -I scripts/ci_rust_cache.py --trim-deps\n')
+    assert trim < steps[2].index("rm -rf rust/target/*/build/pietto-")
     for text in (restore_action, save_action):
         lowered = text.lower()
         assert not [f for f in FORBIDDEN if f in lowered] and "token" not in lowered
+
+
+def test_rust_cache_omits_only_exports_linked_to_pietto_builds(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", "")  # ar is optional
+    target = tmp_path / "rust/target"
+    for crate, binary, profile in (
+        ("pietto-cli-core", "pietto", target / "debug"),
+        ("pietto-native", "lib_native.so", target / "arm/release"),
+    ):
+        out = profile / "build" / crate / "unit/out"
+        out.mkdir(parents=True)
+        (out / binary).write_bytes(b"tool")
+        (profile / binary).hardlink_to(out / binary)
+        # Cargo's dep-info at the profile root is a separate file.
+        (profile / "binary.d").write_bytes(b"info")
+        (out / "binary.d").write_bytes(b"info")
+        assert ci_rust_cache.trim_deps() == (1, len(b"tool"))
+        assert not (profile / binary).exists()
+        assert (out / binary).read_bytes() == b"tool"
+        assert (profile / "binary.d").read_bytes() == b"info"
+        assert (out / "binary.d").read_bytes() == b"info"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("ar"), reason="GNU ar fixture"
+)
+def test_duckdb_cache_keeps_archives_and_objects_still_needed(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "rust/target"
+    native = target / "debug/build/libduckdb-sys/one/out"
+    cross = target / "arm/release/build/libduckdb-sys/two/out"
+    thin = target / "release/build/libduckdb-sys/three/out"
+    unrelated = target / "debug/build/other/one/out"
+    for folder in (native, cross, thin, unrelated):
+        folder.mkdir(parents=True)
+        (folder / "part.o").write_bytes(b"archived")
+        (folder / "other.o").write_bytes(b"separate")
+        (folder / "bindgen.rs").write_bytes(b"bindings")
+        archive = (
+            "libduckdb_static_extension_autoregister.a"
+            if folder == cross
+            else "libduckdb.a"
+        )
+        subprocess.run(
+            ["ar", "rcS", archive, "part.o"],
+            cwd=folder,
+            check=True,
+        )
+    (native.parent.parent / "link").symlink_to(
+        unrelated.parent, target_is_directory=True
+    )
+    # Even a member in libduckdb.a must remain if a thin archive refers to it.
+    subprocess.run(
+        ["ar", "rcST", "libduckdb_static_extension_autoregister.a", "part.o"],
+        cwd=thin,
+        check=True,
+    )
+    before = {p: p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    assert ci_rust_cache.trim_deps() == (2, 2 * len(b"archived"))
+    assert ci_rust_cache.trim_deps() == (0, 0)
+    for folder in native, cross:
+        del before[folder / "part.o"]
+    assert {p: p.read_bytes() for p in target.rglob("*") if p.is_file()} == before
 
 
 def test_rust_cache_dates_back_each_layers_files_and_deletes_stale_builds(

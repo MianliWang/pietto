@@ -26,7 +26,7 @@ fn text(value: Option<&Json>) -> Option<String> {
 
 #[test]
 fn blocker_suggestions_match_the_oracle() {
-    let data = include_str!("fixtures/suggestions.vectors");
+    let data = crate::vectors::stored("suggestions.vectors.zst");
     let _quiet = crate::thread_hook::thread_panic_hook(|_| {});
     let mut cases = 0;
     for raw in data.lines() {

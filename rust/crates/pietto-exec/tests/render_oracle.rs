@@ -568,8 +568,7 @@ fn render_matches_the_oracle() {
             .collect::<Vec<_>>()
     })
     .collect();
-    let data =
-        std::fs::read_to_string(manifest.join("tests/fixtures/render.jsonl")).expect("fixture");
+    let data = crate::vectors::stored("render.jsonl.zst");
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("render");
     let _ = std::fs::remove_dir_all(&base);
     let clock = PyValue::Str(PyStr::from(CLOCK));

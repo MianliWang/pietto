@@ -510,14 +510,11 @@ fn operation_reply(r: &pietto_execution::execution::_workspace::OperationReply) 
 fn save_registrations_match_the_oracle() {
     use pietto_execution::execution::_workspace;
     use std::ops::ControlFlow;
-    let path = std::env::var("PIETTO_SAVE_VECTORS").unwrap_or_else(|_| {
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/save.vectors").to_owned()
-    });
     let projects = projects::Projects::read();
     let work = std::path::PathBuf::from(concat!(env!("CARGO_TARGET_TMPDIR"), "/save-work"));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
-    let vectors = std::fs::read_to_string(&path).unwrap();
+    let vectors = crate::vectors::oracle_text("PIETTO_SAVE_VECTORS", "save.vectors.zst");
     let supported: Vec<CompiledValue> = (VERSIONS.iter())
         .map(|v| CompiledValue::Int(*v))
         .chain([CompiledValue::Str("0".repeat(64))])

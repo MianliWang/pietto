@@ -1060,16 +1060,15 @@ jobs:
       - name: Restore the build cache
         uses: ./.github/actions/rust-cache/restore
         with:
-          name: duckdb-o1
+          name: duckdb-o1-joint
       - name: Test the DuckDB route with its engine
-        # The test jobs build without the duckdb feature (DuckDB's C++ is a long build);
-        # these targets and pietto-execution's DuckDB unit tests need it.
+        # Select both packages in each invocation so Cargo can reuse the same
+        # driver and DuckDB Rust libraries. Only the integration binary needs
+        # a name filter. Both unit suites and both dedicated tests run in full.
         working-directory: rust
         run: |
-          cargo test --locked -p pietto-drivers --features duckdb --lib --test duckdb_pending
-          cargo test --locked -p pietto-execution --features duckdb --test duckdb_oracle
-          cargo test --locked -p pietto-execution --features duckdb --lib
-          cargo test --locked -p pietto-execution --features duckdb --test integration forge_l5fp_exec3::test_execution_api_duckdb_arrow
+          cargo test --locked -p pietto-drivers -p pietto-execution --features duckdb --lib --test duckdb_pending --test duckdb_oracle
+          cargo test --locked -p pietto-drivers -p pietto-execution --features duckdb --test integration forge_l5fp_exec3::test_execution_api_duckdb_arrow
       - name: Save the build cache
         uses: ./.github/actions/rust-cache/save
 

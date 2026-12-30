@@ -36,20 +36,79 @@ it, and a test that makes its directory there with create_dir fails with ENOENT 
 test happened to make the parent first.
 
 Usage: ci_rust_cache.py DEPS_MANIFEST OWN_MANIFEST  (an empty or missing manifest, a layer
-not restored, dates none of its files back). Runs from the repository root, with the
-runner's Python.
+not restored, dates none of its files back). Before saving a new third-party layer,
+ci_rust_cache.py --trim-deps omits duplicate outputs from it.
+Runs from the repository root, with the runner's Python.
 """
 
 from __future__ import annotations
 
 import glob
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
 
 OLD = 946684800  # 2000-01-01T00:00:00Z
+
+
+def _archived_objects(out: Path, ar: str) -> set[bytes]:
+    members: set[bytes] = set()
+    for archive in out.glob("*.a"):
+        if (
+            archive.name
+            not in ("libduckdb.a", "libduckdb_static_extension_autoregister.a")
+            or archive.is_symlink()
+            or not archive.is_file()
+        ):
+            return set()
+        with archive.open("rb") as stream:
+            # A thin archive may refer to a member of the other library.
+            if stream.read(8) != b"!<arch>\n":
+                return set()
+        listing = subprocess.run([ar, "t", archive], capture_output=True)
+        if listing.returncode:
+            return set()
+        members.update(listing.stdout.splitlines())
+    return members
+
+
+def trim_deps() -> tuple[int, int]:
+    """Omit duplicate files before the two build layers are separated."""
+    ar = shutil.which("ar")
+    duplicates: set[Path] = set()
+    for layout in ("*", "*/*"):
+        for build in Path("rust/target").glob(f"{layout}/build"):
+            # Cargo recreates the profile's hard links even on a fresh build.
+            for crate in ("pietto-cli-core", "pietto-native"):
+                for src in build.glob(f"{crate}/*/out/*"):
+                    export = build.parent / src.name
+                    if (
+                        export.is_file()
+                        and not export.is_symlink()
+                        and src.resolve() == src.absolute()
+                        and export.samefile(src)
+                    ):
+                        duplicates.add(export)
+            if ar is None:
+                continue
+            for out in build.glob("libduckdb-sys/*/out"):
+                if out.resolve() != out.absolute():
+                    continue
+                members = _archived_objects(out, ar)
+                duplicates.update(
+                    obj
+                    for obj in out.glob("*.o")
+                    if os.fsencode(obj.name) in members
+                    and not obj.is_symlink()
+                    and obj.is_file()
+                )
+    size = sum(path.stat().st_size for path in duplicates)
+    for path in duplicates:
+        path.unlink()
+    return len(duplicates), size
 
 
 def entries(manifest: str) -> set[bytes]:
@@ -140,4 +199,10 @@ def main(deps: str, own: str) -> None:
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    if sys.argv[1:] == ["--trim-deps"]:
+        count, size = trim_deps()
+        print(
+            f"omitted {count} duplicate files ({size} bytes) from the third-party layer"
+        )
+    else:
+        main(*sys.argv[1:3])

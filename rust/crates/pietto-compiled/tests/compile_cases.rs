@@ -1,6 +1,6 @@
 //! The public `compile_query` cases l3native found outside the corpus (D-L3N-1, D-L3N-2):
-//! `fixtures/cases/<n>/` holds the project, `call.json` (compile_query's keywords) and the pure
-//! install's bundle payload (`vpure.bundle`, Pietto 0.2.3). Each project is emitted again in
+//! Each `fixtures/cases/<n>/call.json` holds the keywords of one call. Calls can share a
+//! project and the pure install's bundle payload (`vpure.bundle`, Pietto 0.2.3). Each call emits in
 //! Rust (`emit_project_as_main`, as `emit_live`) and `build_compiled` must give the oracle's
 //! payload bytes, compiled with the oracle's compatibility value (read from that payload). The
 //! root is then lowered as `prepare_compiled_template` does (`emit_compiled` over its slot
@@ -50,9 +50,8 @@ fn rendered(error: SchemaError) -> String {
 }
 
 /// The payload and template SQL of one case, or the failure as the compiled path names it.
-fn compile(dir: &std::path::Path, bundle: &Json) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let call = std::fs::read_to_string(dir.join("call.json")).expect("call.json");
-    let call = loads(&PyStr::from(call.as_str()), &mut Hooks::default()).expect("call");
+fn compile(dir: &std::path::Path, call: &str, bundle: &Json) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let call = loads(&PyStr::from(call), &mut Hooks::default()).expect("call");
     let kwargs = get(&call, "kwargs").expect("kwargs");
     let word = |key: &str| get(kwargs, key).map(text);
     let policy = word("literal_policy").unwrap_or_else(|| "preserve".to_owned());
@@ -145,13 +144,17 @@ fn compile_query_cases_give_the_oracle_payload() {
         .collect();
     names.sort_unstable();
     let mut failures = Vec::new();
-    for n in &names {
-        let dir = cases.join(n.to_string());
+    for &n in &names {
+        let call = std::fs::read_to_string(cases.join(n.to_string()).join("call.json"))
+            .expect("call.json");
+        // The three paired-bundle refusal tests use case 8's project, payload and SQL.
+        let fixture = if matches!(n, 10..=12) { 8 } else { n };
+        let dir = cases.join(fixture.to_string());
         let expected = std::fs::read(dir.join("vpure.bundle")).expect("vpure.bundle");
         let bundle = std::str::from_utf8(&expected).expect("utf-8");
         let bundle = loads(&PyStr::from(bundle), &mut Hooks::default()).expect("bundle");
         let sql = std::fs::read(dir.join("vpure.sql")).expect("vpure.sql");
-        match compile(&dir, &bundle) {
+        match compile(&dir, &call, &bundle) {
             Ok((found, rust_sql)) if found == expected && rust_sql == sql => {}
             Ok((found, rust_sql)) if found == expected => failures.push(format!(
                 "case {n}: template SQL\n  rust:   {}\n  oracle: {}",

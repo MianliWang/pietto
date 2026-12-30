@@ -170,8 +170,7 @@ fn payload(
 #[test]
 fn retained_components_match_the_oracle() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data =
-        std::fs::read_to_string(manifest.join("tests/fixtures/retained.jsonl")).expect("fixture");
+    let data = crate::vectors::stored("retained.jsonl.zst");
     let compatibility = compatibility(&manifest);
     let (mut equal, mut failures) = (0, Vec::new());
     let mut pending: BTreeMap<String, usize> = BTreeMap::new();

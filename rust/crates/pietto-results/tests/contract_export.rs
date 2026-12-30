@@ -275,14 +275,7 @@ fn run(case: &Value) -> Vec<String> {
 
 #[test]
 fn contract_export_matches_oracle() {
-    let path = std::env::var("PIETTO_CONTRACT_EXPORT").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/contract_export.jsonl"
-        )
-        .into()
-    });
-    let dump = std::fs::read_to_string(&path).expect("the dump");
+    let dump = crate::vectors::oracle_text("PIETTO_CONTRACT_EXPORT", "contract_export.jsonl.zst");
     // An upstream `todo!()` is an unreached case here, not a failure of this crate; the hook
     // keeps where it panicked.
     static WHERE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());

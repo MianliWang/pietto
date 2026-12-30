@@ -31,7 +31,10 @@ runs:
     - name: Keep only the third-party build and record the rust/ tree it read
       if: github.event_name != 'pull_request' && env.RUST_CACHE_DEPS_HIT != 'true'
       shell: bash
+      env:
+        PY: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
       run: |
+        "$PY" -I scripts/ci_rust_cache.py --trim-deps
         rm -rf rust/target/*/build/pietto-* rust/target/*/build/pyvalue rust/target/*/*/build/pietto-* rust/target/*/*/build/pyvalue rust/target/rust-cache-own.manifest
         rm -rf rust/target/tmp  # the tests' scratch (CARGO_TARGET_TMPDIR), never a build
         git ls-files --stage -z -- rust > rust/target/rust-cache-deps.manifest

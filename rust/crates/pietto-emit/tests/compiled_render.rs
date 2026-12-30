@@ -1,7 +1,7 @@
 //! Differential test of `render_row_sql` over a compiled query (py line 2052: `_Writer` on a
 //! `CompiledPreparedEmission`), against the oracle.
 //!
-//! `tests/fixtures/compiled_render.jsonl` (`tools/emit2/dump_compiled_render.py`) holds each
+//! `tests/vectors/compiled_render.jsonl.zst` (`tools/emit2/dump_compiled_render.py`) holds each
 //! golden compiled payload whose plan verifies and has a VALUES or table-function record; each
 //! record's unit (`build_compiled_unit`, as `compiled_units.rs` builds it) is rendered alone as a
 //! `CompiledSQLQuery` over a request with the payload's premises and no sources, bindings or
@@ -291,12 +291,8 @@ fn lines(raw: &str) -> Vec<String> {
 
 #[test]
 fn compiled_render_matches_the_oracle() {
-    let full = std::env::var("PIETTO_COMPILED_RENDER")
-        .ok()
-        .map(|path| std::fs::read_to_string(path).expect("PIETTO_COMPILED_RENDER"));
-    let fixture = full
-        .as_deref()
-        .unwrap_or(include_str!("fixtures/compiled_render.jsonl"));
+    let fixture =
+        crate::vectors::oracle_text("PIETTO_COMPILED_RENDER", "compiled_render.jsonl.zst");
     let (mut checked, mut mismatched) = (0, Vec::new());
     for (index, line) in fixture.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("fixture line");

@@ -274,14 +274,7 @@ fn outcome(result: Result<Value, Raise>) -> Value {
 
 #[test]
 fn arrow_value_laws_match_oracle() {
-    let path = std::env::var("PIETTO_ARROW_VALUES").unwrap_or_else(|_| {
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/arrow_values.jsonl"
-        )
-        .into()
-    });
-    let dump = std::fs::read_to_string(&path).expect("the dump");
+    let dump = crate::vectors::oracle_text("PIETTO_ARROW_VALUES", "arrow_values.jsonl.zst");
     let (mut equal, mut total) = (0, 0);
     let mut failures = Vec::new();
     for line in dump.lines() {

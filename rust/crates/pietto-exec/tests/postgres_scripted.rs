@@ -2529,7 +2529,7 @@ fn view_answers(answers: &mut Vec<Answer>, filters: bool) {
 }
 
 /// What the catalog of PostgreSQL 18.7 answers of the views, the materialized views and the
-/// generated columns of `fixtures/postgres_views.json`, each with what a route says of it.
+/// generated columns of `vectors/postgres_views.json.zst`, each with what a route says of it.
 struct Captured {
     release: String,
     /// Its name, its OID, the verdict and the function or the operator that the refusal names.
@@ -2562,7 +2562,7 @@ fn captured() -> &'static Captured {
         other => text(&string(other)),
     };
     CAPTURED.get_or_init(|| {
-        let document = PyStr::from(include_str!("fixtures/postgres_views.json"));
+        let document = PyStr::from(crate::vectors::stored("postgres_views.json.zst"));
         let document = pyvalue::json_read::loads(&document, &mut Default::default());
         let Ok(Value::Object(members)) = document else {
             panic!("an object")

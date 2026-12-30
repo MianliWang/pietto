@@ -700,7 +700,11 @@ with the DuckDB feature's two test targets and DuckDB unit tests on Linux in a
 job of their own, and the parity harness and the in-tree comparison on each
 platform's wheel, with its exec cells but on Windows. A shard builds once, and
 `scripts/ci_rust_tests.py` runs its slowest test binaries beside its other
-tests, unit tests and doc tests. Its native jobs build on a two-layer cache,
+tests, unit tests and doc tests. Both invocations of the Linux DuckDB job
+select `pietto-drivers` and `pietto-execution` together so Cargo can reuse
+their dependencies. Only the Arrow integration run filters by test name.
+
+The native jobs build on a two-layer cache,
 `.github/actions/rust-cache` (PL.153 (4)): the third-party crates' build,
 keyed by the job, the runner, the month, the toolchain, `rust/Cargo.lock`,
 `rust/Cargo.toml`, `rust/.cargo/config.toml` and `rust/vendor/`, and Pietto's
@@ -715,7 +719,13 @@ only ones that build macOS; a pull request only restores, and no release or
 Gate 2 build reads a cache. Each saving run looks the third-party layer it hit
 up again when its job ends, so that GitHub's evictions, least recently used
 first, take the Pietto layers the run supersedes before a third-party layer it
-still uses.
+still uses. Before saving a new third-party layer, `ci_rust_cache.py` omits
+the hard links Cargo places in the profile directory for Pietto's CLI and
+native extension. Cargo recreates those links from the Pietto layer even
+when it has nothing to compile. With `ar` available, the script also omits
+loose DuckDB objects listed in the static libraries. It keeps the objects
+if an archive is thin or cannot be listed.
+
 The Linux wheel that natural CI's Linux jobs install, `Qualified 3.13` and
 the Linux comparison among them, is built by the release recipe in the
 release's pinned image, so that its bundled SQLite is the qualified build

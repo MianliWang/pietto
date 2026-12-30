@@ -224,7 +224,7 @@ fn call(f: &str, a: &[Value]) -> Option<String> {
 #[test]
 fn emission_parameters_match_the_oracle() {
     let _floats = pietto_syntax::forge_float_literals::read();
-    let text = include_str!("fixtures/emission_parameters.jsonl");
+    let text = crate::vectors::stored("emission_parameters.jsonl.zst");
     let (mut equal, mut skipped, mut failures) = (0, 0, Vec::new());
     for line in text.lines() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("a record");
@@ -425,14 +425,8 @@ mod chains {
     #[test]
     fn constant_chains_match_the_oracle() {
         let _floats = pietto_syntax::forge_float_literals::read();
-        let owned;
-        let text_all = match std::env::var("PIETTO_PLAN_CHAINS") {
-            Ok(path) => {
-                owned = std::fs::read_to_string(path).expect("chains file");
-                owned.as_str()
-            }
-            Err(_) => include_str!("fixtures/constant_chains.jsonl"),
-        };
+        let text_all =
+            crate::vectors::oracle_text("PIETTO_PLAN_CHAINS", "constant_chains.jsonl.zst");
         let ast = Ast::new();
         let (mut cells, mut failures) = (0, Vec::new());
         for line in text_all.lines() {

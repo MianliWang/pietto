@@ -3,7 +3,7 @@
 //! fmt/migrate test strings, their variants and line deletions), the formatted or migrated
 //! source, the diagnostics' `repr`s and a refusal's message equal the oracle's.
 //!
-//! `tests/fixtures/fmtmig-tests-0.2.3.jsonl` freezes the same vectors for every source the 0.2.3
+//! `tests/vectors/fmtmig-tests-0.2.3.jsonl.zst` freezes the same vectors for every source the 0.2.3
 //! `test_parser_source_migration.py` and `test_parser_format.py` handed to `migrate_source` or
 //! `format_source` (absolute paths cut to their file name); it runs without the oracle. The full
 //! dump is the in-tree 0.2.3 recording `tests/vectors/fmtmig.jsonl.zst` unless the variable is set.
@@ -164,13 +164,7 @@ fn sources_match_the_oracle() {
 
 #[test]
 fn the_fmt_and_migrate_test_sources_match_the_frozen_oracle() {
-    check(
-        std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/fmtmig-tests-0.2.3.jsonl"
-        ))
-        .expect("the oracle file"),
-    );
+    check(vectors::stored("fmtmig-tests-0.2.3.jsonl.zst"));
 }
 
 fn check(oracle: String) {

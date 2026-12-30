@@ -594,9 +594,7 @@ fn bound(
 #[test]
 fn guarded_binding_matches_the_oracle() {
     let _floats = pietto_syntax::forge_float_literals::read();
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let data = std::fs::read_to_string(manifest.join("tests/fixtures/guard_binding.jsonl"))
-        .expect("fixture");
+    let data = crate::vectors::stored("guard_binding.jsonl.zst");
     let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("guard_binding");
     let _ = std::fs::remove_dir_all(&base);
     let (mut templates, mut cases, mut failures) = (0, 0, Vec::new());

@@ -2,7 +2,7 @@
 //! `acquire_scalar_meaning`, `verify_scalar_meaning`, py lines 117-237, and
 //! `_compiled_output_entry`, py line 498) over the verified compiled plan, against the oracle.
 //!
-//! `tests/fixtures/compiled_meaning.jsonl` (`tools/emit2/dump_compiled_meaning.py`) holds the
+//! `tests/vectors/compiled_meaning.jsonl.zst` (`tools/emit2/dump_compiled_meaning.py`) holds the
 //! golden compiled payloads whose bundle has an entry or whose ports reach a meaning or a
 //! refusal, and the 25 shortest others: the bundle the compiled sources give, then each port's
 //! output entry without a bundle and, when one was acquired, with it. A port of `union all` has
@@ -152,7 +152,7 @@ fn lines(raw: &str) -> Vec<String> {
 
 #[test]
 fn compiled_meaning_matches_the_oracle() {
-    let fixture = include_str!("fixtures/compiled_meaning.jsonl");
+    let fixture = crate::vectors::stored("compiled_meaning.jsonl.zst");
     let (mut checked, mut mismatched) = (0, Vec::new());
     for (index, line) in fixture.lines().enumerate() {
         let record = loads(&PyStr::from(line), &mut Hooks::default()).expect("fixture line");
