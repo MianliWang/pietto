@@ -132,6 +132,7 @@ or service settings offline.
 - Use inner, cross, left, right or full joins. An outer join needs a
   direct equality between the two inputs, alone or under `and`.
   A self-join keeps separate bindings for the two uses of the table.
+  For the last eligible match by date, use a [backward ASOF join](#backward-asof-joins).
 - Group by columns. Use `count()`, `count(field)`, single-argument
   `count_distinct`, `min` and `max` of integers, specified decimals or dates,
   and [integer totals](#integer-totals) over columns or conditional weights.
@@ -140,7 +141,8 @@ or service settings offline.
 - Sort by fields or projected names. SQL spells out the position of
   NULLs. Sort on enough keys to resolve ties when taking a page.
   Use a constant `limit` of at most 2,147,483,647.
-- Project [ranking windows](#ranking-windows) over ordered columns.
+- Use [windows](#ranking-windows) to rank rows, inspect neighbors and
+  calculate moving totals. Filter window results with `qualify`.
 - A reader of an earlier relation uses a CTE. A statement has at most
   64 steps, 32 joins and 1,024 projections per step, and at most 1,000,000
   bytes of SQL. Expression and project limits can cause an earlier refusal.
@@ -156,6 +158,30 @@ conversions are [Snowflake TO_BINARY](https://docs.snowflake.com/en/sql-referenc
 and [Redshift TO_VARBYTE](https://docs.aws.amazon.com/redshift/latest/dg/r_TO_VARBYTE.html).
 Text literals containing punctuation, backslashes or non-ASCII characters
 use hex encoding of their UTF-8 bytes. NUL and literals over 16 KiB are refused.
+
+## Backward ASOF joins
+
+Use one `asof left join` or `asof inner join` to a stored table with one
+to 32 direct equality keys and a pair of `Date` fields. Each key
+must have the same type on both sides. Declare the
+[required unique key](../language.md#backward-asof-join) on the right.
+For example, give `prices` the key `unique(product_id, valid_from)` and write
+
+```pietto
+query order_prices:
+    from orders
+    let price = prices
+    asof left join price on orders.product_id == price.product_id and orders.ordered_at >= price.valid_from
+    select order_id = orders.id, price_cents = price.amount_cents
+```
+
+For each key the SQL finds the distinct non-NULL start dates and uses
+`LEAD` to find the next start, if any. The order date must fall on or
+after the start and strictly before the next one. A second read joins
+the selected date and keys back to the prices. It preserves the
+multiplicity of both inputs, including ties if the stored data breaks
+the declared key. A NULL key or date never matches. A left join keeps
+orders with no applicable price. An inner join discards them.
 
 ## Literal graphs
 
@@ -208,8 +234,8 @@ dropped by `having` or `limit`.
 
 ## Ranking windows
 
-Select `row_number()`, `rank()` or `dense_rank()` with an inline
-`window(...)`. Order by one or more columns and optionally partition
+Select `row_number()`, `rank()`, `dense_rank()` or `ntile(n)` with an inline
+`window(...)` or a named window. Order by one or more columns and optionally partition
 by columns. The [usual tie rules](../language.md#rows-that-tie-in-an-order)
 apply. For example, with a unique `id`, use
 `seq = row_number() window(partition by region order by amount desc, id)`.
@@ -227,15 +253,107 @@ Another join can multiply the input and discards the bound. A `limit`
 on the ranking query itself applies too late. This narrower bound does
 not apply to `row_number()` or `dense_rank()`.
 
+## Navigation, aggregates and window filters
+
+Use `lag(field)` and `lead(field)` to visit the previous or next row.
+The optional second argument is an offset from zero to 2,147,483,647.
+The optional third argument is `None` or an integer, Boolean or text
+literal of the field's type. This default applies only when the row is
+absent. A NULL value in an existing row stays NULL.
+[Redshift LAG](https://docs.aws.amazon.com/redshift/latest/dg/r_WF_LAG.html)
+has two arguments, so the SQL checks for a missing row with a second
+window over a non-NULL constant.
+
+Use `first_value(field)`, `last_value(field)` or `nth_value(field, n)`
+for a value inside a frame. These calls need an order. Navigation keeps
+NULLs and counts positions from the start. Positions and `ntile` counts
+are integers from one to 2,147,483,647.
+[Snowflake NTH_VALUE](https://docs.snowflake.com/en/sql-reference/functions/nth_value)
+has a maximum position of 1,000.
+
+For aggregate windows use `count()`, `count(field)`, `sum` of an integer
+field, or `min` and `max` of an integer, specified decimal or date field.
+The [integer total](#integer-totals) rules apply to each frame, including
+the zero result for an empty or all-NULL frame.
+
+```pietto
+query neighbors:
+    from sales
+    let w = window(partition by active order by id)
+    let around = window(partition by active order by id rows between 1 preceding and 1 following)
+    select:
+        id
+        seq = row_number() window w
+        prior = lag(amount, 1, 0) window w
+        total = sum(amount) window around
+    qualify seq <= 3
+    order by id
+```
+
+Here `id` must resolve ties in each partition. The total for row three
+includes row four when it exists. The compiler applies `qualify` after
+the windows and before `distinct`, the final sort and the limit. A
+window used only in the predicate stays out of the result columns.
+The SQL uses an outer `WHERE` for all four targets.
+
+- Use `rows` with an order and constant offsets from zero to
+  2,147,483,647. A whole-partition frame also works without an order
+  for aggregates. Frame exclusions other than `no others` are refused.
+- Without an explicit frame, aggregate and frame navigation windows
+  include rows from the start through the current row and its peers.
+  With no order every row is a peer. Offset-free `groups` and `range`
+  have the same peer boundaries. Whole partitions use `ROWS` when ordered.
+- For a partial peer frame, [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/window-function-calls)
+  needs one numeric order key.
+  [Snowflake](https://docs.snowflake.com/en/sql-reference/functions-window-syntax)
+  and [Trino](https://trino.io/docs/current/functions/window.html) use
+  explicit `RANGE`. For [Redshift](https://docs.aws.amazon.com/redshift/latest/dg/c_Window_functions.html),
+  choose an explicit `rows` frame or the whole partition.
+
+## Query parameters
+
+In an explicit-module project, declare typed inputs in the
+[query header](../language.md#query-header-parameters-in-explicit-module-projects).
+Use `Int`, `Bool`, `Text` or `Date`, optionally nullable. Every declaration
+needs a supported type, including unused parameters. For example,
+
+```pietto
+query recent(low: Int, enabled: Bool):
+    from sales
+    where id >= low and active == enabled
+    select id, cutoff = low
+    order by id
+```
+
+Read these parameters in projections and comparisons. Use constants
+for limits, frame offsets and navigation arguments. An SQL placeholder
+represents one emitted read. Read `parameter_uses` in SQL order, even
+when the same parameter appears several times. In the example the
+declaration ordinals are `0, 0, 1` and the server indices are `1, 2, 3`.
+
+- [BigQuery](https://docs.cloud.google.com/bigquery/docs/parameterized-queries),
+  [Snowflake](https://docs.snowflake.com/en/sql-reference/bind-variables)
+  and [Trino](https://trino.io/docs/current/sql/prepare.html) use
+  positional `?` placeholders. [Redshift](https://docs.aws.amazon.com/redshift/latest/dg/r_PREPARE.html)
+  uses `$1`, `$2`, and so on. All four use explicit casts.
+- The consumer supplies a typed value in the declared domain for each
+  use, including a typed NULL when allowed. The physical types are the
+  [storage types](#choose-the-target) above, with an explicit
+  [Redshift text width](https://docs.aws.amazon.com/redshift/latest/dg/r_Character_types.html)
+  of `VARCHAR(65535)`. Keep Redshift values within 65,535 UTF-8 bytes.
+  Pietto never submits or binds these values.
+- The shared limit is [10,000 placeholders](https://docs.cloud.google.com/bigquery/quotas)
+  per statement. The artifact and SQL size limits also apply.
+
 ## Limits and artifacts
 
 Use `--literal-policy preserve` with the default `--rewrite-rules v2` or
 `off`. SQL and the echoed inputs can contain sensitive values. Keep them
 within the same access boundary as the project. Unsupported forms include
-bind slots, arithmetic with unproved ranges, sums of other computed or
-decimal values, named windows, window frames, navigation, `qualify`,
-ASOF, source-backed recursion and authored set
-operations. The compiler refuses these shapes
+automatic binding of literals, arithmetic with unproved ranges, sums of other computed or
+decimal values, `ignore nulls`, `from last`, frame offsets with
+`groups` or `range`, unkeyed ASOF, source-backed recursion and authored
+set operations. The compiler refuses these shapes
 without emitting a statement for the refused owner. Data-rule SQL and
 `emit-change` are unavailable for these targets.
 
@@ -244,8 +362,12 @@ A successful project result has `format: "pietto.warehouse-sql.v1"`,
 `status: "VERIFIED"`, the offline `target`, `request` (owner, trusted
 sources, contract and literal policy), `sql`, ordered `columns` (`ordinal`,
 `label`, `logical_type`, `nullable`), `requirements: [{"kind":"offline_only"}]` and
-`diagnostics`. The arrays `parameter_uses`, `fixed_values` and `ranges`
-are empty. Existing model metadata and the request owner and source records
+`diagnostics`. Each `parameter_uses` item gives the zero-based `use`,
+`owner` with kind `parameter` and zero-based declaration `parameter`,
+one-based `server_index`, `physical_type` and the placeholder's UTF-8
+byte `range` with inclusive `start` and exclusive `end`. With no reads
+this array is empty. `fixed_values` and `ranges` remain empty.
+Existing model metadata and the request owner and source records
 are preserved where applicable. Failures use the project's
 [ordinary failure envelope](project-cli-json-v2.md#emit-sql-result).
 A batch contains the corresponding single-owner documents. Select
@@ -259,8 +381,9 @@ The portable numeric subset also runs unchanged against local SQLite,
 including NULLs, duplicate matches, joins and aggregate results.
 From the repository root with the checkout's wheel installed, run
 `python -I scripts/verify_warehouse_sql.py` to compare both compilation
-paths and check conditional totals, arithmetic, integer defaults and
-rankings against a Python calculation. Use `--dialect redshift` for one
+paths and check conditional totals, arithmetic, integer defaults,
+rankings, navigation, moving aggregates, window filters and paging
+against a Python calculation. Use `--dialect redshift` for one
 target. The script requires an offline result for each statement in
 source order. It runs the emitted SQL unchanged in memory, using only
 synthetic data. The default covers zero to four rows, and `--max-rows 6`
@@ -274,4 +397,8 @@ predicate cases. Both entry points also produced identical statements
 for 496 literal graph cases, checked against independent graph walks.
 The adaptations bind local tables and implement the
 corresponding byte conversions and fixed-precision types.
+A separate offline check parsed the five verification queries and
+both ASOF joins in each dialect. With local table quoting, DuckDB
+matched an independent calculation for 2,609 orders and 2,622 prices
+across 256 synthetic groups, including missing dates and shared starts.
 These checks do not establish service compatibility or performance.

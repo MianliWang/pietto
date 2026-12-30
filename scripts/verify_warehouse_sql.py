@@ -1,4 +1,4 @@
-"""Check the common integer and ranking SQL against synthetic rows in local SQLite."""
+"""Check the integer arithmetic, windows and filtering against synthetic rows in local SQLite."""
 
 from __future__ import annotations
 
@@ -42,6 +42,33 @@ query positions:
         place = rank() window(partition by active order by amount desc nulls first)
         dense = dense_rank() window(partition by active order by amount desc nulls first)
     order by id
+
+query neighbors:
+    from sample_rows
+    let w = window(partition by active order by id)
+    let around = window(partition by active order by id rows between 1 preceding and 1 following)
+    select:
+        id
+        seq = row_number() window w
+        bucket = ntile(2) window w
+        prior = lag(amount, 1, 11) window w
+        ahead = lead(amount, 2, 22) window w
+        start_value = first_value(amount) window around
+        end_value = last_value(amount) window around
+        second = nth_value(amount, 2) window around
+        n = count(amount) window around
+        total = sum(amount) window around
+        low = min(amount) window around
+        high = max(amount) window around
+    qualify seq <= 3
+    order by id
+
+query winners:
+    from sample_rows
+    select id
+    qualify row_number() window(partition by active order by amount desc, id) == 1
+    order by amount nulls first, id
+    limit 1
 """
 
 
@@ -81,7 +108,7 @@ def statements(target: str, root: Path) -> dict[str, str]:
     if batch.status != "VERIFIED":
         raise ValueError(batch.document)
     docs = json.loads(batch.document)["items"]
-    names = ("totals", "sample_rows", "positions")
+    names = ("totals", "sample_rows", "positions", "neighbors", "winners")
     sql_by_name = {}
     for name, file, project in zip(names, response["artifacts"], docs, strict=True):
         doc = project["document"]
@@ -122,6 +149,49 @@ def positions(rows: list[tuple[int, int | None, bool]]) -> list[tuple[int, ...]]
     return result
 
 
+def neighbors(rows: list[tuple[int, int | None, bool]]) -> list[tuple[int | None, ...]]:
+    """Read each partition before restricting its rows. NULL is a value for navigation."""
+    result = []
+    for key, _, active in rows:
+        peers = [(k, n) for k, n, flag in rows if flag == active]
+        i = sum(k < key for k, _ in peers)
+        if i >= 3:
+            continue
+        values = [n for _, n in peers]
+        around = values[max(0, i - 1) : i + 2]
+        present = [n for n in around if n is not None]
+        result.append(
+            (
+                key,
+                i + 1,
+                1 if i < (len(values) + 1) // 2 else 2,
+                values[i - 1] if i else 11,
+                values[i + 2] if i + 2 < len(values) else 22,
+                around[0],
+                around[-1],
+                around[1] if len(around) > 1 else None,
+                len(present),
+                sum(present),
+                min(present, default=None),
+                max(present, default=None),
+            )
+        )
+    return result
+
+
+def winners(rows: list[tuple[int, int | None, bool]]) -> list[tuple[int]]:
+    """Rank descending within each partition, then page the winners ascending."""
+    if not rows:
+        return []
+    first = [
+        min(group, key=lambda r: (r[1] is None, -(r[1] or 0), r[0]))
+        for flag in (False, True)
+        if (group := [row for row in rows if row[2] == flag])
+    ]
+    result = min(first, key=lambda r: (r[1] is not None, r[1] or 0, r[0]))
+    return [(result[0],)]
+
+
 def verify(target: str, maximum: int) -> int:
     with TemporaryDirectory() as tmp:
         sql = statements(target, Path(tmp))
@@ -141,6 +211,8 @@ def verify(target: str, maximum: int) -> int:
                     "totals": [(positive, 9 * positive - 2 * size)],
                     "sample_rows": rows[:5],
                     "positions": positions(rows[:5]),
+                    "neighbors": neighbors(rows[:5]),
+                    "winners": winners(rows[:5]),
                 }
                 for name, wanted in expected.items():
                     got = db.execute(sql[name]).fetchall()

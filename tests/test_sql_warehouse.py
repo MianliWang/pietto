@@ -13,6 +13,7 @@ import pytest
 
 from _pietto_cli_public import emit_sql, run
 from _pietto_repo_facts import REPOSITORY_FACTS
+from _pietto_semantic_join_asof import CANONICAL, project_contract
 from pietto import compiler, execution
 
 EXAMPLE = REPOSITORY_FACTS.root / "examples" / "projects" / "bigquery"
@@ -653,6 +654,11 @@ def test_rank_uses_input_cardinality_before_join_and_page_limits(
 """
     for source, bounded in (
         (limited + query, True),
+        (
+            "query recent:\n    from sales\n    select id\n"
+            "    qualify rank() window(order by amount) == 1\n",
+            False,
+        ),
         (query.replace("from limited", "from sales") + "    limit 10\n", False),
         (
             limited
@@ -690,6 +696,393 @@ def test_rank_uses_input_cardinality_before_join_and_page_limits(
                     f"INSERT INTO {table} VALUES (?,?)", [(3, None), (2, 5), (1, 5)]
                 )
                 assert db.execute(doc["sql"]).fetchall() == [(1, 1), (2, 1), (3, 3)]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_window_neighbors_hidden_qualify_and_paging(
+    tmp_path: Path, target: str
+) -> None:
+    doc = project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    src.write_text(
+        header.replace("active: Bool", "active: Bool\n    sale_key = unique(id)")
+        + """query neighbors:
+    from sales
+    let w = window(partition by active order by id)
+    let earlier = window(partition by active order by id rows between 2 preceding and 1 preceding)
+    select:
+        id
+        seq = row_number() window w
+        bucket = ntile(2) window w
+        prior = lag(amount, 1, 11) window w
+        ahead = lead(amount, 1, 22) window w
+        start_value = first_value(amount) window earlier
+        end_value = last_value(amount) window earlier
+        second = nth_value(amount, 2) window earlier
+        n = count() window earlier
+        known = count(amount) window earlier
+        total = sum(amount) window earlier
+        low = min(amount) window earlier
+        high = max(amount) window earlier
+    qualify seq <= 3 and (prior is None or prior >= 7)
+    order by id
+
+query winners:
+    from sales
+    select id
+    qualify row_number() window(partition by active order by amount desc, id) == 1
+    order by amount, id
+    limit 1
+
+query labels:
+    from sales
+    select prior = lag(region) window(order by id)
+    order by prior
+""",
+        encoding="utf-8",
+    )
+    out = run("emit-sql", src, "--dialect", target, "--format", "json")
+    assert out.code == 0, out.json
+    files = {a["name"]: a["sql"] for a in out.json["artifacts"]}
+    assert files["neighbors"].count("ROW_NUMBER()") == 1
+    assert "ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING" in files["neighbors"]
+    assert ("LAG(1, 1)" in files["neighbors"]) == (target == "redshift")
+    assert files["winners"].count("ROW_NUMBER()") == 1
+    assert BINARY[target].replace("region", "v0") in files["labels"]
+    doc["sources"][0]["fields"][2]["column"] = "revenue"
+    contract(tmp_path, doc)
+    batch = compiler.compile_all_sql(
+        tmp_path, dialect=target, emission_contract="contract.json"
+    )
+    assert batch.status == "VERIFIED", batch.document
+    results = {
+        row["owner"]["name"]: row["document"]
+        for row in json.loads(batch.document)["items"]
+    }
+    assert {name: data["sql"] for name, data in results.items()} == {
+        name: sql.replace("amount", "revenue") for name, sql in files.items()
+    }
+    assert [c["label"] for c in results["winners"]["columns"]] == ["id"]
+    assert [c["nullable"] for c in results["neighbors"]["columns"]] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
+    with closing(sqlite3.connect(":memory:")) as db:
+        table = local_table(target)
+        db.execute(f"CREATE TABLE {table}(id INTEGER, revenue INTEGER, active BOOLEAN)")
+        db.executemany(
+            f"INSERT INTO {table} VALUES(?,?,?)",
+            [
+                (6, None, False),
+                (5, 7, False),
+                (4, 4, True),
+                (3, -2, True),
+                (2, 8, True),
+                (1, None, True),
+            ],
+        )
+        assert db.execute(results["neighbors"]["sql"]).fetchall() == [
+            (1, 1, 1, 11, 8, None, None, None, 0, 0, 0, None, None),
+            (2, 2, 1, None, -2, None, None, None, 1, 0, 0, None, None),
+            (3, 3, 2, 8, 4, None, 8, 8, 2, 1, 8, 8, 8),
+            (5, 1, 1, 11, None, None, None, None, 0, 0, 0, None, None),
+            (6, 2, 2, 7, 22, 7, 7, None, 1, 1, 7, 7, 7),
+        ]
+        assert db.execute(results["winners"]["sql"]).fetchall() == [(5,)]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_backward_asof_uses_keyed_dates_and_keeps_all_latest_rows(
+    tmp_path: Path, target: str
+) -> None:
+    (tmp_path / "pietto.toml").write_bytes(
+        REPOSITORY_FACTS.text(EXAMPLE / "pietto.toml").encode()
+    )
+    source = (
+        CANONICAL.replace("postgres.table", target + ".table")
+        .replace("shop.", "main.")
+        .replace("Timestamp", "Date | None")
+        .replace("product_id: Int", "product_id: Int | None")
+        .replace(
+            "orders.ordered_at >= price.valid_from",
+            "price.valid_from <= orders.ordered_at",
+        )
+        .replace(
+            "orders.product_id == price.product_id",
+            "price.product_id == orders.product_id",
+        )
+    )
+    doc = json.loads(project_contract())
+    doc["target"] = {"family": target, "release": "offline"}
+    doc["environment"] = []
+    for table in doc["sources"]:
+        table["selector"]["module"] = "sales.pietto"
+        table["relation"]["namespace"] = "main"
+        table["premises"] = []
+        for field in table["fields"]:
+            date = field["name"] in ("ordered_at", "valid_from")
+            field["representation"] = {
+                "storage": {"kind": "DATE" if date else STORAGE[target][0]},
+                "domain": {"kind": "date" if date else "int64"},
+                "nullable": date or field["name"] == "product_id",
+            }
+    contract(tmp_path, doc)
+    src = tmp_path / "sales.pietto"
+    # Include a violated uniqueness promise to catch accidental tie breaking.
+    orders = [
+        (1, 1, 1),
+        (2, 1, 2),
+        (3, 1, 3),
+        (4, 1, 4),
+        (5, 1, 7),
+        (6, None, 3),
+        (7, 1, None),
+        (8, 2, 2),
+        (9, 3, 2),
+        (3, 1, 3),
+    ]
+    prices = [
+        (1, 4, 40),
+        (1, 2, 20),
+        (None, 1, 10),
+        (1, 2, 21),
+        (2, 1, 80),
+        (1, None, 90),
+    ]
+    matched = [
+        (2, 20),
+        (2, 21),
+        (3, 20),
+        (3, 21),
+        (3, 20),
+        (3, 21),
+        (4, 40),
+        (5, 40),
+        (8, 80),
+    ]
+    absent = [(1, None), (6, None), (7, None), (9, None)]
+    with closing(sqlite3.connect(":memory:")) as db:
+        for name, fields, rows in (
+            ("orders", "id, product_id, ordered_at", orders),
+            ("prices", "product_id, valid_from, amount_cents", prices),
+        ):
+            sql_name = local_table(target).replace("sales", name)
+            db.execute(f"CREATE TABLE {sql_name} ({fields}, private_column)")
+            db.executemany(f"INSERT INTO {sql_name} ({fields}) VALUES(?,?,?)", rows)
+        db.set_authorizer(
+            lambda op, table, column, schema, trigger: (
+                sqlite3.SQLITE_DENY
+                if op == sqlite3.SQLITE_READ and column == "private_column"
+                else sqlite3.SQLITE_OK
+            )
+        )
+        for kind in ("left", "inner", "unkeyed"):
+            text = source.replace("asof left", "asof " + kind)
+            if kind == "unkeyed":
+                text = source.replace(
+                    "price.product_id == orders.product_id and ", ""
+                ).replace("unique(product_id, valid_from)", "unique(valid_from)")
+            src.write_text(text, encoding="utf-8")
+            out = run("emit-sql", src, "--dialect", target, "--format", "json")
+            single = compiler.compile_sql(tmp_path, **selection(target, "order_prices"))
+            data = json.loads(single.document)
+            if kind == "unkeyed":
+                assert out.code == 1 and not out.json["artifacts"]
+                assert single.status == "BLOCKED" and data["artifact"] is None
+                continue
+            assert out.code == 0, out.json
+            [file] = out.json["artifacts"]
+            assert single.status == "VERIFIED", data.get("blockers")
+            assert data["sql"] == file["sql"]
+            assert "LEAD(" in data["sql"] and "SELECT DISTINCT" in data["sql"]
+            assert data["columns"][1]["nullable"] == (kind == "left")
+            assert Counter(db.execute(data["sql"])) == Counter(
+                matched + (absent if kind == "left" else [])
+            )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_warehouse_window_peers_and_target_limits(tmp_path: Path, target: str) -> None:
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    header = header.replace("active: Bool", "active: Bool\n    sale_key = unique(id)")
+    whole = "order by id rows between unbounded preceding and unbounded following"
+    for value, spec, admits, expected in (
+        ("count()", "order by amount", target != "redshift", [2, 2, 3]),
+        (
+            "count()",
+            "order by amount groups between current row and current row",
+            target != "redshift",
+            [2, 2, 1],
+        ),
+        ("count()", "order by amount, id", target in ("snowflake", "trino"), [1, 2, 3]),
+        ("count()", "", True, [3, 3, 3]),
+        ("nth_value(id, 1000)", whole, True, [None] * 3),
+        ("nth_value(id, 1001)", whole, target != "snowflake", [None] * 3),
+    ):
+        src.write_text(
+            header + "query recent:\n    from sales\n"
+            f"    select id, n = {value} window({spec})\n    order by id\n",
+            encoding="utf-8",
+        )
+        out = run("emit-sql", src, "--dialect", target, "--format", "json")
+        single = compiler.compile_sql(tmp_path, **selection(target))
+        data = json.loads(single.document)
+        if not admits:
+            assert out.code == 1 and not out.json["artifacts"]
+            assert single.status == "BLOCKED" and data["artifact"] is None
+            continue
+        assert out.code == 0, out.json
+        [file] = out.json["artifacts"]
+        assert single.status == "VERIFIED" and data["sql"] == file["sql"]
+        with closing(sqlite3.connect(":memory:")) as db:
+            table = local_table(target)
+            db.execute(f"CREATE TABLE {table}(id INTEGER, amount INTEGER)")
+            db.executemany(
+                f"INSERT INTO {table} VALUES(?,?)", [(3, None), (2, 4), (1, 4)]
+            )
+            assert db.execute(data["sql"]).fetchall() == list(enumerate(expected, 1))
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_warehouse_query_parameters_follow_sql_emission_order(
+    tmp_path: Path, target: str
+) -> None:
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    header = header.replace("active: Bool", "active: Bool\n    sale_key = unique(id)")
+    text = (
+        header
+        + """query recent(low: Int, unused: Bool, label: Text, enabled: Bool, day: Date | None):
+    from sales
+    where id >= low and active == enabled
+    select id, at_day = day, note = label, cutoff = low
+    order by id
+"""
+    )
+    src.write_text(text, encoding="utf-8")
+    session = compiler.ProjectSession(tmp_path)
+    single = compiler.compile_sql(session, **selection(target))
+    data = json.loads(single.document)
+    assert single.status == "VERIFIED", data.get("blockers")
+    cli = run("emit-sql", "--project", tmp_path, *options(target), "--format", "json")
+    assert cli.code == 0 and cli.json == data
+    assert data["requirements"] == [{"kind": "offline_only"}]
+    assert not data["fixed_values"] and not data["ranges"]
+    sql = data["sql"]
+    integer, string, boolean = STORAGE[target]
+    if target == "redshift":
+        string = "VARCHAR(65535)"
+    uses = data["parameter_uses"]
+    expected = [(4, "DATE"), (2, string), (0, integer), (0, integer), (3, boolean)]
+    position = 0
+    for i, (usage, (parameter, kind)) in enumerate(zip(uses, expected, strict=True)):
+        token = f"${i + 1}" if target == "redshift" else "?"
+        start = sql.index(token, position)
+        position = start + len(token)
+        assert usage == {
+            "use": i,
+            "owner": {"kind": "parameter", "parameter": parameter},
+            "server_index": i + 1,
+            "physical_type": kind,
+            "range": {"start": start, "end": position},
+        }
+        assert f"CAST({token} AS {kind})" in sql
+    values = (2, False, "x?$1", True, None)
+    with closing(sqlite3.connect(":memory:")) as db:
+        table = local_table(target)
+        db.execute(f"CREATE TABLE {table}(id INTEGER, active BOOLEAN)")
+        db.executemany(
+            f"INSERT INTO {table} VALUES(?,?)", [(1, True), (2, False), (3, True)]
+        )
+        args = tuple(values[u["owner"]["parameter"]] for u in uses)
+        # SQLite assigns numeric affinity to STRING and treats $n as a name.
+        local = sql.replace(" AS STRING)", " AS TEXT)") if target == "bigquery" else sql
+        bound = (
+            {str(i): arg for i, arg in enumerate(args, 1)}
+            if target == "redshift"
+            else args
+        )
+        assert db.execute(local, bound).fetchall() == [(3, None, "x?$1", 2)]
+    # The statement is identical after a header reorder. Ownership changes.
+    src.write_text(
+        text.replace("low: Int, unused: Bool", "unused: Bool, low: Int"),
+        encoding="utf-8",
+    )
+    reordered = compiler.compile_sql(session, **selection(target))
+    assert (
+        reordered.document
+        == compiler.compile_sql(tmp_path, **selection(target)).document
+    )
+    current_doc = json.loads(reordered.document)
+    assert current_doc["sql"] == sql
+    assert [u["owner"]["parameter"] for u in current_doc["parameter_uses"]] == [
+        4,
+        2,
+        1,
+        1,
+        3,
+    ]
+    # A literal can look like a placeholder. Only actual reads own ranges.
+    src.write_text(text.replace("note = label", 'note = "é?$1"'), encoding="utf-8")
+    current = compiler.compile_sql(session, **selection(target))
+    assert current.status == "VERIFIED"
+    assert [
+        u["owner"]["parameter"] for u in json.loads(current.document)["parameter_uses"]
+    ] == [4, 0, 0, 3]
+    for other in (
+        text.replace("unused: Bool", "unused: UUID"),
+        text.replace("unused: Bool", "unused: Decimal(12, 2)"),
+        text + "    limit low\n",
+    ):
+        src.write_text(other, encoding="utf-8")
+        blocked = compiler.compile_sql(tmp_path, **selection(target))
+        assert blocked.status == "BLOCKED"
+        assert json.loads(blocked.document)["artifact"] is None
+
+
+def test_warehouse_counts_parameter_uses_after_let_expansion(tmp_path: Path) -> None:
+    target = "redshift"
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    source = header + "query recent(enabled: Bool):\n    from sales\n"
+    names = ["enabled"]
+    for i in range(1, (10_000).bit_length()):
+        previous = names[-1]
+        names.append(f"p{i}")
+        source += f"    let p{i} = {previous} or {previous}\n"
+    for n in (10_000, 10_001):
+        uses = [name for i, name in enumerate(names) if n & (1 << i)]
+        src.write_text(
+            source + "    where " + " or ".join(uses) + "\n    select id\n",
+            encoding="utf-8",
+        )
+        result = compiler.compile_sql(tmp_path, **selection(target))
+        data = json.loads(result.document)
+        if n == 10_000:
+            assert result.status == "VERIFIED", data.get("blockers")
+            final = data["parameter_uses"][-1]
+            span = final["range"]
+            assert final["server_index"] == n
+            assert data["sql"][span["start"] : span["end"]] == "$10000"
+        else:
+            assert result.status == "BLOCKED" and data["artifact"] is None
+            assert "10,000" in data["blockers"][0]["suggestion"]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -763,10 +1156,14 @@ def test_unsupported_warehouse_shapes_have_no_statement(
         "from sales\nselect n = (-9223372036854775808 - 1) + 1",
         "from sales\nselect n = (2 if active else 1) * 4611686018427387904",
         "from sales\nselect n = count() + 1",
-        "from sales\nselect n = lag(id) window(order by id)",
+        "from sales\nselect n = lag(id) ignore nulls window(order by id)",
+        "from sales\nselect n = lag(id, 2147483648) window(order by id)",
+        "from sales\nselect n = ntile(2147483648) window(order by id)",
+        "from sales\nselect n = nth_value(id, 1) from last window(order by id)",
+        "from sales\nselect n = count() window(order by id groups between 1 preceding and current row)",
+        "from sales\nselect n = count() window(order by id rows between 2147483648 preceding and current row)",
+        "from sales\nselect n = count() window(order by id rows between 1 preceding and current row exclude current row)",
         "from sales\nselect n = dense_rank() window(order by id * 0)",
-        "from sales\nlet w = window(order by id)\nselect n = dense_rank() window w",
-        "from sales\nselect n = row_number() window(order by id)\nqualify n == 1",
         "from sales\nwhere id in (amount, 3)\nselect id",
         "from sales\nselect:\n    n = id + 1",
         "let s = sales\nfrom sales\nleft join s on s.id > sales.id\nselect sales.id",

@@ -1,13 +1,18 @@
 //! Resolve the immutable single-file IR to the compile-only SQL subset.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
-use super::{Dialect, Expr, Input, Join, JoinKind, Kind, Order, Result, Select, render};
+use super::{
+    Dialect, Expr, Frame, Input, Join, JoinKind, JoinOn, Kind, Order, Result, Select, render,
+};
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, over_output_limit, refusal};
 use crate::sql::relations::{_relation_dependencies, Relations, measure_apart};
+use pietto_ast::ast_nodes::{WindowFrameBoundKind as Edge, WindowFrameUnit as Unit};
 use pietto_ir::ir::model::{
     DefinitionIR, ExpressionIR as E, FieldRefIR, FileRelationsIR, JoinKindIR, NullabilityIR,
     OrderDirectionIR, RelationIR, RowSchemaIR, ScriptIR, SourceIR, StaticValue, SymbolId,
-    SymbolNamespace, TypeKindIR, TypeRefIR,
+    SymbolNamespace, TypeKindIR, TypeRefIR, WindowFrameBoundIR, WindowFrameBoundKindIR as Bound,
+    WindowFrameExclusionIR, WindowFrameUnitIR, WindowNthDirectionIR, WindowNullTreatmentIR,
+    WindowSpecIR,
 };
 use pietto_semantic::semantic::window_stages::is_window_stage;
 use std::collections::HashMap;
@@ -137,37 +142,91 @@ impl Columns<'_> {
                 Expr::aggregate(&a.function, arg)
             }
             E::WindowCallIR(w)
-                if depth == 0
+                if (depth == 0 || !self.outputs.is_empty())
                     && w.identity.namespace.is_empty()
-                    && w.arguments.is_empty()
-                    && w.named_use.is_none()
-                    && w.spec.frame.is_none()
-                    && w.null_treatment.is_none()
-                    && w.nth_direction.is_none() =>
+                    && w.null_treatment != Some(WindowNullTreatmentIR::IgnoreNulls)
+                    && w.nth_direction != Some(WindowNthDirectionIR::FromLast) =>
             {
-                let partition = w
-                    .spec
-                    .partition_by
-                    .iter()
-                    .map(|key| self.expr(key, next))
-                    .collect::<Result<_>>()?;
-                let order = w
-                    .spec
-                    .order_by
-                    .iter()
-                    .map(|key| {
-                        Ok(Order {
-                            expr: self.expr(&key.expression, next)?,
-                            descending: key.direction == OrderDirectionIR::Desc,
-                            nulls_first: key.nulls_first,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                Expr::ranking(&w.identity.name, partition, order)
+                self.window(&w.identity.name, &w.arguments, &w.spec, next, false)
+            }
+            E::AggregateWindowCallIR(w) if depth == 0 || !self.outputs.is_empty() => {
+                self.window(&w.function, &w.arguments, &w.spec, next, true)
             }
             _ => Err("This expression has no exact warehouse lowering."),
         }
     }
+    fn window(
+        &mut self,
+        function: &str,
+        args: &[E],
+        spec: &WindowSpecIR,
+        depth: usize,
+        aggregate: bool,
+    ) -> Result<Expr> {
+        let mut arguments = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            if i == 2 && matches!(arg, E::LiteralIR(l) if l.value == StaticValue::None) {
+                continue;
+            }
+            arguments.push(self.expr(arg, depth)?);
+        }
+        let partition = spec
+            .partition_by
+            .iter()
+            .map(|key| self.expr(key, depth))
+            .collect::<Result<_>>()?;
+        let order = spec
+            .order_by
+            .iter()
+            .map(|key| {
+                Ok(Order {
+                    expr: self.expr(&key.expression, depth)?,
+                    descending: key.direction == OrderDirectionIR::Desc,
+                    nulls_first: key.nulls_first,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let frame = match spec.frame.as_deref() {
+            Some(f) if f.exclusion == WindowFrameExclusionIR::NoOthers => Some(Frame {
+                unit: match f.unit {
+                    WindowFrameUnitIR::Rows => Unit::Rows,
+                    WindowFrameUnitIR::Range => Unit::Range,
+                    WindowFrameUnitIR::Groups => Unit::Groups,
+                },
+                start: edge(&f.start)?,
+                end: edge(&f.end)?,
+            }),
+            Some(_) => return Err("A warehouse frame cannot exclude rows."),
+            // The IR omits the default frame of an aggregate window only.
+            None if aggregate => Some(Frame {
+                unit: Unit::Range,
+                start: (Edge::UnboundedPreceding, None),
+                end: (Edge::CurrentRow, None),
+            }),
+            None => None,
+        };
+        Expr::window(function, arguments, partition, order, frame)
+    }
+}
+
+fn edge(bound: &WindowFrameBoundIR) -> Result<(Edge, Option<i64>)> {
+    let kind = match bound.kind {
+        Bound::UnboundedPreceding => Edge::UnboundedPreceding,
+        Bound::OffsetPreceding => Edge::OffsetPreceding,
+        Bound::CurrentRow => Edge::CurrentRow,
+        Bound::OffsetFollowing => Edge::OffsetFollowing,
+        Bound::UnboundedFollowing => Edge::UnboundedFollowing,
+    };
+    let offset = bound
+        .offset
+        .as_ref()
+        .map(|e| {
+            crate::sql::expressions::int_value(e)
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or("Use an integer frame offset.")
+        })
+        .transpose()?;
+    Ok((kind, offset))
 }
 
 fn select(
@@ -205,12 +264,8 @@ fn select(
         }
         return Select::integers(names, data);
     }
-    if r.set.is_some()
-        || !r.grouping_sets.is_empty()
-        || r.qualify.is_some()
-        || !r.named_windows.is_empty()
-    {
-        return Err("Expected one SELECT without sets, grouping sets, QUALIFY or named windows.");
+    if r.set.is_some() || !r.grouping_sets.is_empty() {
+        return Err("Expected one SELECT without sets or grouping sets.");
     }
     let mut cols = Columns {
         inputs: Vec::new(),
@@ -254,8 +309,8 @@ fn select(
     let from = inputs.next().ok_or("Missing FROM input.")?;
     let mut joins = Vec::new();
     for (i, (j, input)) in r.joins.iter().zip(inputs).enumerate() {
-        if j.latest.is_some() || usize::try_from(j.target_input) != Ok(i + 1) {
-            return Err("Expected a direct join with no ASOF clause.");
+        if usize::try_from(j.target_input) != Ok(i + 1) {
+            return Err("Missing join target.");
         }
         let kind = match j.kind {
             JoinKindIR::Inner => JoinKind::Inner,
@@ -265,6 +320,40 @@ fn select(
             JoinKindIR::Cross => JoinKind::Cross,
             _ => return Err("This join kind has no warehouse lowering."),
         };
+        if let Some(latest) = &j.latest {
+            let bad = "Expected direct ASOF equality keys followed by a time comparison.";
+            if !j.hops.is_empty() {
+                return Err(bad);
+            }
+            let terms = crate::sql::latest_rows::conjuncts(j.condition.as_ref().ok_or(bad)?);
+            let mut pairs = Vec::new();
+            for (n, term) in terms.iter().enumerate() {
+                let E::ComparisonIR(test) = term else {
+                    return Err(bad);
+                };
+                let (E::FieldRefIR(a), E::FieldRefIR(b)) = (&test.left, &test.right) else {
+                    return Err(bad);
+                };
+                let swapped = a.field.as_ref().and_then(|f| f.input) == Some(j.target_input);
+                let (lhs, rhs) = if swapped { (b, a) } else { (a, b) };
+                if n + 1 == terms.len() {
+                    if test.operator != (if swapped { "<=" } else { ">=" })
+                        || rhs.field != latest.field
+                    {
+                        return Err(bad);
+                    }
+                } else if test.operator != "==" {
+                    return Err(bad);
+                }
+                pairs.push((cols.field(lhs)?, cols.field(rhs)?));
+            }
+            joins.push(Join {
+                kind,
+                input,
+                on: JoinOn::Latest(pairs),
+            });
+            continue;
+        }
         let mut on = j.condition.as_ref().map(|c| cols.expr(c, 0)).transpose()?;
         for (n, eq) in j.hops.iter().flat_map(|h| &h.equalities).enumerate() {
             if n >= 32 {
@@ -276,7 +365,11 @@ fn select(
                 None => test,
             });
         }
-        joins.push(Join { kind, input, on });
+        joins.push(Join {
+            kind,
+            input,
+            on: JoinOn::Test(on),
+        });
     }
     let filter = r
         .filter
@@ -302,6 +395,11 @@ fn select(
         .as_ref()
         .map(|p| cols.expr(&p.expression, 0))
         .transpose()?;
+    let qualify = r
+        .qualify
+        .as_ref()
+        .map(|q| cols.expr(&q.expression, 0))
+        .transpose()?;
     let order = r
         .order_by
         .iter()
@@ -318,7 +416,7 @@ fn select(
         .as_ref()
         .map(|n| u64::try_from(n.value).map_err(|_| "A limit must be nonnegative."))
         .transpose()?;
-    Ok(Select {
+    Select {
         from,
         joins,
         filter,
@@ -328,7 +426,8 @@ fn select(
         distinct: r.distinct.is_some(),
         order,
         limit,
-    })
+    }
+    .qualify(qualify)
 }
 
 fn statement(
@@ -353,7 +452,7 @@ fn statement(
         );
     }
     steps.push(select(d, r, sources, blocks, &prior)?);
-    render(d, &steps)
+    render(d, &steps, &[]).map(|(sql, _)| sql)
 }
 
 pub fn emit_file(d: Dialect, ir: &ScriptIR, blocks: &FileRelationsIR) -> SqlResult {

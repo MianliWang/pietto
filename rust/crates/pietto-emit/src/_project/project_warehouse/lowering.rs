@@ -1,7 +1,9 @@
 //! Resolve only the port identities of a verified SELECT. A repeated table has a distinct
 //! input use on each side of the join. The two uses never share a column binding.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+use super::super::project_asof_joins::latest_row;
 use super::super::project_sql_emission_contract::site_block;
+use super::super::project_sql_emission_windows::unsupported_modifier;
 use super::{Arc, Ast, E, HashMap, Kind, Plan, Ref, Select, Tables};
 use pietto_ast::ast_nodes::{AuthoredJoinKind as J, Expr as Syntax, LiteralValue};
 use pietto_ir::ir::model::SymbolNamespace;
@@ -9,13 +11,20 @@ use pietto_plan::_project::project_sql_plan::{
     ProjectSQLDefinition as Definition, ProjectSQLPlanRefKind as Tag,
 };
 use pietto_plan::_project::project_sql_plan_aggregation::{aggregate_call, filtered_function};
-use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLStageKind as Stage;
+use pietto_plan::_project::project_sql_plan_expressions::{
+    ProjectSQLStageKind as Stage, read_parameter,
+};
 use pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinRows as Rows;
-use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow;
+use pietto_plan::_project::project_sql_plan_windows::{
+    ProjectSQLWindow, ProjectSQLWindowArgumentRole as Argument,
+};
 use pietto_project_core::_project::window_semantics::WindowDependencyRole as Role;
 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as Frame;
 use pietto_semantic::semantic::aggregates::callee_name;
-use pietto_sql::sql::warehouse::{Expr, Input, Join, JoinKind, Order, Result};
+use pietto_semantic::semantic::window_semantics::WindowFrameExclusion;
+use pietto_sql::sql::warehouse::{
+    Expr, Frame as WindowFrame, Input, Join, JoinKind, JoinOn, Order, Result,
+};
 use std::collections::HashSet;
 
 type Id = Arc<Ref>;
@@ -28,6 +37,7 @@ struct Scope<'a> {
     ast: &'a Ast,
     columns: HashMap<Id, Expr>,
     remaining: &'a mut usize,
+    nested: &'a mut HashSet<Id>,
 }
 
 fn pos(id: &Ref) -> Result<usize> {
@@ -65,7 +75,7 @@ impl Scope<'_> {
             Tag::Projection => &at!(projections).expression,
             Tag::AggregateProjection => &at!(aggregate_projections).input,
             Tag::WindowProjection => &at!(window_projections).input,
-            Tag::Window => return self.ranking(at!(windows), next),
+            Tag::Window => return self.window(at!(windows), next),
             Tag::GroupKey => &at!(group_keys).input,
             Tag::LetValue => &at!(let_values).expression,
             Tag::JoinPort => &at!(join_ports).source,
@@ -116,27 +126,20 @@ impl Scope<'_> {
                     E::ProjectSQLJoinedReference(v) => &v.port,
                     E::ProjectSQLMatchReference(v) => &v.port,
                     E::ProjectSQLResultReference(v) => &v.port,
+                    E::ProjectSQLWindowReference(v) => &v.port,
+                    E::ProjectSQLParameterRead(v) => {
+                        let parameter = read_parameter(self.ast, &p.parameters, v.expression)
+                            .map_err(|_| MISSING)?;
+                        if !Arc::ptr_eq(&parameter, &v.parameter) {
+                            return Err(MISSING);
+                        }
+                        return Ok(Expr::parameter(
+                            Kind::named(&parameter.tag, parameter.value_type.digits)?,
+                            usize::try_from(parameter.ordinal).map_err(|_| MISSING)?,
+                        ));
+                    }
                     E::ProjectSQLLiteral(v) => {
-                        return match &self.ast.get(v.expression).value {
-                            LiteralValue::Bool(value) => Ok(Expr::boolean(*value)),
-                            LiteralValue::Decimal(n) if n.quotient().is_none() => Expr::decimal(n),
-                            LiteralValue::Date(day) => Expr::date(&day.isoformat()),
-                            LiteralValue::Int(n) => Ok(Expr::int(
-                                n.decimal_unlimited()
-                                    .parse()
-                                    .map_err(|_| "Int out of range.")?,
-                            )),
-                            LiteralValue::Str(value) if value.len() <= 16_384 => {
-                                *self.remaining = self
-                                    .remaining
-                                    .checked_sub(value.len() / 16)
-                                    .ok_or("Warehouse expression limit exceeded.")?;
-                                Ok(Expr::text(value))
-                            }
-                            _ => Err(
-                                "Expected a Boolean, Int, exact Decimal, Date or short Text literal.",
-                            ),
-                        };
+                        return self.literal(&self.ast.get(v.expression).value);
                     }
                     E::ProjectSQLCast(cast) => {
                         use pietto_semantic::semantic::{
@@ -254,7 +257,28 @@ impl Scope<'_> {
         self.resolve(read, next)
     }
 
-    fn ranking(&mut self, window: &ProjectSQLWindow, depth: usize) -> Result<Expr> {
+    fn literal(&mut self, literal: &LiteralValue) -> Result<Expr> {
+        match literal {
+            LiteralValue::Bool(value) => Ok(Expr::boolean(*value)),
+            LiteralValue::Decimal(n) if n.quotient().is_none() => Expr::decimal(n),
+            LiteralValue::Date(day) => Expr::date(&day.isoformat()),
+            LiteralValue::Int(n) => Ok(Expr::int(
+                n.decimal_unlimited()
+                    .parse()
+                    .map_err(|_| "Int out of range.")?,
+            )),
+            LiteralValue::Str(value) if value.len() <= 16_384 => {
+                *self.remaining = self
+                    .remaining
+                    .checked_sub(value.len() / 16)
+                    .ok_or("Warehouse expression limit exceeded.")?;
+                Ok(Expr::text(value))
+            }
+            _ => Err("Expected a Boolean, Int, exact Decimal, Date or short Text literal."),
+        }
+    }
+
+    fn window(&mut self, window: &ProjectSQLWindow, depth: usize) -> Result<Expr> {
         let p = self.plan;
         let policy = p
             .window_policies
@@ -264,19 +288,47 @@ impl Scope<'_> {
             })
             .ok_or(MISSING)?;
         if !window.function.namespace.is_empty()
-            || !window.arguments.is_empty()
-            || policy.named_use.is_some()
-            || policy
-                .namespace
-                .as_ref()
-                .is_some_and(|n| !n.declarations.is_empty())
-            || !matches!(
-                policy.specification.frame,
-                Frame::ValidatedFrameNotApplicable(_)
-            )
+            || !policy.frame_parameters.is_empty()
+            || unsupported_modifier(policy.modifiers.as_deref()).is_some()
         {
             return Err(UNSUPPORTED);
         }
+        let frame = match &policy.specification.frame {
+            Frame::ValidatedFrame(f) => {
+                let spec = &f.resolved;
+                if spec.exclusion != Some(WindowFrameExclusion::NoOthers) {
+                    return Err(UNSUPPORTED);
+                }
+                let edge = |id: Option<
+                    pietto_ast::ast_nodes::Id<pietto_ast::ast_nodes::WindowFrameBound>,
+                >|
+                 -> Result<_> {
+                    let bound = self.ast.get(id.ok_or(MISSING)?);
+                    let offset = bound
+                        .offset
+                        .map(|expr| {
+                            let Syntax::LiteralExpr(value) = expr else {
+                                return Err(UNSUPPORTED);
+                            };
+                            let LiteralValue::Int(n) = &self.ast.get(value).value else {
+                                return Err(UNSUPPORTED);
+                            };
+                            n.decimal_unlimited()
+                                .parse::<i64>()
+                                .map_err(|_| UNSUPPORTED)
+                        })
+                        .transpose()?;
+                    Ok((bound.kind, offset))
+                };
+                Some(WindowFrame {
+                    unit: spec.unit.ok_or(MISSING)?,
+                    start: edge(spec.start)?,
+                    end: edge(spec.end)?,
+                })
+            }
+            Frame::ValidatedFrameNotApplicable(_) => None,
+        };
+        let mut value = None;
         // Take the ports of this exact occurrence, not the spelling of a
         // key, which can occur on both sides of a self-join.
         let mut partition = Vec::new();
@@ -289,6 +341,9 @@ impl Scope<'_> {
                 .ok_or(MISSING)?;
             match item.role {
                 Role::RelationInput if item.input.is_none() => {}
+                Role::WindowArgument if value.is_none() && item.role_position == 0 => {
+                    value = Some(item);
+                }
                 Role::WindowPartition if item.role_position == partition.len() as i64 => {
                     partition.push(self.resolve(item.input.as_ref().ok_or(MISSING)?, depth)?);
                 }
@@ -306,7 +361,47 @@ impl Scope<'_> {
         if partition.len() != policy.partitions.len() || order.len() != policy.orders.len() {
             return Err(MISSING);
         }
-        Expr::ranking(&window.function.name, partition, order)
+        let mut arguments = Vec::new();
+        for (position, id) in window.arguments.iter().enumerate() {
+            let arg = p
+                .window_arguments
+                .get(pos(id)?)
+                .filter(|v| {
+                    Arc::ptr_eq(&v.r#ref, id)
+                        && Arc::ptr_eq(&v.window, &window.r#ref)
+                        && v.position == position as i64
+                        && v.parameter.is_none()
+                })
+                .ok_or(MISSING)?;
+            if arg.role == Argument::Value {
+                let use_of = value.take().ok_or(UNSUPPORTED)?;
+                if position != 0
+                    || !arg
+                        .r#use
+                        .as_ref()
+                        .is_some_and(|key| Arc::ptr_eq(key, &use_of.r#ref))
+                {
+                    return Err(MISSING);
+                }
+                arguments.push(self.resolve(use_of.input.as_ref().ok_or(MISSING)?, depth)?);
+            } else {
+                let Syntax::LiteralExpr(literal) = arg.expression else {
+                    return Err(UNSUPPORTED);
+                };
+                if arg.r#use.is_some() {
+                    return Err(MISSING);
+                }
+                let literal = &self.ast.get(literal).value;
+                if arg.role == Argument::Default && matches!(literal, LiteralValue::None) {
+                    continue;
+                }
+                arguments.push(self.literal(literal)?);
+            }
+        }
+        if value.is_some() {
+            return Err(MISSING);
+        }
+        Expr::window(&window.function.name, arguments, partition, order, frame)
     }
 }
 
@@ -407,9 +502,7 @@ impl Scope<'_> {
         let mut previous = None;
         for (j, input) in joins.into_iter().zip(inputs) {
             let left = p.join_inputs.get(pos(&j.inputs.0)?).ok_or(MISSING)?;
-            if self.ast.get(j.source.source.r#use.clause).asof
-                || left.predecessor.as_ref() != previous
-            {
+            if left.predecessor.as_ref() != previous {
                 return Err(UNSUPPORTED);
             }
             previous = Some(&j.r#ref);
@@ -421,6 +514,23 @@ impl Scope<'_> {
                 (J::Cross, Rows::CartesianPairs) => JoinKind::Cross,
                 _ => return Err(UNSUPPORTED),
             };
+            if self.ast.get(j.source.source.r#use.clause).asof {
+                let latest = latest_row(self.ast, p, j, Arc::ptr_eq).ok_or(UNSUPPORTED)?;
+                if !j.equalities.is_empty() || !self.nested.remove(&latest.any.r#use) {
+                    return Err(UNSUPPORTED);
+                }
+                let pairs = latest
+                    .sides
+                    .iter()
+                    .map(|(a, b)| Ok((self.read(a)?, self.read(b)?)))
+                    .collect::<Result<_>>()?;
+                written.push(Join {
+                    kind,
+                    input,
+                    on: JoinOn::Latest(pairs),
+                });
+                continue;
+            }
             let mut on = j.on.as_ref().map(|id| self.read(id)).transpose()?;
             if j.equalities.len() > 32 {
                 return Err("Too many join keys.");
@@ -439,7 +549,11 @@ impl Scope<'_> {
                     None => test,
                 });
             }
-            written.push(Join { kind, input, on });
+            written.push(Join {
+                kind,
+                input,
+                on: JoinOn::Test(on),
+            });
         }
         Ok((from, written))
     }
@@ -456,6 +570,7 @@ impl Scope<'_> {
         };
         let mut filter = None;
         let mut having = None;
+        let mut qualify = None;
         for f in &p.filters {
             let node = p.expressions.get(pos(&f.predicate)?).ok_or(MISSING)?;
             let Some(block) = own(&site_block(&node.site())) else {
@@ -464,6 +579,7 @@ impl Scope<'_> {
             let slot = match block.kind {
                 Stage::Where => &mut filter,
                 Stage::Satisfying => &mut having,
+                Stage::Qualify => &mut qualify,
                 _ => return Err(UNSUPPORTED),
             };
             if slot.replace(self.read(&f.predicate)?).is_some() {
@@ -536,7 +652,7 @@ impl Scope<'_> {
             }
             limit = Some(u64::try_from(item.value.ok_or(MISSING)?).map_err(|_| UNSUPPORTED)?);
         }
-        Ok(Select {
+        Select {
             from,
             joins,
             filter,
@@ -546,7 +662,8 @@ impl Scope<'_> {
             distinct,
             order,
             limit,
-        })
+        }
+        .qualify(qualify)
     }
 }
 
@@ -598,16 +715,12 @@ fn integers(
 }
 
 pub(super) fn lower(ast: &Ast, plan: &Plan, tables: &Tables) -> Result<Vec<Select>> {
-    if !plan.parameters.is_empty()
-        || !plan.bind_uses.is_empty()
-        || !plan.expression_block_uses.is_empty()
+    if !plan.bind_uses.is_empty()
         || !plan.captures.is_empty()
         || !plan.single_matches.is_empty()
-        || plan.windows.iter().any(|window| window.selected.is_none())
         || !plan.set_bodies.is_empty()
         || !plan.collects.is_empty()
         || !plan.unnests.is_empty()
-        || plan.blocks.iter().any(|b| b.kind == Stage::Qualify)
         || plan.bindings.definitions.len() > 128
         || plan.expressions.len() > 4096
     {
@@ -616,6 +729,12 @@ pub(super) fn lower(ast: &Ast, plan: &Plan, tables: &Tables) -> Result<Vec<Selec
     // Count expanded visits across the entire statement, including repeated
     // reads of a let value and the bytes copied from its text literals.
     let mut remaining = 65_536;
+    // Only the verified second read of an ASOF source may consume a nested use.
+    let mut nested = plan
+        .expression_block_uses
+        .iter()
+        .map(|u| u.r#ref.clone())
+        .collect();
     let mut found = Steps::new();
     let mut steps = Vec::new();
     for def in &plan.bindings.definitions {
@@ -630,6 +749,7 @@ pub(super) fn lower(ast: &Ast, plan: &Plan, tables: &Tables) -> Result<Vec<Selec
             plan,
             columns: HashMap::new(),
             remaining: &mut remaining,
+            nested: &mut nested,
         };
         let step = if let Some(body) = plan
             .values_bodies
@@ -647,6 +767,9 @@ pub(super) fn lower(ast: &Ast, plan: &Plan, tables: &Tables) -> Result<Vec<Selec
             .collect();
         found.insert(def.r#ref.clone(), (steps.len(), fields));
         steps.push(step);
+    }
+    if !nested.is_empty() {
+        return Err(UNSUPPORTED);
     }
     let final_def = plan
         .bindings

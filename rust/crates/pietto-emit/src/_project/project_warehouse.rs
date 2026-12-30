@@ -388,7 +388,42 @@ fn document(
             ("nullable", Value::Bool(nullable)),
         ]));
     }
-    let sql = warehouse::render(d, steps)?;
+    let mut parameters = Vec::with_capacity(plan.parameters.len());
+    for p in &plan.parameters {
+        if !Arc::ptr_eq(owner, &p.owner)
+            || usize::try_from(p.ordinal).ok() != Some(parameters.len())
+        {
+            return Err("Query parameter identity mismatch.");
+        }
+        let kind = Kind::named(&p.tag, p.value_type.digits)?;
+        // Even an unread declaration must have a target representation.
+        kind.parameter_type(d)?;
+        parameters.push(kind);
+    }
+    let (sql, uses) = warehouse::render(d, steps, &parameters)?;
+    let number = |n: usize| Value::Int((n as i64).into());
+    let mut parameter_uses = Vec::with_capacity(uses.len());
+    for (i, usage) in uses.into_iter().enumerate() {
+        parameter_uses.push(object(vec![
+            ("use", number(i)),
+            (
+                "owner",
+                object(vec![
+                    ("kind", string("parameter")),
+                    ("parameter", number(usage.parameter)),
+                ]),
+            ),
+            ("server_index", number(i + 1)),
+            ("physical_type", string(usage.physical_type)),
+            (
+                "range",
+                object(vec![
+                    ("start", number(usage.range.start)),
+                    ("end", number(usage.range.end)),
+                ]),
+            ),
+        ]));
+    }
     let empty = || Value::Array(Vec::new());
     let mut members = vec![
         ("format", string("pietto.warehouse-sql.v1")),
@@ -419,7 +454,7 @@ fn document(
         ),
         ("sql", string(&sql)),
         ("fixed_values", empty()),
-        ("parameter_uses", empty()),
+        ("parameter_uses", Value::Array(parameter_uses)),
         ("columns", Value::Array(columns)),
         ("ranges", empty()),
         (

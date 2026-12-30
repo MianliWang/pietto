@@ -2,14 +2,20 @@
 //! numbered input before constructing a statement. No user-written SQL enters the tree.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+mod asof;
 mod file;
+mod parameters;
 mod predicates;
 mod values;
+mod windows;
 use crate::sql::sqlite_range as range;
 pub use file::emit_file;
+pub use parameters::ParameterUse;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
+pub use windows::Frame;
+use windows::Window;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
@@ -134,14 +140,14 @@ impl Dialect {
     /// With at most i64::MAX rows, every partial sum has absolute
     /// value below 2^126 (38 decimal digits), even before cancellation.
     /// Narrow only the finished sum. A missing total means zero.
-    fn integer_sum(self, value: &str) -> String {
+    fn integer_sum(self, value: &str, over: &str) -> String {
         let (wide, result) = match self {
             Self::BigQuery => ("BIGNUMERIC", "INT64"),
             Self::Trino | Self::Redshift => ("DECIMAL(38,0)", "BIGINT"),
             Self::Snowflake => {
                 // Snowflake BIGINT aliases NUMBER(38,0). Use a zero divisor
                 // outside the signed range and exact division by one inside.
-                let sum = format!("COALESCE(SUM(CAST({value} AS NUMBER(38,0))), 0)");
+                let sum = format!("COALESCE(SUM(CAST({value} AS NUMBER(38,0))){over}, 0)");
                 return format!(
                     "CAST({sum} / (CASE WHEN {sum} BETWEEN {} AND {} THEN 1 ELSE 0 END) AS NUMBER(19,0))",
                     i64::MIN,
@@ -149,7 +155,7 @@ impl Dialect {
                 );
             }
         };
-        format!("COALESCE(CAST(SUM(CAST({value} AS {wide})) AS {result}), 0)")
+        format!("COALESCE(CAST(SUM(CAST({value} AS {wide})){over} AS {result}), 0)")
     }
 
     fn bytes(self, value: &str) -> String {
@@ -207,6 +213,7 @@ pub struct Expr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Term {
     Column(usize, String),
+    Parameter(usize),
     Integer(i64),
     Boolean(bool),
     Text(Arc<str>),
@@ -218,7 +225,7 @@ enum Term {
     Not(Arc<Expr>),
     Binary(Arc<Expr>, &'static str, Arc<Expr>),
     Aggregate(&'static str, Option<Arc<Expr>>),
-    Ranking(&'static str, Arc<[Expr]>, Arc<[Order]>),
+    Window(Arc<Window>),
 }
 
 impl Expr {
@@ -311,7 +318,10 @@ impl Expr {
             }
             Term::Binary(left, op, right) => range::combine(op, &[left.bounds(), right.bounds()]),
             Term::Aggregate("COUNT" | "COUNT DISTINCT", _) => (0, range::MAX_INT),
-            Term::Ranking(..) => (1, range::MAX_INT),
+            Term::Window(w) if matches!(w.name, "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE") => {
+                (1, range::MAX_INT)
+            }
+            Term::Window(w) if w.name == "COUNT" => (0, range::MAX_INT),
             _ => (range::MIN_INT, range::MAX_INT),
         }
     }
@@ -355,29 +365,6 @@ impl Expr {
         })
     }
 
-    /// The semantic layer has already checked whether ties can change
-    /// visible row numbers. Preserve the authored peers for both ranks.
-    pub fn ranking(function: &str, partition: Vec<Self>, order: Vec<Order>) -> Result<Self> {
-        let name = match function {
-            "row_number" => "ROW_NUMBER",
-            "rank" => "RANK",
-            "dense_rank" => "DENSE_RANK",
-            _ => return Err("Expected row_number, rank or dense_rank."),
-        };
-        if order.is_empty()
-            || partition
-                .iter()
-                .chain(order.iter().map(|o| &o.expr))
-                .any(|e| !matches!(e.term, Term::Column(..)))
-        {
-            return Err("A ranking window needs direct keys and an order.");
-        }
-        Ok(Self {
-            kind: Kind::Int,
-            term: Term::Ranking(name, partition.into(), order.into()),
-        })
-    }
-
     /// A comparison under OR cannot prove that an outer join has an equality
     /// key. Compare the numbered inputs, including two uses of one table.
     fn joins_on_key(&self, right: usize) -> bool {
@@ -402,6 +389,7 @@ impl Expr {
     fn render(&self, d: Dialect) -> Result<String> {
         let value = match &self.term {
             Term::Column(i, name) => format!("t{i}.{}", d.identifier(name, false)?),
+            Term::Parameter(i) => format!("\0{i}\0"),
             Term::Boolean(true) => "TRUE".into(),
             Term::Boolean(false) => "FALSE".into(),
             Term::Integer(i64::MIN) => {
@@ -444,30 +432,12 @@ impl Expr {
                 )
             }
             Term::Binary(a, op, b) => format!("({} {op} {})", a.key(d)?, b.key(d)?),
-            Term::Aggregate("SUM", Some(a)) => d.integer_sum(&a.render(d)?),
+            Term::Aggregate("SUM", Some(a)) => d.integer_sum(&a.render(d)?, ""),
             Term::Aggregate("COUNT", None) => "COUNT(*)".into(),
             Term::Aggregate("COUNT DISTINCT", Some(a)) => format!("COUNT(DISTINCT {})", a.key(d)?),
             Term::Aggregate(name, Some(a)) => format!("{name}({})", a.render(d)?),
             Term::Aggregate(_, None) => return Err("Missing aggregate argument."),
-            Term::Ranking(name, partition, order) => {
-                let mut sql = format!("{name}() OVER (");
-                for (i, key) in partition.iter().enumerate() {
-                    sql.push_str(if i == 0 { "PARTITION BY " } else { ", " });
-                    sql.push_str(&key.key(d)?);
-                    check_size(sql.len())?;
-                }
-                if !partition.is_empty() {
-                    sql.push(' ');
-                }
-                for (i, item) in order.iter().enumerate() {
-                    sql.push_str(if i == 0 { "ORDER BY " } else { ", " });
-                    sql.push_str(&item.expr.key(d)?);
-                    item.direction(&mut sql);
-                    check_size(sql.len())?;
-                }
-                sql.push(')');
-                sql
-            }
+            Term::Window(window) => window.render(d)?,
         };
         check_size(value.len())?;
         Ok(value)
@@ -478,6 +448,7 @@ impl Expr {
 pub enum Input {
     Table(String),
     Step(usize),
+    Subquery(Box<Select>),
     Integers(Vec<String>, Vec<Vec<Option<i64>>>),
 }
 
@@ -494,7 +465,14 @@ pub enum JoinKind {
 pub struct Join {
     pub kind: JoinKind,
     pub input: Input,
-    pub on: Option<Expr>,
+    pub on: JoinOn,
+}
+
+#[derive(Debug)]
+pub enum JoinOn {
+    Test(Option<Expr>),
+    /// Equality keys, then the two dates. In each pair the earlier input comes first.
+    Latest(Vec<(Expr, Expr)>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -547,6 +525,12 @@ impl Input {
             Self::Step(index) if *index < position => Ok(format!("_pietto_step_{index}")),
             Self::Step(_) => Err("A query needs an earlier input."),
             Self::Integers(names, rows) => values::render(d, names, rows),
+            Self::Subquery(query) => {
+                let mut sql = String::from("(\n");
+                query.append(&mut sql, d, position)?;
+                sql.push_str("\n)");
+                Ok(sql)
+            }
         }
     }
 }
@@ -564,7 +548,7 @@ impl Select {
     /// Redshift computes RANK in a signed 32-bit integer. A LIMIT on
     /// this SELECT applies *after* its windows. Only a prior limit bounds
     /// their inputs, and another join could multiply even those rows.
-    fn check_redshift_rank(&self, bounded: &mut Vec<bool>) -> Result<()> {
+    fn check_redshift_rank(&self, bounded: &[bool]) -> Result<bool> {
         let input_fits = self.joins.is_empty()
             && match &self.from {
                 Input::Step(i) => bounded
@@ -573,12 +557,13 @@ impl Select {
                     .ok_or("A query needs an earlier input.")?,
                 Input::Integers(_, rows) => rows.len() <= i32::MAX as usize,
                 Input::Table(_) => false,
+                Input::Subquery(query) => query.check_redshift_rank(bounded)?,
             };
         if !input_fits
             && self
                 .columns
                 .iter()
-                .any(|(_, e)| matches!(e.term, Term::Ranking("RANK", ..)))
+                .any(|(_, e)| matches!(&e.term, Term::Window(w) if w.name == "RANK"))
         {
             return Err(
                 "Redshift RANK needs an input of at most 2,147,483,647 rows. Limit an earlier relation or use literal rows.",
@@ -589,8 +574,7 @@ impl Select {
                 .columns
                 .iter()
                 .any(|(_, e)| matches!(e.term, Term::Aggregate(..)));
-        bounded.push(input_fits || single || self.limit.is_some_and(|n| n <= i32::MAX as u64));
-        Ok(())
+        Ok(input_fits || single || self.limit.is_some_and(|n| n <= i32::MAX as u64))
     }
 
     fn append(&self, sql: &mut String, d: Dialect, position: usize) -> Result<()> {
@@ -630,6 +614,16 @@ impl Select {
         sql.push_str(&self.from.render(d, position)?);
         sql.push_str(" AS t0");
         for (i, j) in self.joins.iter().enumerate() {
+            let on = match &j.on {
+                JoinOn::Latest(pairs) => {
+                    if self.joins.len() != 1 {
+                        return Err("An ASOF join needs exactly two inputs.");
+                    }
+                    j.asof(sql, d, pairs)?;
+                    continue;
+                }
+                JoinOn::Test(test) => test,
+            };
             sql.push_str(match j.kind {
                 JoinKind::Inner => "\nINNER JOIN ",
                 JoinKind::Left => "\nLEFT JOIN ",
@@ -639,7 +633,7 @@ impl Select {
             });
             sql.push_str(&j.input.render(d, position)?);
             sql.push_str(&format!(" AS t{}", i + 1));
-            match (&j.kind, &j.on) {
+            match (&j.kind, on) {
                 (JoinKind::Cross, None) => {}
                 (JoinKind::Cross, Some(_)) | (_, None) => return Err("Unexpected join condition."),
                 (JoinKind::Left | JoinKind::Right | JoinKind::Full, Some(on))
@@ -678,7 +672,7 @@ impl Select {
         }
         for (i, order) in self.order.iter().enumerate() {
             sql.push_str(if i == 0 { "\nORDER BY " } else { ", " });
-            if self.distinct || matches!(order.expr.term, Term::Ranking(..)) {
+            if self.distinct || matches!(order.expr.term, Term::Window(_)) {
                 let col = self
                     .columns
                     .iter()
@@ -686,7 +680,7 @@ impl Select {
                     .ok_or(if self.distinct {
                         "A DISTINCT sort must name an output."
                     } else {
-                        "A window sort must name a selected ranking."
+                        "A window sort must name a selected window."
                     })?;
                 if group_distinct {
                     sql.push_str(&order.expr.key(d)?);
@@ -697,6 +691,7 @@ impl Select {
                 if matches!(
                     order.expr.term,
                     Term::Integer(_)
+                        | Term::Parameter(_)
                         | Term::Boolean(_)
                         | Term::Text(_)
                         | Term::Date(_)
@@ -720,7 +715,11 @@ impl Select {
 }
 
 /// Acyclic statements in dependency order. Only the final SELECT is public.
-pub fn render(d: Dialect, steps: &[Select]) -> Result<String> {
+pub fn render(
+    d: Dialect,
+    steps: &[Select],
+    parameters: &[Kind],
+) -> Result<(String, Vec<ParameterUse>)> {
     let (last, prior) = steps.split_last().ok_or("Missing warehouse SELECT.")?;
     if steps.len() > 64 {
         return Err("At most 64 query steps are supported.");
@@ -728,7 +727,7 @@ pub fn render(d: Dialect, steps: &[Select]) -> Result<String> {
     if d == Dialect::Redshift {
         let mut bounded = Vec::with_capacity(steps.len());
         for step in steps {
-            step.check_redshift_rank(&mut bounded)?;
+            bounded.push(step.check_redshift_rank(&bounded)?);
         }
     }
     let mut sql = String::new();
@@ -742,5 +741,5 @@ pub fn render(d: Dialect, steps: &[Select]) -> Result<String> {
         sql.push('\n');
     }
     last.append(&mut sql, d, prior.len())?;
-    Ok(sql)
+    parameters::finish(d, sql, parameters)
 }
