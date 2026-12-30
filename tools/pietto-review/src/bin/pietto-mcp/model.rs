@@ -2,7 +2,7 @@
 //! model paths. Neither the request language nor CLI options cross the transport.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-use super::{Target, context};
+use super::{Invalid, Target, context, schema};
 use pietto_diag::generated::pietto_parser as grammar;
 use pietto_project_core::_project::row_expression_type_facts::_PROJECT_BUILTIN_TYPE_NAMES;
 use serde_json::{Map, Value, json};
@@ -90,7 +90,8 @@ impl Grants {
     pub(super) fn tools(&self, details: bool) -> Value {
         let schema = |fields: &[Field], min: usize| {
             let mut selection = json!({
-                "type":"array", "minItems":min, "maxItems":fields.len(), "uniqueItems":true
+                "type":"array", "minItems":min, "maxItems":fields.len(), "uniqueItems":true,
+                "items":{"type":"string"}
             });
             if !fields.is_empty() {
                 let labels: Vec<_> = fields.iter().map(|f| &f.label).collect();
@@ -106,19 +107,25 @@ impl Grants {
         let mut properties = clauses::properties(&self.dimensions, &self.measures);
         properties["dimensions"] = schema(&self.dimensions, 0);
         properties["measures"] = schema(&self.measures, 1);
-        json!({"tools":[
-            {"name":"describe",
-             "description":"Check granted labels and report their output types and nullability without SQL. Omitted lists select all grants of that role. Never executes SQL.",
-             "inputSchema":{"type":"object","properties":{
-                 "dimensions":properties["dimensions"],"measures":properties["measures"]
-             },"additionalProperties":false},
-             "annotations":{"readOnlyHint":true,"openWorldHint":false}},
-            {"name":"compile_request",
-             "description":format!("Compile selected model fields with optional filters, ordering and keyset pagination. Read every contribution, even for repeated labels. Scope is group, global_total or unknown. Overlap keys identify dimensions across which the same row can count in several groups. Additive contributions do not imply a ratio can be summed. {disclosure} Never executes SQL."),
-             "inputSchema":{"type":"object","properties":properties,
-                 "required":["measures"],"additionalProperties":false},
-             "annotations":{"readOnlyHint":true,"openWorldHint":false}}
-        ]})
+        let describe = schema::tool(
+            "describe",
+            "Check model selection",
+            "Check granted labels and report their output types and nullability without SQL. Omitted lists select all grants of that role. Never executes SQL.",
+            json!({"type":"object","properties":{
+                "dimensions":properties["dimensions"],"measures":properties["measures"]
+            },"additionalProperties":false}),
+            false,
+        );
+        let compile = schema::tool(
+            "compile_request",
+            "Compile model request",
+            &format!(
+                "Compile selected measures with optional dimensions, filters, ordering and keyset pagination. Use measures.rollups for each whole output. Sum only disjoint counts and exact sums over all groups. Recompute ratios and totals. Keep every contribution in measures.outputs, including repeated labels. {disclosure} Never executes SQL."
+            ),
+            clauses::input_schema(properties),
+            details,
+        );
+        json!({"tools":[describe,compile]})
     }
 
     pub(super) fn select(
@@ -126,38 +133,38 @@ impl Grants {
         name: &str,
         args: &Map<String, Value>,
         model: &str,
-    ) -> Option<Selection<'_>> {
+    ) -> Result<Selection<'_>, Invalid> {
         let describe = match name {
             "describe" => true,
             "compile_request" => false,
-            _ => return None,
+            _ => return Err(Invalid::Arguments),
         };
         if args.keys().any(|k| match k.as_str() {
             "dimensions" | "measures" => false,
             "where" | "having" | "order_by" | "limit" | "after" => describe,
             _ => true,
         }) {
-            return None;
+            return Err(Invalid::Arguments);
         }
         let dimensions = match args.get("dimensions") {
-            Some(items) => choose(&self.dimensions, items)?,
+            Some(items) => choose(&self.dimensions, items).ok_or(Invalid::Dimensions)?,
             None if describe => self.dimensions.iter().collect(),
             None => vec![],
         };
         let measures = match args.get("measures") {
-            Some(items) => choose(&self.measures, items)?,
+            Some(items) => choose(&self.measures, items).ok_or(Invalid::Measures)?,
             None if describe => self.measures.iter().collect(),
-            None => return None,
+            None => return Err(Invalid::Measures),
         };
         if measures.is_empty() {
-            return None;
+            return Err(Invalid::Measures);
         }
         let clauses = if describe {
             Clauses::default()
         } else {
             Clauses::parse(args, model, &self.dimensions, &dimensions, &measures)?
         };
-        Some(Selection {
+        Ok(Selection {
             dimensions,
             measures,
             clauses,
@@ -238,7 +245,7 @@ impl Selection<'_> {
             &mut outputs,
         )?;
         if !self.clauses.accepts_cursor(columns) {
-            return Some(json!({"status":"INVALID_ARGUMENTS"}));
+            return Some(Invalid::After.report());
         }
         summary["model"] = json!(target.model);
         summary["dimensions"] = json!(labels(&self.dimensions));
@@ -401,7 +408,8 @@ mod tests {
             grants.add(false, "number=lines.l_linenumber")?;
             grants.add(true, "share=order_share")?;
             grants
-                .select("describe", &Map::new(), "orders")?
+                .select("describe", &Map::new(), "orders")
+                .ok()?
                 .outputs(measures)
         }
         let read = |id| {

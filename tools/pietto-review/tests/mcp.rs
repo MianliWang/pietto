@@ -95,11 +95,22 @@ fn fixed_tools_keep_cli_disclosure_bound_to_the_launcher() {
         assert_eq!(out[0]["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(out[1]["result"], json!({}));
         let tools = out[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), if details { 4 } else { 3 });
+        if details {
+            let lineage = &tools[3];
+            assert_eq!(lineage["name"], "lineage");
+            assert_eq!(lineage["inputSchema"]["properties"]["output"]["minimum"], 0);
+            let fields = &lineage["outputSchema"]["properties"];
+            assert!(fields.get("lineage").is_some() && fields.get("document").is_none());
+        }
         for (i, name) in ["check", "compile", "capabilities"].iter().enumerate() {
             let tool = &tools[i];
             assert_eq!(tool["name"], *name);
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["annotations"]["openWorldHint"], false);
+            let properties = &tool["outputSchema"]["properties"];
+            assert_eq!(properties.get("document").is_some(), details);
+            assert_eq!(properties.get("sql_emission").is_some(), i == 2);
             assert_eq!(
                 tool["inputSchema"],
                 json!({"type":"object","properties":{},"additionalProperties":false})
@@ -107,6 +118,13 @@ fn fixed_tools_keep_cli_disclosure_bound_to_the_launcher() {
             let response = &out[3 + i];
             assert_eq!(response["result"]["isError"], false);
             let report = structured(response);
+            assert!(
+                report
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| properties.get(key).is_some())
+            );
             assert_eq!(report["status"], ["CHECKED", "VERIFIED", "VERIFIED"][i]);
             assert_eq!(report["exit"], 0);
             if details && i == 0 {
@@ -161,6 +179,147 @@ fn transcript(requests: &[Value]) -> String {
 }
 
 #[test]
+fn tracing_fields_requires_a_detailed_query_and_uses_only_output_positions() {
+    let call = |args| modern(1, "tools/call", json!({"name":"lineage","arguments":args}));
+    let wire = transcript(&[
+        call(json!({"output":2})),
+        call(json!({"output":"private"})),
+        call(json!({"output":-1})),
+        call(json!({"output":3})),
+        call(json!({"output":0,"query":"private"})),
+        call(json!({"uses":"entries.seq"})),
+    ]);
+    for mut cmd in [command("order_totals"), orders(), {
+        let mut cmd = orders();
+        cmd.arg("--details");
+        cmd
+    }] {
+        let replies = exchange(&mut cmd, wire.as_bytes());
+        assert!(replies.iter().all(|r| r["error"]["code"] == -32602));
+    }
+    let replies = exchange(
+        selected("mysql", "balances").arg("--details"),
+        wire.as_bytes(),
+    );
+    let report = structured(&replies[0]);
+    assert_eq!(report["status"], "CHECKED");
+    let trace = &report["lineage"];
+    let outputs = trace["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["position"], 2);
+    assert_eq!(outputs[0]["values"][0]["leaf"]["field"], "delta_cents");
+    assert_eq!(outputs[0]["rows"][0]["role"], "window_order");
+    assert_eq!(outputs[0]["rows"][0]["leaf"]["field"], "seq");
+    assert_eq!(trace["rows"][0]["role"], "order");
+    for (i, reply) in replies[1..].iter().enumerate() {
+        let report = structured(reply);
+        assert_eq!(report["status"], "INVALID_ARGUMENTS");
+        assert_eq!(
+            report["argument"],
+            if i < 3 { "output" } else { "arguments" }
+        );
+        assert!(!report.to_string().contains("private"));
+        assert!(report.get("lineage").is_none());
+    }
+}
+
+#[test]
+fn logical_lineage_follows_upstream_fields_without_forwarding_the_module() {
+    use std::fs;
+    let mut cmd = command("report");
+    let root = std::env::temp_dir().join(format!("pietto-mcp-lineage-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    // Deliberately omit the contract. Authored lineage has no dialect.
+    let example = cmd.get_current_dir().unwrap();
+    fs::copy(example.join("pietto.toml"), root.join("pietto.toml")).unwrap();
+    let mut source = fs::read_to_string(example.join("main.pietto")).unwrap();
+    source.push_str(
+        r#"
+query hidden_orders:
+    from lines
+    where qty > 0
+    select:
+        order_id
+        gross = qty * unit_cents
+        private_flag = "never_return_me"
+
+query report:
+    from hidden_orders
+    group by order_id
+    select:
+        order_id
+        total = sum(gross)
+        n = count()
+        flag = "hide_this_literal"
+"#,
+    );
+    let file = root.join("main.pietto");
+    fs::write(&file, &source).unwrap();
+    cmd.current_dir(&root).arg("--details");
+    let wire = format!(
+        "{READY}{}\n",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lineage"}})
+    );
+    let replies = exchange(&mut cmd, wire.as_bytes());
+    let report = structured(&replies[1]);
+    assert_eq!(report["status"], "CHECKED", "{report}");
+    let trace = &report["lineage"];
+    let outputs = &trace["outputs"];
+    let field = |name| json!({"source":"lines","field":name,"module":"main.pietto","package":null});
+    assert_eq!(
+        trace["rows"],
+        json!([
+            {"role":"filter","leaf":field("qty")},{"role":"group","leaf":field("order_id")}
+        ])
+    );
+    assert_eq!(outputs[1]["name"], "total");
+    assert_eq!(
+        outputs[1]["values"],
+        json!([
+            {"leaf":field("qty"),"function":"sum","transform":"aggregate"},
+            {"leaf":field("unit_cents"),"function":"sum","transform":"aggregate"}
+        ])
+    );
+    assert_eq!(
+        outputs[2]["values"],
+        json!([{"leaf":null,"function":"count","transform":"aggregate"}])
+    );
+    assert_eq!(
+        outputs[3]["values"],
+        json!([{"leaf":null,"function":null,"transform":"literal"}])
+    );
+    assert_eq!(trace["direct_unknown_reads"], json!([]));
+    for hidden in [
+        "order_totals",
+        "hidden_orders",
+        "gross",
+        "private_flag",
+        "never_return_me",
+        "hide_this_literal",
+        "app.lines",
+        "document",
+        "physical",
+        "hops",
+    ] {
+        assert!(!report.to_string().contains(hidden));
+    }
+    let absent = exchange(
+        command("absent").current_dir(&root).arg("--details"),
+        wire.as_bytes(),
+    );
+    assert_eq!(structured(&absent[1])["status"], "UNKNOWN");
+    assert!(!absent[1].to_string().contains("qty"));
+    fs::write(file, source.replace("sum(gross)", "sum(private_missing)")).unwrap();
+    let invalid = exchange(&mut cmd, wire.as_bytes());
+    let error = structured(&invalid[1]);
+    assert_eq!(error["status"], "BLOCKED");
+    assert!(error["diagnostic_count"].as_u64().unwrap() > 0);
+    assert!(error.get("lineage").is_none() && error.get("document").is_none());
+    assert!(!error.to_string().contains("private_missing"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn discovery_is_optional_and_modern_results_are_independent_of_prior_calls() {
     let mut discover = modern(1, "server/discover", json!({}));
     discover["params"]["_meta"]["io.modelcontextprotocol/clientInfo"] =
@@ -173,9 +332,15 @@ fn discovery_is_optional_and_modern_results_are_independent_of_prior_calls() {
     let discovery = &out[0]["result"];
     assert_eq!(
         discovery["supportedVersions"],
-        json!(["2026-07-28", "2025-11-25"])
+        json!(["2026-07-28", "2025-11-25", "2025-06-18"])
     );
     assert_eq!(discovery["capabilities"], json!({"tools":{}}));
+    for response in &out[..2] {
+        assert_eq!(response["result"]["cacheScope"], "private");
+        assert_eq!(response["result"]["ttlMs"], 0);
+    }
+    assert!(out[2]["result"].get("cacheScope").is_none());
+    assert!(out[2]["result"].get("ttlMs").is_none());
     for response in &out {
         let result = &response["result"];
         assert_eq!(result["resultType"], "complete");
@@ -284,13 +449,14 @@ fn bad_request_metadata_cannot_downgrade_or_change_disclosure() {
     assert_eq!(
         out[6]["error"],
         json!({"code":-32022,"message":"Unsupported protocol version",
-        "data":{"supported":["2026-07-28","2025-11-25"],"requested":"2031-03-14"}})
+        "data":{"supported":["2026-07-28","2025-11-25","2025-06-18"],"requested":"2031-03-14"}})
     );
     assert_eq!(out[7]["error"]["code"], -32601);
     assert_eq!(out[8]["error"]["code"], -32602);
     assert_eq!(out[9]["result"]["isError"], true);
     assert_eq!(out[9]["result"]["resultType"], "complete");
     assert_eq!(structured(&out[9])["status"], "INVALID_ARGUMENTS");
+    assert_eq!(structured(&out[9])["argument"], "arguments");
     assert_eq!(out[10], out[11]);
     assert_eq!(structured(&out[11])["status"], "VERIFIED");
     for hidden in ["private", "order_totals", "main.pietto"] {
@@ -1185,6 +1351,98 @@ fn model_grants_bound_the_catalog_and_a_measure_only_grant_has_no_dimensions() {
 }
 
 #[test]
+fn a_handshake_negotiates_its_own_version_and_preserves_the_modern_catalog() {
+    let list = modern(1, "tools/list", json!({}));
+    for (requested, negotiated) in [
+        ("2025-06-18", "2025-06-18"),
+        ("2025-11-25", "2025-11-25"),
+        ("2026-07-28", "2025-11-25"),
+    ] {
+        let wire = format!(
+            "{}{}{}",
+            transcript(&[modern(1, "server/discover", json!({})), list.clone()]),
+            READY.replace("2025-11-25", requested),
+            transcript(&[
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"private_cursor"}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"describe"}}),
+                list.clone(),
+            ])
+        );
+        let out = exchange(&mut orders(), wire.as_bytes());
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[2]["result"]["protocolVersion"], negotiated);
+        let instructions = &out[0]["result"]["instructions"];
+        assert_eq!(instructions, &out[2]["result"]["instructions"]);
+        assert!(instructions.as_str().unwrap().contains("describe"));
+        assert_eq!(out[1], out[6]);
+        let catalog = &out[3]["result"];
+        assert_eq!(catalog["tools"], out[1]["result"]["tools"]);
+        assert!(catalog.get("nextCursor").is_none());
+        assert!(catalog.get("cacheScope").is_none());
+        assert!(catalog.get("ttlMs").is_none());
+        assert_eq!(out[4]["error"]["code"], -32602);
+        assert_eq!(structured(&out[5])["status"], "CHECKED");
+        assert!(!json!(out).to_string().contains("private_cursor"));
+    }
+}
+
+#[test]
+fn model_discovery_reflects_disclosure_and_recovery_advice_never_echoes_values() {
+    let invalid = [
+        ("arguments", json!({"private":true})),
+        ("dimensions", json!({"dimensions":["private"]})),
+        ("measures", json!({"measures":["private"]})),
+        (
+            "where",
+            json!({"where":[{"field":"private","op":"is_null"}]}),
+        ),
+        ("having", json!({"having":[{"field":"qty","op":"is_null"}]})),
+        ("order_by", json!({"order_by":[{"field":"private"}]})),
+        ("limit", json!({"limit":-1})),
+        ("after", json!({"after":{"private":1}})),
+    ];
+    let mut calls = vec![modern(1, "tools/list", json!({}))];
+    for (_, patch) in &invalid {
+        let mut args = json!({"measures":["qty"]});
+        args.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        calls.push(compile_model(2, args));
+    }
+    calls.push(compile_model(2, json!({"measures":["qty"]})));
+    for details in [false, true] {
+        let mut cmd = orders();
+        if details {
+            cmd.arg("--details");
+        }
+        let out = exchange(&mut cmd, transcript(&calls).as_bytes());
+        assert_eq!(out.len(), calls.len());
+        let tools = &out[0]["result"]["tools"];
+        for (i, tool) in tools.as_array().unwrap().iter().enumerate() {
+            let output = &tool["outputSchema"];
+            assert_eq!(output["type"], "object");
+            assert_eq!(output["additionalProperties"], false);
+            assert_eq!(output["properties"].get("sql").is_some(), details && i == 1);
+            assert!(output["properties"].get("document").is_none());
+            assert_eq!(output["properties"].get("columns").is_some(), i == 0);
+        }
+        for ((key, _), response) in invalid.iter().zip(&out[1..]) {
+            let report = structured(response);
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(report["status"], "INVALID_ARGUMENTS");
+            assert_eq!(report["argument"], *key);
+            assert!(!report["hint"].as_str().unwrap().is_empty());
+            assert!(report.get("sql").is_none());
+            assert!(!response.to_string().contains("private"));
+        }
+        let verified = structured(out.last().unwrap());
+        assert_eq!(verified["status"], "VERIFIED");
+        assert_eq!(verified.get("sql").is_some(), details);
+    }
+}
+
+#[test]
 fn discovery_does_not_supply_metadata_for_later_calls() {
     let wire = transcript(&[
         modern(1, "server/discover", json!({})),
@@ -1217,9 +1475,9 @@ fn handshake_and_request_ids_are_connection_scoped() {
     let out = exchange(&mut command("order_totals"), wire.as_bytes());
     assert_eq!(out.len(), 8);
     for (index, code) in [
-        (0, -32002),
+        (0, -32602),
         (1, -32602),
-        (4, -32002),
+        (4, -32600),
         (5, -32600),
         (6, -32600),
     ] {

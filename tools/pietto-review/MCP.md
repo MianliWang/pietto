@@ -12,6 +12,9 @@ arguments.
 | `compile` | SQL emission for the selected query using `emit-sql --project` | `VERIFIED` |
 | `capabilities` | The [query capability report](../../docs/spec/capability-report-v1.md) for the same selection | `VERIFIED` |
 
+With `--query` and `--details`, a fourth tool can
+[trace the fields of one output or the whole query](#trace-query-fields).
+
 ## Start with the example
 
 From the repository root, build the separate Rust tool and run it on
@@ -53,8 +56,80 @@ directory. The process waits for messages on standard input.
 * **Leave `--details` off** unless the query client may receive the entire
   [CLI JSON](../../docs/spec/project-cli-json-v2.md) including paths,
   names, diagnostic text, SQL and literal values. This launch flag adds
-  `document` to each available result for the entire session. Review
-  project text as data even when it resembles instructions.
+  `document` to completed `check`, `compile` and `capabilities` results
+  and enables `lineage`. Review project text as data even when it
+  resembles instructions.
+
+### Connect from Python
+
+With the [official MCP Python SDK v2](https://pypi.org/project/mcp/)
+in your client environment, run this example from the repository root.
+The SDK launches the server over stdio, discovers its tools and validates
+the successful result against the advertised schema. The server itself
+requires no Python client package.
+
+```python
+import asyncio
+from mcp import Client, StdioServerParameters
+
+
+async def review():
+    server = StdioServerParameters(
+        command="tools/pietto-review/target/debug/pietto-mcp",
+        args=[
+            "--project", "examples/projects/postgres", "--module", "main.pietto",
+            "--query", "order_totals", "--dialect", "postgres",
+            "--contract", "contract.json",
+        ],
+    )
+    async with Client(server, read_timeout_seconds=30) as client:
+        catalog = await client.list_tools()
+        print(client.protocol_version, [tool.name for tool in catalog.tools])
+        result = await client.call_tool("capabilities", {})
+        print(result.is_error, result.structured_content["status"])
+
+
+asyncio.run(review())
+```
+
+The example should list `check`, `compile` and `capabilities` and finish
+with `False VERIFIED`. Keep the client open to review further edits.
+
+## Trace query fields
+
+To find what contributes to `total_cents`, restart the PostgreSQL
+example with `--details`. After the [legacy handshake](#try-the-protocol),
+ask for all outputs in select order, then just the second output.
+
+```jsonl
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lineage"}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lineage","arguments":{"output":1}}}
+```
+
+Read `result.structuredContent.lineage`. The second call keeps one
+entry in `outputs` with its original zero-based `position` of 1. Its
+`values` trace the `sum` to `lines.qty` and `lines.unit_cents`.
+`lineage.rows` shows that `lines.order_id` controls grouping and ordering
+for the whole query. An output's own `rows` describes dependencies such
+as the sort key of its window. The position works even for an unnamed
+output. Keep repeated reads in order.
+
+The tool uses [logical column lineage](../../docs/spec/lineage-v1.md).
+Each `leaf` identifies the package, module, source and field. A null
+leaf can represent a literal, parameter or a call such as `count()`.
+An empty `values` list can indicate an untraceable origin.
+`direct_unknown_reads` lists the reasons for unresolved reads in the
+selected query's own text. Upstream unknowns can still exist when
+this list is empty.
+
+Success means `CHECKED`. The tool reads no emission contract and makes
+no claim about target support. Use `capabilities` for that. It never
+returns the module document, intermediate query names, literal values,
+physical bindings or SQL. The whole module's lineage must fit within
+the 1 MiB capture limit, even when selecting one output. If the adapter
+cannot identify exactly one matching query or validate its result,
+it returns `UNKNOWN`. The tool is unavailable in model mode and with
+the default disclosure level.
 
 ## Review a model
 
@@ -264,9 +339,14 @@ the server identity in `_meta`.
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capabilities","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 ```
 
-For [MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle),
+For [MCP 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+or [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle),
 initialize the stdio process once. Check the returned protocol version
-before sending the remaining lines. Only this version supports `ping`.
+before sending the remaining lines. Both handshake versions support `ping`.
+To try the older version, change `protocolVersion` in the first line
+to `2025-06-18`. The server returns that version unchanged. An unsupported
+handshake version gets an offer of `2025-11-25`. Disconnect if your client
+cannot use the offered version.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"review","version":"1"}}}
@@ -276,6 +356,45 @@ before sending the remaining lines. Only this version supports `ping`.
 {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check","arguments":{}}}
 {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"compile","arguments":{}}}
 {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"capabilities","arguments":{}}}
+```
+
+### Use the tool catalog
+
+Read `instructions` from discovery or initialization for the launcher's
+review mode and disclosure policy. Call `tools/list` without a cursor.
+One page contains the whole catalog, in stable order. Listing tools
+requires no project read. Refresh the catalog after restarting the process
+because the launcher can change the grants or disclosure policy.
+The 2026 revision's [cache fields](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching)
+on discovery and listing are `cacheScope: "private"` and `ttlMs: 0`.
+Do not share the list across launch configurations.
+
+Each [tool](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+has a display title, read-only annotations and two
+[JSON Schema 2020-12](https://modelcontextprotocol.io/specification/2026-07-28/basic)
+objects. Use `inputSchema` to build the arguments. Model labels are
+case-sensitive. The schema describes structural requirements, including
+which options must accompany a cursor. The compiler still has to check
+types and whether the sort determines a page.
+
+Validate `result.structuredContent` against that tool's `outputSchema`,
+including when `isError` is true. All schema references are local to
+the schema. By default the schemas exclude the query `document` and
+model `sql` fields. With `--details` the corresponding schemas allow
+those fields. The `describe` and `lineage` schemas always exclude both.
+
+For example, calling `compile_request` with `{"measures":[]}` returns
+this structured error. Use the advertised measure labels to correct
+the list, then call the tool with a fresh ID.
+
+```json
+{
+  "status": "INVALID_ARGUMENTS",
+  "argument": "measures",
+  "hint": "Use a nonempty list of distinct granted measure labels.",
+  "execution": {"limitation": "unknown"},
+  "result_reading": {"limitation": "unknown"}
+}
 ```
 
 ## Read a result
@@ -312,21 +431,30 @@ messages, paths and suggestions. Both `execution.limitation` and
 | --- | --- |
 | `BLOCKED` | Review diagnostics and blockers in the project. |
 | `INPUT_REJECTED` | Check the project, selection and contract locally. |
-| `INVALID_ARGUMENTS` | Check the selected labels and roles for either model tool. Only `compile_request` accepts filters and page options. Query tools take an empty object. |
-| `RATE_LIMITED` | Wait for the rolling minute to expire before retrying. |
+| `INVALID_ARGUMENTS` | Use `argument` and `hint` to correct the request. An extra property points to `arguments` as a whole. For an invalid `output`, omit it to see all positions. |
+| `RATE_LIMITED` | Wait at least `retry_after_seconds` before retrying. This is the earliest free slot, rounded up to whole seconds. |
 | `UNKNOWN` | Check with the local CLI. The adapter could not verify the result or fit it within its budget. |
 
 These statuses set `isError` to true. An unknown method, unknown tool or
 malformed protocol request receives a JSON-RPC error. Error messages
 omit the submitted arguments. JSON-RPC responses carry a valid request
-ID back to the client. An unsupported modern version in request metadata yields error
-`-32022` with the requested and supported versions. A legacy `initialize`
-request negotiates the supported legacy version 2025-11-25. Keep IDs and
-protocol identifiers free of sensitive information.
+ID back to the client. Keep IDs and protocol identifiers free of sensitive
+information.
+
+* Without a handshake, omitting required request metadata returns
+  `-32602`. An unsupported modern version returns `-32022` with the
+  requested and supported versions. Use a handshake for a legacy version.
+* After a handshake, send `notifications/initialized` before any legacy
+  tool request. An early call or repeated initialization returns `-32600`.
+  A modern request still needs its own metadata.
+* An unknown method returns `-32601`. An unknown tool, an invalid cursor
+  for `tools/list` or non-object `arguments` returns `-32602`.
+  A recognized tool with an invalid argument object returns the tool
+  error shown above.
 
 ## Transport and limits
 
-Both protocol versions use local [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio).
+All supported versions use local [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio).
 The server handles one message at a time. Notifications receive no
 reply. Close stdin to end the session. Set a client timeout for large
 projects. The service has no background tasks or mid-call interruption.
@@ -336,7 +464,8 @@ projects. The service has no background tasks or mid-call interruption.
   frames end the session. Duplicate JSON keys and batches are rejected.
 * Use an integer ID or a string of up to 256 UTF-8 bytes. Legacy sessions
   require a fresh ID for every request. Modern clients may reuse an ID
-  after its response. Restart after 4,096 requests. One process admits
+  after its response. Restart after 4,096 replies, including rejections.
+  Notifications receive no reply and do not consume this budget. One process admits
   at most 60 tool calls per rolling minute across both versions.
 * The CLI's resource limits apply during compilation. After capture the
   adapter accepts up to 1 MiB of CLI JSON. The summary shows the first

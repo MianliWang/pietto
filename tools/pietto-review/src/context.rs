@@ -5,6 +5,8 @@ use pietto_emit::_project::{project_sql_emission_cli::DIALECTS, project_warehous
 use pietto_project_core::_project::model::ProjectDiscoveryErrorKind;
 use serde_json::{Value, json};
 
+mod lineage;
+
 const MAX_DOCUMENT: usize = 1024 * 1024;
 const MAX_ITEMS: usize = 64;
 const MAX_RELATED: usize = 8;
@@ -61,6 +63,16 @@ pub fn report(
     }
     let captured = match operation {
         "check" => crate::run(&["check", "--project", project, "--format", "json"]),
+        "lineage" if detailed => crate::run(&[
+            "explain",
+            "--lineage",
+            "--project",
+            project,
+            "--module",
+            module,
+            "--format",
+            "json",
+        ]),
         "compile" | "capabilities" => crate::run(&[
             if operation == "compile" {
                 "emit-sql"
@@ -290,10 +302,12 @@ fn summarize(
         return None;
     }
     let (status, blockers, errors): (&str, &[Value], &[Value]) = match operation {
-        "check"
-            if doc["schema_version"] == 2
-                && doc["mode"] == "project"
-                && doc["command"] == "check" =>
+        "check" | "lineage"
+            if doc["mode"] == "project"
+                && match operation {
+                    "check" => doc["schema_version"] == 2 && doc["command"] == "check",
+                    _ => detailed && doc["format"] == "pietto.lineage.v1",
+                } =>
         {
             let errors = doc["cli_errors"].as_array()?;
             let status = match (exit, doc["ok"].as_bool()?, errors.len()) {
@@ -328,7 +342,7 @@ fn summarize(
             _ => return None,
         },
         "capabilities" if doc["format"] == "pietto.capabilities.v1" => {
-            let selection = selection?;
+            let selection = selection.as_ref()?;
             let (module, query) = selection.query?;
             let dialect = selection.dialect;
             let runtime = if Dialect::named(dialect).is_some() {
@@ -388,7 +402,16 @@ fn summarize(
         out["sql_emission"] =
             json!({"status":status,"limitation":doc["sql_emission"]["limitation"]});
     }
-    if detailed {
+    // The lineage CLI document covers the entire module. Even with details
+    // the client may trace only the query the launcher selected.
+    if operation == "lineage" {
+        if status == "CHECKED" {
+            let (module, query) = selection?.query?;
+            out["lineage"] = lineage::project(&doc, module, query)?;
+        } else if !doc.get("relations")?.is_null() {
+            return None;
+        }
+    } else if detailed {
         out["document"] = doc;
     }
     Some(out)

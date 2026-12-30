@@ -2,7 +2,7 @@
 //! The compiler owns expression typing, order proofs, planning and SQL.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-use super::Field;
+use super::{Field, Invalid};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -31,11 +31,12 @@ pub(super) fn properties(dimensions: &[Field], measures: &[Field]) -> Value {
         {"type":"boolean"},
         {"type":"string","maxLength":MAX_TEXT,"pattern":r"^[^\u0000-\u001f\u007f-\u009f\u2028\u2029]*$"},
         {"type":"object","properties":{"decimal":{"type":"string","maxLength":67,
+            "description":"An exact decimal with at most 65 digits. No exponent.",
             "pattern":r"^-?[0-9]+(\.[0-9]+)?$"}},"required":["decimal"],"additionalProperties":false}
     ]});
     let filters = |fields: &[&str], description: &str| {
         if dimensions.is_empty() {
-            return json!({"type":"array","maxItems":0});
+            return json!({"type":"array","maxItems":0,"items":{"type":"object"}});
         }
         let field = json!({"type":"string","enum":fields});
         json!({"type":"array","description":description,"maxItems":MAX_FILTERS,"items":{"oneOf":[
@@ -50,7 +51,7 @@ pub(super) fn properties(dimensions: &[Field], measures: &[Field]) -> Value {
     let mut properties = json!({
         "where":filters(&dimensions, "Filter rows on granted dimensions. All tests must hold."),
         "having":filters(&measures, "Filter groups on selected measures. Requires a dimension. All tests must hold."),
-        "order_by":{"type":"array","description":"Selected output labels, each at most once.",
+        "order_by":{"type":"array","description":"Selected output labels, each at most once.","uniqueItems":true,
             "maxItems":selected.len(),"items":{"type":"object","properties":{
                 "field":{"type":"string","enum":selected},
                 "direction":{"type":"string","enum":["asc","desc"],"default":"asc"},
@@ -66,6 +67,25 @@ pub(super) fn properties(dimensions: &[Field], measures: &[Field]) -> Value {
         });
     }
     properties
+}
+
+pub(super) fn input_schema(properties: Value) -> Value {
+    let mut input = json!({"type":"object","properties":properties,
+        "required":["measures"],"additionalProperties":false});
+    if properties.get("after").is_some() {
+        // Value-dependent checks (selected labels, total order and cursor types)
+        // still belong to the request parser and compiler.
+        input["allOf"] = json!([
+            {"if":{"required":["after"]},"then":{
+                "required":["dimensions","order_by","limit"],
+                "properties":{"dimensions":{"minItems":1,"maxItems":MAX_CURSOR_KEYS},
+                    "order_by":{"minItems":1,"maxItems":MAX_CURSOR_KEYS},"limit":{"minimum":1}}
+            }},
+            {"if":{"required":["having"],"properties":{"having":{"minItems":1}}},
+             "then":{"required":["dimensions"],"properties":{"dimensions":{"minItems":1}}}}
+        ]);
+    }
+    input
 }
 
 // JSON's quoting of printable text uses exactly the quote and backslash
@@ -189,56 +209,68 @@ impl<'a> Clauses<'a> {
         granted: &[Field],
         dimensions: &[&'a Field],
         measures: &[&'a Field],
-    ) -> Option<Self> {
+    ) -> Result<Self, Invalid> {
         let mut clauses = Self::default();
         // A selected dimension can bind a let with the name of a different
         // model member. A bare WHERE name could then test the wrong value.
-        let rows = predicates(list(args, "where", MAX_FILTERS)?, granted.iter(), |f| {
-            if f.path.contains('.') {
-                f.path.clone()
-            } else {
-                format!("{model}.{}", f.path)
-            }
-        })?;
+        let rows = predicates(
+            list(args, "where", MAX_FILTERS).ok_or(Invalid::Where)?,
+            granted.iter(),
+            |f| {
+                if f.path.contains('.') {
+                    f.path.clone()
+                } else {
+                    format!("{model}.{}", f.path)
+                }
+            },
+        )
+        .ok_or(Invalid::Where)?;
         // HAVING reads the selected output. Repeating a measure path there
         // would introduce an additional, unnamed measure read.
         let mut groups = predicates(
-            list(args, "having", MAX_FILTERS)?,
+            list(args, "having", MAX_FILTERS).ok_or(Invalid::Having)?,
             measures.iter().copied(),
             |f| f.label.clone(),
-        )?;
+        )
+        .ok_or(Invalid::Having)?;
         if !groups.is_empty() && dimensions.is_empty() {
-            return None;
+            return Err(Invalid::Having);
         }
         let mut order = vec![];
         let mut seen = BTreeSet::new();
-        for item in list(args, "order_by", dimensions.len() + measures.len())? {
-            let item = item.as_object()?;
+        for item in
+            list(args, "order_by", dimensions.len() + measures.len()).ok_or(Invalid::OrderBy)?
+        {
+            let item = item.as_object().ok_or(Invalid::OrderBy)?;
             if item
                 .keys()
                 .any(|k| !matches!(k.as_str(), "field" | "direction" | "nulls"))
             {
-                return None;
+                return Err(Invalid::OrderBy);
             }
-            let label = item.get("field")?.as_str()?;
+            let label = item
+                .get("field")
+                .and_then(Value::as_str)
+                .ok_or(Invalid::OrderBy)?;
             let field = dimensions
                 .iter()
                 .chain(measures)
-                .find(|f| f.label == label)?;
+                .find(|f| f.label == label)
+                .ok_or(Invalid::OrderBy)?;
             if !seen.insert(label) {
-                return None;
+                return Err(Invalid::OrderBy);
             }
             let descending = match item.get("direction") {
                 None => false,
                 Some(d) if d == "asc" => false,
                 Some(d) if d == "desc" => true,
-                _ => return None,
+                _ => return Err(Invalid::OrderBy),
             };
             let first = match item.get("nulls") {
                 None => false,
                 Some(n) if n == "last" => false,
                 Some(n) if n == "first" => true,
-                _ => return None,
+                _ => return Err(Invalid::OrderBy),
             };
             order.push(Order {
                 label: &field.label,
@@ -247,28 +279,31 @@ impl<'a> Clauses<'a> {
             });
         }
         if let Some(limit) = args.get("limit") {
-            let limit = limit.as_i64().filter(|n| *n >= 0)?;
+            let limit = limit.as_i64().filter(|n| *n >= 0).ok_or(Invalid::Limit)?;
             clauses.request.insert("limit".into(), json!(limit));
         }
         if let Some(after) = args.get("after") {
-            let values = after.as_object()?;
+            let values = after.as_object().ok_or(Invalid::After)?;
             if dimensions.is_empty()
                 || dimensions.iter().any(|f| !seen.contains(f.label.as_str()))
                 || order.len() > MAX_CURSOR_KEYS
                 || values.len() != order.len()
-                || args.get("limit")?.as_i64()? <= 0
+                || args
+                    .get("limit")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|n| n <= 0)
             {
-                return None;
+                return Err(Invalid::After);
             }
             // Seek on the grouped outputs, never on the input rows. In
             // particular total(m) still sees every row that passed WHERE.
             let mut suffix = None;
             for key in order.iter().rev() {
-                let value = values.get(key.label)?;
-                suffix = Some(key.seek(value, suffix)?);
+                let value = values.get(key.label).ok_or(Invalid::After)?;
+                suffix = Some(key.seek(value, suffix).ok_or(Invalid::After)?);
                 clauses.cursor.push((key.label, value.clone()));
             }
-            groups.push(suffix?);
+            groups.push(suffix.ok_or(Invalid::After)?);
         }
         for (key, items) in [
             ("where", rows),
@@ -279,7 +314,7 @@ impl<'a> Clauses<'a> {
                 clauses.request.insert(key.into(), json!(items));
             }
         }
-        Some(clauses)
+        Ok(clauses)
     }
 
     pub(super) fn accepts_cursor(&self, columns: &[Value]) -> bool {

@@ -16,7 +16,7 @@ and do not ship in the Python wheel or extend the installed `pietto` CLI.
 | Replay reachability or path counts over a finite graph | [Graph replay](GRAPH.md) |
 | Review late events, retries and retractions in a finite trace | [Event replay](STREAM.md) |
 | Inspect a proposal and approve one new candidate directory locally | [Human approval](ACTIONS.md) |
-| Check a fixed project, inspect query capabilities, compile one query or filter, sort and page authorized model fields from a local client | [pietto-mcp](MCP.md) |
+| Check a fixed project, trace a query's fields, inspect its capabilities, compile it or filter, sort and page authorized model fields from a local client | [pietto-mcp](MCP.md) |
 | Inspect a project batch repeatedly in a session or using a private disk store | [pietto-cache](CACHE.md) |
 
 Start with [the example projects](../../examples/projects) and the
