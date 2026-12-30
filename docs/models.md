@@ -210,10 +210,28 @@ look for `additive: false` and `overlap_keys: ["mode"]` on `order_total`.
 The `distinct_keys` branch uses the order key to count an order once
 *within* a mode.
 
+For a model request, use `measures.rollups` to decide what to do with
+the **whole output**. In this example `line_quantity` has `rollup: "sum"`.
+Use every group once, including the one with no mode. For `order_total`,
+`rollup: "recompute"` and `reason: "overlap"` tell you to request the
+amount with no dimensions. A page of results may leave out groups.
+
+Even disjoint groups can lose precision. If one group contains
+`1e16` and `1`, their `Float` sum can round to `1e16`. Adding the
+second group's `-1e16` then gives zero. A `Float` sum with no overlap
+has `reason: "precision"`. Request it again at the desired grain.
+
 In `shares`, the measure `order_share = order_total / total(order_total)`
 uses the orders themselves for the denominator. It gives France 0.75 and
 the missing nation 0.25. A [total](language.md#totals-and-shares) uses
 the rows left by `where`, before `having` removes any groups.
+
+Even with one country per order, adding ratios is unsafe.
+`order_share` has `reason: "ratio"`. Its `components` mark the group
+amount as the numerator and the global total as the denominator.
+The same rule applies to `avg_order = order_total / order_count`,
+whose two components are both group values. Ask for the ratio again
+at the grain you need.
 
 Keep the division in the model if the total can be zero. The
 [measure](language.md#quotients-of-measures) gives `None` then. Writing

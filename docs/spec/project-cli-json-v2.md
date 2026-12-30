@@ -1828,6 +1828,43 @@ If a measure defines `population = total(count())`, its `member.name` is
 and in a total, both reads name that member and retain their own branch
 numbers. A reference to a separately declared measure keeps that measure's name.
 
+#### Adding groups in a model request
+
+The `measures` plan of a [request](request-v1.md) also has `rollups`.
+It lists the selected model measures in selection order, including
+selections under an alias. A calculation written in the request itself,
+such as `adjusted = order_count + 1`, has no entry. Never infer that a
+missing entry permits summation.
+
+Each entry has the selected label in `output`. Use `rollup` and
+`reason` together to decide how to get an overall value.
+
+| `rollup` | `reason` | What the compiler established |
+| --- | --- | --- |
+| `sum` | `disjoint` | One exact sum or count, possibly through a model alias. No input row can contribute to two groups. |
+| `recompute` | `overlap` | A sum or count can read the same input row in multiple groups. |
+| `recompute` | `precision` | The sum lacks an exact result type (`Int`, `Decimal` or `Duration`). Grouping can change a `Float` result. |
+| `recompute` | `ratio` | The outer calculation divides two expressions. Compute it at the requested grain. |
+| `recompute` | `global_total` | A single aggregate already covers the rows across groups. |
+| `recompute` | `aggregate` | A different aggregate, such as an average or distinct count, has no sum rule here. |
+| `recompute` | `expression` | The expression has no proven sum rule, even when its inputs do. |
+
+Summation concerns the contribution of rows. It requires every group
+exactly once under the same row filters. A page or a `having` filter may
+omit groups. Preserve the result's scale and stay within its range.
+To recompute, request the same measure with the desired dimensions,
+using an empty dimension list for the whole report.
+
+`components` lists aggregate uses in the expanded expression's order. Each
+`contribution` is a zero-based index into `measures.outputs`. A single
+read can supply several components. The `role` is `value` for the entire
+aggregate, `numerator` or `denominator` for an input to the outer
+quotient, and `input` for other calculations. Constants supply no
+aggregate. `aggregate` is `sum`, `count` or `other`. `scope` is `group`
+or `global_total`. Each component has its own `overlap_keys` in group
+order, computed from the rows of that aggregate. The read keeps the
+union of those keys. See [the orders example](../models.md#can-i-add-the-groups).
+
 ### Grouping sets
 
 A VERIFIED document of a query whose own GROUP BY has several

@@ -419,6 +419,12 @@ fn compare_model_page(cmd: &mut Command, root: &std::path::Path, dialect: &str) 
     let actual = structured(&out[0]);
     assert_eq!(actual["status"], "VERIFIED", "{dialect}: {actual}");
     assert_eq!(actual["sql"], expected["sql"], "{dialect}");
+    assert_eq!(
+        actual["measures"]["rollups"],
+        expected["measures"]["rollups"]
+    );
+    assert_eq!(actual["measures"]["rollups"][1]["reason"], "ratio");
+    assert_eq!(actual["measures"]["rollups"][1]["rollup"], "recompute");
     // With a country per order both contributions are additive. Their
     // overlap keys cannot tell a group from the total over all orders.
     assert_eq!(
@@ -502,6 +508,21 @@ fn model_calls_keep_the_selection_order_and_each_contributing_branch() {
     let grouped = structured(&out[2]);
     assert_eq!(grouped["status"], "VERIFIED");
     assert_eq!(grouped["measures"]["outputs"], shipping_contributions());
+    assert_eq!(
+        grouped["measures"]["rollups"],
+        json!([
+            {"output":"qty","rollup":"sum","reason":"disjoint","components":[
+                {"contribution":0,"role":"value","aggregate":"sum","scope":"group","overlap_keys":[]}
+            ]},
+            {"output":"order_total","rollup":"recompute","reason":"overlap","components":[
+                {"contribution":1,"role":"value","aggregate":"sum","scope":"group","overlap_keys":["mode"]}
+            ]},
+            {"output":"order_share","rollup":"recompute","reason":"ratio","components":[
+                {"contribution":2,"role":"numerator","aggregate":"sum","scope":"group","overlap_keys":["mode"]},
+                {"contribution":3,"role":"denominator","aggregate":"sum","scope":"global_total","overlap_keys":[]}
+            ]}
+        ])
+    );
     assert_eq!(
         structured(&out[3])["measures"]["outputs"],
         json!([
@@ -615,6 +636,10 @@ fn model_grants_bind_paths_roles_and_dialect_across_protocols() {
                 2,
                 json!({"dimensions":["country"],"measures":["unit","grand"]}),
             ),
+            compile_model(
+                3,
+                json!({"dimensions":["mode","number"],"measures":["unit"]}),
+            ),
         ])
         .as_bytes(),
     );
@@ -628,9 +653,20 @@ fn model_grants_bind_paths_roles_and_dialect_across_protocols() {
     assert_eq!(
         structured(&out[1])["measures"]["outputs"],
         json!([
-            {"output":"unit","scope":"unknown","additive":true,"overlap_keys":[]},
+            {"output":"unit","scope":"group","additive":true,"overlap_keys":[]},
             {"output":"grand","scope":"global_total","additive":true,"overlap_keys":[]}
         ])
+    );
+    assert_eq!(
+        structured(&out[1])["measures"]["rollups"][1]["reason"],
+        "global_total"
+    );
+    assert_eq!(
+        structured(&out[2])["measures"]["rollups"],
+        json!([{"output":"unit","rollup":"recompute","reason":"ratio","components":[
+            {"contribution":0,"role":"numerator","aggregate":"sum","scope":"group","overlap_keys":[]},
+            {"contribution":0,"role":"denominator","aggregate":"count","scope":"group","overlap_keys":["mode","number"]}
+        ]}])
     );
     for hidden in [
         "per_order",

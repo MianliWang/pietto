@@ -36,8 +36,8 @@ use crate::_project::project_completed_semantics::ProjectConcreteCompletedSemant
 use crate::_project::project_completion::{ProjectCompletion, ProjectEffectiveOutputEntry};
 use crate::_project::project_current_joins::ProjectCurrentJoinRegion;
 use crate::_project::project_final_outputs::{
-    ProjectConcreteEffectiveOutputEntry as Entry, ProjectEffectiveOutputCompletionEntry,
-    ProjectFinalOutputRoot,
+    _entry_schema, ProjectConcreteEffectiveOutputEntry as Entry,
+    ProjectEffectiveOutputCompletionEntry, ProjectFinalOutputRoot,
 };
 use crate::_project::project_joined_row_filter::ProjectConcreteJoinedRowFilter;
 use crate::_project::project_total_order::{
@@ -538,10 +538,28 @@ pub fn measures_member(
         &completed.effective_outputs.entries,
         &owner.identity.module_path,
     );
+    let exact = (*path == crate::_project::module_graph::REQUEST_MODULE).then(|| {
+        let mut exact = HashSet::new();
+        for entry in entries.iter().filter_map(|entry| entry.concrete()) {
+            if occ_def_raw(&entry.owner().definition) != occ_def_raw(&owner.definition) {
+                continue;
+            }
+            for field in _entry_schema(&entry).fields.values() {
+                let ty = &field.resolved_type;
+                if ty.kind == crate::_project::model::ProjectResolvedTypeKind::Builtin
+                    && matches!(ty.name.as_str(), "Int" | "Decimal" | "Duration")
+                {
+                    exact.insert(field.name.clone());
+                }
+            }
+        }
+        exact
+    });
     measures_document(
         ast,
         &reads,
         (&owner.identity.declared_name, false),
+        exact.as_ref(),
         &mut |query| {
             let rows = (completion.reads()).query_rows(ast, completion, entries, (path, query));
             rows.unwrap_or_default()

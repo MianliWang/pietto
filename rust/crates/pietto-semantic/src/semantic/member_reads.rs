@@ -62,6 +62,7 @@ use crate::semantic::total_order::{JoinedRows, RowFacts, RowJoin, equality, path
 use crate::semantic::window_stages::totals::QueryTotals;
 use crate::semantic::window_stages::{body_of, is_stage_of};
 
+pub(crate) mod rollups;
 pub mod totals;
 
 /// A declaration, by its module, `None` in a file, its kind and its name.
@@ -169,6 +170,9 @@ pub struct MeasureCall {
     pub row: RowsRead,
     /// What a `sum` is where a part of a merged plan has no group for a key: 0 of its type.
     pub zero: Option<Expr>,
+    /// The authored operation, before a joined group test can become a count.
+    aggregate: &'static str,
+    role: rollups::Role,
 }
 
 impl MeasureCall {
@@ -220,6 +224,8 @@ pub struct MeasureRead {
     /// The aggregate that it is, where it is one alone.
     pub aggregate: Option<String>,
     pub calls: Vec<MeasureCall>,
+    /// The whole SELECT item is this member, possibly under an alias.
+    selected: bool,
 }
 
 /// An aggregate that a query writes and that adds up nothing of a row: `count()`, or one of
@@ -1762,7 +1768,13 @@ impl<'a> Reader<'a> {
             let written =
                 parts_of(ast, node.expression.raw()).and_then(|parts| parts.last().cloned());
             self.output = node.alias.clone().or_else(|| written.clone());
+            let first = self.measures.len();
             let value = self.expression(ast, node.expression.raw(), shown, observer)?;
+            if written.is_some()
+                && let [read] = &mut self.measures[first..]
+            {
+                read.selected = true;
+            }
             let changed = SelectItem {
                 alias: node.alias.clone().or(written),
                 expression: Expr::of(ast, value).unwrap_or(node.expression),
@@ -2651,6 +2663,9 @@ impl<'a> Reader<'a> {
                 if calls.is_empty() {
                     return self.of_row(ast, value, (&binding, &relation), at);
                 }
+                if read.is_some() {
+                    rollups::roles(ast, value, &mut calls);
+                }
                 let place = || self.copy_of(at);
                 let value = none_over_zero(ast, value, &contains_semantic_aggregate, &place);
                 if let Some(text) = read.filter(|_| !calls.is_empty()) {
@@ -2675,6 +2690,7 @@ impl<'a> Reader<'a> {
                         output: self.output.clone(),
                         aggregate,
                         calls,
+                        selected: false,
                     });
                 }
                 Ok(value)
@@ -3181,6 +3197,12 @@ impl<'a> Reader<'a> {
                 binding: (*binding).to_owned(),
                 row,
                 zero,
+                aggregate: match name.as_str() {
+                    "sum" => "sum",
+                    "count" => "count",
+                    _ => "other",
+                },
+                role: rollups::Role::Input,
             });
         }
         Ok(value.raw())
@@ -3901,29 +3923,53 @@ pub fn paths_relied(
 
 /// The member `measures` of the document of the statement that computes the query `name`, `local`
 /// where it is a relation `let`; `None` where it reads no measure. `rows` gives the rows of one of
-/// its SELECTs as those of JOINs of inputs.
+/// its SELECTs as those of JOINs of inputs. Only a model request supplies
+/// `exact`, the selected columns with an exact numeric or duration type.
 pub fn measures_document(
     ast: &Ast,
     reads: &ModelReads,
     (name, local): (&str, bool),
+    exact: Option<&HashSet<String>>,
     rows: &mut dyn FnMut(&QueryReads) -> JoinedRows,
 ) -> Option<Value> {
     let mut totals = reads.totals.iter();
     if let Some(totals) = totals.find(|query| query.name == name && query.local == local) {
-        return totals_document(ast, reads, totals, rows);
+        return totals_document(ast, reads, totals, exact, rows);
     }
     let mut queries = reads.queries.iter();
     let query = queries.find(|query| query.name == name && query.local == local)?;
     if query.measures.is_empty() {
         return None;
     }
-    let (branches, outputs) = measure_members(ast, query, &rows(query), Some(Form::Direct), 0);
+    let (branches, outputs) = measure_members(
+        ast,
+        query,
+        &rows(query),
+        Some(Form::Direct),
+        0,
+        exact.is_some(),
+    );
     let plan = if query.branches.is_empty() {
         "direct"
     } else {
         "merged"
     };
-    Some(object(vec![
+    let rollups = exact.map(|exact| {
+        let mut report = rollups::Report::default();
+        for (index, (read, output)) in query.measures.iter().zip(&outputs).enumerate() {
+            if read.selected {
+                report.add(
+                    read.output.as_deref(),
+                    index,
+                    false,
+                    &[(0, rollups::Role::Whole)],
+                    output,
+                );
+            }
+        }
+        ("rollups", report.document(exact))
+    });
+    let mut members = vec![
         ("plan", text(plan)),
         ("group_keys", texts(query.keys.iter().map(|key| &key.name))),
         (
@@ -3932,10 +3978,12 @@ pub fn measures_document(
         ),
         (
             "outputs",
-            Value::Array(outputs.into_iter().map(object).collect()),
+            Value::Array(outputs.into_iter().map(|o| object(o.members)).collect()),
         ),
         ("totals", Value::Array(Vec::new())),
-    ]))
+    ];
+    members.extend(rollups);
+    Some(object(members))
 }
 
 /// [`measures_document`] of a query whose groups and totals are relations of their own.
@@ -3943,8 +3991,10 @@ fn totals_document(
     ast: &Ast,
     reads: &ModelReads,
     totals: &QueryTotals,
+    exact: Option<&HashSet<String>>,
     rows: &mut dyn FnMut(&QueryReads) -> JoinedRows,
 ) -> Option<Value> {
+    let request = exact.is_some();
     if totals.reads.is_empty() {
         return None;
     }
@@ -3960,7 +4010,7 @@ fn totals_document(
         let first = branches.len();
         let form = (place > 0 || totals.aggregates).then_some(Form::Direct);
         let (own, read) = if let Some(query) = query {
-            measure_members(ast, query, &rows(query), form, first)
+            measure_members(ast, query, &rows(query), form, first, request)
         } else {
             // Groups that read no member have the rows of the totals.
             let query = QueryReads {
@@ -3969,7 +4019,7 @@ fn totals_document(
                 branches: Vec::new(),
                 ..QueryReads::clone(queries.iter().flatten().next()?)
             };
-            measure_members(ast, &query, &JoinedRows::default(), form, first)
+            measure_members(ast, &query, &JoinedRows::default(), form, first, request)
         };
         outputs.push(read);
         for mut branch in own {
@@ -3993,7 +4043,10 @@ fn totals_document(
     // Only the totals list has source order. Branch numbers still refer to
     // the actual joins, even when a later expression was lowered first.
     found.sort_by_key(|(site, _)| *site);
-    let outputs = (totals.reads.iter())
+    let mut report = rollups::Report::default();
+    let projected: Vec<_> = totals
+        .reads
+        .iter()
         .filter_map(|read| {
             let query = queries.get(read.relation)?.as_ref()?;
             let place = query.measures.iter().position(|measure| {
@@ -4001,7 +4054,20 @@ fn totals_document(
                 way.extend(measure.path.iter().chain([&measure.name]).cloned());
                 way.join(".") == read.way
             })?;
-            let mut members: Members = outputs.get(read.relation)?.get(place)?.clone();
+            Some((read, outputs.get(read.relation)?.get(place)?))
+        })
+        .enumerate()
+        .map(|(contribution, (read, data))| {
+            if request {
+                report.add(
+                    read.output.as_deref(),
+                    contribution,
+                    read.relation != 0,
+                    &read.components,
+                    data,
+                );
+            }
+            let mut members = data.members.clone();
             for (name, value) in &mut members {
                 match *name {
                     "output" => *value = read.output.as_deref().map_or(Value::Null, text),
@@ -4009,19 +4075,29 @@ fn totals_document(
                     _ => {}
                 }
             }
-            Some(object(members))
+            object(members)
         })
         .collect();
-    Some(object(vec![
+    let complete = projected.len() == totals.reads.len();
+    let mut members = vec![
         ("plan", text("merged")),
         ("group_keys", texts(keys.iter())),
         ("branches", Value::Array(branches)),
-        ("outputs", Value::Array(outputs)),
+        ("outputs", Value::Array(projected)),
         (
             "totals",
             Value::Array(found.into_iter().map(|(_, entry)| entry).collect()),
         ),
-    ]))
+    ];
+    if let Some(exact) = exact {
+        let rollups = if complete {
+            report.document(exact)
+        } else {
+            Value::Array(Vec::new())
+        };
+        members.push(("rollups", rollups));
+    }
+    Some(object(members))
 }
 
 fn text(text: &str) -> Value {
@@ -4057,7 +4133,8 @@ fn measure_members(
     (inputs, joins): &JoinedRows,
     whole: Option<Form>,
     first: usize,
-) -> (Vec<Members>, Vec<Members>) {
+    request: bool,
+) -> (Vec<Members>, Vec<rollups::Read>) {
     let proofs = if query.branches.is_empty() {
         &prove(ast, query, inputs, joins)
     } else {
@@ -4107,7 +4184,7 @@ fn measure_members(
             // Keep the aggregate's private key while matching reads to branches.
             // The catalog only has the member that declared the aggregate.
             let member = totals::declared_member(&read.name);
-            vec![
+            let members = vec![
                 ("output", optional(read.output.as_deref())),
                 (
                     "member",
@@ -4129,7 +4206,16 @@ fn measure_members(
                 ("empty", optional(empty)),
                 ("additive", Value::Bool(overlap.is_empty())),
                 ("overlap_keys", texts(overlap.into_iter())),
-            ]
+            ];
+            let components = if request {
+                rollups::components(proofs, query, read)
+            } else {
+                None
+            };
+            rollups::Read {
+                members,
+                components,
+            }
         })
         .collect();
     // The input and the relation of the rows that a branch adds up.

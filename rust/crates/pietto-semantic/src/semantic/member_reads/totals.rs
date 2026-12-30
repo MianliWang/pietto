@@ -54,6 +54,7 @@ pub fn without_totals(
     let Some(mut body) = body_of(ast, owner) else {
         return Ok(None);
     };
+    let original = body.select_items.clone();
     let mut owner = owner;
     let mut reader = Reader::of(ast, &body, rules, false);
     if let Some(reader) = reader.as_mut().filter(|_| shares)
@@ -81,7 +82,11 @@ pub fn without_totals(
         stages,
         names: &names,
     };
-    split_for_check(ast, owner, &rules, errors)
+    let mut split = split_for_check(ast, owner, &rules, errors)?;
+    if let Some(split) = &mut split {
+        rollups::selected(ast, &original, &body, &names, &mut split.totals.reads);
+    }
+    Ok(split)
 }
 
 /// Adds what the names that the groups of `body` read are, as far as the texts say.

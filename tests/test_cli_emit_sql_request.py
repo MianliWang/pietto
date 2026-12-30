@@ -14,6 +14,7 @@ import pytest
 
 from _pietto_project_package import _TreePackage, _write_package_tree
 from _pietto_sql_measures import MODELS, TARGETS, contract, schema, write_project
+import _pietto_sql_sqlite as sqlite
 from pietto.cli import main
 from pietto.compiler import ProjectSession, SqlEmission, compile_request, compile_sql
 
@@ -232,6 +233,27 @@ def test_a_request_is_the_query_that_a_module_would_hold(
             "byte_count": len(document.encode()),
         }
         del expected["request"]["owner"]
+        # Only the request adds guidance for whole model selections. In
+        # these pairs every selected member is a disjoint sum or count.
+        if "measures" in found:
+            plan = found["measures"]
+            assert plan.pop("rollups") == [
+                {
+                    "output": row["output"],
+                    "rollup": "sum",
+                    "reason": "disjoint",
+                    "components": [
+                        {
+                            "contribution": index,
+                            "role": "value",
+                            "aggregate": row["aggregate"],
+                            "scope": "group",
+                            "overlap_keys": [],
+                        }
+                    ],
+                }
+                for index, row in enumerate(plan["outputs"])
+            ]
         spans, authored = _spans(found, "-"), _spans(expected, "asked.pietto")
         assert found == expected and len(spans) == len(authored)
         # What an item writes in the module, it writes in the document.
@@ -1084,3 +1106,150 @@ def test_the_arguments_of_compile_request(tmp_path: Path) -> None:
     assert _request(root, M09, constants={"most": "6"}).status == "VERIFIED"
     refused = _request(root, M09, constants={"least": "6"})
     assert refused.status == "INPUT_REJECTED"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_model_rollups_follow_the_expression_and_each_inputs_grain(
+    tmp_path: Path, target: str
+) -> None:
+    model = MODELS.replace(
+        "    avg_order =",
+        """    per_order = lines.revenue / order_count
+    all_orders = total(order_count)
+    alias_order = order_total
+    copy_plus = order_total + order_total
+    global_rate = total(order_total / order_count)
+    reversed_share = total(order_total) / order_total
+    regular_share = order_total / total(order_total)
+    average = avg(o_totalprice)
+    distinct_prices = count_distinct(o_totalprice)
+    avg_order =""",
+    )
+    root = write_project(
+        tmp_path / "p", target, {"main.pietto": schema(target) + model + EXPORTS}
+    )
+    asked = {
+        "format": "pietto.request.v1",
+        "module": "main.pietto",
+        "model": "orders",
+        "dimensions": ["mode = lines.l_shipmode"],
+        "measures": [
+            "q = lines.line_quantity",
+            "n = order_count",
+            "unit = per_order",
+            "all_orders",
+            "global_rate",
+            "reversed_share",
+            "regular_share",
+            "avg_order",
+            "copy_plus",
+            "average",
+            "distinct_prices",
+            "alias_order",
+            "expr = order_count + 1",
+        ],
+    }
+    result = _decoded(_request(root, asked, target))
+    assert result["status"] == "VERIFIED", result
+    plan = result["measures"]
+    # The last output is a request expression. Its read alone cannot
+    # establish that adding the displayed value is safe.
+    assert plan["outputs"][-1]["output"] == "expr"
+    assert [(r["output"], r["reason"]) for r in plan["rollups"]] == [
+        ("q", "disjoint"),
+        ("n", "overlap"),
+        ("unit", "ratio"),
+        ("all_orders", "global_total"),
+        ("global_rate", "ratio"),
+        ("reversed_share", "ratio"),
+        ("regular_share", "ratio"),
+        ("avg_order", "ratio"),
+        ("copy_plus", "expression"),
+        ("average", "aggregate"),
+        ("distinct_prices", "aggregate"),
+        ("alias_order", "overlap"),
+    ]
+    items = {r["output"]: r for r in plan["rollups"]}
+    for name, item in items.items():
+        assert item["rollup"] == ("sum" if name == "q" else "recompute")
+        for part in item["components"]:
+            assert plan["outputs"][part["contribution"]]["output"] == name
+    assert plan["outputs"][2]["branch"] is None
+    assert items["unit"]["components"] == [
+        {
+            "contribution": 2,
+            "role": "numerator",
+            "aggregate": "sum",
+            "scope": "group",
+            "overlap_keys": [],
+        },
+        {
+            "contribution": 2,
+            "role": "denominator",
+            "aggregate": "count",
+            "scope": "group",
+            "overlap_keys": ["mode"],
+        },
+    ]
+    for name, scopes in (
+        ("regular_share", ["group", "global_total"]),
+        ("reversed_share", ["global_total", "group"]),
+        ("global_rate", ["global_total", "global_total"]),
+    ):
+        parts = items[name]["components"]
+        assert [p["role"] for p in parts] == ["numerator", "denominator"]
+        assert [p["scope"] for p in parts] == scopes
+    assert [p["aggregate"] for p in items["global_rate"]["components"]] == [
+        "sum",
+        "count",
+    ]
+    assert [p["role"] for p in items["copy_plus"]["components"]] == ["input", "input"]
+
+
+def test_the_same_request_rechecks_changed_model_rollups(tmp_path: Path) -> None:
+    root = _project(tmp_path / "p")
+    session = ProjectSession(root)
+    request = {**SAME["no_dimension"][0], "dimensions": ["o_orderpriority"]}
+    source = root / "main.pietto"
+    original = source.read_text(encoding="utf-8")
+    for definition, rollup, reason in (
+        ("count()", "sum", "disjoint"),
+        ("count_distinct(o_custkey)", "recompute", "aggregate"),
+        ("total(count())", "recompute", "global_total"),
+        ("count()", "sum", "disjoint"),
+    ):
+        source.write_text(
+            original.replace("order_count = count()", f"order_count = {definition}"),
+            encoding="utf-8",
+        )
+        found = _request(session, request)
+        assert found == _request(root, request)
+        [item] = _decoded(found)["measures"]["rollups"]
+        assert (item["rollup"], item["reason"]) == (rollup, reason)
+
+
+def test_disjoint_float_sums_still_need_recomputation(tmp_path: Path) -> None:
+    root = sqlite.write(
+        tmp_path / "p",
+        """model orders:
+    balance = sum(price)
+    exact_amount = sum(amount)
+export model orders
+""",
+        sqlite.contract(),
+    )
+    request = {
+        **SAME["no_dimension"][0],
+        "dimensions": ["note"],
+        "measures": ["b = balance", "exact_amount"],
+    }
+    doc = _decoded(_request(root, request, "sqlite"))
+    assert doc["status"] == "VERIFIED", doc
+    plan = doc["measures"]
+    # Both read each order only once. Summing the Float groups
+    # [1e16, 1] and [-1e16] can still lose the 1.
+    assert all(o["additive"] and not o["overlap_keys"] for o in plan["outputs"])
+    assert [(r["output"], r["rollup"], r["reason"]) for r in plan["rollups"]] == [
+        ("b", "recompute", "precision"),
+        ("exact_amount", "sum", "disjoint"),
+    ]

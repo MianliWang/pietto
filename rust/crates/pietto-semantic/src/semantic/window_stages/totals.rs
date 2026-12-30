@@ -134,6 +134,8 @@ pub struct TotalRead {
     /// The way to it from an input, in the relation at `relation` of [`QueryTotals::relations`].
     pub way: String,
     pub relation: usize,
+    /// Each use in a selected model member, before equal columns are shared.
+    pub(crate) components: Vec<(usize, crate::semantic::member_reads::rollups::Role)>,
 }
 
 /// The binding of the groups in the query above: `$` cannot occur in a source identifier.
@@ -889,6 +891,7 @@ impl Writer<'_> {
                 site: ((site.line, site.column), (at.line, at.column)),
                 way: self.names.ways.get(&name).cloned().unwrap_or(name),
                 relation,
+                components: Vec::new(),
             };
             let mut reads = self.reads.borrow_mut();
             // `having` reads an output by its name.

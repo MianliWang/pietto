@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "clauses.rs"]
 mod clauses;
+#[path = "model/rollups.rs"]
+mod rollups;
 use clauses::Clauses;
 
 const MAX_FIELDS: usize = 64;
@@ -228,7 +230,13 @@ impl Selection<'_> {
         {
             return None;
         }
-        let outputs = self.outputs(&doc["measures"])?;
+        let mut outputs = self.outputs(&doc["measures"])?;
+        let rollups = rollups::public(
+            &self.measures,
+            &columns[self.dimensions.len()..],
+            &doc["measures"],
+            &mut outputs,
+        )?;
         if !self.clauses.accepts_cursor(columns) {
             return Some(json!({"status":"INVALID_ARGUMENTS"}));
         }
@@ -240,7 +248,7 @@ impl Selection<'_> {
             summary["columns"] =
                 Value::Array(columns.iter().map(public_column).collect::<Option<_>>()?);
         } else {
-            summary["measures"] = json!({"outputs":outputs});
+            summary["measures"] = json!({"outputs":outputs,"rollups":rollups});
             if target.details {
                 summary["sql"] = json!(doc["sql"].as_str()?);
             }

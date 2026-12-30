@@ -145,11 +145,10 @@ the following contributions.
 * `group` means the current group. With no dimensions all rows form one
   group, as in call 4. `global_total` means an explicit total over the
   rows left by `where`, before group filtering, sorting or paging.
-* `unknown` means the compiler identifies no single branch for this read.
-  For example, revenue per order can combine a sum over lines with a count
-  over orders. A missing or contradictory branch record makes the tool return
-  `UNKNOWN` for the whole request. The server checks the compiler's
-  [measure plan](../../docs/spec/project-cli-json-v2.md#measures) internally.
+* A read can span branches. When each component uses the group, the
+  read has `scope: "group"` even across several branches. Treat a legacy
+  `unknown` scope as unproven. Missing or contradictory component and
+  branch records give `UNKNOWN` for the whole request.
 * `overlap_keys` lists, in selection order, the dimensions across which a
   row can contribute to several groups. A nonempty list sets `additive`
   to `false`. In the [sample orders](../../docs/models.md#can-i-add-the-groups),
@@ -157,10 +156,36 @@ the following contributions.
   AIR and again in RAIL. Summing group amounts gives 300, while the
   orders total 200. Request the overall amount separately, as in call 4.
 
-Grouping by order priority instead would make both contributions to
-`order_share` additive. The ratio still cannot be summed. The entries
-describe each contribution's scope and potential overlap. Their order
-does not identify a numerator or denominator.
+Read [`measures.rollups`](../../docs/spec/project-cli-json-v2.md#adding-groups-in-a-model-request)
+in selection order to decide whether to add each **whole output**.
+Call 3 gives `sum` for `qty`, `recompute` for the overlapping order
+amount and `recompute` for the ratio. Sum only across all groups
+exactly once. Check for groups removed by filtering or pagination.
+A `Float` sum can lose precision even across disjoint groups. When
+`reason` is `precision`, ask for the measure again at the desired grain.
+
+The ratio entry looks like this.
+
+```json
+{
+  "output": "order_share",
+  "rollup": "recompute",
+  "reason": "ratio",
+  "components": [
+    {"contribution":2,"role":"numerator","aggregate":"sum","scope":"group","overlap_keys":["mode"]},
+    {"contribution":3,"role":"denominator","aggregate":"sum","scope":"global_total","overlap_keys":[]}
+  ]
+}
+```
+
+Each `contribution` indexes `measures.outputs` from zero. Use `role` to
+identify the side of a ratio. Two components may share that index.
+For example, revenue per order can divide a sum over lines by a count
+of orders. Grouping by mode then repeats orders across groups while
+each line contributes in only one group. The two `overlap_keys` lists
+show the difference without exposing member paths. Grouping by order
+priority removes the overlap. Request the ratio again with no dimensions
+to get its overall value.
 
 ### Filter, sort and page a model
 

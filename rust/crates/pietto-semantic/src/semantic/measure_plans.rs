@@ -93,6 +93,8 @@ pub struct QueryProofs {
     /// The places of the GROUP BY keys that can give a row of each measure's relations several groups
     /// of one grouping set; the measures of the same relations share them.
     overlaps: Vec<Arc<BTreeSet<usize>>>,
+    /// The proof for each input before taking the union for a derived measure.
+    by_binding: BTreeMap<String, Arc<BTreeSet<usize>>>,
     /// The name of the key of [`strict_key`] of each input, where it is a declared one.
     keys: BTreeMap<String, String>,
 }
@@ -111,10 +113,21 @@ impl QueryProofs {
     /// it is in one of each grouping set too.
     #[must_use]
     pub fn overlap_keys<'q>(&self, query: &'q QueryReads, place: usize) -> Vec<&'q String> {
-        let overlap = self.overlaps.get(place);
-        let several = |at| overlap.is_some_and(|keys| keys.contains(&at));
+        Self::group_keys(query, self.overlaps.get(place).map(Arc::as_ref))
+    }
+
+    pub(super) fn component_keys<'q>(
+        &self,
+        query: &'q QueryReads,
+        binding: &str,
+    ) -> Option<Vec<&'q String>> {
+        let overlap = self.by_binding.get(binding)?;
+        Some(Self::group_keys(query, Some(overlap)))
+    }
+
+    fn group_keys<'q>(query: &'q QueryReads, overlap: Option<&BTreeSet<usize>>) -> Vec<&'q String> {
         (query.keys.iter().enumerate())
-            .filter(|(at, key)| key.totalled || several(*at))
+            .filter(|(at, key)| key.totalled || overlap.is_some_and(|keys| keys.contains(at)))
             .map(|(_, key)| &key.name)
             .collect()
     }
@@ -139,18 +152,32 @@ pub fn prove(
         }
     };
     let mut known: HashMap<BTreeSet<&str>, Arc<BTreeSet<usize>>> = HashMap::new();
+    let mut by_binding = BTreeMap::new();
     let mut overlaps = Vec::new();
     for read in &query.measures {
         let of: BTreeSet<&str> = read.calls.iter().map(|call| &*call.binding).collect();
         let keys = known.entry(of).or_insert_with_key(|of| {
-            let known: Vec<_> = of.iter().map(|of| determined(inputs, joins, of)).collect();
-            let several = |key: &GroupKey| known.iter().any(|known| !key.reads.is_subset(known));
-            let keys = query.keys.iter().enumerate();
-            Arc::new(
-                keys.filter(|(_, key)| several(key))
-                    .map(|(at, _)| at)
-                    .collect(),
-            )
+            let mut union = Arc::<BTreeSet<usize>>::default();
+            for &binding in of {
+                let keys = by_binding.entry(binding.to_owned()).or_insert_with(|| {
+                    let known = determined(inputs, joins, binding);
+                    Arc::new(
+                        query
+                            .keys
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, key)| !key.reads.is_subset(&known))
+                            .map(|(at, _)| at)
+                            .collect::<BTreeSet<_>>(),
+                    )
+                });
+                if union.is_empty() {
+                    union = Arc::clone(keys);
+                } else if !keys.is_empty() {
+                    Arc::make_mut(&mut union).extend(keys.iter().copied());
+                }
+            }
+            union
         });
         overlaps.push(Arc::clone(keys));
     }
@@ -162,6 +189,7 @@ pub fn prove(
             })
             .collect(),
         overlaps,
+        by_binding,
         keys: (inputs.iter())
             .filter_map(|(binding, rows)| {
                 let fields = strict_key(rows)?;

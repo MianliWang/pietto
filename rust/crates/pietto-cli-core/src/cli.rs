@@ -3185,7 +3185,7 @@ fn file_measures(analysed: &Analysed) -> BTreeMap<String, Json> {
     let reads = &model.model_reads;
     let totals = reads.totals.iter().map(|query| &query.name);
     for name in reads.queries.iter().map(|query| &query.name).chain(totals) {
-        let document = measures_document(ast, reads, (name, false), &mut |query| {
+        let document = measures_document(ast, reads, (name, false), None, &mut |query| {
             query_rows(ast, model, &mut rows, query).unwrap_or_default()
         });
         found.extend(document.map(|document| (name.clone(), document)));
