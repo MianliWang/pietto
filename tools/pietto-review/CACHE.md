@@ -19,8 +19,8 @@ printf 'compile\ncompile\n' | "$tool" --session \
 If Cargo uses a custom target directory, set `tool` to its
 `release/pietto-cache`. A session accepts one `compile` per line (LF
 or CRLF). Each request returns the JSON document of
-`pietto emit-sql --project … --all --format json` on stdout and a
-one-word reuse status on stderr. Read both streams as you go. Check the
+`pietto emit-sql --project … --all --format json` on stdout and, by default,
+a one-word reuse status on stderr. Read both streams as you go. Check the
 document's batch and item statuses on every response. EOF ends a session
 successfully even if a query failed. An invalid request ends it with
 exit 2. Without `--session`, the process returns the batch exit code.
@@ -70,6 +70,55 @@ after interruption. Writers use a nonblocking directory lock and atomic
 rename. A busy, unavailable or damaged store never makes compilation
 depend on a successful cache read. A bad result is recomputed. A broken
 key or unexpected file type may require choosing a fresh directory.
+
+## Explain a hit or miss
+
+Add `--explain-cache` to either mode to get more detail on the same stderr
+line. It leaves the batch JSON, exit codes and cache identity unchanged.
+
+```sh
+printf 'compile\ncompile\n' | "$tool" --session --explain-cache \
+  --project examples/projects/postgres --dialect postgres \
+  --emission-contract contract.json > /dev/null
+```
+
+```text
+cold inputs=1 change=first reason=no_store
+memory inputs=1 change=none reason=last_success
+```
+
+`inputs` counts all selected, trusted source files. Even with `--module`,
+`--kind` or `--name`, the compiler checks the full project. A module two
+imports away can change the SQL. Even an unrelated selected file changes
+the source list or digests in the batch document when you add or edit it.
+
+`change` compares with the last eligible success **in this process**.
+`first` means there is no such success yet, even on a disk hit. `none`
+means the full identity matched. Otherwise the first difference wins,
+in the following order.
+
+| Change | What changed |
+| --- | --- |
+| `root` | The pinned project root. |
+| `sources` | The ordered selection, paths or contents of the source files. |
+| `physical` | A protected input path or file identity, as when an editor replaces a file with identical bytes. |
+| `contract` | The contract bytes, with the preceding parts unchanged. |
+
+With no complete eligible identity, `inputs` and `change` are `unknown`.
+Failed requests keep the last successful comparison point.
+
+| Reason | Meaning |
+| --- | --- |
+| `last_success`, `verified_entry` | The session or the authenticated disk entry supplied the batch. |
+| `no_store` | No disk directory was requested. |
+| `no_matching_entry` | No reusable entry was obtained. The successful batch was saved. |
+| `store_unavailable` | The store could not save this success, for example because it was busy. |
+| `preparation_failed`, `batch_failed` | Project preparation or batch emission failed. See stdout for the compiler diagnostics. |
+| `package`, `incomplete_identity` | A package project or incomplete input evidence ruled out document reuse. |
+
+The explanation never reads a previous process's inputs from the disk
+record. Missing, stale and damaged entries can all give the same miss.
+No path, SQL text or digest appears in the status line.
 
 ## What is reused
 

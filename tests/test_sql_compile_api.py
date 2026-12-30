@@ -835,18 +835,22 @@ def test_constants_are_the_set_values_of_the_command(tmp_path: Path) -> None:
             compile_sql(root, **values, constants={name: "1"})
 
 
-@pytest.mark.parametrize("target", TARGETS)
-def test_project_session_rechecks_sources_selection_and_contract(
-    tmp_path: Path, target: str
-) -> None:
-    root, _ = project(tmp_path, target, extra="\nexport table result\n")
-    contract = root / "contract.json"
+def set_identifier_case(contract: Path, target: str) -> None:
     inputs = json.loads(contract.read_bytes())
     case = "quoted_exact" if target == "postgres" else "lower_case_table_names=0"
     inputs["environment"].append(
         {"key": "identifier_case", "scope": "statement", "value": case}
     )
     contract.write_bytes(json.dumps(inputs).encode())
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_project_session_rechecks_sources_selection_and_contract(
+    tmp_path: Path, target: str
+) -> None:
+    root, _ = project(tmp_path, target, extra="\nexport table result\n")
+    contract = root / "contract.json"
+    set_identifier_case(contract, target)
     imported = root / "main.pietto"
     reader = root / "report.pietto"
     source = imported.read_bytes()
@@ -935,6 +939,150 @@ def test_project_session_rechecks_sources_selection_and_contract(
     broken = named()
     assert broken["status"] == "BLOCKED"
     assert broken["diagnostics"][0]["code"] == "PIE-S2102"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_project_session_reuses_independent_declarations(
+    tmp_path: Path, target: str
+) -> None:
+    extra = f"""
+shape Pair:
+    first: Int
+    second: Int
+source pairs: Pair = {target}.table("pairs")
+table spare:
+    from pairs
+    where first > 1
+    select first_col = first
+export table result, source pairs
+"""
+    root, _ = project(tmp_path, target, extra=extra)
+    set_identifier_case(root / "contract.json", target)
+    main = root / "main.pietto"
+    original = main.read_bytes()
+    report = root / "report.pietto"
+    private = (
+        b'from "main.pietto" import table result, source pairs\n'
+        b"query spare:\n    from pairs\n    select mark = pairs.first\n"
+    )
+    selected = b"\nquery ids:\n    from result\n    select shown = record_id\n"
+    options = single(target, module=report.name, kind="query", name="ids")
+    session = compiler.ProjectSession(root)
+
+    def compare(content: bytes, status: str = "VERIFIED") -> dict[str, Any]:
+        report.write_bytes(content)
+        actual = compile_sql(session, **options)
+        assert actual == compile_sql(root, **options)
+        assert actual.status == status
+        return json.loads(actual.document)
+
+    before = compare(private + selected)
+    main.write_bytes(original.replace(b"first_col = first", b"other = second"))
+    renamed = private.replace(b"mark = pairs.first", b"renamed = pairs.second")
+    after = compare(renamed + selected)
+    assert after["sql"] == before["sql"] and after["columns"] == before["columns"]
+    assert [s["sha256"] for s in after["request"]["sources"]] == [
+        sha256(path.read_bytes()).hexdigest() for path in (main, report)
+    ]
+    main.write_bytes(original.replace(b"> 1", b"> 20"))
+    assert compare(private + selected)["sql"] == before["sql"]
+    main.write_bytes(original.replace(b"> 1", b'> "text"'))
+    bad_filter = compare(private + selected, "BLOCKED")
+    assert bad_filter["diagnostics"][0]["code"] == "PIE-S2105"
+    assert bad_filter["diagnostics"][0]["location"]["path"] == main.name
+    main.write_bytes(original)
+    assert compare(private + selected) == before
+    # A moved statement and the selected output itself need the current
+    # declaration even though its inputs still resolve.
+    assert compare(b"\n" + renamed + selected)["sql"] == before["sql"]
+    changed = compare(renamed + selected.replace(b"shown", b"fresh"))
+    assert changed["columns"][0]["label"] == "fresh"
+    for edit in (b"pairs.unknown", b"wrong.second"):
+        bad = compare(private.replace(b"pairs.first", edit) + selected, "BLOCKED")
+        assert bad["diagnostics"][0]["code"] == "PIE-S2102"
+        assert bad["diagnostics"][0]["location"]["path"] == report.name
+        compare(private + selected)
+
+    # Include readers outside the selected SQL, even when the projection
+    # occurs only inside a predicate or a hidden check.
+    for reader, code in (
+        (b"\nquery later:\n    from spare\n    select mark\n", "PIE-S2102"),
+        (
+            b"\nquery later:\n    from result\n"
+            b"    where any(s.mark == result.record_id for s in spare)\n"
+            b"    select record_id\n",
+            "PIE-S2102",
+        ),
+        (
+            b"\nquery later:\n    from result\n"
+            b"    inner join spare on spare.mark == result.record_id\n"
+            b"    select result.record_id\n",
+            "PIE-S2335",
+        ),
+        (b"\ncheck positive:\n    from spare\n    ensure mark > 0\n", "PIE-S2102"),
+    ):
+        compare(private + selected + reader)
+        broken = compare(renamed + selected + reader, "BLOCKED")
+        assert broken["diagnostics"][0]["code"] == code
+    main.write_bytes(original)
+    assert compare(private + selected) == before
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_project_session_rechecks_each_reader_of_a_private_projection(
+    tmp_path: Path, target: str
+) -> None:
+    extra = """
+table filtered:
+    from rows
+    where id > 1
+    select saved = id
+query recent:
+    from filtered
+    select saved
+query report:
+    from filtered
+    select displayed = saved
+"""
+    root, _ = project(tmp_path, target, extra=extra)
+    set_identifier_case(root / "contract.json", target)
+    path = root / "main.pietto"
+    text = path.read_bytes()
+    session = compiler.ProjectSession(root)
+
+    def compare(name: str, status: str = "VERIFIED") -> dict[str, Any]:
+        kind = "table" if name == "result" else "query"
+        options = single(target, kind=kind, name=name)
+        actual = compile_sql(session, **options)
+        assert actual == compile_sql(root, **options)
+        assert actual.status == status
+        return json.loads(actual.document)
+
+    recent = compare("recent")
+    report = compare("report")
+    original = compare("result")
+    edited = text.replace(b"id > 1", b"id > 40")
+    path.write_bytes(edited)
+    sibling = compare("result")
+    assert sibling["sql"] == original["sql"]
+    assert sibling["request"]["sources"][0]["sha256"] == sha256(edited).hexdigest()
+    path.write_bytes(edited.replace(b"query report:", b"\n\nquery report:"))
+    assert compare("result")["sql"] == original["sql"]
+    assert compare("recent")["sql"] != recent["sql"]
+    assert compare("report")["sql"] != report["sql"]
+    broken = edited.replace(b"saved = id", b"new_id = id")
+    path.write_bytes(broken)
+    rejected = compare("result", "BLOCKED")
+    lines = broken.splitlines()
+    assert [
+        (d["code"], lines[d["location"]["line"] - 1].strip())
+        for d in rejected["diagnostics"]
+    ] == [
+        ("PIE-S2102", b"select saved"),
+        ("PIE-S2102", b"select displayed = saved"),
+    ]
+    path.write_bytes(text)
+    assert compare("result") == original
 
 
 @pytest.mark.parametrize("target", TARGETS)

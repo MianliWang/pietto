@@ -65,9 +65,10 @@ class ProjectSession(os.PathLike[str]):
     Each call reads the current inputs and checks any package dependencies.
     Unchanged modules can reuse parsed syntax. Matching projects can reuse
     semantic analysis, IR and verified plans. For a named query or table,
-    compile_sql() can also reuse that work after some private edits outside
-    its imports. Contracts and SQL are evaluated afresh. Discard the session
-    to release its in-memory state.
+    compile_sql() can also reuse that work after some edits to private
+    projections outside its dependencies, even in the same module or
+    its imports. Contracts and SQL are evaluated afresh. Discard the
+    session to release its in-memory state.
     """
 
     __slots__ = ("_parses", "_path")

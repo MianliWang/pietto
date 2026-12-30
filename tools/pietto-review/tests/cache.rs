@@ -71,9 +71,14 @@ impl Project {
     }
 
     fn once(&self, options: &[&str], state: &str) {
-        let (exit, bytes) = self.oracle(options);
+        let compiler: Vec<_> = options
+            .iter()
+            .copied()
+            .filter(|s| *s != "--explain-cache")
+            .collect();
+        let (exit, bytes) = self.oracle(&compiler);
         let got = self
-            .command(state != "cold")
+            .command(!state.starts_with("cold"))
             .args(options)
             .output()
             .unwrap();
@@ -110,6 +115,35 @@ fn all_targets_match_fresh_json_across_processes() {
             p.once(&["--kind", "check"], "disk");
         }
     }
+}
+
+#[test]
+fn explanation_is_optional_and_never_opens_a_store_on_its_own() {
+    let p = Project::new("no-store", "postgres");
+    let flag = "--explain-cache";
+    p.once(&[flag], "cold inputs=1 change=first reason=no_store");
+    let bad = p.command(true).args([flag, flag]).output().unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+    assert!(!p.cache.exists());
+    let mut child = p
+        .command(false)
+        .arg("--session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"compile\ncompile\n")
+        .unwrap();
+    let got = child.wait_with_output().unwrap();
+    assert!(got.status.success());
+    assert_eq!(got.stdout, p.oracle(&[]).1.repeat(2));
+    assert_eq!(got.stderr, b"cold\nmemory\n");
 }
 
 #[test]
@@ -171,11 +205,59 @@ fn a_constant_keeps_its_source_value_and_an_edit_misses() {
 }
 
 #[test]
+fn a_filtered_disk_batch_depends_on_the_whole_selected_input() {
+    let p = Project::new("selected", "postgres");
+    let main = p.dir.join("main.pietto");
+    let source = fs::read_to_string(&main).unwrap() + "\nexport query order_totals\n";
+    fs::write(&main, &source).unwrap();
+    fs::write(
+        p.dir.join("mid.pietto"),
+        "from \"main.pietto\" import query order_totals\nexport query totals\n\nquery totals:\n    from order_totals\n    select order_id, total_cents\n",
+    ).unwrap();
+    fs::write(
+        p.dir.join("report.pietto"),
+        "from \"mid.pietto\" import query totals\n\nquery report:\n    from totals\n    select order_id, total_cents\n",
+    ).unwrap();
+    let options = [
+        "--module",
+        "report.pietto",
+        "--kind",
+        "query",
+        "--name",
+        "report",
+    ];
+    p.once(&options, "miss");
+    let mut explained = options.to_vec();
+    explained.push("--explain-cache");
+    p.once(
+        &explained,
+        "disk inputs=3 change=first reason=verified_entry",
+    );
+    // A same-length edit two imports away changes the emitted SQL.
+    fs::write(&main, source.replace("qty *", "qty +")).unwrap();
+    p.once(&options, "miss");
+    p.once(&options, "disk");
+    // An unrelated module changes the source receipts of the selected query.
+    let other = p.dir.join("other.pietto");
+    fs::write(&other, "shape Other:\n    id: Int\n").unwrap();
+    p.once(&options, "miss");
+    fs::write(&other, "shape Other:\n    ix: Int\n").unwrap();
+    p.once(
+        &explained,
+        "miss inputs=4 change=first reason=no_matching_entry",
+    );
+    fs::write(&main, source.replace("total_cents", "price_cents")).unwrap();
+    p.once(&options, "error");
+    fs::write(&main, source.replace("qty *", "qty +")).unwrap();
+    p.once(&options, "disk");
+}
+
+#[test]
 fn session_rereads_files_and_keeps_failures_out_of_memory() {
     let p = Project::new("session", "postgres");
     let mut child = p
         .command(true)
-        .arg("--session")
+        .args(["--session", "--explain-cache"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -191,14 +273,22 @@ fn session_rereads_files_and_keeps_failures_out_of_memory() {
         assert!(line == bytes, "session output differs at {expected}");
         let mut state = String::new();
         stderr.read_line(&mut state).unwrap();
-        check_state(exit, &state, expected);
+        let (status, detail) = state.trim_end().split_once(' ').unwrap();
+        check_state(exit, &format!("{status}\n"), expected);
+        detail.to_owned()
     };
-    step("miss");
-    step("memory");
+    assert_eq!(
+        step("miss"),
+        "inputs=1 change=first reason=no_matching_entry"
+    );
+    assert_eq!(step("memory"), "inputs=1 change=none reason=last_success");
     let main = p.dir.join("main.pietto");
     let source = fs::read_to_string(&main).unwrap();
     fs::write(&main, format!("\n{source}")).unwrap();
-    step("miss");
+    assert_eq!(
+        step("miss"),
+        "inputs=1 change=sources reason=no_matching_entry"
+    );
     let duplicate = p.dir.join("copy.pietto");
     fs::write(&duplicate, &source).unwrap();
     step("error");
@@ -214,7 +304,10 @@ fn session_rereads_files_and_keeps_failures_out_of_memory() {
     step("error");
     fs::remove_file(duplicate).unwrap();
     fs::remove_file(&main).unwrap();
-    step("error");
+    assert_eq!(
+        step("error"),
+        "inputs=unknown change=unknown reason=preparation_failed"
+    );
     fs::write(&main, "query broken:\n    from absent\n    select id\n").unwrap();
     step("error");
     step("error");
@@ -248,7 +341,33 @@ fn session_rereads_files_and_keeps_failures_out_of_memory() {
     fs::write(&contract, "{}").unwrap();
     step("error");
     fs::write(contract, format!("\n{original}")).unwrap();
-    step("miss");
+    assert_eq!(
+        step("miss"),
+        "inputs=2 change=contract reason=no_matching_entry"
+    );
+    let replacement = p.dir.join("replacement.tmp");
+    fs::write(&replacement, &exported).unwrap();
+    fs::rename(replacement, &main).unwrap();
+    assert_eq!(
+        step("miss"),
+        "inputs=2 change=physical reason=no_matching_entry"
+    );
+    // Replace only the root. The selected files keep their paths, bytes and inodes.
+    let moved = p.dir.with_file_name("previous");
+    fs::rename(&p.dir, &moved).unwrap();
+    fs::create_dir(&p.dir).unwrap();
+    for file in [
+        "pietto.toml",
+        "main.pietto",
+        "report.pietto",
+        "contract.json",
+    ] {
+        fs::rename(moved.join(file), p.dir.join(file)).unwrap();
+    }
+    assert_eq!(
+        step("miss"),
+        "inputs=2 change=root reason=no_matching_entry"
+    );
     step("memory");
     assert!(child.wait().unwrap().success());
     p.once(&[], "disk");
@@ -315,7 +434,10 @@ fn busy_and_interrupted_writers_leave_valid_results() {
     p.once(&[], "miss");
     let lock = fs::File::open(&p.cache).unwrap();
     lock.lock().unwrap();
-    p.once(&[], "bypass");
+    p.once(
+        &["--explain-cache"],
+        "bypass inputs=1 change=first reason=store_unavailable",
+    );
     lock.unlock().unwrap();
     p.once(&[], "disk");
     let pending = p.cache.join("pending.v1");

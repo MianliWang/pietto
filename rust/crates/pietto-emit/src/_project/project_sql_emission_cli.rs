@@ -728,7 +728,7 @@ pub fn _run_project_emit_sql_single(
             ),
         };
         let mut named = (parses.is_some() && request.is_none() && output.is_none() && !text)
-            .then(|| NamedSelection::new(&module));
+            .then(|| NamedSelection::new(&module, &kind, &name));
         let (outcome, protected, ..) = _emit_selected(
             &required("project"),
             &module,
@@ -2187,11 +2187,13 @@ fn prepare_context(
         admission,
         dialect: dialect.map(str::to_owned),
         original: retain_mysql_original,
+        request: request.is_some(),
     });
-    let previous = parses
+    let [previous, alternate] = parses
         .as_deref_mut()
         .zip(mode.as_ref())
-        .and_then(|(session, mode)| session.begin(mode));
+        .map(|(session, mode)| session.begin(mode, request))
+        .unwrap_or_default();
     let anchor_ints = matches!(dialect, Some("postgres" | "mysql"));
     let rejected = |diagnostics: &[Arc<Diagnostic>], error: InputError| {
         _emission_failure("INPUT_REJECTED", diagnostics, &[Arc::new(error)])
@@ -2217,6 +2219,7 @@ fn prepare_context(
         previous.as_ref().map(|saved| SQLPrior {
             arena: &saved.ast,
             parsed: &saved.parsed,
+            completed: &saved.completed,
             // A warning may mention an unselected module or one of its spans.
             // Keep only exact reuse when the previous check reported anything.
             named: named
@@ -2320,7 +2323,7 @@ fn prepare_context(
             )?
         };
     if let Some((session, mode)) = parses.zip(mode) {
-        session.retain(mode, &mut context);
+        session.retain(mode, &mut context, alternate);
     }
     Ok(context)
 }

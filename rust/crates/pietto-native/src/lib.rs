@@ -117,7 +117,7 @@ mod _native {
         Ok(())
     }
 
-    /// An explicit project session owns syntax, one analysis and verified plans.
+    /// An explicit project session owns syntax, bounded analyses and verified plans.
     /// No Python object, file handle, emitted SQL or execution result is retained.
     #[pyclass(frozen, module = "pietto._native")]
     struct _ModuleParses {

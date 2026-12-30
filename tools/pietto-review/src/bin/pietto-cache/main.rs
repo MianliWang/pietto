@@ -24,13 +24,13 @@ use std::{
 
 type Key = [u8; 32];
 type Args = BTreeMap<String, String>;
-type Reply = (i64, Arc<Vec<u8>>, &'static str);
+type Reply = (i64, Arc<Vec<u8>>, String);
 
 fn parse(mut args: impl Iterator<Item = String>) -> Option<Args> {
     let mut flags = Args::new();
     while let Some(k) = args.next() {
         let v = match k.as_str() {
-            "--session" => String::new(),
+            "--session" | "--explain-cache" => String::new(),
             "--project"
             | "--dialect"
             | "--emission-contract"
@@ -83,7 +83,31 @@ fn part(h: &mut Sha256, b: &[u8]) {
     h.update(b);
 }
 
-fn key(args: &Args, c: &_EmissionContext) -> Option<(Key, std::path::PathBuf)> {
+#[derive(Clone)]
+struct BatchKey {
+    digest: Key,
+    inputs: usize,
+    // Prefixes of the very same input stream, only for explaining changes in a
+    // session. No prefix authorizes a hit or goes into the disk record.
+    root: Option<Key>,
+    sources: Option<Key>,
+    physical: Option<Key>,
+}
+
+impl BatchKey {
+    fn change(&self, last: Option<&Self>) -> &'static str {
+        match last {
+            None => "first",
+            Some(old) if self.digest == old.digest => "none",
+            Some(old) if self.root != old.root => "root",
+            Some(old) if self.sources != old.sources => "sources",
+            Some(old) if self.physical != old.physical => "physical",
+            Some(_) => "contract",
+        }
+    }
+}
+
+fn key(args: &Args, c: &_EmissionContext) -> Option<(BatchKey, std::path::PathBuf)> {
     // Package manifests and locks require their own proof. Never use a
     // partial package identity or an editor overlay to establish a hit.
     if c.package_compilation.is_some() || !c.unnamed.is_empty() {
@@ -97,10 +121,12 @@ fn key(args: &Args, c: &_EmissionContext) -> Option<(Key, std::path::PathBuf)> {
         return None;
     }
     let mut h = Sha256::new();
+    let explain = args.contains_key("--session") && args.contains_key("--explain-cache");
+    let prefix = |h: &Sha256| explain.then(|| h.clone().finalize().into());
     part(&mut h, b"explicit-modules/batch-json-v1");
     // Ordered option names distinguish absent selectors from actual values.
     for (k, v) in args {
-        if k != "--cache-dir" && k != "--session" {
+        if !matches!(k.as_str(), "--cache-dir" | "--session" | "--explain-cache") {
             part(&mut h, k.as_bytes());
             part(&mut h, v.as_bytes());
         }
@@ -109,6 +135,7 @@ fn key(args: &Args, c: &_EmissionContext) -> Option<(Key, std::path::PathBuf)> {
     part(&mut h, root.canonical_path.as_os_str().as_encoded_bytes());
     h.update(root.physical_identity.device.to_le_bytes());
     h.update(root.physical_identity.inode.to_le_bytes());
+    let project = prefix(&h);
     // Project configuration is re-evaluated by the real loader on each
     // request. Bind its resulting selection in full, including order.
     h.update((selected.len() as u64).to_le_bytes());
@@ -122,19 +149,28 @@ fn key(args: &Args, c: &_EmissionContext) -> Option<(Key, std::path::PathBuf)> {
         part(&mut h, snapshot.sha256.as_bytes());
         h.update(snapshot.byte_count.to_le_bytes());
     }
+    let sources = prefix(&h);
     for (path, (device, inode)) in &c.protected {
         part(&mut h, path.as_os_str().as_encoded_bytes());
         h.update(device.to_le_bytes());
         h.update(inode.to_le_bytes());
     }
+    let physical = prefix(&h);
     part(&mut h, c.contract_bytes.as_slice());
-    Some((h.finalize().into(), root.canonical_path.clone()))
+    let key = BatchKey {
+        digest: h.finalize().into(),
+        inputs: selected.len(),
+        root: project,
+        sources,
+        physical,
+    };
+    Some((key, root.canonical_path.clone()))
 }
 
 #[derive(Default)]
 struct Session {
     parses: ProjectSession,
-    last: Option<(Key, Arc<Vec<u8>>)>,
+    last: Option<(BatchKey, Arc<Vec<u8>>)>,
 }
 
 impl Session {
@@ -149,26 +185,44 @@ impl Session {
         );
         let mut status = "bypass";
         let mut slot = None;
-        let identity = batch.context().and_then(|c| key(args, c));
-        if let Some((digest, root)) = &identity {
+        let context = batch.context();
+        let identity = context.and_then(|c| key(args, c));
+        let inputs = identity.as_ref().map(|(key, _)| key.inputs);
+        let change = identity.as_ref().map_or("unknown", |(key, _)| {
+            key.change(self.last.as_ref().map(|(old, _)| old))
+        });
+        let report = |status: &str, reason: &str| {
+            if !args.contains_key("--explain-cache") {
+                return status.to_owned();
+            }
+            let count = inputs.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+            format!("{status} inputs={count} change={change} reason={reason}")
+        };
+        let mut reason = match context {
+            None => "preparation_failed",
+            Some(c) if c.package_compilation.is_some() => "package",
+            Some(_) => "incomplete_identity",
+        };
+        if let Some((current, root)) = &identity {
             if let Some((old, bytes)) = &self.last
-                && old == digest
+                && old.digest == current.digest
             {
-                return Some((0, bytes.clone(), "memory"));
+                return Some((0, bytes.clone(), report("memory", "last_success")));
             }
             if let Some(dir) = args.get("--cache-dir") {
-                slot = disk::Slot::lock(Path::new(dir), root, digest, false);
+                slot = disk::Slot::lock(Path::new(dir), root, &current.digest, false);
                 if let Some(cache) = &slot {
                     if let Some(data) = cache.hit() {
                         let bytes = Arc::new(data);
-                        self.last = Some((*digest, bytes.clone()));
-                        return Some((0, bytes, "disk"));
+                        self.last = Some((current.clone(), bytes.clone()));
+                        return Some((0, bytes, report("disk", "verified_entry")));
                     }
                     status = "miss";
                 }
             } else {
                 status = "cold";
             }
+            reason = "batch_failed";
         }
         let module = args.get("--module").map(|s| s.as_str().into());
         let name = args.get("--name").map(|s| s.as_str().into());
@@ -192,13 +246,19 @@ impl Session {
         {
             if let Some(dir) = args.get("--cache-dir") {
                 let saved = slot
-                    .or_else(|| disk::Slot::lock(Path::new(dir), &root, &key, true))
+                    .or_else(|| disk::Slot::lock(Path::new(dir), &root, &key.digest, true))
                     .and_then(|slot| slot.store(&data));
-                status = if saved.is_some() { "miss" } else { "bypass" };
+                (status, reason) = if saved.is_some() {
+                    ("miss", "no_matching_entry")
+                } else {
+                    ("bypass", "store_unavailable")
+                };
+            } else {
+                reason = "no_store";
             }
             self.last = Some((key, data.clone()));
         }
-        Some((reply.exit_code, data, status))
+        Some((reply.exit_code, data, report(status, reason)))
     }
 }
 

@@ -249,6 +249,38 @@ def test_a_request_is_the_query_that_a_module_would_hold(
         assert (1, 1, len(lines), len(lines[-1]) + 1) in spans
 
 
+def test_alternating_requests_read_the_current_contract_and_model_exports(
+    tmp_path: Path,
+) -> None:
+    root = _project(tmp_path / "p")
+    session = ProjectSession(root)
+    orders = SAME["no_dimension"][0]
+    assert _request(session, M09).status == "VERIFIED"
+    assert _request(session, orders).status == "VERIFIED"
+
+    # A different JSON layout produces the same query with fresh source spans.
+    path = root / "contract.json"
+    draft = json.loads(path.read_bytes())
+    source = next(s for s in draft["sources"] if s["selector"]["name"] == "lineitem")
+    source["relation"]["name"] = "fresh_lineitem"
+    path.write_text(json.dumps(draft), encoding="utf-8")
+    pretty = json.dumps(M09, indent=2).encode()
+    changed = _request(session, pretty)
+    assert changed == _request(root, pretty)
+    assert "fresh_lineitem" in _decoded(changed)["sql"]
+    assert _request(session, orders) == _request(root, orders)
+
+    module = root / "main.pietto"
+    body = module.read_text(encoding="utf-8")
+    module.write_text(body.replace(EXPORTS, "export model orders\n"), encoding="utf-8")
+    refused = _request(session, M09)
+    assert refused == _request(root, M09)
+    assert refused.status == "BLOCKED"
+    assert _decoded(refused)["diagnostics"][0]["code"] == "PIE-S2705"
+    module.write_text(body, encoding="utf-8")
+    assert _request(session, pretty) == changed
+
+
 def test_the_forms_of_a_request_agree(
     tmp_path: Path,
     capsysbinary: pytest.CaptureFixture[bytes],
@@ -272,14 +304,17 @@ def test_the_forms_of_a_request_agree(
 
     class Requests(io.BytesIO):
         def readline(self, size: int | None = -1) -> bytes:
-            if self.tell() == len(b"compile\ncompile\n"):
+            if self.tell() == len(b"compile\n" * 2):
                 path.write_bytes(limited)
+            elif self.tell() == len(b"compile\n" * 3):
+                path.write_bytes(data)
             return super().readline(size)
 
-    stream = io.TextIOWrapper(Requests(b"compile\ncompile\ncompile\n"))
+    stream = io.TextIOWrapper(Requests(b"compile\n" * 4))
     monkeypatch.setattr(sys, "stdin", stream)
     assert main([*command, "--request", str(path), "--session"]) == 0
-    assert capsysbinary.readouterr().out == by_path.document * 2 + changed.document
+    expected = by_path.document * 2 + changed.document + by_path.document
+    assert capsysbinary.readouterr().out == expected
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
     assert main([*command, "--request", "-"]) == 0
     by_bytes = _request(root, data)
@@ -287,6 +322,7 @@ def test_the_forms_of_a_request_agree(
     # The generated module may be identical while the current request's
     # path and source map belong to a different file or to a byte string.
     session = ProjectSession(root)
+    path.write_bytes(limited)
     assert _request_path(session, path) == changed
     assert _request(session, limited) == _request(root, limited)
     assert _request(session, data) == by_bytes
@@ -996,6 +1032,15 @@ def test_a_request_to_a_package_reads_its_modules_and_dependencies(
         assert main(["export-cube", *args]) == 2
         result = capsys.readouterr()
         assert not result.out and "emission_selector" in result.err
+
+    # Return to the dependency after its manifest ceased to match its pin.
+    reexport = asked | {"module": "own.pietto", "model": "sales"}
+    assert _request(session, reexport).status == "VERIFIED"
+    manifest = root / "deps/base/pietto-package.toml"
+    manifest.write_bytes(manifest.read_bytes() + b"# changed\n")
+    stale = _request(session, public)
+    assert stale == _request(root, public)
+    assert stale.status == "INPUT_REJECTED"
 
 
 def test_the_options_of_the_command(

@@ -7,11 +7,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use indexmap::IndexSet;
 use pietto_ast::ast_nodes::{
-    Ast, Definition, Expr, Id, ModuleDeclarationKind, ModuleStatement, Script,
+    Ast, Definition, Expr, LiteralValue, ModuleDeclarationKind, ModuleStatement, Script, Span,
 };
 use pietto_diag::errors::StrOrPath;
-use pietto_project_core::_project::module_graph::module_import_closure;
+use pietto_project_core::_project::model::{
+    ProjectRelationRowSchemaStatus, ProjectResolvedTypeKind, ProjectRowField, ProjectRowSchema,
+    ProjectSymbolKind,
+};
+use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
+use pietto_project_core::py::DefinitionOrValuesRelationDefEtcab6652 as OccDef;
+use pietto_semantic::semantic::constants::_int64;
 use pietto_semantic::semantic::relation_schemas::_projection_output_name;
 use pietto_syntax::parser_api::{ParseResult, parse_project_source};
 use pyvalue::PyStr;
@@ -27,6 +34,7 @@ use super::{
 pub struct SQLPrior<'a> {
     pub arena: &'a Ast,
     pub parsed: &'a Arc<ProjectParseCheckResult>,
+    pub completed: &'a ProjectConcreteCompletedSemanticResult,
     pub named: Option<&'a mut NamedSelection>,
 }
 
@@ -34,13 +42,17 @@ pub struct SQLPrior<'a> {
 /// change the identities, sources or scope of the retained analysis.
 pub struct NamedSelection {
     module: PyStr,
+    kind: String,
+    name: PyStr,
     changes: Vec<(usize, ProjectSource, ProjectSource)>,
 }
 
 impl NamedSelection {
-    pub fn new(module: &PyStr) -> Self {
+    pub fn new(module: &PyStr, kind: &str, name: &PyStr) -> Self {
         Self {
             module: module.clone(),
+            kind: kind.to_owned(),
+            name: name.clone(),
             changes: Vec::new(),
         }
     }
@@ -83,11 +95,9 @@ impl SQLPrior<'_> {
         {
             return false;
         }
-        let closure = module_import_closure(self.arena, &previous.modules, &named.module);
-        if closure.is_empty() {
+        let Some(declarations) = independent_declarations(self.arena, self.completed, named) else {
             return false;
-        }
-        let selected: HashSet<_> = closure.iter().map(|m| &m.path).collect();
+        };
         let mut changes = Vec::new();
         for (position, (input, old)) in read
             .iter()
@@ -105,8 +115,7 @@ impl SQLPrior<'_> {
                 return false;
             };
             let parsed = &previous.parsed_inputs[position];
-            if selected.contains(&parsed.path)
-                || parsed.path != input.entry.identity.path
+            if parsed.path != input.entry.identity.path
                 || !same_file(&before.selected_input, &input.entry)
                 || before.constants != now.constants
                 || !input.diagnostics.is_empty()
@@ -122,13 +131,15 @@ impl SQLPrior<'_> {
             }
             let old_text = before.source_text.trim_end_matches(['\r', '\n']);
             let new_text = now.source_text.trim_end_matches(['\r', '\n']);
-            if old_text != new_text {
-                let Some(old_body) = private_projection(self.arena, parsed.written) else {
-                    return false;
-                };
-                if private_projection(ast, input.ast) != Some(old_body) {
-                    return false;
-                }
+            if old_text != new_text
+                && !independent_edits(
+                    &declarations,
+                    &parsed.path,
+                    (self.arena, self.arena.get(parsed.written), old_text),
+                    (ast, ast.get(input.ast), new_text),
+                )
+            {
+                return false;
             }
             changes.push((position, old.clone(), input.trusted_source.clone()));
         }
@@ -153,46 +164,216 @@ fn same_file(old: &ProjectSelectedInputEntry, new: &ProjectSelectedInputEntry) -
         && old.final_target_state.physical_identity == new.final_target_state.physical_identity
 }
 
-type RelationImport<'a> = (ModuleDeclarationKind, &'a str, Option<&'a str>);
-
-/// Compare the authored inputs in order, never node IDs from different arenas.
-/// Only locations and unique output names can vary. No reader can observe
-/// those names: one unexported query, no sibling, no downstream clause.
-#[derive(PartialEq, Eq)]
-struct PrivateProjection<'a> {
-    imports: Vec<(&'a str, Vec<RelationImport<'a>>)>,
-    owner: &'a str,
-    source: &'a str,
-    binding: Option<&'a str>,
-    reads: Vec<&'a [String]>,
+struct EditProof {
+    source: Option<Arc<ProjectRowSchema>>,
+    has_readers: bool,
 }
 
-fn private_projection(ast: &Ast, script: Id<Script>) -> Option<PrivateProjection<'_>> {
-    let script = ast.get(script);
-    let [Definition::QueryDef(id)] = script.definitions.as_slice() else {
-        return None;
-    };
-    let query = ast.get(*id);
-    if !script.constants.is_empty()
-        || !script.models.is_empty()
-        || !script.relationships.is_empty()
-        || !script.relationship_templates.is_empty()
-        || query.order_by_clause.is_some()
-        || query.satisfying_clause.is_some()
-        || query.qualify_clause.is_some()
-        || query.where_clause.is_some()
-        || query.group_by_clause.is_some()
-        || query.let_clause.is_some()
-        || query.distinct_clause.is_some()
-        || query.limit_clause.is_some()
-        || !query.named_windows.is_empty()
-        || !query.naming_declarations.is_empty()
-        || !query.join_clauses.is_empty()
-        || !query.join_filters.is_empty()
-        || !query.parameters.is_empty()
-    {
-        return None;
+type Declarations<'a> = HashMap<(&'a PyStr, ProjectSymbolKind, &'a str), EditProof>;
+
+/// Walk the completion schedule from consumers to inputs. Admit an input
+/// only after every reader is known to be a private, unselected direct
+/// projection in the same module. One other use anywhere in a chain stops
+/// reuse all the way back to its producer.
+fn independent_declarations<'a>(
+    ast: &Ast,
+    completed: &'a ProjectConcreteCompletedSemanticResult,
+    selected: &NamedSelection,
+) -> Option<Declarations<'a>> {
+    let facts = completed.semantic_result.module_semantic_facts.as_ref()?;
+    let topology = &completed.completion.topology;
+    let excluded: HashSet<_> = completed
+        .semantic_result
+        .module_exports
+        .as_ref()?
+        .surfaces
+        .iter()
+        .flat_map(|s| &s.entries)
+        .map(|export| &export.target_identity)
+        .chain(
+            topology
+                .expression_uses
+                .iter()
+                .map(|edge| &edge.target.identity),
+        )
+        .collect();
+    let mut readers = HashMap::<_, Vec<_>>::new();
+    for edge in &topology.dependencies {
+        readers
+            .entry(&edge.target)
+            .or_default()
+            .push(&edge.consumer);
     }
+    let mut private = HashSet::new();
+    let mut declarations = HashMap::new();
+    let name = selected.name.as_str()?;
+    let mut found = false;
+    for owner in topology.schedule.iter().rev() {
+        let id = &owner.identity;
+        if owner.block_local()
+            || !matches!(
+                id.declaration_kind,
+                ProjectSymbolKind::Table | ProjectSymbolKind::Query
+            )
+        {
+            continue;
+        }
+        if id.module_path == selected.module && id.declared_name == name {
+            if found || id.declaration_kind.value() != selected.kind {
+                return None;
+            }
+            found = true;
+            continue;
+        }
+        let uses = readers.get(owner);
+        if excluded.contains(id)
+            || uses.is_some_and(|all| all.iter().any(|user| !private.contains(*user)))
+        {
+            continue;
+        }
+        let matches = facts.find_owner(owner);
+        let [relation] = matches.as_slice() else {
+            return None;
+        };
+        let Some(input) = &relation.resolution else {
+            continue;
+        };
+        let target = &input.target_symbol.target_identity;
+        // The input state is the exact upstream row retained by semantic
+        // analysis. Only a source licenses substituting one of its fields.
+        let source = if target.declaration_kind == ProjectSymbolKind::Source {
+            relation
+                .input_state
+                .as_ref()
+                .filter(|state| state.status == ProjectRelationRowSchemaStatus::Concrete)
+                .and_then(|state| state.schema.clone())
+                .filter(|schema| !schema.is_unknown)
+        } else {
+            if target.module_path == id.module_path
+                && let OccDef::Definition(definition) = &owner.definition
+                && projection(ast, *definition).is_some_and(|p| p.filter.is_none())
+            {
+                private.insert(owner);
+            }
+            None
+        };
+        let key = (
+            &id.module_path,
+            id.declaration_kind,
+            id.declared_name.as_str(),
+        );
+        let proof = EditProof {
+            source,
+            has_readers: uses.is_some(),
+        };
+        if declarations.insert(key, proof).is_some() {
+            return None;
+        }
+    }
+    found.then_some(declarations)
+}
+
+type ModuleText<'a> = (&'a Ast, &'a Script, &'a str);
+
+/// Compare the parts of the module outside the independent declarations
+/// at the same lines. Changing a label before the selected query must not
+/// move that query or one of its input spans.
+fn independent_edits(
+    declarations: &Declarations<'_>,
+    path: &PyStr,
+    (before, old, old_text): ModuleText<'_>,
+    (now, new, new_text): ModuleText<'_>,
+) -> bool {
+    // Hidden check and model queries have their own analysis. Do not infer
+    // their complete read sets from the ordinary project topology.
+    if old.definitions.len() != new.definitions.len()
+        || [old, new].into_iter().any(|script| {
+            !script.constants.is_empty()
+                || !script.models.is_empty()
+                || !script.relationships.is_empty()
+                || !script.relationship_templates.is_empty()
+                || script
+                    .definitions
+                    .iter()
+                    .any(|def| matches!(def, Definition::CheckRuleDef(_)))
+        })
+    {
+        return false;
+    }
+    for statement in &old.module_statements {
+        if let ModuleStatement::ImportStatement(id) = statement
+            && before.get(*id).items.iter().any(|&item| {
+                matches!(
+                    before.get(item).declaration_kind,
+                    ModuleDeclarationKind::Constant | ModuleDeclarationKind::Model
+                )
+            })
+        {
+            return false;
+        }
+    }
+    // A lone CR is a line break in the parser, but not in str::lines.
+    if [old_text, new_text]
+        .iter()
+        .any(|text| text.lines().any(|line| line.contains('\r')))
+    {
+        return false;
+    }
+    let mut left = old_text.split_inclusive('\n');
+    let mut right = new_text.split_inclusive('\n');
+    let mut next = 1;
+    for (&lhs, &rhs) in old.definitions.iter().zip(&new.definitions) {
+        let Some(first) = projection(before, lhs) else {
+            continue;
+        };
+        let Some(proof) = declarations.get(&(path, first.kind, first.owner)) else {
+            continue;
+        };
+        let Some(second) = projection(now, rhs) else {
+            continue;
+        };
+        if !first.permits(&second, proof) {
+            continue;
+        }
+        // A module containing only this leaf and unchanged relation imports
+        // has no other spans to preserve, even if a leading line was added.
+        if old.definitions.len() == 1
+            && let Some(imports) = relation_imports(before, old)
+        {
+            return relation_imports(now, new) == Some(imports);
+        }
+        let (a, b) = (first.span, second.span);
+        let start = a.line.min(b.line);
+        if start < next || [a, b].iter().any(|s| s.column != 1 || s.end_line < s.line) {
+            return false;
+        }
+        let keep = (start - next) as usize;
+        let skip = |lines: &mut std::str::SplitInclusive<'_, char>, span: &Span| {
+            lines
+                .by_ref()
+                .take((span.line - start) as usize)
+                .all(|line| matches!(line, "\n" | "\r\n"))
+                && lines.nth((span.end_line - span.line) as usize).is_some()
+        };
+        if !left.by_ref().take(keep).eq(right.by_ref().take(keep))
+            || !skip(&mut left, a)
+            || !skip(&mut right, b)
+        {
+            return false;
+        }
+        // A trailing private projection can move or change layout without
+        // shifting any later declaration or import.
+        if a.end_line != b.end_line {
+            return left.next().is_none() && right.next().is_none();
+        }
+        next = a.end_line + 1;
+    }
+    left.eq(right)
+}
+
+type RelationImport<'a> = (ModuleDeclarationKind, &'a str, Option<&'a str>);
+type RelationImports<'a> = Vec<(&'a str, Vec<RelationImport<'a>>)>;
+fn relation_imports<'a>(ast: &'a Ast, script: &'a Script) -> Option<RelationImports<'a>> {
     let mut imports = Vec::new();
     for statement in &script.module_statements {
         let ModuleStatement::ImportStatement(id) = statement else {
@@ -213,26 +394,160 @@ fn private_projection(ast: &Ast, script: Id<Script>) -> Option<PrivateProjection
         }
         imports.push((statement.target.as_str(), items));
     }
-    let mut names = HashSet::new();
-    let mut reads = Vec::new();
-    for &item in &query.select_items {
-        let name = _projection_output_name(ast, item)?;
-        if name.starts_with('_') || !names.insert(name) {
+
+    Some(imports)
+}
+
+struct Projection<'a> {
+    kind: ProjectSymbolKind,
+    span: &'a Span,
+    owner: &'a str,
+    source: &'a str,
+    binding: Option<&'a str>,
+    filter: Option<(&'a [String], &'a str)>,
+    reads: Vec<&'a [String]>,
+    labels: IndexSet<String>,
+}
+
+impl Projection<'_> {
+    fn field<'a>(
+        &self,
+        schema: Option<&'a ProjectRowSchema>,
+        path: &[String],
+    ) -> Option<&'a ProjectRowField> {
+        let (name, qualifier) = path.split_last()?;
+        if qualifier.len() > 1
+            || qualifier
+                .first()
+                .is_some_and(|q| q != self.binding.unwrap_or(self.source))
+        {
             return None;
         }
-        reads.push(match ast.get(item).expression {
-            Expr::NameExpr(id) => std::slice::from_ref(&ast.get(id).name),
-            Expr::DottedNameExpr(id) => ast.get(id).parts.as_slice(),
-            _ => return None,
-        });
+        let field = schema?.fields.get(name)?;
+        (field.resolved_type.kind == ProjectResolvedTypeKind::Builtin).then_some(field)
     }
-    let from = ast.get(query.from_clause);
-    Some(PrivateProjection {
-        imports,
-        owner: &query.name,
+
+    fn permits(&self, new: &Self, proof: &EditProof) -> bool {
+        // A reader requires the entire input signature, including field
+        // provenance and output order. Only the predicate value may vary.
+        if proof.has_readers && (self.reads != new.reads || !self.labels.iter().eq(&new.labels)) {
+            return false;
+        }
+        let source = proof.source.as_deref();
+        self.kind == new.kind
+            && self.owner == new.owner
+            && self.source == new.source
+            && self.binding == new.binding
+            && self.filter == new.filter
+            && self.filter.is_none_or(|(path, _)| {
+                self.field(source, path)
+                    .is_some_and(|field| field.resolved_type.name == "Int")
+            })
+            && self.reads.len() == new.reads.len()
+            && self.reads.iter().zip(&new.reads).all(|(a, b)| {
+                if a == b {
+                    return true;
+                }
+                // For a changed field require a known source column of the
+                // same builtin type and nullability under the same binding.
+                let (Some(old), Some(new)) = (self.field(source, a), self.field(source, b)) else {
+                    return false;
+                };
+                a.len() == b.len()
+                    && old.resolved_type == new.resolved_type
+                    && old.nullability == new.nullability
+            })
+    }
+}
+
+fn field_path(ast: &Ast, expr: Expr) -> Option<&[String]> {
+    match expr {
+        Expr::NameExpr(id) => Some(std::slice::from_ref(&ast.get(id).name)),
+        Expr::DottedNameExpr(id) => Some(&ast.get(id).parts),
+        _ => None,
+    }
+}
+
+/// Only a direct projection, with no clause that can observe an output
+/// label. Compare ordered reads, never node IDs from different arenas.
+fn projection(ast: &Ast, definition: Definition) -> Option<Projection<'_>> {
+    macro_rules! direct {
+        ($relation:expr, $kind:expr) => {{
+            let query = $relation;
+            if query.order_by_clause.is_some()
+                || query.satisfying_clause.is_some()
+                || query.qualify_clause.is_some()
+                || query.group_by_clause.is_some()
+                || query.let_clause.is_some()
+                || query.distinct_clause.is_some()
+                || query.limit_clause.is_some()
+                || !query.named_windows.is_empty()
+                || !query.naming_declarations.is_empty()
+                || !query.join_clauses.is_empty()
+                || !query.join_filters.is_empty()
+            {
+                return None;
+            }
+            (
+                $kind,
+                &query.span,
+                query.name.as_str(),
+                query.from_clause,
+                query.where_clause,
+                &query.select_items,
+            )
+        }};
+    }
+    let (kind, span, owner, from, predicate, items) = match definition {
+        Definition::QueryDef(id) if ast.get(id).parameters.is_empty() => {
+            direct!(ast.get(id), ProjectSymbolKind::Query)
+        }
+        Definition::TableDef(id) => direct!(ast.get(id), ProjectSymbolKind::Table),
+        _ => return None,
+    };
+    // A private projection can change the threshold of a direct Int
+    // comparison. Keep the operator and binding, and check both literals.
+    let filter = if let Some(id) = predicate {
+        let Expr::ComparisonExpr(id) = ast.get(id).expression else {
+            return None;
+        };
+        let comparison = ast.get(id);
+        let Expr::LiteralExpr(id) = comparison.right else {
+            return None;
+        };
+        let LiteralValue::Int(value) = &ast.get(id).value else {
+            return None;
+        };
+        if !_int64(Some(value)) {
+            return None;
+        }
+        Some((
+            field_path(ast, comparison.left)?,
+            comparison.operator.as_str(),
+        ))
+    } else {
+        None
+    };
+    let mut labels = IndexSet::new();
+    let mut reads = Vec::new();
+    for &item in items {
+        let name = _projection_output_name(ast, item)?;
+        if name.starts_with('_') || !labels.insert(name) {
+            return None;
+        }
+        reads.push(field_path(ast, ast.get(item).expression)?);
+    }
+
+    let from = ast.get(from);
+    Some(Projection {
+        kind,
+        span,
+        owner,
         source: &from.source_name,
         binding: from.binding_name.as_deref(),
+        filter,
         reads,
+        labels,
     })
 }
 

@@ -170,14 +170,31 @@ on each call. The extent of reuse depends on what changed.
   the generated request module, constant settings, target and available
   recursion budget. The session can reuse the same semantic identities,
   IR and verified plans for matching owners and literal policies.
-* For a named schema-2 table or query, `compile_sql` can also reuse that
-  work across certain edits outside the selected module and its transitive
-  imports. For example, a module whose only declaration is a private query
-  can change `select raw_id = id` to `select new_id = id` or `select id`.
-  The query must read the same fields in order from the same input. Its
-  labels must stay unique and have no readers. Blank lines can move this
-  projection without changing its meaning. Trailing line breaks alone can
-  also change in other unselected files.
+* When two model requests alternate on an unchanged project, the session
+  can keep both analyses. For example, a report can switch between
+  `examples/models/request.json` and `examples/models/request_total.json`
+  and reuse the first plan on return. The generated module selects the
+  candidate. Each response uses the current request path, bytes and source
+  locations, even when a change in JSON spacing leaves that module unchanged.
+* For named schema-2 tables and queries, `compile_sql` can share upstream
+  analysis between different selections and keep each verified plan after
+  some edits in the selected module or its transitive imports.
+
+  A private projection with no readers can change `select raw_id = id`
+  to `select new_id = id` or `select id`. It can switch between direct
+  source fields of the same built-in type and nullability. The input,
+  binding and number of fields must stay the same and output names must
+  stay unique. A trailing private projection can move across blank lines
+  or change layout if other declarations keep their locations.
+
+  A private table can also change `where qty > 1` to `where qty > 20`
+  for an `Int` source field while other private projections read it.
+  This requires the same ordered output names and field references. The
+  compiler checks every downstream use. All readers must be unselected
+  direct projections in the same module. A join, set operand, expression
+  subquery, hidden check, export or path to the selected query requires
+  a full check. Selecting any of those readers later picks up the new
+  threshold.
 
   The compiler still checks the edited input and reports its current
   digest and byte count. It checks the full project again if you replace
@@ -187,10 +204,12 @@ on each call. The extent of reuse depends on what changed.
   query itself, compiling a batch or preparing execution requires the full
   current analysis.
 
-The contract and rendering are evaluated again. The session holds at most
-one project analysis and eight verified plans subject to a shared expression
-budget. It retains no emitted SQL or execution results and writes no cache
-files. Discard it to release retained inputs, syntax and analysis. A concurrent
+The contract and rendering are evaluated again. The session keeps one
+project analysis or up to two recent request analyses within limits on
+their combined source bytes and syntax tree nodes. All retained plans
+share one expression budget and the session holds at most eight of them.
+It retains no emitted SQL or execution results and writes no cache files.
+Discard it to release retained inputs, syntax and analysis. A concurrent
 call can compile independently. Reuse must preserve the complete document
 and status of a fresh call.
 
