@@ -2352,8 +2352,13 @@ def self_test(expected: dict) -> list[tuple[str, dict[str, Any]]]:
     a sub-case that has two; each fabricated shape gets the verdict it must
     get and never ACCEPTED. Raises AssertionError otherwise."""
     results = []
+    # Each mutation gets a fresh JSON report from its unit's honest case.
+    # No mutable record is shared between shapes.
+    templates = {}
     for unit in expected["units"]:
-        verdict = check(honest(expected, unit), expected)
+        report = honest(expected, unit)
+        templates[unit] = json.dumps(report)
+        verdict = check(report, expected)
         results.append((f"honest {unit}", verdict))
         assert verdict == {"unit": unit, "verdict": "ACCEPTED"}, (unit, verdict)
     other = honest(expected, "U1", alternative=1)
@@ -2365,7 +2370,7 @@ def self_test(expected: dict) -> list[tuple[str, dict[str, Any]]]:
     results.append(("an out-of-range group's wrong total", verdict))
     assert verdict["verdict"] == "REFUSED" and verdict["law"] == 3, verdict
     for name, unit, change, wanted in _shapes():
-        report = honest(expected, unit)
+        report = json.loads(templates[unit])
         report["expected"] = expected
         change(report)
         report.pop("expected", None)

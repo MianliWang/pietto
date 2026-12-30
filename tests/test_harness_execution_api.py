@@ -77,7 +77,9 @@ def test_the_duckdb_native_checker_accepts_honest_units_and_refuses_each_fabrica
     every fabricated shape of the preregistration gets its refusal, VOID or
     DEGRADED instead."""
     expected = json.loads(duckdb_expected)
+    original = json.dumps(expected)
     verdicts = duckdb_native_check.self_test(expected)
+    assert json.dumps(expected) == original
     accepted = [name for name, verdict in verdicts if verdict["verdict"] == "ACCEPTED"]
     honest = [f"honest {unit}" for unit in expected["units"]]
     assert accepted == [*honest, "the other admitted outcome"]

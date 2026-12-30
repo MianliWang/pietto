@@ -39,6 +39,11 @@ read the files here.
   its selectors, so a row whose match set moves, or that matches a cell that
   no longer differs, fails; a row with no cells names its reproducer
   instead, a test node or a script in the tree, which the loader checks.
+  A glob matches each of the four `::` segments separately, with case
+  preserved. The comparator narrows candidates by the literal prefix of
+  the input segment and reuses hits only for the same ordered cell IDs
+  and selectors. Each comparison still checks the pins of every row,
+  including quarantined rows.
   `tests/_pietto_harness_conformance_shows.py` says what the cells of each row
   show, and a cell that shows something else fails too
   ([development](../../docs/development.md#native-validation)).

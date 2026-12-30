@@ -79,15 +79,19 @@ def safe_relative(path: str) -> bool:
     return bool(path) and not pure.is_absolute() and ".." not in pure.parts
 
 
-def selector_matches(selector: str, ident: str) -> bool:
-    """A register selector: four ``::`` segments, each an ``fnmatchcase`` glob of its own segment."""
-
+def split_selector(selector: str) -> list[str]:
     patterns = selector.split("::")
     if len(patterns) != 4:
         raise CorpusError(f"selector {selector!r} needs four '::' segments")
+    return patterns
+
+
+def selector_matches(selector: str, ident: str) -> bool:
+    """A register selector: four ``::`` segments, each an ``fnmatchcase`` glob of its own segment."""
+
     return all(
         fnmatch.fnmatchcase(part, pattern)
-        for pattern, part in zip(patterns, split_cell(ident))
+        for pattern, part in zip(split_selector(selector), split_cell(ident))
     )
 
 

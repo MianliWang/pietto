@@ -62,7 +62,7 @@ def _masked_ident(register) -> str:
 def _equal_ident(all_ids, register) -> str:
     """A PostgreSQL cell in the text form that no row of the register names."""
     ids = [i for i in all_ids if i.startswith("project.emit.postgres::text::")]
-    named = {i for row in register["row"] for i in compare.matched(row, ids)}
+    named = compare.holders(register["row"], ids)
     return next(i for i in ids if i not in named)
 
 
@@ -208,6 +208,78 @@ SAID = {
     ONE: b"one.pietto:4:5 PIE-S2389 error: Rows that tie\n",
     TWO: b'{"sql": "SELECT\\n    \\"id\\" + 0e0"}\n',
 }
+
+
+def test_overlapping_selectors_hold_each_occurrence_once_per_row() -> None:
+    rows = [
+        {"id": "first", "cells": [ONE, "*::*::[ot]??.pietto::E0", ONE]},
+        {"id": "second", "cells": ["file.*::te?t::two*::*"]},
+    ]
+    ids = [TWO, ONE, TWO, TWO.upper(), ONE + "-linux"]
+    assert compare.matched(rows[0], ids) == [TWO, ONE, TWO]
+    held = compare.holders(rows, ids)
+    assert list(held.items()) == [
+        (TWO, ["first", "first", "second", "second"]),
+        (ONE, ["first"]),
+    ]
+    held[TWO].clear()
+    assert compare.holders(rows, ids)[TWO] == ["first", "first", "second", "second"]
+    ids[0], ids[1] = ids[1], ids[0]
+    assert list(compare.holders(rows, ids)) == [ONE, TWO]
+    rows.reverse()
+    assert list(compare.holders(rows, ids).items()) == [
+        (TWO, ["second", "second", "first", "first"]),
+        (ONE, ["first"]),
+    ]
+    with pytest.raises(corpus.CorpusError, match="four"):
+        compare.holders([{"id": "bad", "cells": ["*::text::one*"]}], ids)
+    with pytest.raises(corpus.CorpusError, match="cell id"):
+        compare.holders(rows, [ONE + "::extra"])
+
+
+def test_register_reuses_only_matching_cells_and_rechecks_pins(monkeypatch) -> None:
+    paths = [f"tree/{i:03}/" for i in range(32)]
+    ids = [f"file.check::text::{path}x::E0" for path in paths]
+    row = {
+        "id": "covered",
+        "cells": [f"*::*::{path}*::E0" for path in paths],
+        "match": {"count": len(ids), "ids_sha256": corpus.ids_digest(ids)},
+    }
+    quarantine = {
+        "id": "held",
+        "cells": [ids[0]],
+        "match": {"count": 1, "ids_sha256": corpus.ids_digest(ids[:1])},
+    }
+    register = {"row": [row], "quarantine": [quarantine]}
+    calls = 0
+
+    def counted(selector: str, ident: str) -> bool:
+        nonlocal calls
+        calls += 1
+        return corpus.selector_matches(selector, ident)
+
+    monkeypatch.setattr(compare, "selector_matches", counted)
+    assert not compare.stale(register, ids)
+    first = calls
+    assert 0 < first <= len(ids)  # Only candidates under each glob's own input prefix.
+    assert not compare.stale(register, ids.copy())
+    row["match"]["count"] -= 1
+    quarantine["match"]["ids_sha256"] = corpus.ids_digest(ids[1:2])
+    failures = [f.split(":")[0] for f in compare.stale(register, ids)]
+    assert failures == ["covered", "held"]
+    assert calls == first
+    row["match"]["count"] += 1
+    quarantine["cells"][0] = ids[1]
+    assert not compare.stale(register, ids)
+    verdict = compare.judge(
+        {"quarantine": [quarantine]},
+        "anchor~current",
+        ids,
+        {i: [{"class": "differ", "summary": "changed"}] for i in ids[:2]},
+    )
+    assert verdict["failures"] == [f"unregistered {ids[0]}: changed"]
+    ids[0] = ids[1]
+    assert [f.split(":")[0] for f in compare.stale(register, ids)] == failures
 
 
 def _row_failures(
@@ -583,7 +655,7 @@ def _one_finding(cells, register, all_ids, ident: str) -> dict:
 
 @pytest.mark.parametrize("route", ["file.check", "exec.session"])
 def test_an_injected_difference_fails(cells, register, all_ids, route) -> None:
-    named = {i for row in register["row"] for i in compare.matched(row, all_ids)}
+    named = compare.holders(register["row"], all_ids)
     ident = next(i for i in cells.ids if i.startswith(f"{route}::") and i not in named)
     verdict = _one_finding(cells, register, all_ids, ident)
     assert verdict["counts"]["unregistered"] == 1

@@ -21,8 +21,10 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from bisect import bisect_left
+from collections.abc import Iterator
 from datetime import date
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 from _pietto_harness_conformance_corpus import (
@@ -32,6 +34,8 @@ from _pietto_harness_conformance_corpus import (
     ids_digest,
     selector_matches,
     sha,
+    split_cell,
+    split_selector,
     utf8,
 )
 from _pietto_harness_conformance_shows import EVERY, SHOWS
@@ -283,8 +287,8 @@ def holders(rows: list[dict], ids: list[str]) -> dict[str, list[str]]:
     """Each cell of ``ids`` that one of ``rows`` matches, with those rows' ids."""
 
     found: dict[str, list[str]] = {}
-    for row in rows:
-        for ident in matched(row, ids):
+    for row, hits in _row_matches(rows, ids):
+        for ident in hits:
             found.setdefault(ident, []).append(row["id"])
     return found
 
@@ -736,27 +740,71 @@ def load_register(path: Path) -> dict:
     return data
 
 
-def matched(row: dict, ids: list[str]) -> list[str]:
-    """The cells a row's selectors match; a selector without glob characters matches itself only."""
+@lru_cache(maxsize=4)
+def _matches(
+    ids: tuple[str, ...], rows: tuple[tuple[str, ...], ...]
+) -> tuple[tuple[str, ...], ...]:
+    """Reuse only the selector hits for these ordered cells and selectors.
 
-    exact = {s for s in row["cells"] if not GLOB.search(s)}
-    globs = [s for s in row["cells"] if s not in exact]
-    # The text before a selector's first glob character: cheap to test, and few cells pass it.
-    heads = tuple(GLOB.split(s, maxsplit=1)[0] for s in globs)
-    return [
-        i
-        for i in ids
-        if i in exact
-        or (i.startswith(heads) and any(selector_matches(s, i) for s in globs))
-    ]
+    Keep the index local to a miss. Even a glob over every route and variant
+    often has a long literal prefix in its input segment.
+    """
+    if not any(rows):
+        return ((),) * len(rows)
+    exact: dict[str, list[int]] = {}
+    prefixes = {}
+    for row in rows:
+        for selector in row:
+            if GLOB.search(selector):
+                pattern = split_selector(selector)[2]
+                prefixes[selector] = GLOB.split(pattern, maxsplit=1)[0]
+            else:
+                exact[selector] = []
+    inputs: list[tuple[str, int]] = []
+    for pos, ident in enumerate(ids):
+        if ident in exact:
+            exact[ident].append(pos)
+        if prefixes:
+            inputs.append((split_cell(ident)[2], pos))
+    inputs.sort()
+
+    def hits(row: tuple[str, ...]) -> tuple[str, ...]:
+        # A selector union retains the order and multiplicity of the input list.
+        positions: set[int] = set()
+        for selector in row:
+            if selector in exact:
+                positions.update(exact[selector])
+                continue
+            prefix = prefixes[selector]
+            for index in range(bisect_left(inputs, (prefix, -1)), len(inputs)):
+                value, pos = inputs[index]
+                if not value.startswith(prefix):
+                    break
+                if pos not in positions and selector_matches(selector, ids[pos]):
+                    positions.add(pos)
+        return tuple(ids[pos] for pos in sorted(positions))
+
+    return tuple(hits(row) for row in rows)
+
+
+def matched(row: dict, ids: list[str]) -> list[str]:
+    """The cells a single row holds, in input order."""
+    return list(_matches(tuple(ids), (tuple(row["cells"]),))[0])
+
+
+def _row_matches(
+    rows: list[dict], ids: list[str]
+) -> Iterator[tuple[dict, tuple[str, ...]]]:
+    selectors = tuple(tuple(row["cells"]) for row in rows)
+    return zip(rows, _matches(tuple(ids), selectors), strict=True)
 
 
 def stale(register: dict, ids: list[str]) -> list[str]:
     """Rule 3: each row whose match set on the whole pack is not the pinned one."""
 
     found = []
-    for row in [*register.get("row", []), *register.get("quarantine", [])]:
-        hits = matched(row, ids)
+    rows = [*register.get("row", []), *register.get("quarantine", [])]
+    for row, hits in _row_matches(rows, ids):
         if len(hits) != row["match"]["count"] or (
             hits and ids_digest(hits) != row["match"]["ids_sha256"]
         ):
@@ -789,8 +837,8 @@ def judge(
         if r["between"] == between
         and not any(f.startswith(r["id"] + ":") for f in failures)
     ]
-    quarantined = {i for q in register.get("quarantine", []) for i in matched(q, ran)}
-    covers = {row["id"]: set(matched(row, ran)) for row in rows}
+    quarantined = set(holders(register.get("quarantine", []), ran))
+    covers = {row["id"]: set(hits) for row, hits in _row_matches(rows, ran)}
     counts = {
         "cells": len(ran),
         "equal": 0,

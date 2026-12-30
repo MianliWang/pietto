@@ -1150,8 +1150,11 @@ def _message_fragments() -> list[tuple[str, str]]:
         source = path.read_text(encoding="utf-8")
         strings = _rust_strings(source)
         for start, _, value in strings:
+            items = re.findall(r"`([^`]+)`", value)
+            if not items:
+                continue
             where = f"{path.relative_to(root).as_posix()}:{source.count(chr(10), 0, start) + 1}"
-            found.extend((item, where) for item in re.findall(r"`([^`]+)`", value))
+            found.extend((item, where) for item in items)
         if path == admission:
             # The admission's suggestions: `found = Some((at, "..."))`.
             spans = {start: stop for start, stop, _ in strings}
