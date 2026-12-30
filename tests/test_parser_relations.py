@@ -150,8 +150,7 @@ LAYOUT_REJECTIONS = {
     ),
     "header_line_then_block": (
         _query("    select id\n        name\n"),
-        "This clause already has its content on the header line after ':'; "
-        "an indented block cannot follow it.",
+        "For an indented list, end the header with ':' and put every item in the block.",
         4,
         9,
     ),

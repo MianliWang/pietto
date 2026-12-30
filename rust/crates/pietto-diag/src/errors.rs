@@ -625,21 +625,34 @@ fn first_sets() -> &'static FirstSets {
 pub fn quoted_source_text(text: &str) -> String {
     let mut escaped = String::from("'");
     for character in text.chars() {
-        let code = u32::from(character);
-        match character {
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            // The CLI escapes C0 controls and DEL the same way.
-            _ if code < 0x20 || code == 0x7F => escaped.push_str(&format!("\\x{code:02x}")),
-            _ if (0x80..=0x9F).contains(&code) || INVISIBLE.contains(&character) => {
-                escaped.push_str(&format!("\\u{code:04x}"))
-            }
-            _ => escaped.push(character),
-        }
+        push_source_character(&mut escaped, character);
     }
     escaped.push('\'');
     escaped
+}
+
+/// Show the backslash as written and apply the token display rules to the
+/// unsupported character, including literal controls and invisible marks.
+pub fn unsupported_string_escape(character: char) -> String {
+    let mut message = String::from("Unsupported string escape \"\\");
+    push_source_character(&mut message, character);
+    message.push_str("\".");
+    message
+}
+
+fn push_source_character(escaped: &mut String, character: char) {
+    let code = u32::from(character);
+    match character {
+        '\n' => escaped.push_str("\\n"),
+        '\r' => escaped.push_str("\\r"),
+        '\t' => escaped.push_str("\\t"),
+        // The CLI escapes C0 controls and DEL the same way.
+        _ if code < 0x20 || code == 0x7F => escaped.push_str(&format!("\\x{code:02x}")),
+        _ if (0x80..=0x9F).contains(&code) || INVISIBLE.contains(&character) => {
+            escaped.push_str(&format!("\\u{code:04x}"))
+        }
+        _ => escaped.push(character),
+    }
 }
 
 /// An ANTLR token as `errors.py` reads it.
@@ -1307,8 +1320,76 @@ impl<'a> SyntaxErrorReporter<'a> {
             })
     }
 
+    /// A relation alias names an input, unlike an assignment in SELECT.
+    /// The legacy JOIN body admits `as name`, so a SQL-style JOIN can first
+    /// fail at its valid `on`. Point back to the alias on that same line.
+    fn input_alias(&self, rule: usize, token: &Token) -> Option<(&'a Token, String)> {
+        let index = index_of(token);
+        let start = self.line_start(index);
+        let head = self.token(start)?;
+        let name = |at| {
+            self.token(at)
+                .filter(|t| p::RULE_FIRST[p::RULE_identifier].contains(&t.token_type))
+                .map(Token::text_shown)
+        };
+        let advice = |alias: &str, input: &str, clause: String| {
+            if alias == input {
+                format!("Use `{clause}` directly.")
+            } else {
+                format!("First `let {alias} = {input}`, then `{clause}`.")
+            }
+        };
+        if rule == p::RULE_fromClause
+            && head.token_type == p::FROM
+            && index == start + 2
+            && token.token_type == p::AS
+        {
+            let input = name(start + 1)?;
+            let alias = name(index + 1)?;
+            return Some((
+                self.token(index)?,
+                advice(alias, input, format!("from {alias}")),
+            ));
+        }
+        if rule != p::RULE_joinClause
+            || !matches!(head.token_type, p::INNER | p::LEFT | p::RIGHT | p::FULL)
+            || self.token(start + 1)?.token_type != p::JOIN
+        {
+            return None;
+        }
+        let at = self.token(start + 3)?;
+        let alias = if index == start + 5 && at.token_type == p::AS && token.token_type == p::ON {
+            name(start + 4)?
+        } else if index == start + 3
+            && at.token_type != p::AS
+            && self.token(index + 1)?.token_type == p::ON
+            && first_sets()
+                .expression
+                .contains(&self.token(index + 2)?.token_type)
+        {
+            name(index)?
+        } else {
+            return None;
+        };
+        let input = name(start + 2)?;
+        let kind = head.text_shown();
+        Some((
+            at,
+            advice(alias, input, format!("{kind} join {alias} on ...")),
+        ))
+    }
+
     /// `_record`.
     fn record(&mut self, recognizer: &dyn Recognizer, token: &Token, expected: Option<&TokenSet>) {
+        let rule = recognizer.rule_index();
+        if let Some((at, hint)) = self.input_alias(rule, token) {
+            self.append(
+                at,
+                format!("Unexpected {}. {hint}", token_display(at)),
+                None,
+            );
+            return;
+        }
         let previous = self.token(index_of(token) - 1);
         let line_start = previous.is_none_or(|previous| is_layout(previous.token_type));
         let mut expected_types = expected.cloned().unwrap_or_default();
@@ -1316,6 +1397,20 @@ impl<'a> SyntaxErrorReporter<'a> {
             // A generator's `for` may follow the first argument of a call; the
             // message names a call's ordinary continuations only.
             expected_types.remove(&p::FOR);
+        }
+        if rule == p::RULE_queryHeader
+            && expected_types.contains(&p::RPAREN)
+            && first_sets().name.contains(&token.token_type)
+            && self
+                .token(index_of(token) + 1)
+                .is_some_and(|t| t.token_type == p::COLON)
+        {
+            self.append(
+                token,
+                format!("Missing ',' before {}.", token_display(token)),
+                None,
+            );
+            return;
         }
         let mut clause = clause_word(token.token_type);
         if token.token_type == p::ASOF && !self.asof_join_line(index_of(token)) {
@@ -1518,7 +1613,30 @@ impl<'a> SyntaxErrorReporter<'a> {
                 "A line break ends the clause unless it is inside parentheses.".to_owned(),
             );
         }
-        if ty == p::AS {
+        if ty == p::RPAREN
+            && previous_is(p::LPAREN)
+            && self.line_start(index) == index - 3
+            && self
+                .token(index - 3)
+                .is_some_and(|t| t.token_type == p::QUERY)
+        {
+            return Some(
+                "Omit the parentheses for a query without parameters, as in `query name:`."
+                    .to_owned(),
+            );
+        }
+        if ty == p::LPAREN && rule == p::RULE_tableDefinition && expected.contains(&p::COLON) {
+            return Some(
+                "Only an entry query can declare parameters. Write `table name:` for a table."
+                    .to_owned(),
+            );
+        }
+        if ty == p::AS
+            && matches!(
+                rule,
+                p::RULE_selectClause | p::RULE_selectLine | p::RULE_selectItem
+            )
+        {
             return Some("Name a select output with `name = expression`.".to_owned());
         }
         if ty == p::JOIN {

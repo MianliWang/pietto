@@ -1109,5 +1109,5 @@ fragment DIGIT
     ;
 
 fragment ESCAPE_SEQUENCE
-    : '\\' .
+    : '\\' ~[\r\n]
     ;

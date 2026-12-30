@@ -128,7 +128,10 @@ where (region == "EU"  # Europe
 qualify coalesce(lag(n) window(order by item), 0) > 1
 ```
 
-There is no backslash continuation. An unclosed `(` is PIE-P1008 at the
+There is no backslash continuation. Even inside a quoted string, a
+backslash immediately before LF, CRLF or CR leaves the string unterminated
+on that line. Write `\n` inside the quotes for a line feed in the value.
+An unclosed `(` is PIE-P1008 at the
 innermost open parenthesis, and the rest of the file is not parsed. An indented
 first code line is PIE-P1000 (`Unexpected indentation.`); indentation containing
 a form feed, vertical tab or Unicode space other than an ordinary space is also

@@ -149,7 +149,7 @@ from rows
         id
 "#,
         &[
-            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ')'; expected a name.", location=SourceLocation(path=None, line=1, column=9, end_line=None, end_column=None), suggestion=None)"#,
+            r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message="Unexpected ')'; expected a name. Omit the parentheses for a query without parameters, as in `query name:`.", location=SourceLocation(path=None, line=1, column=9, end_line=None, end_column=None), suggestion=None)"#,
             r#"Diagnostic(code='PIE-P1000', severity=<Severity.ERROR: 'error'>, message='Clause `from` is out of order or repeated; a relation body lists from, joins, let, where, group by, select, having, qualify, order by and limit in that order.', location=SourceLocation(path=None, line=2, column=1, end_line=None, end_column=None), suggestion=None)"#,
         ],
     );

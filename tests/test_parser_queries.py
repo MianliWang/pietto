@@ -69,6 +69,22 @@ def test_parameters_belong_only_to_a_nonempty_entry_query_header(source: str) ->
     assert _has_code(result, "PIE-P1000")
 
 
+def test_query_header_and_input_alias_guidance_parses_as_written() -> None:
+    source = (
+        "query filtered(\n    low: Int,\n    high: Int,\n):\n"
+        "    let u = users\n"
+        "    from u\n"
+        "    let o = orders\n"
+        "    left join o on u.id == o.user_id\n"
+        "    where low <= u.id <= high\n"
+        "    select id = u.id\n"
+        "query numbers:\n"
+        "    from generate_series(1, 3, 1) as n\n"
+        "    select as = n\n"
+    )
+    assert not parse_source(source).diagnostics
+
+
 @pytest.mark.parametrize(
     "header", ["query active_user_emails", "table active_user_emails"]
 )

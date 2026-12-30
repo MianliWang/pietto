@@ -652,7 +652,12 @@ impl<'c, 'a> B<'c, 'a> {
             }
         }
         if header.is_some() && body.is_some() {
-            return Err(self.err(HEADER_LINE_THEN_BLOCK, self.token(n, INDENT)?));
+            let message = if self.t(n, COLON).is_some() {
+                HEADER_LINE_THEN_BLOCK
+            } else {
+                "For an indented list, end the header with ':' and put every item in the block."
+            };
+            return Err(self.err(message, self.token(n, INDENT)?));
         }
         Ok(())
     }
@@ -2926,7 +2931,7 @@ impl<'c, 'a> B<'c, 'a> {
                 'f' => '\u{c}',
                 _ => {
                     return Err(BuildError {
-                        message: format!("Unsupported string escape \"\\{}\".", e),
+                        message: pietto_diag::errors::unsupported_string_escape(e),
                         line: t.line,
                         column: t.col + i as u32 + 2,
                     });

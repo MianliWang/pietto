@@ -8,6 +8,8 @@
 //! `format_source` (absolute paths cut to their file name); it runs without the oracle. The full
 //! dump is the in-tree 0.2.3 recording `tests/vectors/fmtmig.jsonl.zst` unless the variable is set.
 
+#[path = "../../pietto-diag/tests/hints/mod.rs"]
+mod hints;
 #[path = "../../pietto-ast/tests/vectors/mod.rs"]
 mod vectors;
 
@@ -105,6 +107,18 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
             .enumerate()
         {
             let mut expected = outcome(field(&entry, name));
+            let header = source.lines().next().unwrap_or_default();
+            let hint = match header.split_whitespace().next() {
+                Some("query") if header.ends_with("():") => Some(hints::EMPTY_QUERY),
+                Some("table") if header.contains('(') => Some(hints::TABLE_PARAMETERS),
+                Some("source" | "query") if header.contains(" as ") => Some(hints::OTHER_ALIAS),
+                _ => None,
+            };
+            if let Some((old, new)) = hint {
+                for diagnostic in expected.iter_mut().skip(2).flatten() {
+                    *diagnostic = diagnostic.replace(old, new);
+                }
+            }
             let placed =
                 (expected.iter().flatten()).any(|text| text.contains("Unexpected 'nulls'"));
             if placed {

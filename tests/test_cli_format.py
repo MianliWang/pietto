@@ -143,6 +143,7 @@ def test_fmt_write_refuses_a_fifo_before_reading_it(
         b"shape A:\r    id: Int\r  name: Text\r",
         b"shape A:\n\tid: Int\n",
         b'source a = postgres.table("a"\n',
+        b'title: Text = "a\\\nb"\n',
         b"#" * (1024 * 1024 + 1),
     ],
     ids=[
@@ -153,6 +154,7 @@ def test_fmt_write_refuses_a_fifo_before_reading_it(
         "PIE-P1003-cr",
         "PIE-P1004",
         "PIE-P1008",
+        "PIE-P1000-backslash-newline",
         "PIE-P1006",
     ],
 )

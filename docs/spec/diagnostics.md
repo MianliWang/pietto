@@ -122,6 +122,19 @@ Selecting a missing change after a successful check gives the separate
 | `PIE-P1011` | `migrate` requires manual migration and emits no partial source. Causes include legacy source-bound relationships/AS JOINs, a `semi join` or `anti join` without `on`, after which lets or a WHERE follow the last JOIN, or where the new binder would hide another meaning of its name from the predicate, namely the relation of an inner `any(... in name)`, the name alone or the FROM input or another JOIN of that name (any other one followed by a later JOIN, or the last with nothing after it, migrates in place to `where [not ]any(predicate for name in name)`), unsupported conversions, a legacy Float cast that would resolve to a same-named callable, an ungrouped ORDER BY key named alone that a SELECT output of another value shadows over JOIN inputs or over a FROM input other than a source of the same file, a complete rewrite rejected by the modern grammar, and genuinely dual-valid source with different interpretations: uppercase `True`/`False`/`None` identifiers versus literals, a `return` identifier expression versus an explicit return statement, or a bare declared type outside a `type` alias base, which 0.1.4 reads as unknown nullability and modern syntax as never None. A `nullable` type alias base is also manual, as a modern alias cannot include None; otherwise `T not null` migrates to `T`, `T nullable` to `T \| None` and a bare `T` to `T \| None`, while a bare alias base stays bare. A source that mixes retired spelling with modern spelling that `migrate`'s reader of old source cannot read, such as `T \| None` (modern spelling that this reader also reads, such as `source name: Shape = ...`, does not count), is migrated by the same rules except that each bare declared type outside a `type` alias base is PIE-P1011 and never gains `\| None`; in either case such a bare type reports ``Bare type 'Int' needs manual migration because 0.1.4 reads it as unknown nullability and modern syntax as never None. Write 'Int \| None' where a value may be None; a source already written in modern syntax needs no migration. No migrated source was emitted.`` Relevant occurrences have exact source spans and are reported together in source order. A `mode loose` or `mode strict` header line, which sets the check mode, is also manual: ``The header line `mode <mode>` needs manual migration, as it sets the check mode.`` followed by the hint ``Delete it; in a single file pass `--check-mode <mode>` instead; a project never applied it.`` and `No migrated source was emitted.`, with that hint as its suggestion. A whole source already accepted as unambiguously modern apart from its header lines, which PIE-P1000 refuses, is returned byte-for-byte except that each other header line is deleted (a comment on it stays); a numeric header alone does not establish that. Input files are never edited. |
 | `PIE-P1012` | Retired: no source reports it. It was the WARNING at each header line from `0.1.9` until the header lines became retired spelling, refused with PIE-P1000, and the code is not reused |
 
+PIE-P1000 points at the opening quote of a string left open by a line
+ending, including one preceded by a backslash. An unsupported escape
+inside a closed string points at the backslash and shows any control
+character or invisible mark in escaped form.
+
+For `query orders():`, the message suggests `query orders:`. When two
+typed query parameters lack a separating comma, it points at the second
+name. A table header cannot declare parameters. On a plain relation,
+`from users as u` suggests `let u = users` followed by `from u`. On
+`left join orders as o on ...`, the diagnostic points at `as` and
+suggests `let o = orders` followed by `left join o on ...`. A table
+function still binds its result with `as`.
+
 ## Semantic Diagnostics
 
 Source examples use `None`, `True`, `False`, `having` and `let name = value`.

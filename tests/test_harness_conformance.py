@@ -355,6 +355,30 @@ def test_sum_differences_require_the_result_for_that_cell(row, ident, status, ou
     assert row in compare.evidence([row], record, blobs)["misfits"]
 
 
+def test_syntax_evidence_requires_the_complete_message_delimiter() -> None:
+    row = "RG-SYNTAX-1"
+    record = {
+        "exit": 1,
+        "stdout": {"sha256": "out"},
+        "stderr": {"sha256": "err"},
+        "files": {},
+    }
+
+    def fits(out=b"", err=b"") -> bool:
+        result = compare.evidence([row], record, {"out": out, "err": err})
+        return row not in result["misfits"]
+
+    message = b"Unexpected 'as'; expected ':'."
+    text = b"one.pietto:1:9 PIE-P1000 error: " + message
+    document = b'{"code": "PIE-P1000", "severity": "error", "message": "' + message
+    for ending in (b"\r\n", b"\n"):
+        assert fits(err=text + ending)
+        assert fits(out=document + b'"}' + ending)
+        assert not fits(out=document + ending)
+    for suffix in (b"", b"\r", b"\r\r\n", b"\rmore\n", b'"\n', b" More.\n"):
+        assert not fits(err=text + suffix)
+
+
 def test_each_cell_of_a_row_shows_what_the_row_names(monkeypatch) -> None:
     shows = {"RG-TIE": r"PIE-S2389", "RG-ZERO": r'\n    "id" \+ 0e0'}
     monkeypatch.setattr(compare, "SHOWS", shows)

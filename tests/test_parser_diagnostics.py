@@ -62,6 +62,33 @@ def test_invalid_string_escape_returns_diagnostic() -> None:
     assert "escape" in result.diagnostics[0].message.lower()
 
 
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_backslash_cannot_join_two_lines_of_a_literal(ending, quote) -> None:
+    source = f"title: Text = {quote}é\\{ending}b{quote}{ending}"
+    found = parse_source(source).diagnostics
+    message = (
+        "Unterminated string literal; close it with a matching quote on the same line."
+    )
+    assert [(d.code, d.location.line, d.location.column, d.message) for d in found] == [
+        ("PIE-P1000", 1, 15, message),
+        ("PIE-P1000", 2, 2, message),
+    ]
+    valid = f"title: Text = {quote}é\\n\\r\\t\\\\{quote}{ending}"
+    assert not parse_source(valid).diagnostics
+
+
+def test_string_escape_diagnostics_quote_controls_at_the_backslash() -> None:
+    for value, display in (("\t", r"\t"), ("\x1b", r"\x1b"), ("\u202e", r"\u202e")):
+        (error,) = parse_source(f'title: Text = "é\\{value}"\n').diagnostics
+        assert (error.code, error.location.line, error.location.column) == (
+            "PIE-P1000",
+            1,
+            17,
+        )
+        assert error.message == f'Unsupported string escape "\\{display}".'
+
+
 def test_overly_long_integer_literal_returns_diagnostic() -> None:
     result = parse_source(
         "type Huge = Int(max = " + "9" * 5000 + ")\n",
@@ -267,6 +294,56 @@ _ROWS_MODERN = (
 
 
 PRESENTATION_CASES = {
+    "not_a_signature_or_an_alias": (
+        "table nested: (with x as y)\n"
+        "query q:\n    from r\n    inner join c orders on .id\n    select x\n",
+        [
+            (1, 15, "Unexpected '('; expected end of line."),
+            (4, 18, "Unexpected 'orders'."),
+        ],
+    ),
+    "entry_signatures": (
+        "query q():\n    from r\n    select id\n"
+        "table t(id: Int):\n    from r\n    select id\n"
+        "query filtered(\n    low: Int\n    high: Int\n):\n    from r\n    select id\n",
+        [
+            (
+                1,
+                9,
+                "Unexpected ')'; expected a name. Omit the parentheses for a query "
+                "without parameters, as in `query name:`.",
+            ),
+            (
+                4,
+                8,
+                "Unexpected '('; expected ':'. Only an entry query can declare "
+                "parameters. Write `table name:` for a table.",
+            ),
+            (9, 5, "Missing ',' before 'high'."),
+        ],
+    ),
+    "input_aliases": (
+        "query q:\n    from users as u\n    select id\n"
+        "query q2:\n    from users\n    left join orders as o on users.id == o.user_id\n    select id\n"
+        "query q3:\n    from users\n    inner join orders o on users.id == o.user_id\n    select id\n"
+        "query source_name as output:\n    from users\n    select id\n"
+        "query repeated:\n    from r as r\n    select id\n",
+        [
+            (2, 16, "Unexpected 'as'. First `let u = users`, then `from u`."),
+            (
+                6,
+                22,
+                "Unexpected 'as'. First `let o = orders`, then `left join o on ...`.",
+            ),
+            (
+                10,
+                23,
+                "Unexpected 'o'. First `let o = orders`, then `inner join o on ...`.",
+            ),
+            (12, 19, "Unexpected 'as'; expected ':'."),
+            (16, 12, "Unexpected 'as'. Use `from r` directly."),
+        ],
+    ),
     # Build-time messages come in source order, also within one clause.
     "trailing_comma_before_the_block_after_it": (
         _query("    select id,\n        amount\n"),
@@ -445,8 +522,7 @@ PRESENTATION_CASES = {
             (
                 7,
                 9,
-                "This clause already has its content on the header line after "
-                "':'; an indented block cannot follow it.",
+                "For an indented list, end the header with ':' and put every item in the block.",
             )
         ],
     ),

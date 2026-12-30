@@ -6,6 +6,7 @@
 //! (`tests/vectors/reporter.jsonl.zst`, or `PIETTO_DIAG_TRACE=<file>`).
 #![forbid(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod hints;
 #[path = "../../pietto-ast/tests/vectors/mod.rs"]
 mod vectors;
 
@@ -175,14 +176,40 @@ fn replay(line: &str) -> (usize, Vec<String>) {
             .iter()
             .map(|(index, item)| (*index, item.repr()))
             .collect();
+        let hint = match offending.token_type {
+            p::AS
+                if !matches!(
+                    recognizer.rule,
+                    p::RULE_selectClause | p::RULE_selectLine | p::RULE_selectItem
+                ) =>
+            {
+                Some(hints::OTHER_ALIAS)
+            }
+            p::LPAREN if recognizer.rule == p::RULE_tableDefinition => {
+                Some(hints::TABLE_PARAMETERS)
+            }
+            p::RPAREN
+                if offending
+                    .token_index
+                    .and_then(|i| usize::try_from(i - 3).ok())
+                    .and_then(|i| tokens.get(i..i + 3))
+                    .is_some_and(|prefix| {
+                        prefix[0].token_type == p::QUERY && prefix[2].token_type == p::LPAREN
+                    }) =>
+            {
+                Some(hints::EMPTY_QUERY)
+            }
+            _ => None,
+        };
         let want: Vec<(i64, String)> = items(&call[7])
             .iter()
             .map(|pair| {
                 let pair = items(pair);
-                (
-                    int(&pair[0]).expect("index"),
-                    with_window_hint(&text(&pair[1]).expect("repr")),
-                )
+                let mut diagnostic = with_window_hint(&text(&pair[1]).expect("repr"));
+                if let Some((old, new)) = hint {
+                    diagnostic = diagnostic.replace(old, new);
+                }
+                (int(&pair[0]).expect("index"), diagnostic)
             })
             .collect();
         let hinted = got.iter().zip(&want).all(|((at, got), (index, want))| {

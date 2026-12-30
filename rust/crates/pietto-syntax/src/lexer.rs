@@ -132,12 +132,12 @@ pub fn lex(src: &str, max_non_eof: usize) -> LexOutput {
                 let mut closed = false;
                 while let Some(d) = lx.peek(0) {
                     if d == b'\\' {
-                        if lx.i + 1 < b.len() {
-                            lx.adv();
-                            lx.adv();
-                        } else {
+                        // ESCAPE_SEQUENCE never consumes a physical line ending.
+                        if matches!(lx.peek(1), None | Some(b'\r' | b'\n')) {
                             break;
                         }
+                        lx.adv();
+                        lx.adv();
                     } else if d == quote {
                         lx.adv();
                         closed = true;

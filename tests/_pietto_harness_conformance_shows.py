@@ -241,6 +241,14 @@ SHOWS: dict[str, str] = {
     "RG-R-39": r"CAST\('[^'\\]+' AS (?:pg_catalog\.text|CHAR)\b",
     "RG-R-40": r"\bSELECT\b",
     "RG-S03-1": r"\Aexit 0\s+\S|PIE-S2301",
+    "RG-SYNTAX-1": (
+        r'\Aexit 1\n.*PIE-P1000(?:(?P<text> error: )|", "severity": "error", "message": ")'
+        r"(?:Unexpected 'as'; expected (?:'is', '=' or )?':'"
+        r"|Unexpected '\)'; expected a name\. Omit the parentheses for a query "
+        r"without parameters, as in `query name:`"
+        r"|Unexpected '\('; expected ':'\. Only an entry query can declare "
+        r'parameters\. Write `table name:` for a table)\.(?(text)\r?\n|")'
+    ),
     "RG-T02-1": r"Decimal,? or Duration\b|Timestamp, Duration, (?:or )?Instant\b",
     "RG-T02-2": r"did you mean `Duration`\?",
     "RG-T02A-1": r"\A(?:exit 0\n|(?=.*\bnope_u\b)exit 1\n).*months_between",
