@@ -570,6 +570,8 @@ class _Results(_State):
                 )
             )
             for entry in order_items:
+                # For a non-null field both authored placements have identical SQL.
+                nullable = not never_none(entry["read"])
                 evidence = (
                     None
                     if inline
@@ -577,7 +579,9 @@ class _Results(_State):
                         "result",
                         {
                             "direction": entry["direction"],
-                            "nulls": entry["nulls"],
+                            "nulls": (entry["nulls"],)
+                            if nullable
+                            else ("first", "last"),
                             "value_port": entry["port"],
                         },
                     )
@@ -593,7 +597,7 @@ class _Results(_State):
                         evidence,
                     )
                 )
-                if not never_none(entry["read"]):
+                if nullable:
                     self.row_generated.append(
                         ("order_null_posture", entry["item"], "R19", [], evidence)
                     )

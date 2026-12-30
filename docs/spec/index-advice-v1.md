@@ -114,8 +114,9 @@ project's contract.
   collation when estimating fan-out. A prefix index is insufficient
   evidence of a full leading key.
 
-`plan` is `baseline` or `exact_with_lookup`. The latter adds a native
-column equality as a necessary condition alongside the verified binary
+`plan` is `baseline`, `exact_with_lookup` or
+[`asof_full_window`](#choosing-the-asof-window). The text lookup adds a
+native column equality as a necessary condition alongside the verified binary
 equality. For these direct inputs, identical non-null code points compare
 equal in the common native collation. Folding case or accents may admit
 more pairs to the native test. The original binary comparison still
@@ -134,16 +135,18 @@ reports `statement_limit`. The limits cover both the SQL and the complete
 document, including requested advice and the final newline. If even the
 original with that advice is too large, emission is blocked with
 `PIE-B1007`. The compiler never drops a requested report to make it fit.
-`candidate_pairs_upper_bound` is an integer when the estimates match the
-eligible site and `null` otherwise. It can exceed 64 bits. Use an
+`candidate_pairs_upper_bound` is an integer when the estimates match an
+eligible text lookup and `null` otherwise. It can exceed 64 bits. Use an
 arbitrary-precision JSON reader for exact display.
 
 ## Snapshot format
 
 The caller provides one UTF-8 JSON object of at most 16,384 bytes.
-The [example](../../examples/index-advice/statistics.json) shows all
-required members. Extra, duplicate, missing and ill-typed members are
-rejected, including duplicates written with Unicode escapes.
+Choose one of two shapes. The [text lookup example](../../examples/index-advice/statistics.json)
+uses the members below. An [asof snapshot](#choosing-the-asof-window)
+shares only `format` and `statement_sha256` with it. Extra, duplicate,
+missing and ill-typed members are rejected, including duplicates written
+with Unicode escapes.
 
 | Member | Meaning |
 | --- | --- |
@@ -163,6 +166,53 @@ For each population the non-null count bounds the distinct count and the
 two are zero together. For `n` non-null rows and `d > 0` distinct keys,
 the largest bucket must be between `ceil(n / d)` and `n - d + 1` inclusive.
 No sample values, SQL text, credentials or storage identifiers are inputs.
+
+## Choosing the asof window
+
+For a MySQL project with a short page of [matching orders](../language.md#backward-asof-join),
+the default SQL first groups prices by key to find which orders have a match.
+With few orders and many prices, that extra scan can outweigh the savings.
+Run `--index-advice` on the original query and use its digest with the
+counts of **all** orders and prices, before the join or limit.
+
+```python
+import json
+
+statistics = json.dumps({
+    "format": "pietto.statistics.v1",
+    "statement_sha256": report["statement_sha256"],
+    "asof": {"earlier_rows": 5, "joined_rows": 100000, "indexed": False},
+})
+```
+
+Here `report` is the original document's `index_advice` object. Pass the string
+as `statistics` to `compile_sql` or as the inline value of `--statistics`.
+Both counts are integers in `[0, 2^63 - 1]`. Set `indexed` to true when a
+usable index on the joined table starts with the equality keys followed by
+the time. A declared unique key alone gives no evidence of an index.
+
+The compiler first checks the usual conditions for taking matching orders
+before the window, including the unique order. With a matching snapshot and
+no such index, it chooses `asof_full_window` with reason `small_asof_input`
+for 1 to 1,000 earlier rows and at least 1,000 joined rows when the joined
+table has at least ten times as many rows as the earlier table. The full
+window skips the initial grouping. Both plans join back every latest price
+and apply the final limit to result rows. Other matching estimates keep
+`baseline` with reason `asof_page`. Neither plan proposes an index for this join.
+
+On MySQL 8.4.13 without that index, the median of three timed runs for
+`limit 20` fell from 172 ms to 107 ms for five orders and 100,000 prices,
+and from 78 ms to 34 ms for 1,000 orders and 10,000 prices. With a million
+orders and 100,000 prices, grouping first took 0.94 s and the full window
+took 6.51 s.
+
+We alternated the statements after one warmup each on 74 synthetic cases
+with zero to a million orders, 1,000 to 100,000 prices, repeated keys,
+missing matches and runs with and without a price index. The full window
+had a lower median in all 32 cases the cutoffs selected. A larger input
+can still benefit. With 100,000 prices and no price index, the full
+window was slightly faster for 20,000 orders and slower for 50,000.
+Check the plans on your own data if the distribution or indexes change.
 
 ## Choosing the text lookup
 

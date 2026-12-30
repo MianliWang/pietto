@@ -6925,6 +6925,8 @@ query order_prices:
   runs of `limit 20` on MySQL 8.4.13 fell from 3.36 s to 0.58 s with an index on the
   price key and time, and from 6.43 s to 0.93 s without it. With just five orders and
   no such index, grouping the 100,000 prices raised the time from 107 ms to 173 ms.
+  For small inputs, a matching [statistics snapshot](spec/index-advice-v1.md#choosing-the-asof-window)
+  can select the full window and avoid this extra scan.
 
   For a query outside these cases, put a JOIN that filters the earlier rows before the
   asof JOIN. An `inner join` with a table of 20 orders took

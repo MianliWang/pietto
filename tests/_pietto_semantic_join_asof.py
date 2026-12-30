@@ -28,6 +28,12 @@ query order_prices:
     select order_id = orders.id, price_cents = price.amount_cents
 """
 
+MYSQL_ASOF_PAGE = (
+    CANONICAL.replace("postgres.table", "mysql.table")
+    .replace("    id: Int\n", "    id: Int\n    order_key = unique(id)\n")
+    .replace("asof left", "asof inner")
+)
+
 SHAPES = """shape Order:
     id: Int
     product_id: Int

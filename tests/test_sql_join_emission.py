@@ -24,6 +24,7 @@ import _pietto_sql_emission_public as emission_public
 from _pietto_semantic_join_asof import (
     CANONICAL,
     KEY,
+    MYSQL_ASOF_PAGE,
     TIME,
     asof_query,
     project_contract,
@@ -538,13 +539,6 @@ def test_a_project_asof_join_finds_the_latest_rows_with_one_window(
     )
 
 
-_MYSQL_ASOF_PAGE = (
-    CANONICAL.replace("postgres.table", "mysql.table")
-    .replace("    id: Int\n", "    id: Int\n    order_key = unique(id)\n")
-    .replace("asof left", "asof inner")
-)
-
-
 @pytest.mark.parametrize(
     "key, order, count",
     [
@@ -556,7 +550,7 @@ _MYSQL_ASOF_PAGE = (
 def test_a_mysql_project_takes_the_first_matching_orders_before_the_asof_window(
     tmp_path: Path, key: str, order: str, count: int
 ) -> None:
-    source = _MYSQL_ASOF_PAGE.replace("unique(id)", f"unique({key})").replace(
+    source = MYSQL_ASOF_PAGE.replace("unique(id)", f"unique({key})").replace(
         TIME, "price.valid_from <= orders.ordered_at"
     )
     source += f"    order by {order}\n    limit {count}\n"
@@ -595,7 +589,7 @@ def test_a_mysql_project_keeps_the_whole_asof_window_for_a_late_page(
     tmp_path: Path, test: str, amount: str, order: str, count: int
 ) -> None:
     source = (
-        _MYSQL_ASOF_PAGE.replace("    select ", f"    {test}\n    select ").replace(
+        MYSQL_ASOF_PAGE.replace("    select ", f"    {test}\n    select ").replace(
             "price_cents = price.amount_cents", f"price_cents = {amount}"
         )
         + f"    order by {order}\n    limit {count}\n"
@@ -609,7 +603,7 @@ def test_a_mysql_project_keeps_the_whole_asof_window_for_a_late_page(
 def test_a_mysql_asof_page_needs_a_key_of_the_earlier_table(tmp_path: Path) -> None:
     # Every selected column is ordered, but two different orders can share that id.
     source = (
-        _MYSQL_ASOF_PAGE.replace("unique(id)", "unique(product_id, id)").replace(
+        MYSQL_ASOF_PAGE.replace("unique(id)", "unique(product_id, id)").replace(
             ", price_cents = price.amount_cents", ""
         )
         + "    order by orders.id\n    limit 20\n"
@@ -618,6 +612,31 @@ def test_a_mysql_asof_page_needs_a_key_of_the_earlier_table(tmp_path: Path) -> N
     (root / "main.pietto").write_text(source, encoding="utf-8")
     sql = _asof_project(root, "mysql")
     assert "MIN(" not in sql and sql.count(" LIMIT ") == 1
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_an_asof_order_keeps_the_authored_null_placement(
+    tmp_path: Path, nullable: bool
+) -> None:
+    source = MYSQL_ASOF_PAGE
+    contract = json.loads(project_contract("mysql"))
+    key = "orders.product_id"
+    if nullable:
+        source = source.replace("amount_cents: Int", "amount_cents: Int | None")
+        contract["sources"][1]["fields"][2]["representation"]["nullable"] = True
+        key = "price.amount_cents"
+    source += f"    order by {key} desc nulls first, orders.id\n    limit 20\n"
+    root = cli_public.project(tmp_path, {"contract.json": json.dumps(contract)})
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    text = _asof_document(root, "mysql")
+    document = json.loads(text)
+    assert ("MIN(" in document["sql"]) == (not nullable)
+    item = next(r for r in document["requirements"] if r["kind"] == "order_item")
+    evidence = item["evidence"][0]
+    assert evidence["nulls"] == "first"
+    evidence["nulls"] = "last" if nullable else "unknown"
+    with pytest.raises(ValueError):
+        emission_public.decode_public(json.dumps(document).encode())
 
 
 @pytest.mark.parametrize("dialect", DIALECTS)

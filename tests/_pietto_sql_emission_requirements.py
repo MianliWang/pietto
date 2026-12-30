@@ -133,7 +133,10 @@ def _decode_row_denominators(
             entry = cast(dict[str, Any], item["evidence"][0])
             _need(
                 entry.get("carrier") in {"ordinary", "rebound", "completed"}
-                and all(entry.get(k) == v for k, v in evidence[1].items()),
+                and all(
+                    entry.get(k) in v if k == "nulls" else entry.get(k) == v
+                    for k, v in evidence[1].items()
+                ),
                 "result requirement evidence",
             )
         else:

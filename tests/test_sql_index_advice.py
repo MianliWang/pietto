@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 
 import _pietto_sql_check_project as project
+from _pietto_semantic_join_asof import MYSQL_ASOF_PAGE, project_contract
+from _pietto_sql_emission_public import decode_public
 from pietto.compiler import ProjectSession, compile_sql
 
 OPTIONS: dict[str, Any] = dict(
@@ -79,6 +81,22 @@ def snapshot(doc):
             "max_frequency": 1,
             "indexed": True,
         },
+    }
+
+
+def asof_project(root: Path) -> Path:
+    source = MYSQL_ASOF_PAGE.replace("query order_prices:", "query report:")
+    source += "    order by orders.id\n    limit 20\n"
+    return project.write(
+        root, {"main.pietto": source}, json.loads(project_contract("mysql"))
+    )
+
+
+def asof_counts(doc, earlier=5, joined=100_000, indexed=False):
+    return {
+        "format": "pietto.statistics.v1",
+        "statement_sha256": hashlib.sha256(doc["sql"].encode()).hexdigest(),
+        "asof": {"earlier_rows": earlier, "joined_rows": joined, "indexed": indexed},
     }
 
 
@@ -187,6 +205,107 @@ def test_order_keys_follow_the_physical_column_and_null_placement(
     assert not emit(root, dialect=dialect, index_advice=True)["index_advice"][
         "candidates"
     ]
+
+
+def test_asof_counts_can_skip_the_extra_group_without_changing_access(tmp_path):
+    root = asof_project(tmp_path)
+    session = ProjectSession(root)
+    ordinary = emit(session)
+    assert "MIN(" in ordinary["sql"] and ordinary["sql"].count(" LIMIT 20") == 2
+    data = asof_counts(ordinary)
+    raw = json.dumps(data)
+    selected = compile_sql(session, **OPTIONS, statistics=raw, index_advice=True)
+    child = command(root, "--statistics", raw, "--index-advice")
+    assert (child.returncode, child.stdout, child.stderr) == (0, selected.document, b"")
+    full = json.loads(selected.document)
+    assert full.pop("index_advice") == {
+        "format": "pietto.index-advice.v1",
+        "statement_sha256": data["statement_sha256"],
+        "plan": "asof_full_window",
+        "reason": "small_asof_input",
+        "candidate_pairs_upper_bound": None,
+        "candidates": [],
+    }
+    assert "MIN(" not in full["sql"] and full["sql"].count(" LIMIT 20") == 1
+    assert "MAX(" in full["sql"] and "`m1`.`valid_from` = `w`.`best`" in full["sql"]
+    for key in ordinary.keys() - {"sql", "ranges"}:
+        assert full[key] == ordinary[key]
+    chosen = compile_sql(session, **OPTIONS, statistics=raw)
+    assert decode_public(chosen.document) == full
+    assert emit(session) == ordinary
+
+
+def test_asof_counts_respect_both_table_sizes_index_and_statement(tmp_path):
+    session = ProjectSession(asof_project(tmp_path))
+    ordinary = emit(session)
+    for earlier, joined, indexed, small in [
+        (1, 1000, False, True),
+        (100, 1000, False, True),
+        (101, 1000, False, False),
+        (1000, 10000, False, True),
+        (1001, 100000, False, False),
+        (1, 999, False, False),
+        (0, 100000, False, False),
+        (5, 100000, True, False),
+        (1_000_000, 100000, False, False),
+        (2**63 - 1, 2**63 - 1, False, False),
+    ]:
+        data = asof_counts(ordinary, earlier, joined, indexed)
+        doc = emit(session, statistics=json.dumps(data), index_advice=True)
+        report = doc.pop("index_advice")
+        if small:
+            assert report["plan"] == "asof_full_window" and "MIN(" not in doc["sql"]
+        else:
+            assert report["reason"] == "asof_page" and doc == ordinary
+    stale = asof_counts(ordinary) | {"statement_sha256": "0" * 64}
+    doc = emit(session, statistics=json.dumps(stale), index_advice=True)
+    assert doc.pop("index_advice")["reason"] == "snapshot_mismatch"
+    assert doc == ordinary
+
+
+def test_asof_counts_never_supply_a_page_proof_or_select_a_text_lookup(tmp_path):
+    root = asof_project(tmp_path / "page")
+    module = root / "main.pietto"
+    source = module.read_text(encoding="utf-8")
+    module.write_text(source.replace("asof inner", "asof left"), encoding="utf-8")
+    code, contract = payments("mysql", "query", "desc")
+    single = project.write(tmp_path / "order", {"main.pietto": code}, contract)
+    for other in [root, join(tmp_path / "lookup"), single]:
+        ordinary = emit(other)
+        report = emit(
+            other, statistics=json.dumps(asof_counts(ordinary)), index_advice=True
+        )
+        assert report.pop("index_advice")["plan"] == "baseline"
+        assert report == ordinary
+
+
+def test_asof_estimates_reject_ambiguous_or_untyped_counts(tmp_path):
+    session = ProjectSession(asof_project(tmp_path))
+    ordinary = emit(session)
+    data = asof_counts(ordinary)
+    counts = data["asof"]
+    bad = [
+        json.dumps(data | snapshot(ordinary)),
+        json.dumps(data).replace('"asof"', r'"as\u006ff": null, "asof"'),
+    ]
+    for fields in [
+        counts | {"earlier_rows": -1},
+        counts | {"earlier_rows": 1.5},
+        counts | {"earlier_rows": 2**63},
+        counts | {"joined_rows": True},
+        counts | {"indexed": 1},
+        counts | {"extra": "private_value"},
+        {"earlier_rows": 5, "joined_rows": 100000},
+        None,
+    ]:
+        bad.append(json.dumps(data | {"asof": fields}))
+    for raw in bad:
+        result = compile_sql(session, **OPTIONS, statistics=raw)
+        assert result.status == "INPUT_REJECTED"
+        assert (
+            json.loads(result.document)["cli_errors"][0]["kind"] == "statistics_input"
+        )
+        assert b"private_value" not in result.document
 
 
 def test_statistics_choose_an_additional_native_equality_and_keep_the_original(

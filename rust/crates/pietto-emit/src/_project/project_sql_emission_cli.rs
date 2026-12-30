@@ -306,7 +306,7 @@ pub fn _build_parser(batch: bool) -> _Parser {
         ));
         parser.add_argument(
             once("--statistics").help(
-                "inline pietto.statistics.v1 JSON to cost a MySQL text lookup (v2, preserve)",
+                "inline pietto.statistics.v1 JSON to cost a MySQL text lookup or asof page (v2, preserve)",
             ),
         );
     }

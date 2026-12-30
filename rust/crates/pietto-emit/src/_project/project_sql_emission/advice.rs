@@ -8,7 +8,9 @@ use crate::_project::project_sql_emission_ast::{
 };
 use crate::_project::project_sql_emission_contract::{get_member, read_contract, str_of};
 use crate::_project::project_sql_emission_joins::{JoinBody, JoinInput};
-use crate::_project::project_sql_emission_rendering::{mysql_repeated_read, render_join_variant};
+use crate::_project::project_sql_emission_rendering::{
+    WriterRequest, mysql_repeated_read, render_join_variant,
+};
 use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
 use pietto_ast::ast_nodes::AuthoredJoinKind;
 use pietto_ir::ir::model::OrderDirectionIR;
@@ -87,6 +89,19 @@ impl Population {
 
 pub(in crate::_project) struct Statistics {
     statement: String,
+    estimates: Estimates,
+}
+
+enum Estimates {
+    Lookup(Box<LookupCounts>),
+    Asof {
+        earlier_rows: u128,
+        joined_rows: u128,
+        indexed: bool,
+    },
+}
+
+struct LookupCounts {
     left: Population,
     selected: u128,
     right: Population,
@@ -103,10 +118,7 @@ impl Statistics {
         // The same duplicate-key (including escaped keys), Unicode, depth and
         // number checks as the contract reader. No paths, values or SQL.
         let (record, _) = read_contract(bytes).ok()?;
-        fields(&record, 5)?;
-        if str_of(get_member(&record, "format")?)? != "pietto.statistics.v1"
-            || str_of(get_member(&record, "collation")?)? != COLLATION
-        {
+        if str_of(get_member(&record, "format")?)? != "pietto.statistics.v1" {
             return None;
         }
         let statement = str_of(get_member(&record, "statement_sha256")?)?;
@@ -117,8 +129,65 @@ impl Statistics {
         {
             return None;
         }
-        let left = get_member(&record, "left")?;
-        let right = get_member(&record, "right")?;
+        let estimates = if let Some(page) = get_member(&record, "asof") {
+            fields(&record, 3)?;
+            fields(page, 3)?;
+            let Value::Bool(indexed) = get_member(page, "indexed")? else {
+                return None;
+            };
+            Estimates::Asof {
+                earlier_rows: count(page, "earlier_rows")?,
+                joined_rows: count(page, "joined_rows")?,
+                indexed: *indexed,
+            }
+        } else {
+            Estimates::Lookup(Box::new(LookupCounts::read(&record)?))
+        };
+        Some(Self {
+            statement: statement.to_owned(),
+            estimates,
+        })
+    }
+
+    /// The ordinary page proof is independent of these estimates. If it holds,
+    /// the full window is the same verified alternative used on a size retry.
+    fn asof_choice(&self, base: &EmissionArtifactBase, digest: &str) -> Option<&'static str> {
+        let Estimates::Asof {
+            earlier_rows,
+            joined_rows,
+            indexed,
+        } = &self.estimates
+        else {
+            return None;
+        };
+        crate::_project::project_asof_joins::mysql_page(
+            WriterRequest::Project(&base.request),
+            statement_units(&base.arena, &base.ast),
+        )?;
+        // The minimum per key reads the entire joined input. Avoid that extra
+        // scan in the measured small-input region (index-advice-v1.md).
+        Some(if self.statement != digest {
+            "snapshot_mismatch"
+        } else if !*indexed
+            && *joined_rows >= 1_000
+            && (1..=1_000).contains(earlier_rows)
+            && *earlier_rows <= *joined_rows / 10
+        {
+            "small_asof_input"
+        } else {
+            "asof_page"
+        })
+    }
+}
+
+impl LookupCounts {
+    fn read(record: &Value) -> Option<Self> {
+        fields(record, 5)?;
+        if str_of(get_member(record, "collation")?)? != COLLATION {
+            return None;
+        }
+        let left = get_member(record, "left")?;
+        let right = get_member(record, "right")?;
         fields(left, 7)?;
         fields(right, 8)?;
         let selected = count(left, "selected")?;
@@ -136,7 +205,6 @@ impl Statistics {
             return None;
         }
         Some(Self {
-            statement: statement.to_owned(),
             left: Population::read(left, Some(selected))?,
             selected,
             right,
@@ -456,13 +524,16 @@ impl Lookup<'_> {
         let Some(stats) = stats else {
             return ("no_statistics", None);
         };
+        let Estimates::Lookup(counts) = &stats.estimates else {
+            return ("snapshot_mismatch", None);
+        };
         if stats.statement != digest
-            || stats.left.column != self.left
-            || stats.right.column != self.right
+            || counts.left.column != self.left
+            || counts.right.column != self.right
         {
             return ("snapshot_mismatch", None);
         }
-        let (reason, bound) = stats.cost();
+        let (reason, bound) = counts.cost();
         (reason, Some(bound))
     }
 
@@ -536,19 +607,32 @@ pub(in crate::_project) fn apply(
     };
     let site = lookup(base, units, statistics.is_some());
     let (mut reason, bound) = match &site {
-        Some(_)
-            if baseline.changed.get().is_some()
-                || !plan.is_some_and(|p| p.parameters.is_empty()) =>
-        {
+        _ if baseline.changed.get().is_some() || !plan.is_some_and(|p| p.parameters.is_empty()) => {
             ("unsupported_statement", None)
         }
         Some(site) => site.decide(&digest, statistics),
-        None => ("unsupported_statement", None),
+        None => (
+            statistics
+                .and_then(|stats| stats.asof_choice(base, &digest))
+                .unwrap_or("unsupported_statement"),
+            None,
+        ),
     };
     let mut chosen = baseline.clone();
-    if let (Some(site), Query::SQLJoinQuery(query), "selective_lookup") = (&site, &base.ast, reason)
-    {
-        let candidate = site.alternative(base, query, units, &baseline.diagnostics);
+    let candidate = match (&site, &base.ast, reason) {
+        (Some(site), Query::SQLJoinQuery(query), "selective_lookup") => {
+            Some(site.alternative(base, query, units, &baseline.diagnostics))
+        }
+        (None, _, "small_asof_input") => Some(realize_project_sql(
+            &base.arena,
+            &Arc::new(PreparedEmission {
+                early: false,
+                ..(*base.request).clone()
+            }),
+        )),
+        _ => None,
+    };
+    if let Some(candidate) = candidate {
         if candidate.status == "VERIFIED" {
             chosen = candidate;
         } else if !candidate.blockers.is_empty()
@@ -572,6 +656,8 @@ pub(in crate::_project) fn apply(
             let original = Arc::ptr_eq(&chosen, baseline);
             let plan = if original {
                 "baseline"
+            } else if reason == "small_asof_input" {
+                "asof_full_window"
             } else {
                 "exact_with_lookup"
             };
