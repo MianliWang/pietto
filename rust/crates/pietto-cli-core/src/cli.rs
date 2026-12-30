@@ -508,12 +508,14 @@ fn request_input() -> Option<Vec<u8>> {
 fn report_input(
     namespace: &Namespace,
 ) -> Option<pietto_emit::_project::project_sql_emission_cli::ReportInput> {
-    Some(
-        pietto_emit::_project::project_sql_emission_cli::ReportInput {
-            path: ns_str(namespace, "request")?,
-            stdin: request_input,
-        },
-    )
+    use pietto_emit::_project::project_sql_emission_cli::ReportInput;
+    if let Some(member) = ns_str(namespace, "fixed_member") {
+        return Some(ReportInput::FixedMember(member));
+    }
+    Some(ReportInput::Request {
+        path: ns_str(namespace, "request")?,
+        stdin: request_input,
+    })
 }
 
 /// Export only after every selected cube has passed its checks.
@@ -947,11 +949,20 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
         } else {
             "record the source fields that each model column reads in its config meta"
         }));
-        export.add_argument(
+        let report = export.add_mutually_exclusive_group(false);
+        export.add_group_argument(
+            report,
             Arg::option(&["--request"])
                 .custom(pietto_emit::_project::project_sql_emission_cli::_once)
                 .metavar("FILE")
                 .help("export one fixed-grain model request (pietto.request.v1; - reads standard input)"),
+        );
+        export.add_group_argument(
+            report,
+            Arg::option(&["--fixed-member"])
+                .custom(pietto_emit::_project::project_sql_emission_cli::_once)
+                .metavar("MEMBER")
+                .help("export a measure, path or key as a fixed report for --module MODULE --name MODEL"),
         );
         export.add_argument(
             Arg::option(&["--module"])

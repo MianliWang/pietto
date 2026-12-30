@@ -1247,12 +1247,39 @@ pub fn read_memory_project(
         physical_identity: memory_state(1, 0).physical_identity,
     });
     let selection = entry_selection(None, None, pinned_root, entries_of(&snapshots))?;
-    let (mut signed, mut checks, mut rules) = (None, None, None);
-    let parsed = read_selection(
+    Ok(read_snapshots(
         ast,
         &selection,
         None,
-        Some(&snapshots),
+        &snapshots,
+        settings,
+        frames,
+        anchor_ints,
+    ))
+}
+
+/// Finish either an in-memory selection or a checked export's selection with its
+/// generated request. Every entry, including the synthetic one, has its own snapshot.
+fn read_snapshots(
+    ast: &mut Ast,
+    selection: &Arc<ProjectDiscoveryResult>,
+    package: Option<Arc<ProjectPackageCompilation>>,
+    snapshots: &[Arc<ProjectTrustedSourceSnapshot>],
+    settings: &[ConstantSetting],
+    frames: u32,
+    anchor_ints: bool,
+) -> (
+    Arc<ProjectParseCheckResult>,
+    Option<SignedInputs>,
+    Option<CheckInputs>,
+    Option<RuleInputs>,
+) {
+    let (mut signed, mut checks, mut rules) = (None, None, None);
+    let parsed = read_selection(
+        ast,
+        selection,
+        package,
+        Some(snapshots),
         None,
         &IndexMap::new(),
         settings,
@@ -1264,7 +1291,7 @@ pub fn read_memory_project(
         None,
         None,
     );
-    Ok((with_import_hints(ast, parsed), signed, checks, rules))
+    (with_import_hints(ast, parsed), signed, checks, rules)
 }
 
 /// The state of a source that is no file. No file has it: it only keeps the facts of a selection
@@ -1322,32 +1349,38 @@ fn with_module(
         Arc<ProjectDiscoveryResult>,
         Arc<ProjectTrustedSourceSnapshot>,
     ),
-    pyvalue::PyError,
+    Arc<ProjectParseCheckResult>,
 > {
-    let refused = |message: &str| {
-        Err(pyvalue::PyError {
-            kind: PyErrorKind::ValueError,
-            message: message.to_owned(),
-        })
+    let refused = |message| {
+        let error = ProjectDiscoveryError {
+            kind: ProjectDiscoveryErrorKind::ProjectPath,
+            message,
+            path: Some(PyStr::from(path)),
+        };
+        selection_error(selection, vec![Arc::new(error)])
     };
     let (Some(pinned_root), Some(index)) =
         (&selection.pinned_root, &selection.selected_input_index)
     else {
-        return refused("Project trust facts are unavailable.");
+        return Err(refused("Project trust facts are unavailable.".to_owned()));
     };
     if index.find_path(&PyStr::from(path)).is_some() {
-        return refused("The project has a file with the name that this module takes; rename it.");
+        return Err(refused(
+            "The project has a file with the name that this module takes; rename it.".to_owned(),
+        ));
     }
     let mut entries = index.entries.clone();
     let root = &pinned_root.canonical_path;
-    let source = memory_source(root, entries.len(), u128::MAX, &PyStr::from(path), text)?;
+    let source = memory_source(root, entries.len(), u128::MAX, &PyStr::from(path), text)
+        .map_err(|error| refused(error.message))?;
     entries.push(Arc::clone(&source.selected_input));
     let selection = entry_selection(
         selection.root.clone(),
         selection.config_path.clone(),
         Arc::clone(pinned_root),
         entries,
-    )?;
+    )
+    .map_err(|error| refused(error.message))?;
     if let Some(package) = package {
         let mut packages = (**package).clone();
         if let Some(owner) = packages.packages.iter().position(|package| package.root) {
@@ -1403,6 +1436,55 @@ struct RuleInput {
 }
 
 impl RuleInputs {
+    /// Recheck the exact opened selection with one generated request in the root
+    /// package. Build a fresh arena so constant overrides, imports and model reads
+    /// have the same owners as when compiling an explicit request.
+    pub fn with_request(
+        &self,
+        ast: &mut Ast,
+        text: &str,
+        settings: &[ConstantSetting],
+        anchor_ints: bool,
+    ) -> (
+        Arc<ProjectParseCheckResult>,
+        Option<SignedInputs>,
+        Option<CheckInputs>,
+        Option<RuleInputs>,
+    ) {
+        use pietto_project_core::_project::module_graph::REQUEST_MODULE;
+
+        let mut package = self.package.clone();
+        let (selection, request) =
+            match with_module(&self.selection, package.as_mut(), (REQUEST_MODULE, text)) {
+                Ok(added) => added,
+                Err(failure) => return (failure, None, None, None),
+            };
+        let mut snapshots = Vec::with_capacity(self.read.len() + 1);
+        for input in &self.read {
+            let ProjectSource::ProjectTrustedSourceSnapshot(snapshot) = &input.trusted_source
+            else {
+                let error = ProjectDiscoveryError {
+                    kind: ProjectDiscoveryErrorKind::ProjectResource,
+                    message: "The export needs trusted project sources.".to_owned(),
+                    path: Some(input.entry.identity.path.clone()),
+                };
+                let failure = selection_error(&selection, vec![Arc::new(error)]);
+                return (failure, None, None, None);
+            };
+            snapshots.push(Arc::clone(snapshot));
+        }
+        snapshots.push(request);
+        read_snapshots(
+            ast,
+            &selection,
+            package,
+            &snapshots,
+            settings,
+            self.frames,
+            anchor_ints,
+        )
+    }
+
     /// The script of the module at `path` as parsed, its check blocks included.
     #[must_use]
     pub fn parsed(&self, path: &PyStr) -> Option<Id<Script>> {
@@ -1930,14 +2012,7 @@ fn read_project(
     {
         match with_module(&selection, compilation.as_mut(), module) {
             Ok((with, added)) => (selection, source) = (with, Some(added)),
-            Err(error) => {
-                let error = ProjectDiscoveryError {
-                    kind: ProjectDiscoveryErrorKind::ProjectPath,
-                    message: error.message,
-                    path: Some(PyStr::from(module.0)),
-                };
-                return selection_error(&selection, vec![Arc::new(error)]);
-            }
+            Err(failure) => return failure,
         }
     }
     read_selection(
@@ -1964,7 +2039,7 @@ fn read_selection(
     ast: &mut Ast,
     selection: &Arc<ProjectDiscoveryResult>,
     package: Option<Arc<ProjectPackageCompilation>>,
-    snapshots: Option<&Vec<Arc<ProjectTrustedSourceSnapshot>>>,
+    snapshots: Option<&[Arc<ProjectTrustedSourceSnapshot>]>,
     added: Option<&Arc<ProjectTrustedSourceSnapshot>>,
     overlays: &IndexMap<PyStr, String>,
     settings: &[ConstantSetting],

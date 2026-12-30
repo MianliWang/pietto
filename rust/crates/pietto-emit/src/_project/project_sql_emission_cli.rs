@@ -793,11 +793,13 @@ pub fn _run_project_emit_sql_single(
     })
 }
 
-/// A model report selected for export. Read standard input through the CLI's
-/// shell only when the request is reached and the supplied path is a dash.
-pub struct ReportInput {
-    pub path: PyStr,
-    pub stdin: fn() -> Option<Vec<u8>>,
+/// One explicit request document or one generated from the selected model's facts.
+pub enum ReportInput {
+    Request {
+        path: PyStr,
+        stdin: fn() -> Option<Vec<u8>>,
+    },
+    FixedMember(PyStr),
 }
 
 /// The request at `path`, which `output` must not replace; `input` gives what `-` reads.
@@ -2222,21 +2224,8 @@ fn prepare_context(
                 .filter(|_| saved.diagnostics.is_empty() && saved.completed.diagnostics.is_empty()),
         }),
     );
+    check_input_errors(&parsed)?;
     let diagnostics = parsed.diagnostics.clone();
-    if !parsed.errors.is_empty() {
-        let errors: Vec<Arc<InputError>> = parsed
-            .errors
-            .iter()
-            .map(|found| {
-                Arc::new(error(
-                    found.kind.value(),
-                    &found.message,
-                    found.path.as_ref(),
-                ))
-            })
-            .collect();
-        return Err(_emission_failure("INPUT_REJECTED", &diagnostics, &errors));
-    }
     if parsed.compilation_mode != ProjectCompilationMode::ExplicitModules {
         return Err(rejected(
             &diagnostics,
@@ -2334,6 +2323,71 @@ fn prepare_context(
         session.retain(mode, &mut context);
     }
     Ok(context)
+}
+
+fn check_input_errors(parsed: &ProjectParseCheckResult) -> Result<(), Arc<EmissionOutcome>> {
+    if parsed.errors.is_empty() {
+        return Ok(());
+    }
+    let errors: Vec<_> = parsed
+        .errors
+        .iter()
+        .map(|found| {
+            Arc::new(InputError {
+                kind: found.kind.value().to_owned(),
+                message: PyStr::from(&found.message),
+                path: found.path.clone(),
+            })
+        })
+        .collect();
+    Err(_emission_failure(
+        "INPUT_REJECTED",
+        &parsed.diagnostics,
+        &errors,
+    ))
+}
+
+/// A generated report uses the very snapshots and contract that supplied its
+/// model facts. No file is opened again, including in a package tree.
+pub(super) fn requested_context(
+    context: Arc<_EmissionContext>,
+    request: &Request,
+    settings: &[ConstantSetting],
+) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    let rules = context.rules.as_ref().ok_or_else(|| {
+        _emission_failure(
+            "INPUT_REJECTED",
+            &context.diagnostics,
+            &[input_error(
+                "project_resource",
+                "A fixed member needs the project's opened sources.",
+            )],
+        )
+    })?;
+    let mut ast = Ast::new();
+    let (parsed, signed, checks, rules) =
+        rules.with_request(&mut ast, &request.text, settings, context.anchor_ints);
+    check_input_errors(&parsed)?;
+    let _EmissionContext {
+        contract_bytes,
+        protected,
+        depth,
+        anchor_ints,
+        ..
+    } = Arc::unwrap_or_clone(context);
+    analyzed_context(
+        ast,
+        &parsed,
+        signed,
+        checks,
+        rules,
+        anchor_ints,
+        Arc::unwrap_or_clone(contract_bytes),
+        protected,
+        999 - depth,
+        false,
+        &mut None,
+    )
 }
 
 /// The analysis and plan of a read project, for each of its owners; no I/O.

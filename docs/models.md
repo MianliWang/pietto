@@ -262,6 +262,35 @@ the same division directly in the query would fail on zero.
 This section requires a [local build](development.md#install-from-a-checkout)
 after 0.2.9. Use the same project and model declarations as above.
 
+To export a member directly, name its module, model and member. These
+two examples give each order's share of all orders and the endpoints of
+each order's line matches.
+
+```sh
+pietto export-cube --project examples/models --emission-contract contract.json \
+    --module models.pietto --name orders --fixed-member order_share
+pietto export-dbt --project examples/models --emission-contract contract.json \
+    --module models.pietto --name orders --fixed-member lines \
+    --prefix shop --output lines_dbt --data-tests
+```
+
+The same selectors work with either exporter. The ordinary semantic
+models still list members that cannot be used as reusable metrics or
+joins. The fixed report computes their rows in PostgreSQL.
+
+| `--name` | `--fixed-member` | What one report row represents |
+| --- | --- | --- |
+| `customer` | `nation` | A customer and its nation key, null if absent |
+| `orders` | `lines` | An order and both line key fields, with `matched_rows` zero when there is no line |
+| `orders` | `avg_order` or `order_share` | The chosen calculation grouped by order key |
+| `lineitem` | `line_key` | One distinct pair of order key and line number |
+| `lineitem` | `line_quantity` or `revenue` | The chosen calculation at that same two-field grain |
+
+Read [the generated request](spec/request-v1.md#generate-a-report-for-one-member)
+in the report metadata. Each run selects one member. To compute the
+average for a larger group or change the share denominator, use the
+explicit report below. Adding order averages does not give a group average.
+
 When a semantic layer omits a member, compile the calculation in Pietto
 and publish its rows. These examples use the PostgreSQL binding from
 the repository root. Choose a new output directory for each dbt package.

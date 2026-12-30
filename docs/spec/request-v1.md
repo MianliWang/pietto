@@ -31,14 +31,15 @@ for direct model requests in the supported query subset. The same
 
 ## Fixed report metadata
 
-For an export with `--request`, the enclosing `pietto` metadata gives
+For an export with `--request` or `--fixed-member`, the enclosing `pietto` metadata gives
 the requested `module`, `kind: request` and the report's unprefixed
 `name`. Its `request` mapping contains the following fields.
 
 | Field | Meaning |
 | --- | --- |
 | `format`, `model` | `pietto.request.v1` and the model named by the request. |
-| `sha256` | SHA-256 of the original request bytes. The same request can compile differently after project, contract or setting changes. |
+| `sha256` | SHA-256 of the supplied or generated request bytes. The same request can compile differently after project, contract or setting changes. |
+| `fixed_member`, `fixed_request` | Only with `--fixed-member`. The selected name and the complete generated request document. |
 | `grain` | The output labels of the requested dimensions in order. An empty list denotes the whole group. |
 | `columns` | Each emitted column's `label`, `logical_type`, `nullable` and PostgreSQL `representation` in output order. |
 | `measures` | The emission's [measure plan](project-cli-json-v2.md#measures), or null when absent. |
@@ -48,6 +49,43 @@ One output may have several contributing branches. Read all its
 `total_by`. For example, a global total has an empty list of grouping
 keys. An additive input to a ratio gives no permission to sum the ratio.
 Keep the original project and request for changes to filters or grain.
+
+### Generate a report for one member
+
+Both PostgreSQL exporters accept `--module MODULE --name MODEL
+--fixed-member MEMBER`. Choose a model declared and exported by a root
+project module. Omit `--request` and `--kind`. The member is one name.
+The compiler looks it up in the checked model, without parsing the
+selector as an expression. A missing or ambiguous member is refused.
+To report a dimension alone, supply `--request` with that dimension.
+
+The [catalog](semantic-catalog-v1.md) gives the fields of each key in
+order. A strict key has no nullable fields. For a model or path endpoint
+the exporter uses the first non-empty strict key in catalog order.
+
+| Selected member | Dimensions of the generated request | Measures |
+| --- | --- | --- |
+| Measure | The model key | The measure itself |
+| Named strict key | All fields of that key | None, giving distinct tuples |
+| Path | The model key followed by the target key, with target labels `<path>_<field>` | `matched_rows = count(<path>.<first target key field>)` |
+
+A path report gives one row per endpoint pair. An unmatched left row
+has a null target key and `matched_rows` of zero. Each match contributes
+one when the keys hold. The report supplies neither a join definition
+nor permission to sum a measure across repeated left keys. Validate the
+declared keys on the source data.
+
+The generated document contains `format`, `module`, `model`, `dimensions`
+and `measures`, including an empty array for a key report. Its bytes are
+UTF-8 JSON with sorted keys, no spacing between tokens and no trailing
+newline. Pietto checks the generated module against the original opened
+project, package and contract inputs with the same constant settings.
+Both the request compiler and exporter must accept it before any output
+is written. A missing required key is a selector error. A generated
+label that clashes with a field or another output is a query error.
+Locations in the generated document use the path `--fixed-member`.
+To supply another grain, choose aliases or add filters, use an explicit
+`--request`.
 
 ## The document
 

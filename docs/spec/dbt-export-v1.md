@@ -31,17 +31,18 @@ first (EQ1 B), this surface (EQ2 A), ordered statements exported with their
 order keys recorded (EQ3 B′) and, by default, no data tests (EQ4 A)
 ([decision record](../decisions.md)).
 
-The `--request` option requires a [source build after 0.2.9](../development.md#install-from-a-checkout).
+The report options require a [source build after 0.2.9](../development.md#install-from-a-checkout).
 
 ## Command
 
 ```text
 pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output DIR
                   [--set NAME=VALUE] [--model-checks] [--data-tests] [--lineage]
-                  [--request FILE | [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]]
+                  [--request FILE | --module MODULE --name MODEL --fixed-member MEMBER
+                   | [--module LOGICAL_MODULE] [--kind {table,query}] [--name NAME]]
 ```
 
-- Without `--request`, it runs the steps of `pietto emit-sql --project ROOT --all` with
+- For an ordinary export, it runs the steps of `pietto emit-sql --project ROOT --all` with
   `--dialect postgres` and `--literal-policy preserve` fixed: the `--output`
   checks, the project load, the contract read (a contract whose target is
   not `postgres` fails as `emission_contract_schema`), the selectors, an
@@ -55,7 +56,7 @@ pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output
   file of the package names it.
 - `--prefix` is required. It names the dbt project and prefixes every model
   and every source ([names](#names)).
-- Without `--request`, a model goes with its selected table or query. A model of a source goes
+- In an ordinary export, a model goes with its selected table or query. A model of a source goes
   into the package when there is no `--kind` and its own module and name
   match the selectors. This includes a project with only sources and models.
   Models declared in dependency packages stay out.
@@ -90,6 +91,12 @@ pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output
   ([project invocation](project-cli-json-v2.md#project-invocation)).
 
 ## Fixed reports
+
+For a single measure, path or named strict key, use
+[`--module MODULE --name MODEL --fixed-member MEMBER`](request-v1.md#generate-a-report-for-one-member).
+This generates a request from the model's keys and writes the same
+fixed report described below. Find the complete generated document in
+`config.meta.pietto.request.fixed_request`.
 
 Use [`--request FILE`](request-v1.md) in place of all three selectors to
 export exactly one ordinary SQL model, `<prefix>_<model>_report`. A dash
@@ -133,12 +140,15 @@ in each, `DIR/models/semantic` and `DIR/tests` exclusively, owner-only, with the
 `--output DIR`, and writes `dbt_project.yml` last. A DIR without
 `dbt_project.yml` is incomplete; dbt does not load it.
 
-**Bytes.** The sources, contract, `--set` values, selectors, prefix, `--model-checks`,
-`--data-tests` and `--lineage` determine the tree. It uses UTF-8 without a byte order mark, LF line ends,
-two-space block YAML (but for the flow sequence of the dbt bound and an
-empty `order_by`, `sources`, `values`, `omitted` or `rows`, written `[]`), a fixed key order, and no
-timestamp, path, digest or Pietto version. Every YAML string is
-double-quoted with only `\"` and `\\` escaped; characters that YAML or
+**Bytes.** The sources, contract, `--set` values, selectors, request bytes,
+prefix, `--model-checks`, `--data-tests` and `--lineage` determine the tree.
+It uses UTF-8 without a byte order mark, LF line ends, two-space block
+YAML and a fixed key order. The dbt version bound uses a flow sequence.
+Empty `order_by`, `sources`, `values`, `omitted` and `rows` use `[]`.
+A fixed report stores its `request` as a JSON flow mapping, including
+the request digest. The tree contains no build timestamp, local project
+root path or Pietto version. YAML strings are double-quoted with only
+`\"` and `\\` escaped. Characters that YAML or
 dbt's Jinja would read otherwise are refused, never escaped (R11). Two runs
 over the same inputs write the same bytes.
 

@@ -7,8 +7,9 @@ use std::process::Command;
 const USAGE: &str = "usage: pietto export-dbt [-h] --project ROOT --emission-contract FILE
                          [--set NAME=VALUE] [--model-checks] [--data-tests]
                          --prefix NAME --output DIR [--lineage]
-                         [--request FILE] [--module LOGICAL_MODULE]
-                         [--kind {table,query}] [--name NAME]
+                         [--request FILE | --fixed-member MEMBER]
+                         [--module LOGICAL_MODULE] [--kind {table,query}]
+                         [--name NAME]
 ";
 
 fn bin(args: &[&str]) -> (Option<i32>, String, String) {
@@ -65,6 +66,9 @@ options:
                         in its config meta
   --request FILE        export one fixed-grain model request
                         (pietto.request.v1; - reads standard input)
+  --fixed-member MEMBER
+                        export a measure, path or key as a fixed report for
+                        --module MODULE --name MODEL
   --module LOGICAL_MODULE
                         project-relative module path, e.g.
                         models/queries.pietto
@@ -191,6 +195,7 @@ fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
     assert!(help.contains("--time-dimensions"));
     assert!(help.contains("--lineage"));
     assert!(help.contains("--request FILE"));
+    assert!(help.contains("--fixed-member MEMBER"));
     assert!(!help.contains("--prefix") && !help.contains("--output"));
     let (code, body, error) = bin(&["export-cube"]);
     assert_eq!((code, body.as_str()), (Some(2), ""));
@@ -253,8 +258,6 @@ fn export_request_errors_leave_no_document_or_package() {
             root,
             "--emission-contract",
             "contract.json",
-            "--request",
-            file,
         ];
         if command == "export-dbt" {
             if !pietto_cli_text::_batch_output::supported(pietto_argparse::Version::ANCHOR) {
@@ -262,19 +265,46 @@ fn export_request_errors_leave_no_document_or_package() {
             }
             args.extend(["--prefix", "shop", "--output", output]);
         }
-        for (option, reason) in [
-            (&[][..], "request_input"),
-            (&["--request", "-"], "option given more than once"),
-            (&["--name", "orders"], "emission_selector"),
-            (&["--kind", "query"], "emission_selector"),
-            (&["--module", "models/shop.pietto"], "emission_selector"),
+        let request = ["--request", file];
+        let fixed = ["--fixed-member", "amount"];
+        for (input, option, reason) in [
+            (&request, &[][..], "request_input"),
+            (&request, &["--request", "-"], "option given more than once"),
+            (&request, &["--name", "orders"], "emission_selector"),
+            (&request, &["--kind", "query"], "emission_selector"),
+            (
+                &request,
+                &["--module", "models/shop.pietto"],
+                "emission_selector",
+            ),
+            (&request, &fixed, "not allowed with argument --request"),
+            (&fixed, &fixed, "option given more than once"),
+            (&fixed, &["--name", "orders"], "emission_selector"),
+            (
+                &fixed,
+                &["--module", "models/shop.pietto"],
+                "emission_selector",
+            ),
+            (
+                &fixed,
+                &[
+                    "--module",
+                    "models/shop.pietto",
+                    "--name",
+                    "orders",
+                    "--kind",
+                    "query",
+                ],
+                "emission_selector",
+            ),
         ] {
-            let (code, stdout, stderr) = bin(&[args.as_slice(), option].concat());
+            let (code, stdout, stderr) = bin(&[args.as_slice(), input, option].concat());
             assert_eq!((code, stdout.as_str()), (Some(2), ""));
             assert!(stderr.contains(reason), "{stderr}");
             assert!(!out.exists());
         }
-        let (code, stdout, stderr) = bin(&[args.as_slice(), &["--dialect", "mysql"]].concat());
+        let (code, stdout, stderr) =
+            bin(&[args.as_slice(), &request, &["--dialect", "mysql"]].concat());
         assert_eq!((code, stdout.as_str()), (Some(2), ""));
         assert!(stderr.contains("unrecognized arguments"), "{stderr}");
         assert!(!out.exists());

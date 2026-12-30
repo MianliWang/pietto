@@ -44,7 +44,7 @@ separately on Linux.
 | Model requests | An [MCP server](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) can accept structured filters, grouping, sorting, limits and cursors over authorized fields. SQL stays hidden by default. |
 | Recursive queries | [Distinct reachability](language.md#recursive-relation-lets) over integer edges keeps one row per vertex. For bounded paths use `union all limit`. |
 | Cross-database reports | [Plan and verify](../tools/pietto-review/FEDERATION.md) against provider snapshots and policy evidence offline. The tool cannot move data or create a coordinated snapshot. |
-| Export one report | [dbt or Cube](models.md#export-one-report-at-its-original-grain) can receive a fixed PostgreSQL model request, including measures that cannot be regrouped safely. |
+| Export one report | [dbt or Cube](models.md#export-one-report-at-its-original-grain) can receive a fixed PostgreSQL request or one model member at its original grain, including measures that cannot be regrouped safely. |
 | Incremental compilation | Explicit [Python](spec/python-compile-api-v1.md#incremental-parsing), [CLI](spec/project-cli-json-v2.md#project-emission-sessions) and [batch tool](../tools/pietto-review/CACHE.md) sessions can reuse syntax, project analysis and verified plans after rechecking inputs. A named query can keep its plan after some edits to unrelated private projections. The language server reuses unchanged local syntax. |
 
 ## Alpha features in `0.2.9`

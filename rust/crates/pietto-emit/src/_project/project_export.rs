@@ -1,5 +1,7 @@
 //! Selection, typed PostgreSQL outcomes and naming shared by project exporters.
 
+mod fixed;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -24,9 +26,9 @@ use crate::_project::project_sql_emission_ast::{
 use crate::_project::project_sql_emission_cli::{
     _EmissionContext, _dependency_module, _emission_failure, _emit_owner_at, _escape,
     _failure_document, _render_failure, EMIT_OWNER_FRAMES, ProjectEmitResult, ReportInput,
-    module_path, opened_request, owner_name, selected_context,
+    module_path, opened_request, owner_name, requested_context, selected_context,
 };
-use crate::_project::project_sql_emission_contract::{InputError, canonical_bytes};
+use crate::_project::project_sql_emission_contract::{InputError, canonical, canonical_bytes};
 use crate::_project::project_sql_emission_request::Request;
 use crate::_project::project_sql_emission_rows::{RowValue, StageColumn};
 use crate::_project::project_sql_emission_unread::relations;
@@ -69,8 +71,14 @@ pub struct Model {
 /// Never infer additivity or a dependency from the label of an expression.
 pub(super) struct RequestMetadata(Value);
 
+struct ReportQuery {
+    request: Request,
+    fixed: Option<(PyStr, Value)>,
+}
+
 impl RequestMetadata {
-    fn new(request: &Request, document: &Value, output: &[Value]) -> Self {
+    fn new(query: &ReportQuery, document: &Value, output: &[Value]) -> Self {
+        let request = &query.request;
         let grain = output
             .iter()
             .take(request.dimension_count)
@@ -87,7 +95,7 @@ impl RequestMetadata {
                 )
             })
             .collect();
-        Self(object(vec![
+        let mut fields = vec![
             ("format", Value::Str("pietto.request.v1".into())),
             ("model", Value::Str(PyStr::from(&request.model))),
             ("sha256", Value::Str(PyStr::from(&request.sha256))),
@@ -99,7 +107,12 @@ impl RequestMetadata {
                     .cloned()
                     .unwrap_or(Value::Null),
             ),
-        ]))
+        ];
+        if let Some((member, generated)) = &query.fixed {
+            fields.push(("fixed_member", Value::Str(member.clone())));
+            fields.push(("fixed_request", generated.clone()));
+        }
+        Self(object(fields))
     }
 
     /// Check all scalar text, including nested module paths, before writing the YAML.
@@ -136,7 +149,7 @@ pub fn model(emission: &EmissionOutcome) -> Model {
     model_for(emission, None)
 }
 
-fn model_for(emission: &EmissionOutcome, request: Option<&Request>) -> Model {
+fn model_for(emission: &EmissionOutcome, request: Option<&ReportQuery>) -> Model {
     let artifact = (emission.artifact.as_ref())
         .and_then(|artifact| artifact.base())
         .expect("a VERIFIED outcome holds its artifact");
@@ -856,37 +869,73 @@ pub(super) fn select(
     report: &mut Report,
 ) -> Option<(Arc<_EmissionContext>, Vec<Selected>)> {
     let (module, kind, name) = selectors;
-    if input.is_some() && (module.is_some() || kind.is_some() || name.is_some()) {
-        report.rejected(
-            "emission_selector",
-            "--request names its own query; leave out --module, --kind and --name",
-        );
-        return None;
-    }
-    let request = match input
-        .map(|i| {
-            let mut stdin = i.stdin;
-            opened_request(&i.path, None, &mut stdin, prefix.is_some())
-        })
-        .transpose()
-    {
-        Ok(request) => request,
-        Err(failure) => {
-            report.outcome(&failure);
-            return None;
+    let open = |request| {
+        selected_context(
+            project,
+            "postgres",
+            contract,
+            settings,
+            1000 - 9,
+            false,
+            request,
+            None,
+        )
+    };
+    let (context, query) = match input {
+        None => (open(None), None),
+        Some(ReportInput::Request { path, stdin }) => {
+            if module.is_some() || kind.is_some() || name.is_some() {
+                report.rejected(
+                    "emission_selector",
+                    "--request names its own query; leave out --module, --kind and --name",
+                );
+                return None;
+            }
+            let mut stdin = *stdin;
+            let request = opened_request(path, None, &mut stdin, prefix.is_some())
+                .map_err(|failure| report.outcome(&failure))
+                .ok()?;
+            (
+                open(Some(&request)),
+                Some(ReportQuery {
+                    request,
+                    fixed: None,
+                }),
+            )
+        }
+        Some(ReportInput::FixedMember(member)) => {
+            let (Some(module), None, Some(model)) = selectors else {
+                report.rejected(
+                    "emission_selector",
+                    "--fixed-member requires --module and --name and takes no --kind.",
+                );
+                return None;
+            };
+            let opened = open(None)
+                .map_err(|failure| report.outcome(&failure))
+                .ok()?;
+            let document = fixed::document(&opened, module, model, member)
+                .map_err(|why| report.rejected("emission_selector", why))
+                .ok()?;
+            let bytes = canonical(&document)
+                .map_err(|_| {
+                    report.rejected("emission_selector", "A fixed member needs UTF-8 names.")
+                })
+                .ok()?;
+            let request = Request::read("--fixed-member", &bytes)
+                .map_err(|failure| report.outcome(&failure))
+                .ok()?;
+            let context = requested_context(opened, &request, settings);
+            (
+                context,
+                Some(ReportQuery {
+                    request,
+                    fixed: Some((member.clone(), document)),
+                }),
+            )
         }
     };
-    let request = request.as_ref();
-    let context = selected_context(
-        project,
-        "postgres",
-        contract,
-        settings,
-        1000 - 9,
-        false,
-        request,
-        None,
-    );
+    let request = query.as_ref().map(|q| &q.request);
     let context = match request {
         Some(request) => request.aggregated(context),
         None => context,
@@ -905,7 +954,7 @@ pub(super) fn select(
             Some("query"),
             Some(&PyStr::from(&r.name)),
             prefix,
-            request,
+            query.as_ref(),
         ),
         None => statements(&context, module, kind, name, prefix, None),
     };
@@ -925,8 +974,9 @@ fn statements(
     kind: Option<&str>,
     name: Option<&PyStr>,
     prefix: Option<&PyStr>,
-    request: Option<&Request>,
+    query: Option<&ReportQuery>,
 ) -> Vec<Selected> {
+    let request = query.map(|q| &q.request);
     let owners = context
         .owners
         .iter()
@@ -963,7 +1013,7 @@ fn statements(
                         unreachable!("a PostgreSQL owner's outcome is an EmissionOutcome")
                     };
                     if emission.status == "VERIFIED" {
-                        Emitted::Verified(Box::new(model_for(emission, request)))
+                        Emitted::Verified(Box::new(model_for(emission, query)))
                     } else {
                         Emitted::Failed {
                             status: emission.status.clone(),

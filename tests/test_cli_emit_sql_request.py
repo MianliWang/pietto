@@ -311,6 +311,36 @@ def _request_path(root: Path | ProjectSession, path: Any) -> SqlEmission:
     )
 
 
+def _report(yaml: str) -> dict[str, Any]:
+    [report] = [s for s in yaml.splitlines() if s.strip().startswith("request: ")]
+    assert "lineage:" in yaml and "$request" not in yaml
+    return json.loads(report.split(": ", 1)[1])
+
+
+def _metadata(model: str, grain: list[str], data: bytes, document: dict[str, Any]):
+    return {
+        "format": "pietto.request.v1",
+        "model": model,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "grain": grain,
+        "columns": [
+            {k: c[k] for k in ("label", "logical_type", "nullable", "representation")}
+            for c in document["columns"]
+        ],
+        "measures": document.get("measures"),
+    }
+
+
+def _report_options(root: Path) -> list[str]:
+    return ["--project", str(root), "--emission-contract", "contract.json"]
+
+
+def _fixed(
+    member: str, model: str = "orders", module: str = "main.pietto"
+) -> list[str]:
+    return ["--module", module, "--name", model, "--fixed-member", member]
+
+
 @pytest.mark.parametrize(
     ("model", "grain", "numeric", "sources"),
     [
@@ -342,17 +372,7 @@ def test_a_fixed_report_keeps_the_request_sql_types_and_measure_branches(
     data = path.read_bytes()
     document = _decoded(_request_path(root, path))
     assert document["status"] == "VERIFIED"
-    expected = {
-        "format": "pietto.request.v1",
-        "model": model,
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "grain": grain,
-        "columns": [
-            {k: c[k] for k in ("label", "logical_type", "nullable", "representation")}
-            for c in document["columns"]
-        ],
-        "measures": document["measures"],
-    }
+    expected = _metadata(model, grain, data, document)
     if model == "orders":
         assert document["measures"]["totals"] == [
             {"branches": [2], "by": [], "join": "cross"}
@@ -364,22 +384,11 @@ def test_a_fixed_report_keeps_the_request_sql_types_and_measure_branches(
             for row in document["measures"]["outputs"]
         )
 
-    def check_metadata(yaml: str) -> None:
-        [report] = [s for s in yaml.splitlines() if s.strip().startswith("request: ")]
-        assert json.loads(report.split(": ", 1)[1]) == expected
-        assert "lineage:" in yaml and "$request" not in yaml
-
-    common = [
-        "--project",
-        str(root),
-        "--emission-contract",
-        "contract.json",
-        "--lineage",
-    ]
+    common = [*_report_options(root), "--lineage"]
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
     assert main(["export-cube", *common, "--request", "-"]) == 0
     cube = capsys.readouterr().out
-    check_metadata(cube)
+    assert _report(cube) == expected
     assert f"  - name: '{model}_report'" in cube
     assert "    measures:" not in cube and "views:" not in cube
     assert "    sql: '" + document["sql"].replace("'", "''") + "'\n" in cube
@@ -398,7 +407,7 @@ def test_a_fixed_report_keeps_the_request_sql_types_and_measure_branches(
     assert main([*dbt, *args]) == 0
     models = package / "models"
     properties = (models / "_pietto_models.yml").read_text(encoding="utf-8")
-    check_metadata(properties)
+    assert _report(properties) == expected
     assert [
         json.loads(line.split(": ", 1)[1])
         for line in properties.splitlines()
@@ -414,6 +423,226 @@ def test_a_fixed_report_keeps_the_request_sql_types_and_measure_branches(
         for source in sources
     ]
     assert (package / "tests/shop__lineitem.line_key.sql").is_file()
+
+
+LINE_ENDPOINTS = [
+    "o_orderkey",
+    "lines_l_orderkey = lines.l_orderkey",
+    "lines_l_linenumber = lines.l_linenumber",
+]
+LINE_MATCHES = ["matched_rows = count(lines.l_orderkey)"]
+
+
+@pytest.mark.parametrize(
+    ("model", "member", "dimensions", "measures"),
+    [
+        ("orders", "avg_order", ["o_orderkey"], ["avg_order"]),
+        ("orders", "order_share", ["o_orderkey"], ["order_share"]),
+        (
+            "customer",
+            "nation",
+            ["c_custkey", "nation_n_nationkey = nation.n_nationkey"],
+            ["matched_rows = count(nation.n_nationkey)"],
+        ),
+        ("orders", "lines", LINE_ENDPOINTS, LINE_MATCHES),
+        ("lineitem", "line_key", ["l_orderkey", "l_linenumber"], []),
+        (
+            "lineitem",
+            "line_quantity",
+            ["l_orderkey", "l_linenumber"],
+            ["line_quantity"],
+        ),
+        ("lineitem", "revenue", ["l_orderkey", "l_linenumber"], ["revenue"]),
+    ],
+)
+def test_fixed_members_export_the_exact_keyed_request(
+    model: str,
+    member: str,
+    dimensions: list[str],
+    measures: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = Path(__file__).resolve().parents[1] / "examples/models"
+    request = {
+        "format": "pietto.request.v1",
+        "module": "models.pietto",
+        "model": model,
+        "dimensions": dimensions,
+        "measures": measures,
+    }
+    data = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    document = _decoded(_request(root, data, rewrite_rules="off"))
+    assert document["status"] == "VERIFIED"
+    grain = [item.split(" = ")[0] for item in dimensions]
+    expected = _metadata(model, grain, data, document) | {
+        "fixed_member": member,
+        "fixed_request": request,
+    }
+    args = [
+        *_report_options(root),
+        *_fixed(member, model, "models.pietto"),
+        "--lineage",
+    ]
+    assert main(["export-cube", *args]) == 0
+    cube = capsys.readouterr().out
+    assert _report(cube) == expected
+    assert "    sql: '" + document["sql"].replace("'", "''") + "'\n" in cube
+    assert "    measures:" not in cube and "    joins:" not in cube
+    assert "views:" not in cube and "primary_key:" not in cube
+    for column in document["columns"]:
+        assert f'CAST({{CUBE}}."{column["label"]}" AS pg_catalog.text)' in cube
+    if sys.platform not in {"linux", "win32"}:
+        return
+    out = tmp_path / "pkg"
+    dbt = ["export-dbt", *args, "--prefix", "shop", "--output", str(out)]
+    assert main([*dbt, "--model-checks", "--data-tests"]) == 0
+    models = out / "models"
+    assert _report((models / "_pietto_models.yml").read_text("utf-8")) == expected
+    [sql] = models.rglob("*.sql")
+    assert sql.read_text("utf-8").endswith(document["sql"] + "\n")
+    assert not (models / "semantic").exists()
+    if model == "lineitem" or member == "lines":
+        assert (out / "tests/shop__lineitem.line_key.sql").is_file()
+
+
+@pytest.mark.parametrize(
+    ("member", "original", "replacement", "reason"),
+    [
+        ("avg_order", "    order_key = unique(o_orderkey)\n", "", "on its model"),
+        (
+            "lines",
+            "    line_key = unique(l_orderkey, l_linenumber)\n",
+            "",
+            "on its target",
+        ),
+        (
+            "order_key",
+            "o_orderkey: Int\n",
+            "o_orderkey: Int | None\n",
+            "nullable fields",
+        ),
+        ("avg_order", "order_key = unique", "avg_order = unique", "ambiguous"),
+        ("avg_order", EXPORTS, "export model lineitem\n", "exported model"),
+        ("order_month", "", "", "No measure, path or named key"),
+        ("lines.line_quantity", "", "", "No measure, path or named key"),
+    ],
+)
+def test_a_fixed_member_requires_one_visible_member_and_strict_keys(
+    member: str,
+    original: str,
+    replacement: str,
+    reason: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    text = (schema("postgres") + MODELS + EXPORTS).replace(original, replacement)
+    root = _project(tmp_path / "p", main=text)
+    args = [*_report_options(root), *_fixed(member)]
+    assert main(["export-cube", *args]) == 2
+    result = capsys.readouterr()
+    assert not result.out and "emission_selector" in result.err and reason in result.err
+    if sys.platform in {"linux", "win32"}:
+        out = tmp_path / "pkg"
+        assert (
+            main(["export-dbt", *args, "--prefix", "shop", "--output", str(out)]) == 2
+        )
+        assert not out.exists() and capsys.readouterr() == result
+
+
+def test_a_fixed_member_checks_the_package_and_uses_the_same_constants(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = schema("postgres").replace(
+        "    order_key =",
+        "    alt_key = unique(o_custkey, o_orderdate)\n    order_key =",
+    )
+    text += "amount_scale: Int = 5\n\n"
+    text += MODELS.replace(
+        "order_count = count()", "order_count = count() * amount_scale"
+    )
+    module = "main.pietto"
+    assets = ((module, (text + EXPORTS).encode()),)
+    _write_package_tree(tmp_path, _TreePackage(".", "shop", assets=assets))
+    (tmp_path / "contract.json").write_text(json.dumps(contract("postgres")), "utf-8")
+    args = [
+        "export-cube",
+        *_report_options(tmp_path),
+        *_fixed("order_count"),
+        "--lineage",
+        "--set",
+        "amount_scale=6",
+    ]
+    assert main(args) == 0
+    cube = capsys.readouterr().out
+    request = _report(cube)["fixed_request"]
+    assert request["dimensions"] == ["o_custkey", "o_orderdate"]
+    asked = _decoded(
+        _request(
+            tmp_path, request, constants={"amount_scale": "6"}, rewrite_rules="off"
+        )
+    )
+    assert (
+        asked["sql"]
+        != _decoded(_request(tmp_path, request, rewrite_rules="off"))["sql"]
+    )
+    assert "    sql: '" + asked["sql"].replace("'", "''") + "'\n" in cube
+    (tmp_path / module).write_text(text, "utf-8")
+    assert main(args) == 2
+    refused = capsys.readouterr()
+    assert not refused.out and "package" in refused.err
+
+
+@pytest.mark.parametrize(
+    ("problem", "code", "reason"),
+    [
+        ("module", 2, "project_path"),
+        ("release", 1, "target_release_mismatch"),
+        ("read_only_object", 1, "read_only_premise_missing"),
+        ("row_domain_matches", 1, "row_domain_premise_missing"),
+    ],
+)
+def test_fixed_path_and_explicit_request_refuse_the_same_inputs(
+    problem: str,
+    code: int,
+    reason: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _project(tmp_path / "p")
+    binding = contract("postgres")
+    if problem == "module":
+        (root / "$request.pietto").write_text("a: Int = 1\n", encoding="utf-8")
+    elif problem == "release":
+        binding["target"]["release"] = "0.0"
+    else:
+        # The requested model is orders, but its endpoint needs its own evidence.
+        [source] = [
+            s for s in binding["sources"] if s["selector"]["name"] == "lineitem"
+        ]
+        source["premises"] = [p for p in source["premises"] if p["key"] != problem]
+    (root / "contract.json").write_text(json.dumps(binding), encoding="utf-8")
+    request = {
+        "format": "pietto.request.v1",
+        "module": "main.pietto",
+        "model": "orders",
+        "dimensions": LINE_ENDPOINTS,
+        "measures": LINE_MATCHES,
+    }
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(request), encoding="utf-8")
+    common = _report_options(root)
+    fixed = _fixed("lines")
+    assert main(["export-cube", *common, "--request", str(path)]) == code
+    expected = capsys.readouterr()
+    assert not expected.out and reason in expected.err
+    assert main(["export-cube", *common, *fixed]) == code
+    assert capsys.readouterr() == expected
+    if sys.platform in {"linux", "win32"}:
+        out = tmp_path / "pkg"
+        dbt = ["export-dbt", *common, "--prefix", "shop", "--output", str(out)]
+        assert main([*dbt, *fixed]) == code
+        assert not out.exists() and capsys.readouterr() == expected
 
 
 @pytest.mark.parametrize(
@@ -724,7 +953,7 @@ def test_no_file_takes_the_place_of_the_query(tmp_path: Path) -> None:
 
 
 def test_a_request_to_a_package_reads_its_modules_and_dependencies(
-    tmp_path: Path,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     models = (schema("postgres") + MODELS + EXPORTS).encode()
     again = b'from "package:example/base/main.pietto" import model orders as sales\n'
@@ -761,6 +990,12 @@ def test_a_request_to_a_package_reads_its_modules_and_dependencies(
     assert _decoded(refused)["diagnostics"][0]["code"] == "PIE-S2701"
     public = asked | {"module": "package:example/base/main.pietto"}
     assert _decoded(_request(session, public))["sql"] == texts[0]
+    # Fixed selectors can only read a model declared by the root package.
+    for module in ("deps/base/main.pietto", public["module"]):
+        args = [*_report_options(root), *_fixed("order_total", "orders", module)]
+        assert main(["export-cube", *args]) == 2
+        result = capsys.readouterr()
+        assert not result.out and "emission_selector" in result.err
 
 
 def test_the_options_of_the_command(

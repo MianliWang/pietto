@@ -9,14 +9,15 @@ release notes. The [support matrix](support-matrix-v1.md#features-by-target)
 gives the tested versions. Pietto never connects to Cube or a database
 during export.
 
-The `--request` option requires a [source build after 0.2.9](../development.md#install-from-a-checkout).
+The report options require a [source build after 0.2.9](../development.md#install-from-a-checkout).
 
 ## Command
 
 ```text
 pietto export-cube --project ROOT --emission-contract FILE
                    [--set NAME=VALUE] [--time-dimensions] [--lineage]
-                   [--request FILE | [--module MODULE] [--kind {source,table,query}] [--name NAME]]
+                   [--request FILE | --module MODULE --name MODEL --fixed-member MEMBER
+                    | [--module MODULE] [--kind {source,table,query}] [--name NAME]]
 ```
 
 The PostgreSQL 18.7 contract is read as for
@@ -31,7 +32,7 @@ pietto export-cube --project shop --emission-contract contract.json \
 `--set` changes a [constant](../language.md#constants-in-projects) as it does
 for `emit-sql --project`: the value is in the SQL of the cubes that read it.
 
-Without `--request`, all supplied selectors must match exactly. Module paths are logical paths
+For an ordinary export, all supplied selectors must match exactly. Module paths are logical paths
 in the root package. With no selectors, export includes root sources and
 the root's tables and queries, including sources no statement reads. A
 selected source needs a contract mapping with `relation_rows`. The mapping
@@ -51,6 +52,11 @@ with 0. The command has no JSON mode or output directory. A failure leaves
 standard output empty. Check the exit code before replacing a working model.
 
 ## Fixed reports
+
+To export a measure such as `order_share` by model key, use
+[`--module MODULE --name MODEL --fixed-member MEMBER`](request-v1.md#generate-a-report-for-one-member).
+The exporter also generates requests for paths and named strict keys.
+Read `meta.pietto.request.fixed_request` for the exact document.
 
 Pass [`--request FILE`](request-v1.md) in place of all three selectors for
 one `<model>_report` cube. A dash reads standard input. Its `sql` holds
@@ -74,8 +80,10 @@ and branches are in [`meta.pietto.request`](request-v1.md#fixed-report-metadata)
 ## Mapping
 
 The UTF-8 document uses LF line endings. The `cubes` sequence follows
-module and declaration order. All string values are single-quoted, with
-each internal single quote doubled. A source can produce this document.
+module and declaration order. A fixed report stores its `request` as
+a JSON flow mapping with double-quoted strings. Other string values are
+single-quoted, with each internal single quote doubled. A source can
+produce this document.
 
 ```yaml
 cubes:
