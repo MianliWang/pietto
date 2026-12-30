@@ -14,7 +14,7 @@ const BEYOND: Bounds = (i128::MIN, i128::MAX);
 
 #[must_use]
 pub fn combine(operator: &str, operands: &[Bounds]) -> Bounds {
-    if operands.contains(&BEYOND) {
+    if operands.contains(&BEYOND) || operands.iter().any(|(lo, hi)| lo > hi) {
         return BEYOND;
     }
     exact(operator, operands).unwrap_or(BEYOND)
@@ -30,7 +30,9 @@ fn exact(operator: &str, operands: &[Bounds]) -> Option<Bounds> {
             low.checked_neg()?.max(high),
         ));
     }
-    if let &[(low, high)] = operands {
+    if operator == "-"
+        && let &[(low, high)] = operands
+    {
         return Some((high.checked_neg()?, low.checked_neg()?));
     }
     let &[(a, b), (c, d)] = operands else {
@@ -51,7 +53,14 @@ fn exact(operator: &str, operands: &[Bounds]) -> Option<Bounds> {
             Some((*quotients.iter().min()?, *quotients.iter().max()?))
         }
         "%" => {
-            let bound = c.checked_abs()?.max(d.checked_abs()?) - 1;
+            let (left, right) = (c.checked_abs()?, d.checked_abs()?);
+            // With a zero quotient, the remainder is the dividend. In
+            // particular, a subsequent divisor need not acquire a zero.
+            let least = left.min(right);
+            if -least < a && b < least {
+                return Some((a, b));
+            }
+            let bound = left.max(right) - 1;
             Some((a.min(0).max(-bound), b.max(0).min(bound)))
         }
         "*" => {
@@ -68,7 +77,7 @@ fn exact(operator: &str, operands: &[Bounds]) -> Option<Bounds> {
 }
 #[must_use]
 pub fn inside(bounds: &Bounds) -> bool {
-    MIN_INT <= bounds.0 && bounds.1 <= MAX_INT
+    MIN_INT <= bounds.0 && bounds.0 <= bounds.1 && bounds.1 <= MAX_INT
 }
 
 #[cfg(test)]
@@ -91,5 +100,25 @@ mod tests {
         assert!(inside(&wide));
         assert_eq!(combine("*", &[square, square]), BEYOND);
         assert!(!inside(&combine("-", &[BEYOND, BEYOND])));
+        assert!(!inside(&combine("*", &[(1, 2)])));
+        assert!(!inside(&combine("-", &[(1, 0)])));
+        assert!(!inside(&(1, 0)));
+    }
+
+    #[test]
+    fn remainder_keeps_a_nonzero_dividend_only_below_every_divisor() {
+        for small in [(1, 3), (-3, -1)] {
+            for large in [(4, 7), (-7, -4)] {
+                let remainder = combine("%", &[small, large]);
+                assert_eq!(remainder, small);
+                assert!(inside(&combine("/", &[(7, 7), remainder])));
+            }
+            for overlaps in [(3, 7), (-7, -3), (-4, 4)] {
+                let remainder = combine("%", &[small, overlaps]);
+                assert!(!inside(&combine("/", &[(7, 7), remainder])));
+            }
+        }
+        assert_eq!(combine("%", &[(MIN_INT, 0), (-1, -1)]), (0, 0));
+        assert_eq!(combine("%", &[(1, 2), (i128::MIN, -1)]), BEYOND);
     }
 }

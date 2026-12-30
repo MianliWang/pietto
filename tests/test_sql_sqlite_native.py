@@ -7501,7 +7501,11 @@ class _Statement:
         self.where = self.expression() if self.take("WHERE") else None
         self.group_by = self.items(self.key) if self.clause("GROUP", "BY") else ()
         self.having = self.expression() if self.take("HAVING") else None
-        self.order_by = self.items(self.key) if self.clause("ORDER", "BY") else ()
+        self.order_by = (
+            self.items(lambda: self.key(terminal=True))
+            if self.clause("ORDER", "BY")
+            else ()
+        )
         self.limit = self.next() if self.take("LIMIT") else None
         assert self.at == len(self.tokens), sql
 
@@ -7551,13 +7555,20 @@ class _Statement:
         self.name()
         return value
 
-    def key(self) -> tuple[_Node, bool, str | None]:
+    def key(self, *, terminal: bool = False) -> tuple[_Node, bool, str | None]:
         value, collate = self.collated(self.expression())
         direction = self.take("ASC", "DESC")
         if direction is None:
+            assert not terminal, self.sql
             return value, collate, None
-        self.expect("NULLS")
-        return value, collate, f"{direction} NULLS {self.expect('FIRST', 'LAST')}"
+        if self.take("NULLS"):
+            return value, collate, f"{direction} NULLS {self.expect('FIRST', 'LAST')}"
+        # In these page fixtures only the first t.id is always non-null.
+        # A LEFT self-join can supply NULL for the other occurrence of id.
+        assert terminal and self.tokens[-2] == "LIMIT", self.sql
+        first = next(iter(self.tables))
+        assert self.tables[first] == "t" and value == ("column", first, "id"), self.sql
+        return value, collate, direction
 
     @staticmethod
     def collated(node: _Node) -> tuple[_Node, bool]:
@@ -9456,6 +9467,7 @@ _PROJECT_FORMS = {
         for connective in (*_CONNECTIVES, "NOT")
     ),
     *(f"order by {kind} {direction}" for kind in _KINDS for direction in _DIRECTIONS),
+    "order by Int ASC",
     # S14: range-proved `Int` arithmetic in `select` and `where` and in the
     # argument of `avg` and `sum`, which `check` refuses `abs` in (PIE-S2315),
     # and the minimum written as one signed literal.

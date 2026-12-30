@@ -5379,6 +5379,19 @@ impl Checker<'_> {
 }
 
 impl Ranges<'_, '_> {
+    /// Possible non-NULL values of one column of a verified table.
+    #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+    fn domain_size(&self, field: usize) -> Option<i128> {
+        match _type_name(self.view.ports.get(field)?)?.as_str() {
+            "Bool" => Some(2),
+            "Int" => {
+                let bounds = self.field_bounds(field);
+                ranges::inside(&bounds).then(|| bounds.1 - bounds.0 + 1)
+            }
+            _ => None,
+        }
+    }
+
     /// Each non-null unique key bounds the rows of a single source by
     /// the product of its column domains. Never use a file reader's row
     /// limit: the SQL may also run outside that reader. JOINs can multiply rows.
@@ -5414,15 +5427,7 @@ impl Ranges<'_, '_> {
                     if port.field.effective_nullability.value() != "non_null" {
                         return None;
                     }
-                    let size = match _type_name(port)?.as_str() {
-                        "Int" => {
-                            let (low, high) = self.field_bounds(index);
-                            high - low + 1
-                        }
-                        "Bool" => 2,
-                        _ => return None,
-                    };
-                    rows.checked_mul(size)
+                    rows.checked_mul(self.domain_size(index)?)
                 })?;
                 Some((BTreeSet::from([(at, position)]), rows))
             })
@@ -5502,6 +5507,22 @@ impl Ranges<'_, '_> {
             (rows, most) = (vec![(BTreeSet::new(), 1)], 1);
         }
         let sets = grouping::sets_of(plan);
+        // A plain GROUP BY emits at most one row per distinct tuple, including
+        // a NULL choice for each nullable key. This bound needs no unique key.
+        if !plan.group_keys.is_empty()
+            && sets.is_empty()
+            && matches!(view.inputs.get(..view.outer), Some([Input::Table(_)]))
+        {
+            let groups = plan.group_keys.iter().try_fold(1i128, |count, key| {
+                let field = view.field(&key.input)?;
+                let nullable = view.ports.get(field)?.field.effective_nullability
+                    != ProjectRowFieldNullability::NonNull;
+                count.checked_mul(self.domain_size(field)? + i128::from(nullable))
+            });
+            if let Some(groups) = groups {
+                most = most.min(groups);
+            }
+        }
         for (_, rows) in &mut rows {
             *rows = grouping::most_groups(sets, *rows);
         }

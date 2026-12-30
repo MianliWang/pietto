@@ -114,8 +114,8 @@ FILTERED_SQL = (
     " `s0`.`ok` = 0 AS `f`, ?2 AS `g` FROM `main`.`orders` AS `s0`"
     " WHERE ((`s0`.`amount` > ?1) AND (`s0`.`note` COLLATE BINARY = ?2))"
     " OR ((NOT `s0`.`ok`) AND (`s0`.`note` IS NOT NULL))"
-    " ORDER BY `s0`.`amount` DESC NULLS LAST,"
-    " `s0`.`note` COLLATE BINARY ASC NULLS LAST, `s0`.`id` ASC NULLS LAST LIMIT 5"
+    " ORDER BY `s0`.`amount` DESC,"
+    " `s0`.`note` COLLATE BINARY ASC, `s0`.`id` ASC LIMIT 5"
 )
 GROUPED = """query result:
     from orders
@@ -2046,6 +2046,10 @@ def test_range_proved_int_arithmetic_emits_its_sql(
         ("amount % id", INT_MIN, INT_MAX, False),
         ("amount / (id + 1)", INT_MIN, INT_MAX, True),
         ("(amount % 10) * 2", INT_MIN, INT_MAX, True),
+        ("7 / (amount % 4)", 1, 3, True),
+        ("7 / (amount % -4)", -3, -1, True),
+        ("7 / (amount % 3)", 1, 3, False),
+        ("7 / (amount % 4)", 0, 3, False),
         ("(amount + 1) / 2", INT_MIN, INT_MAX, False),
         # Each intermediate result too: SQLite would go on with a REAL.
         ("(amount + 1) - 2", 0, INT_MAX - 1, True),
@@ -2212,6 +2216,51 @@ def test_sum_uses_non_null_unique_key_domains_for_all_partial_sums(
         status, result = emit(tmp_path / name, body, document, header)
         assert status == "VERIFIED", details(result)
         assert (">> 32" not in result["sql"]) is ok
+
+
+@pytest.mark.parametrize(
+    ("keys", "nullable", "plain"),
+    [
+        ("ok", False, True),
+        ("id", False, True),
+        ("id", True, False),
+        ("id, ok", False, False),
+    ],
+)
+def test_a_group_bounds_its_readers_sum_by_all_key_values(
+    tmp_path: Path, keys: str, nullable: bool, plain: bool
+) -> None:
+    body = f"""query result:
+    from grouped
+    select s = sum(v)
+
+query grouped:
+    from orders
+    group by {keys}
+    select {keys}, v = max(amount)
+"""
+    low, high = INT_MIN // 2, INT_MAX // 2
+    document = _ranges(id=(1, 2), amount=(low, high))
+    header = UNKEYED
+    if nullable:
+        header = header.replace("id: Int", "id: Int | None")
+        document["sources"][0]["fields"][0]["representation"]["nullable"] = True
+    status, result = emit(tmp_path, body, document, header)
+    assert status == "VERIFIED", details(result)
+    sql = result["sql"]
+    assert (">> 32" not in sql) is plain
+    # The first three groups of the pair would overflow a plain partial sum.
+    rows: list[tuple[int | None, int, None, int, float]] = [
+        (1, high, None, 0, 0.0),
+        (1, high, None, 1, 0.0),
+        (2, high, None, 0, 0.0),
+        (2, low, None, 1, 0.0),
+    ]
+    expected = 3 * high + low if keys == "id, ok" else 2 * high
+    if nullable:
+        rows.append((None, low, None, 0, 0.0))
+        expected += low
+    assert _groups(sql, rows, nullable_id=nullable) == [(expected,)]
 
 
 @pytest.mark.parametrize(
@@ -2396,11 +2445,14 @@ def _groups(
     values: Sequence[Any] = (),
     indexed: str | None = None,
     customers: Sequence[int] = (),
+    *,
+    nullable_id: bool = False,
 ) -> list[tuple[Any, ...]]:
     """What SQLite returns for `sql` over `rows` of (id, amount, note, ok, price)."""
     with closing(sqlite3.connect(":memory:")) as connection:
+        id_type = "INTEGER" if nullable_id else "INTEGER NOT NULL"
         connection.execute(
-            "CREATE TABLE orders (id INTEGER NOT NULL, amount INTEGER NOT NULL,"
+            f"CREATE TABLE orders (id {id_type}, amount INTEGER NOT NULL,"
             " note TEXT, ok INTEGER NOT NULL, price REAL NOT NULL) STRICT"
         )
         connection.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", rows)
@@ -5005,6 +5057,135 @@ def test_a_page_keeps_the_full_order_of_several_groups_per_key(tmp_path: Path) -
     sqlite.check_customer_page(_shop_sql(tmp_path, body))
 
 
+@pytest.mark.parametrize(
+    ("where", "value", "nullable", "rows"),
+    [
+        ("note is not None", "note", False, [("b", 2)]),
+        ("note is not None or ok", "note", True, [("b", 2), (None, 1)]),
+        ("ok", 'coalesce(note, "a")', False, [("a", 1), ("b", 2)]),
+        ("ok", 'nullif(note, "x")', True, [("b", 2), (None, 1)]),
+        ("ok", 'note if ok else "a"', True, [("b", 2), (None, 1)]),
+        ("ok", 'coalesce(note, "a") if ok else "x"', False, [("a", 1), ("b", 2)]),
+        ("ok", 'same_value(note, "b")', False, [(0, 1), (1, 2)]),
+    ],
+)
+def test_a_page_uses_the_non_null_facts_of_the_projection_it_reads(
+    tmp_path: Path, where: str, value: str, nullable: bool, rows: list[tuple[Any, ...]]
+) -> None:
+    body = f"""query result:
+    from items
+    select name, id
+    order by name, id
+    limit 2
+
+query items:
+    from orders
+    where {where}
+    select ok, name = {value}, id
+    order by id
+    limit 5
+"""
+    status, result = emit(tmp_path, body)
+    assert status == "VERIFIED", details(result)
+    sql = result["sql"]
+    earlier, final = sql.rsplit(" ORDER BY ", 1)
+    assert "ASC NULLS LAST LIMIT 5" in earlier
+    assert final.count("NULLS LAST") == int(nullable)
+    assert _groups(sql, [(1, 1, None, 1, 0.0), (2, 2, "b", 1, 0.0)]) == rows
+
+
+@pytest.mark.parametrize(
+    ("join", "where", "order", "rows"),
+    [
+        ("inner", "", "1 ASC, 2 ASC", [(1, 1)]),
+        ("left", "", "1 ASC, 2 ASC NULLS LAST", [(1, 1), (3, None)]),
+        ("right", "", "1 ASC NULLS LAST, 2 ASC", [(1, 1), (None, 2)]),
+        ("right", "    where orders.id is not None\n", "1 ASC, 2 ASC", [(1, 1)]),
+        (
+            "full",
+            "",
+            "1 ASC NULLS LAST, 2 ASC NULLS LAST",
+            [(1, 1), (3, None), (None, 2)],
+        ),
+    ],
+)
+def test_a_page_forgets_earlier_join_facts_on_null_extension(
+    tmp_path: Path, join: str, where: str, order: str, rows: list[tuple[Any, ...]]
+) -> None:
+    body = f"""query result:
+    from orders
+    let other = orders
+    inner join other on orders.id == other.id
+    {join} join customers on orders.id == customers.id
+{where}    select a = orders.id, b = customers.id
+    order by a, b
+    limit 5
+"""
+    status, result = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER
+    )
+    assert status == "VERIFIED", details(result)
+    sql = result["sql"]
+    assert sql.endswith(f" ORDER BY {order} LIMIT 5")
+    data = [(1, 1, None, 0, 0.0), (3, 1, None, 1, 0.0)]
+    assert _groups(sql, data, customers=[1, 2]) == rows
+
+
+@pytest.mark.parametrize(
+    ("select", "order"),
+    [
+        ("id, amount, note", "`s0`.`id` ASC"),
+        # The full order establishes agreement on these outputs without a key.
+        ("id, amount", "`s0`.`id` ASC, `s0`.`amount` ASC"),
+        # A shorter order could let an index skip a failing row.
+        (
+            "id, amount, n = coalesce(7 / amount, 0)",
+            "`s0`.`id` ASC NULLS LAST, `s0`.`amount` ASC NULLS LAST",
+        ),
+    ],
+)
+def test_a_table_page_keeps_its_ties_unless_the_verified_key_suffices(
+    tmp_path: Path, select: str, order: str
+) -> None:
+    body = f"""query result:
+    from orders
+    select {select}
+    order by id, amount
+    limit 1
+"""
+    status, result = emit(tmp_path, body)
+    assert status == "VERIFIED", details(result)
+    sql = result["sql"]
+    assert sql.endswith(f" ORDER BY {order} LIMIT 1")
+    if "coalesce" in select:
+        with pytest.raises(sqlite3.OperationalError, match="Int division by zero"):
+            _groups(sql, [(1, 0, None, 0, 0.0)], indexed="id")
+
+
+def test_a_page_keeps_a_column_read_only_by_the_order(tmp_path: Path) -> None:
+    body = """query result:
+    from orders
+    select id, note
+    order by id, amount
+    limit 1
+"""
+    status, result = emit(tmp_path, body)
+    assert status == "VERIFIED", details(result)
+
+    def authorize(action: int, table: str | None, field: str | None, *_: object) -> int:
+        if action == sqlite3.SQLITE_READ and (table, field) == ("orders", "amount"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER, note TEXT)"
+        )
+        db.set_authorizer(authorize)
+        with pytest.raises(sqlite3.DatabaseError, match="amount"):
+            db.execute(result["sql"])
+
+
 @pytest.mark.parametrize("direction", ["asc nulls last", "desc nulls first"])
 def test_a_page_can_sort_by_a_verified_key_alone(
     tmp_path: Path, direction: str
@@ -7263,7 +7444,7 @@ LEFT_JOIN_SQL = (
     " FROM `main`.`orders` AS `s0` LEFT JOIN `main`.`customers` AS `s1`"
     " ON (`s0`.`id` = `s1`.`id`) AND (`s0`.`note` COLLATE BINARY = `s1`.`name`)"
     " WHERE (`s1`.`vip` IS NULL) OR `s1`.`vip`"
-    " ORDER BY `s1`.`name` COLLATE BINARY DESC NULLS LAST, `s0`.`id` ASC NULLS LAST"
+    " ORDER BY `s1`.`name` COLLATE BINARY DESC NULLS LAST, `s0`.`id` ASC"
     " LIMIT 4"
 )
 GROUPED_JOIN = """query result:

@@ -588,8 +588,18 @@ def _joined_database(
 
 
 @NATIVE
-def test_a_page_by_id_relies_only_on_keys_the_file_checks(tmp_path: Path) -> None:
+@pytest.mark.parametrize("joined", [False, True])
+def test_a_page_by_id_relies_only_on_keys_the_file_checks(
+    tmp_path: Path, joined: bool
+) -> None:
     page = """query result:
+    from orders
+    select orders.id, orders.amount
+    order by orders.id, orders.amount
+    limit 1
+"""
+    if joined:
+        page = """query result:
     from orders
     inner join totals on orders.amount == totals.id
     select orders.id, totals.hi
@@ -608,7 +618,7 @@ query totals:
     _judged(
         _handle(full, duplicate, parameters=None),
         [(1, 1)],
-        (("id", "int64", False), ("hi", "int64", True)),
+        (("id", "int64", False), ("hi" if joined else "amount", "int64", joined)),
     )
     # Showing a further field requires agreement on the row of orders.
     shorter = _joined(

@@ -497,6 +497,8 @@ fn limited(select: &SQLiteSelect) -> bool {
 
 /// Write each relation and each JOIN the way that its reads need.
 pub fn fence(ast: &mut SQLiteSelect) {
+    // Derive the sort facts before narrowing any outer joins.
+    ast.page_order = page_order(ast);
     // SQLite builds no index for a RIGHT or FULL JOIN. It takes one that adds no row for an INNER
     // JOIN by a test in the WHERE of its SELECT, but not by one in the `on` of a later JOIN, and it
     // writes no relation with one into the reader whose test it is.
@@ -580,6 +582,138 @@ fn strict<T: Ord + Clone>(
         .chain(&select.r#where)
         .flat_map(|test| needed(test, false, &mut |column, _| BTreeSet::from([of(column)])))
         .collect()
+}
+
+/// A page may stop after fewer rows once its ORDER BY uses an index. Even
+/// a proven non-null key cannot justify skipping a failure in a different
+/// result, predicate, JOIN or contributing relation. Plain arithmetic here
+/// has already passed the per-operation range proofs. An unproved operation
+/// has a checked scalar or decimal recipe instead.
+pub(super) fn page_value(value: &SQLiteExpression) -> bool {
+    (match value {
+        E::SQLiteColumn(c) => !c.converts(),
+        E::SQLiteLiteral(_) | E::SQLiteParameter(_) | E::SQLiteUuid(_) => true,
+        E::SQLiteScalar(call) => matches!(
+            call.function.as_str(),
+            "coalesce" | "same_value" | "conditional" | "nullif"
+        ),
+        E::SQLiteComparison(_)
+        | E::SQLiteBetween(_)
+        | E::SQLiteMembership(_)
+        | E::SQLiteLogical(_)
+        | E::SQLiteIsNull(_)
+        | E::SQLiteNot(_)
+        | E::SQLiteArithmetic(_)
+        | E::SQLiteNegative(_)
+        | E::SQLiteAbs(_) => true,
+        _ => false,
+    }) && _children(value).iter().all(page_value)
+}
+
+/// Non-nullness at one expression occurrence. A coalesce needs any one
+/// argument, while a strict operation needs all operands. A parameter is
+/// not a literal, even when this compilation supplied its default.
+fn non_null(value: &SQLiteExpression, field: &impl Fn(&SQLiteColumn) -> Proof) -> Proof {
+    let proof = |v| non_null(v, field);
+    match value {
+        E::SQLiteColumn(c) => field(c),
+        E::SQLiteLiteral(_) if !is_null(value) => Proof::EveryState,
+        E::SQLiteIsNull(_) | E::SQLiteUuid(_) => Proof::EveryState,
+        E::SQLiteScalar(call) => match (call.function.as_str(), call.arguments.as_slice()) {
+            ("same_value", _) => Proof::EveryState,
+            ("coalesce", args) => args.iter().map(proof).max().unwrap_or(Proof::Unknown),
+            ("conditional", [_, yes, no]) => proof(yes).min(proof(no)),
+            _ => Proof::Unknown,
+        },
+        E::SQLiteComparison(_)
+        | E::SQLiteBetween(_)
+        | E::SQLiteMembership(_)
+        | E::SQLiteLogical(_)
+        | E::SQLiteNot(_)
+        | E::SQLiteArithmetic(_)
+        | E::SQLiteNegative(_)
+        | E::SQLiteAbs(_) => _children(value)
+            .iter()
+            .map(proof)
+            .min()
+            .unwrap_or(Proof::Unknown),
+        _ => Proof::Unknown,
+    }
+}
+
+/// Non-nullness of each order key on the final page. Keep the order and
+/// its tie proofs. A relation exports the facts of its own projection,
+/// including any null extension between that projection and the next.
+fn page_order(ast: &SQLiteSelect) -> Vec<Proof> {
+    if ast.limit.is_none() || ast.order_by.is_empty() {
+        return Vec::new();
+    }
+    let mut outputs: Vec<Vec<Proof>> = Vec::new();
+    for select in ast.selects() {
+        if !select.per_row()
+            || select.distinct.is_some()
+            || wrapped(select)
+            || select.joins.iter().any(|join| join.asof())
+            || !select.roots().iter().all(page_value)
+        {
+            return Vec::new();
+        }
+        // A RIGHT or FULL join can null-extend every earlier input,
+        // including facts from the ON of an earlier inner join. Only a
+        // test after the extension can establish those facts again.
+        let reset = select
+            .joins
+            .iter()
+            .rposition(|j| matches!(j.kind.as_str(), "RIGHT" | "FULL"))
+            .map_or(0, |i| i + 1);
+        let mut active = inner(select);
+        active.retain(|at| *at > reset);
+        let tested = strict(select, &active, |c| (c.input, c.field));
+        let field = |c: &SQLiteColumn| {
+            let key = (c.input, c.field);
+            if tested.contains(&key) {
+                return Proof::EveryState;
+            }
+            let Ok(at) = usize::try_from(c.input) else {
+                return Proof::Unknown;
+            };
+            if at < reset
+                || at
+                    .checked_sub(1)
+                    .and_then(|i| select.joins.get(i))
+                    .is_some_and(|j| matches!(j.kind.as_str(), "LEFT" | "FULL"))
+            {
+                return Proof::Unknown;
+            }
+            if let Some((relation, column)) = select.relation_column(c) {
+                return outputs
+                    .get(relation)
+                    .and_then(|row| row.get(column))
+                    .copied()
+                    .unwrap_or(Proof::Unknown);
+            }
+            if select.known.contains(&key) {
+                Proof::Declared
+            } else {
+                Proof::Unknown
+            }
+        };
+        if std::ptr::eq(ast, select) {
+            return ast
+                .order_by
+                .iter()
+                .map(|key| non_null(ast.key(key), &field))
+                .collect();
+        }
+        outputs.push(
+            select
+                .results
+                .iter()
+                .map(|r| non_null(&r.value, &field))
+                .collect(),
+        );
+    }
+    Vec::new()
 }
 
 /// The inputs of outer JOINs, by their SELECT, that the tests need: where such an input is NULL, no

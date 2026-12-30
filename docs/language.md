@@ -3659,7 +3659,7 @@ The SQL says so where the target's own order differs:
 | `k desc`, may be `None` | `k DESC NULLS LAST` | `k DESC` | `k DESC NULLS LAST` |
 | `k nulls first`, may be `None` | `k ASC NULLS FIRST` | `k ASC` | `k ASC NULLS FIRST` |
 | `k desc nulls first`, may be `None` | `k DESC` | `k IS NULL DESC, k DESC` | `k DESC NULLS FIRST` |
-| never `None` | `k ASC` or `k DESC` | `k ASC` or `k DESC` | the forms above |
+| never `None` | `k ASC` or `k DESC` | `k ASC` or `k DESC` | the forms above, with the SQLite page exception below |
 
 A key is never `None` by its type: a field whose type has no `| None`, or an
 expression whose value cannot be `None`. It relies on the shape, so a field
@@ -3668,8 +3668,14 @@ target does; a `not_null` rule of
 [the query's own check](#the-rules-that-a-query-relies-on) finds them. A field
 is also never `None` where the query's own `where` has the top-level `and` test
 `k is not None`, itself or through a `let` name; this relies on nothing. Another
-test of the field, such as `k > 0`, does not count, and neither does the `where`
-of a relation that the query reads.
+test of the field, such as `k > 0`, does not count on PostgreSQL or MySQL,
+and neither does the `where` of a relation that the query reads.
+
+On a [SQLite project page](spec/sqlite-project-v1.md#sql) with `limit`,
+`order by k` can become `k ASC` when `k` cannot be `None` at that point.
+For example, `where k > 0` proves this even through a projection that renames
+`k`. An outer join can add missing rows again. When changing the access path
+could skip an error, the explicit placement stays.
 
 The plain order of such a key keeps an index usable on PostgreSQL and MySQL. A
 query that orders by a key that may be `None` and keeps few rows with `limit`

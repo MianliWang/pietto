@@ -20,7 +20,9 @@ pub enum NullOrderDialect {
     PostgreSql,
     /// NULL sorts as the least value, and only a key of its own places it.
     MySql,
-    /// The place is always written: DuckDB, whose own order is a setting, and SQLite.
+    /// A terminal SQLite order for which changing the access path preserves evaluation.
+    SqlitePage,
+    /// The place is always written, including inside a SQLite window.
     Written,
 }
 
@@ -92,7 +94,8 @@ pub const fn null_order_sql(
         NullOrderDialect::PostgreSql if !may_be_none || nulls_first == descending => {
             NullPlace::Native
         }
-        NullOrderDialect::PostgreSql | NullOrderDialect::Written => {
+        NullOrderDialect::SqlitePage if !may_be_none => NullPlace::Native,
+        NullOrderDialect::PostgreSql | NullOrderDialect::SqlitePage | NullOrderDialect::Written => {
             if nulls_first {
                 NullPlace::First
             } else {
@@ -271,7 +274,7 @@ mod tests {
 
     #[test]
     fn each_target_places_none_where_the_order_says() {
-        use NullOrderDialect::{MySql, PostgreSql, Written};
+        use NullOrderDialect::{MySql, PostgreSql, SqlitePage, Written};
         // (descending, nulls_first), then PostgreSQL's place, MySQL's test and the written place.
         for (descending, nulls_first, postgres, mysql, written) in [
             (false, false, "", Some(" IS NULL"), " NULLS LAST"),
@@ -284,7 +287,8 @@ mod tests {
             };
             assert_eq!(order(PostgreSql, true), (None, postgres));
             assert_eq!(order(MySql, true), (mysql, ""));
-            for dialect in [PostgreSql, MySql] {
+            assert_eq!(order(SqlitePage, true), (None, written));
+            for dialect in [PostgreSql, MySql, SqlitePage] {
                 assert_eq!(order(dialect, false), (None, ""));
             }
             for may_be_none in [true, false] {

@@ -231,6 +231,7 @@ fn select(value: &Value) -> SQLiteSelect {
         alone: false,
         order_by: arr(get(value, "order_by")).iter().map(key).collect(),
         page_by_key: false,
+        page_order: Vec::new(),
         limit: match get(value, "limit") {
             Value::Null => None,
             limit => Some(Arc::new(SQLiteLimit {
@@ -544,6 +545,7 @@ fn a_calendar_call_of_another_shape_breaks_the_rules() {
         alone: false,
         order_by: vec![],
         page_by_key: false,
+        page_order: Vec::new(),
         limit: None,
         subject: 0,
         source: 0,

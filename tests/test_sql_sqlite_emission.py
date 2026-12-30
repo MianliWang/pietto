@@ -520,6 +520,8 @@ def test_a_nested_operation_checks_each_operand_once(
         ("qty / -2 - 9000000000000000000", 1),
         ("qty / -1", 1),
         ("7 / (qty % 3)", 1),
+        ("7 / (month(o.day) % 13)", 0),
+        ("7 / (month(o.day) % 12)", 1),
         ("-qty", 1),
         ("len(o.region) + qty", 1),
     ],

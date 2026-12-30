@@ -1308,6 +1308,7 @@ fn _select(
         alone: false,
         order_by,
         page_by_key: false,
+        page_order: Vec::new(),
         limit,
         subject,
         source: builder.number(first.id()),

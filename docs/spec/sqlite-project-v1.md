@@ -869,6 +869,11 @@ writes `SUM(x)` where a proof excludes that, for a filtered or a window sum too:
 - The `limit` of a query that this one reads bounds the rows in the same way;
   where it suffices, the reader checks no key. So do the at most 2^48 rows of a
   SQLite table, for a range inside −32768 to 32767.
+- A plain `group by` on one table emits at most one row per key tuple.
+  For `Int` and `Bool` keys the product of their domain sizes bounds the
+  number of rows a direct reader can sum. Each nullable key adds one choice to
+  its own domain. For example, grouping by a nullable `Bool` can produce
+  three groups even with no declared unique key.
 
 Every other sum adds the high and the low 32 bits of the values apart, and
 joins the two where the total fits:
@@ -1118,6 +1123,8 @@ Only `/` has both tests, `%` has the second one and the other operations the
 first one. `abs(x)` is `ABS(x)`, which fails by itself. An operation that its
 operands' ranges prove has no test: `amount / 2`, `amount + 1` below the
 maximum, or `amount % k` where the `int_range` of `k` leaves out zero.
+For `amount` from 1 to 3, `amount % 4` equals `amount`, so `7 / (amount % 4)`
+needs no guard. With `amount % 3` the divisor can be zero and the guard stays.
 
 A nested operand runs its own test in the first read of the result, and the rest
 repeats it without the test. Where an operand holds both a test and an
@@ -1689,8 +1696,10 @@ verifier, and consumes `ProjectSQLPlan`).
   first table. For example, a sale looks up a group by `sales.cust == totals.cust`
   where `totals` groups by `cust` alone. With `unique(id)` on sales, the
   order `sales.id desc, totals.last` needs only `sales.id desc`. This applies
-  to plain inner integer lookups of a group, optionally preceded by lookups
-  of tables by single non-null keys. The statement must already rely on each
+  to a single table or to plain inner integer lookups of a group, optionally
+  preceded by lookups of tables by single non-null keys. Each omitted column
+  must still be read directly by an output. A hidden sort column retains its
+  access check. The statement must already rely on each
   table key so the file route checks it before execution. For example, if
   the two ordered columns are the only outputs, the full order can prove
   agreement without any key, and both columns stay in the SQL. The plan
@@ -1918,9 +1927,15 @@ verifier, and consumes `ProjectSQLPlan`).
   a JOIN or `qualify`, and a literal or a [value computed over
   aggregates](#outputs-computed-over-aggregates) in a relation with a
   `group by` or an aggregate.
-- Each order key ends with its direction and the place of NULL, `NULLS LAST`
-  or, for a key with `nulls first`, `NULLS FIRST`, a window's order keys
-  included ([one rule on every target](../language.md#the-place-of-none-in-an-order)).
+- Each order key has a direction and normally an explicit place for NULL,
+  `NULLS LAST` or `NULLS FIRST` ([one rule on every target](../language.md#the-place-of-none-in-an-order)).
+  On a final `order by` with `limit`, a key proved non-null can omit that
+  suffix. The proof can come from a field declaration, a required filter
+  or inner join test, or the value itself, such as `coalesce(note, "")`.
+  It follows fields through projections and stops where an outer join can
+  supply NULL. A later test can prove the field non-null again. The SQL
+  keeps explicit placement for windows, groups, `distinct` and expressions
+  whose checks a different scan could skip, even in an earlier relation.
 - A window is written inline in its result field. The compiler writes
   the uppercase function name and the arguments in order, including
   an explicit count or default. It writes `COUNT(*)` for `count()` and
@@ -2055,7 +2070,7 @@ about it.
 | Encoding | A database may be `UTF-16le`, and `PRAGMA encoding` reports it | Emission assumes UTF-8 (`client_encoding` `"UTF-8"`); execution checks `PRAGMA encoding` |
 | Identifier case | Every identifier, quoted or not, matches without ASCII case: `"a"` and `"A"` are one column, tables `IC` and `ic` one table | Columns that collide under ASCII case folding are refused (rule 31); the relation name must equal the connector's string exactly (rule 27); the SQL names only the relations `q0`, `q1`, ..., their columns `c0`, `c1`, ..., the aliases `s0`, `s1`, ... and qualified columns; `identifier_case` is not admitted |
 | JOIN keys and outer rows | A NULL matches another NULL only under `IS NOT DISTINCT FROM`. Outer joins supply NULLs for missing rows. A CROSS JOIN repeats each row for every row on the other side. | The native project cells check repeated keys, NULL keys, BINARY matches on NOCASE columns, Float keys and a Cartesian product. |
-| NULL order | Ascending order puts NULL first by default; explicit `NULLS FIRST` and `NULLS LAST` hold in all four combinations | An explicit NULLS clause after every key, in a window's `ORDER BY` too |
+| NULL order | Ascending order puts NULL first by default. Explicit `NULLS FIRST` and `NULLS LAST` hold in all four combinations. | Explicit placement, including in windows, except for proven non-null keys on [eligible pages](#sql) |
 | `row_number`, and a `ROWS` frame, among peers | Which of two peers in a window's order gets the lower number, and which of them a `ROWS` frame takes, is not determined, as on PostgreSQL (*inferred*) | Written as the language states it; the native cells give `row_number` an order without peers, and each `ROWS` frame an order by a unique key or the whole partition |
 | `-0.0` | A `REAL` column stores `-0.0` as `0.0`, of a `STRICT` table or another. A bound `-0.0` keeps its sign as a value, also through `abs`, and loses it when cast to text; `GROUP BY` puts both zeros in one group and keeps the first; `count(distinct ...)` counts them once | No stored value is a negative zero, but a computed one can be. A projected `Float` parameter returns `-0.0` as Pietto's value does; `count_distinct` counts the two zero encodings once, and a group key, a DISTINCT value and a `min` or `max` are written `<value> + 0e0`, which is `0.0` for either ([one zero](../language.md#one-zero)). The `ABS(x) + 0.0` lowering produces positive zero for either input sign |
 | `Bool` | An `INTEGER` column stores 2 and -1, and one declared `BOOLEAN` too | Emission assumes 0 and 1 (`bool01`, `row_domain_matches`); execution checks each value |

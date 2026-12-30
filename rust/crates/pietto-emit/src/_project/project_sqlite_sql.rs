@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{LiteralValue, SetOperationKind};
+use pietto_project_core::_project::project_ir_relational_properties::ProjectIRFactProvenance as Proof;
 use pietto_semantic::semantic::catalog::DURATION_UNITS;
 use pietto_semantic::semantic::times::MAX_DURATION;
 use pietto_sql::sql::failures::DURATION_OVERFLOW;
@@ -827,6 +828,9 @@ pub struct SQLiteSelect {
     pub order_by: Vec<Arc<SQLiteKey>>,
     /// The first column alone orders the page. Keep all the keys for planning.
     pub page_by_key: bool,
+    /// Provenance for each non-null order key on a page where choosing a
+    /// different access path preserves failures. Empty without this proof.
+    pub page_order: Vec<Proof>,
     pub limit: Option<Arc<SQLiteLimit>>,
     pub subject: Subject,
     pub source: Subject,
@@ -1013,8 +1017,8 @@ impl SQLiteSelect {
     }
 
     /// The table keys that make the first ORDER BY column sufficient for a page
-    /// ending in an inner lookup of one group. Return them in FROM order so the
-    /// caller can check each against the statement's actual premises.
+    /// of a table or its inner lookups ending in one group. Return them in
+    /// FROM order to check each against the statement's actual premises.
     #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
     pub(super) fn page_keys(&self, int: impl Fn(&SQLiteColumn) -> bool) -> Option<Vec<usize>> {
         fn plain(node: &SQLiteExpression) -> bool {
@@ -1035,12 +1039,6 @@ impl SQLiteSelect {
             || self.distinct.is_some()
             || wrapped(self)
             || !self.per_row()
-            || self.joins.is_empty()
-            || self
-                .order_by
-                .iter()
-                .skip(1)
-                .any(|key| !matches!(self.key(key), E::SQLiteColumn(c) if !c.converts()))
         {
             return None;
         }
@@ -1051,7 +1049,27 @@ impl SQLiteSelect {
         if key.input != 0 || !int(key) || !unique(key) {
             return None;
         }
+        // Never remove the only physical read of a column. A hidden tie
+        // breaker has the same access obligations as a selected column.
+        let selected: BTreeSet<_> = self
+            .results
+            .iter()
+            .filter_map(|result| match &result.value {
+                E::SQLiteColumn(c) => Some((c.input, c.field)),
+                _ => None,
+            })
+            .collect();
+        if !self.order_by.iter().skip(1).all(|key| {
+            matches!(self.key(key), E::SQLiteColumn(c)
+                if !c.converts() && selected.contains(&(c.input, c.field)))
+        }) {
+            return None;
+        }
         let mut keys = vec![usize::try_from(key.field).ok()?];
+        if self.joins.is_empty() {
+            return (self.reads.is_empty() && self.roots().iter().all(planning::page_value))
+                .then_some(keys);
+        }
         for (alias, join) in (1..).zip(&self.joins) {
             let E::SQLiteComparison(test) = join.on.as_ref()? else {
                 return None;
@@ -5357,7 +5375,7 @@ impl Renderer<'_> {
         } else if function == "string_agg" {
             self.emit(", ", "syntax", "separator", n.subject);
             self.value(n.second_argument.as_ref().expect("delimiter"), false);
-            self.keys("ORDER BY", &n.order_by, n.subject, " ");
+            self.keys("ORDER BY", &n.order_by, n.subject, " ", &[]);
         } else if sql == "STRING_AGG"
             && let Some(argument) = &n.argument
         {
@@ -5455,9 +5473,9 @@ impl Renderer<'_> {
             .into_iter()
             .filter(|at| *at == 0)
             .collect();
-        self.keys("PARTITION BY", &n.partition_by, n.subject, "");
+        self.keys("PARTITION BY", &n.partition_by, n.subject, "", &[]);
         let lead = if n.partition_by.is_empty() { "" } else { " " };
-        self.keys("ORDER BY", &n.order_by, n.subject, lead);
+        self.keys("ORDER BY", &n.order_by, n.subject, lead, &[]);
         self.plain = plain;
         let lead = if n.partition_by.is_empty() && n.order_by.is_empty() {
             ""
@@ -5508,7 +5526,14 @@ impl Renderer<'_> {
         mixed(self.tree, &self.materialized, self.at(), &keys, early)
     }
 
-    fn keys(&mut self, clause: &str, items: &[Arc<SQLiteKey>], owner: Subject, lead: &str) {
+    fn keys(
+        &mut self,
+        clause: &str,
+        items: &[Arc<SQLiteKey>],
+        owner: Subject,
+        lead: &str,
+        page_order: &[Proof],
+    ) {
         for (position, key) in items.iter().enumerate() {
             if position == 0 {
                 self.emit(&format!("{lead}{clause} "), "syntax", "clause", owner);
@@ -5516,8 +5541,12 @@ impl Renderer<'_> {
                 self.emit(", ", "syntax", "separator", key.subject);
             }
             let direction = key.descending.map(|descending| {
-                let place =
-                    null_order_sql(NullOrderDialect::Written, descending, key.nulls_first, true);
+                let place = null_order_sql(
+                    NullOrderDialect::SqlitePage,
+                    descending,
+                    key.nulls_first,
+                    matches!(page_order.get(position), None | Some(Proof::Unknown)),
+                );
                 let word = if descending { " DESC" } else { " ASC" };
                 format!("{word}{}", place.suffix())
             });
@@ -6538,7 +6567,7 @@ impl<'a> Renderer<'a> {
             }
             for (n, name) in picks.values() {
                 r.emit(", ROW_NUMBER() OVER (", "syntax", "function", n.subject);
-                r.keys("PARTITION BY", &group_by, n.subject, "");
+                r.keys("PARTITION BY", &group_by, n.subject, "", &[]);
                 let mut keys = n.order_by.clone();
                 if n.function == "last" {
                     for key in &mut keys {
@@ -6552,6 +6581,7 @@ impl<'a> Renderer<'a> {
                     &keys,
                     n.subject,
                     if group_by.is_empty() { "" } else { " " },
+                    &[],
                 );
                 r.emit(") AS ", "syntax", "alias", n.subject);
                 r.emit(name, "identifier", "alias", n.subject);
@@ -6606,7 +6636,7 @@ impl<'a> Renderer<'a> {
             r.emit(&quoted("s0"), "identifier", "alias", ast.source);
         }
         r.apart = r.apart(&group_by.iter().collect::<Vec<_>>(), false);
-        r.keys("GROUP BY", &group_by, ast.subject, " ");
+        r.keys("GROUP BY", &group_by, ast.subject, " ", &[]);
         if let Some(having) = &ast.having {
             r.emit(" HAVING ", "syntax", "clause", ast.subject);
             // SQLite moves no term with an aggregate, and each group has a row. A key can hold a
@@ -6664,7 +6694,7 @@ impl<'a> Renderer<'a> {
             }
             order = std::slice::from_ref(first);
         }
-        r.keys("ORDER BY", order, ast.subject, " ");
+        r.keys("ORDER BY", order, ast.subject, " ", &ast.page_order);
         if let Some(limit) = &ast.limit {
             r.emit(" LIMIT ", "syntax", "clause", limit.subject);
             r.count(&limit.value, "limit", limit.subject);
@@ -6733,6 +6763,7 @@ mod tests {
             alone: false,
             order_by: Vec::new(),
             page_by_key: false,
+            page_order: Vec::new(),
             limit: None,
             subject: 0,
             source: 0,
