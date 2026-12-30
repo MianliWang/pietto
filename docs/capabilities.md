@@ -9,7 +9,8 @@ examples. Combining two supported forms can require additional evidence.
 
 A local build after 0.2.9 also supports [offline warehouse SQL](spec/warehouse-sql-v1.md)
 in files and schema 2 projects. Snowflake, BigQuery, Trino and Redshift
-accept a read-only subset. No live execution or result reading is available
+accept a read-only subset including bounded integer arithmetic and
+ordered ranking windows. No live execution or result reading is available
 for those targets. The four-engine tables below describe the other targets.
 
 ## Choose an entry point

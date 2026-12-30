@@ -40,7 +40,7 @@ separately on Linux.
 
 | Work | Scope and limits |
 | --- | --- |
-| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile an offline subset in files and projects. No live service has been qualified. |
+| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile a subset that includes bounded integer expressions and ranking windows. The checks run offline. No live service has been qualified. |
 | Model requests | An [MCP server](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) can accept structured filters, grouping, sorting, limits and cursors over authorized fields. SQL stays hidden by default. |
 | Recursive queries | [Distinct reachability](language.md#recursive-relation-lets) over integer edges keeps one row per vertex. For bounded paths use `union all limit`. |
 | Cross-database reports | [Plan and verify](../tools/pietto-review/FEDERATION.md) against provider snapshots and policy evidence offline. The tool cannot move data or create a coordinated snapshot. |

@@ -7,7 +7,7 @@ use crate::sql::relations::{_relation_dependencies, Relations, measure_apart};
 use pietto_ir::ir::model::{
     DefinitionIR, ExpressionIR as E, FieldRefIR, FileRelationsIR, JoinKindIR, NullabilityIR,
     OrderDirectionIR, RelationIR, RowSchemaIR, ScriptIR, SourceIR, StaticValue, SymbolId,
-    TypeKindIR, TypeRefIR,
+    SymbolNamespace, TypeKindIR, TypeRefIR,
 };
 use pietto_semantic::semantic::window_stages::is_window_stage;
 use std::collections::HashMap;
@@ -91,6 +91,17 @@ impl Columns<'_> {
             E::BetweenIR(b) => self
                 .expr(&b.value, next)?
                 .between(self.expr(&b.lower, next)?, self.expr(&b.upper, next)?),
+            E::CallIR(c)
+                if c.callee == "coalesce"
+                    && c.callee_symbol.as_deref().is_some_and(|s| {
+                        s.namespace == SymbolNamespace::Callable && s.name == "coalesce"
+                    }) =>
+            {
+                let [value, fallback] = c.arguments.as_slice() else {
+                    return Err("Expected two coalesce arguments.");
+                };
+                self.expr(value, next)?.fill_int(self.expr(fallback, next)?)
+            }
             E::ConditionalIR(c) => self.expr(&c.condition, next)?.choose(
                 self.expr(&c.when_true, next)?,
                 self.expr(&c.when_false, next)?,
@@ -124,6 +135,35 @@ impl Columns<'_> {
                     _ => return Err("Expected at most one aggregate argument."),
                 };
                 Expr::aggregate(&a.function, arg)
+            }
+            E::WindowCallIR(w)
+                if depth == 0
+                    && w.identity.namespace.is_empty()
+                    && w.arguments.is_empty()
+                    && w.named_use.is_none()
+                    && w.spec.frame.is_none()
+                    && w.null_treatment.is_none()
+                    && w.nth_direction.is_none() =>
+            {
+                let partition = w
+                    .spec
+                    .partition_by
+                    .iter()
+                    .map(|key| self.expr(key, next))
+                    .collect::<Result<_>>()?;
+                let order = w
+                    .spec
+                    .order_by
+                    .iter()
+                    .map(|key| {
+                        Ok(Order {
+                            expr: self.expr(&key.expression, next)?,
+                            descending: key.direction == OrderDirectionIR::Desc,
+                            nulls_first: key.nulls_first,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Expr::ranking(&w.identity.name, partition, order)
             }
             _ => Err("This expression has no exact warehouse lowering."),
         }
@@ -170,7 +210,7 @@ fn select(
         || r.qualify.is_some()
         || !r.named_windows.is_empty()
     {
-        return Err("Expected one SELECT without sets, grouping sets or windows.");
+        return Err("Expected one SELECT without sets, grouping sets, QUALIFY or named windows.");
     }
     let mut cols = Columns {
         inputs: Vec::new(),

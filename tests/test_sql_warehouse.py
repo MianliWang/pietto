@@ -12,9 +12,10 @@ from typing import Any, TypedDict
 import pytest
 
 from _pietto_cli_public import emit_sql, run
+from _pietto_repo_facts import REPOSITORY_FACTS
 from pietto import compiler, execution
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "projects" / "bigquery"
+EXAMPLE = REPOSITORY_FACTS.root / "examples" / "projects" / "bigquery"
 TARGETS = ("bigquery", "snowflake", "trino", "redshift")
 STORAGE = {
     "bigquery": ("INT64", "STRING", "BOOL"),
@@ -37,13 +38,15 @@ def local_table(target: str) -> str:
 
 def project(root: Path, target: str, namespace: str = "main") -> dict[str, Any]:
     """The example with its connector and physical types chosen independently."""
-    (root / "pietto.toml").write_bytes((EXAMPLE / "pietto.toml").read_bytes())
-    text = (EXAMPLE / "sales.pietto").read_text(encoding="utf-8")
+    (root / "pietto.toml").write_bytes(
+        REPOSITORY_FACTS.text(EXAMPLE / "pietto.toml").encode()
+    )
+    text = REPOSITORY_FACTS.text(EXAMPLE / "sales.pietto")
     source = text.replace("bigquery.table", target + ".table").replace(
         "example-project.shop", namespace
     )
     (root / "sales.pietto").write_text(source, encoding="utf-8")
-    doc = json.loads((EXAMPLE / "contract.json").read_bytes())
+    doc = json.loads(REPOSITORY_FACTS.text(EXAMPLE / "contract.json"))
     doc["target"]["family"] = target
     [table] = doc["sources"]
     table["relation"]["namespace"] = namespace
@@ -388,6 +391,305 @@ query totals:
             db.execute(f"DELETE FROM {table}")
             db.executemany(f"INSERT INTO {table} VALUES (?)", [(x,) for x in values])
             assert db.execute(sql).fetchall() == [(total,)]
+    # Change only the input to SUM. Its widening and final range check
+    # must survive both extremes of the conditional's domain.
+    low, high = -(2**63), 2**63 - 1
+    expr = f"sum({low} if active else {high})"
+    src.write_text(text.replace("sum(amount)", expr), encoding="utf-8")
+    result = compiler.compile_sql(tmp_path, **selection_args)
+    assert result.status == "VERIFIED", result.document
+    [conditional] = run("emit-sql", src, "--dialect", target, "--format", "json").json[
+        "artifacts"
+    ]
+    quote = "`" if target == "bigquery" else '"'
+    flag = f"t0.{quote}active{quote}"
+    case = (
+        f"(CASE WHEN {flag} THEN CAST('{low}' AS {STORAGE[target][0]}) ELSE {high} END)"
+    )
+    assert (
+        conditional["sql"]
+        == json.loads(result.document)["sql"]
+        == sql.replace(f"t0.{quote}amount{quote}", case)
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_integer_cases_keep_all_groups_and_nullable_arithmetic(
+    tmp_path: Path, target: str
+) -> None:
+    mapping = project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    src.write_text(
+        header
+        + """
+query totals:
+    from sales
+    select total = sum(7 if active else -2)
+
+query by_id:
+    from sales
+    group by id
+    select id, n = sum(1 if active else 0), total = sum(7 if active else -2)
+    order by id
+
+query arithmetic:
+    from sales
+    let quantity = amount
+    select:
+        id
+        filled = coalesce(quantity, -33)
+        written = amount if amount is not None else -33
+        nullable_zero = amount * 0
+        scaled = (1 if active else -2) * 2147483647 - 5 + 2
+        endpoint = 9223372036854775806 + 1
+
+query unmatched:
+    let copy = sales
+    from sales
+    left join copy on sales.amount == copy.id
+    select id = sales.id, other = coalesce(copy.id, -99)
+""",
+        encoding="utf-8",
+    )
+    for field in mapping["sources"][0]["fields"]:
+        field["column"] = "raw_" + field["name"]
+    contract(tmp_path, mapping)
+    single = run("emit-sql", src, "--dialect", target, "--format", "json")
+    assert single.code == 0, single.json
+    batch = compiler.compile_all_sql(
+        tmp_path, dialect=target, emission_contract="contract.json"
+    )
+    assert batch.status == "VERIFIED", batch.document
+    plans = {
+        i["owner"]["name"]: i["document"] for i in json.loads(batch.document)["items"]
+    }
+    assert [c["nullable"] for c in plans["arithmetic"]["columns"]] == [
+        False,
+        False,
+        True,
+        True,
+        False,
+        False,
+    ]
+    assert not plans["unmatched"]["columns"][1]["nullable"]
+    files = {a["name"]: a["sql"] for a in single.json["artifacts"]}
+    assert (
+        files.keys() == plans.keys() == {"totals", "by_id", "arithmetic", "unmatched"}
+    )
+    for statements, prefix in (
+        (files, ""),
+        ({n: d["sql"] for n, d in plans.items()}, "raw_"),
+    ):
+        assert "SUM(CAST((CASE WHEN " in statements["totals"]
+        with closing(sqlite3.connect(":memory:")) as db:
+            table = local_table(target)
+            db.execute(
+                f"CREATE TABLE {table} ({prefix}id INTEGER, {prefix}amount INTEGER, {prefix}active INTEGER)"
+            )
+            assert db.execute(statements["totals"]).fetchall() == [(0,)]
+            rows = [
+                (1, None, False),
+                (1, 2, False),
+                (2, -(2**63), True),
+                (2, 2**63 - 1, False),
+            ]
+            db.executemany(f"INSERT INTO {table} VALUES (?,?,?)", rows)
+            assert db.execute(statements["totals"]).fetchall() == [(1,)]
+            assert db.execute(statements["by_id"]).fetchall() == [(1, 0, -4), (2, 1, 5)]
+            assert Counter(db.execute(statements["unmatched"])) == Counter(
+                [(1, -99), (1, 2), (1, 2), (2, -99), (2, -99)]
+            )
+            expected = []
+            for key, amount, active in rows:
+                filled = amount if amount is not None else -33
+                scaled = (1 if active else -2) * 2147483647 - 3
+                expected.append(
+                    (
+                        key,
+                        filled,
+                        filled,
+                        None if amount is None else 0,
+                        scaled,
+                        2**63 - 1,
+                    )
+                )
+            assert Counter(db.execute(statements["arithmetic"])) == Counter(expected)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_ordered_windows_keep_ties_and_use_the_verified_input_columns(
+    tmp_path: Path, target: str
+) -> None:
+    mapping = project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    header = header.replace(
+        "    active: Bool", "    active: Bool\n    sale_key = unique(id)"
+    )
+    text = (
+        header
+        + """
+query positions:
+    from sales
+    select:
+        id
+        seq = row_number() window(partition by active order by amount desc nulls first, id)
+        dense = dense_rank() window(partition by active order by amount desc nulls first)
+    order by id
+
+query text_positions:
+    from sales
+    select:
+        seq = row_number() window(partition by region order by id)
+        dense = dense_rank() window(order by region)
+
+query matched:
+    let copy = sales
+    from sales
+    left join copy on sales.amount == copy.id
+    select:
+        sale_id = sales.id
+        seq = row_number() window(partition by copy.active order by copy.amount desc nulls first, sales.id)
+        dense = dense_rank() window(partition by sales.active order by sales.amount desc nulls first)
+        filled = coalesce(copy.id, -33)
+    order by sale_id
+"""
+    )
+    src.write_text(text, encoding="utf-8")
+    out = run("emit-sql", src, "--dialect", target, "--format", "json")
+    assert out.code == 0, out.json
+    files = {a["name"]: a["sql"] for a in out.json["artifacts"]}
+    assert files["text_positions"].count(BINARY[target]) == 2
+    mapping["sources"][0]["fields"][2]["column"] = "revenue"
+    contract(tmp_path, mapping)
+    result = compiler.compile_sql(tmp_path, **selection(target, "positions"))
+    assert result.status == "VERIFIED", result.document
+    doc = json.loads(result.document)
+    assert doc["sql"] == files["positions"].replace("amount", "revenue")
+    assert all(
+        not c["nullable"] and c["logical_type"]["name"] == "Int" for c in doc["columns"]
+    )
+    assert doc["sql"].count(" DESC NULLS FIRST") == 2
+    matched = compiler.compile_sql(tmp_path, **selection(target, "matched"))
+    assert matched.status == "VERIFIED", matched.document
+    joined = json.loads(matched.document)["sql"]
+    assert joined == files["matched"].replace("amount", "revenue")
+    lineage = json.loads(
+        compiler.lineage(project=tmp_path, emission_contract="contract.json")
+    )
+    [relation] = [r for r in lineage["relations"] if r["name"] == "matched"]
+    assert [
+        (r["role"], r["leaf"]["physical"]["column"])
+        for r in relation["outputs"][1]["rows"]
+    ] == [
+        ("window_partition", "active"),
+        ("window_order", "revenue"),
+        ("window_order", "id"),
+    ]
+    with closing(sqlite3.connect(":memory:")) as db:
+        table = local_table(target)
+        db.execute(
+            f"CREATE TABLE {table} (id INTEGER, revenue INTEGER, active INTEGER)"
+        )
+        db.executemany(
+            f"INSERT INTO {table} VALUES (?,?,?)",
+            [(5, None, 1), (4, 8, 0), (1, 2, 1), (2, 8, 1), (3, 8, 1)],
+        )
+        assert db.execute(doc["sql"]).fetchall() == [
+            (1, 4, 3),
+            (2, 2, 2),
+            (3, 3, 2),
+            (4, 1, 1),
+            (5, 1, 1),
+        ]
+        # The partition and first ordering key of seq come from the
+        # optional copy. Its NULL-extended rows share a partition.
+        db.execute(f"DELETE FROM {table}")
+        db.executemany(
+            f"INSERT INTO {table} VALUES (?,?,?)",
+            [(1, None, 1), (2, 3, 1), (3, 2, 0), (4, 3, 0), (5, 9, 0), (6, 1, 1)],
+        )
+        assert db.execute(joined).fetchall() == [
+            (1, 1, 1, -33),
+            (2, 1, 2, 3),
+            (3, 2, 3, 2),
+            (4, 2, 2, 3),
+            (5, 2, 1, -33),
+            (6, 1, 3, 1),
+        ]
+    # Omitting only the tie breaker changes which visible id gets each number.
+    src.write_text(
+        text.split("query text_positions:")[0].replace("first, id)", "first)"),
+        encoding="utf-8",
+    )
+    ambiguous = run("emit-sql", src, "--dialect", target, "--format", "json")
+    assert "PIE-S2389" in ambiguous.codes and not ambiguous.json["artifacts"]
+    refused = compiler.compile_sql(tmp_path, **selection(target, "positions"))
+    assert refused.status == "BLOCKED"
+    assert "PIE-S2389" in [
+        d["code"] for d in json.loads(refused.document)["diagnostics"]
+    ]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_rank_uses_input_cardinality_before_join_and_page_limits(
+    tmp_path: Path, target: str
+) -> None:
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    limited = """table limited:
+    from sales
+    select id, amount
+    order by id, amount
+    limit 10
+
+"""
+    query = """query recent:
+    from limited
+    select id, pos = rank() window(order by amount)
+    order by pos, id
+"""
+    for source, bounded in (
+        (limited + query, True),
+        (query.replace("from limited", "from sales") + "    limit 10\n", False),
+        (
+            limited
+            + """query recent:
+    from limited
+    cross join sales
+    select sale_id = limited.id, pos = rank() window(order by limited.amount)
+    order by pos, sale_id
+""",
+            False,
+        ),
+    ):
+        src.write_text(header + source, encoding="utf-8")
+        out = run("emit-sql", src, "--dialect", target, "--format", "json")
+        result = compiler.compile_sql(tmp_path, **selection(target))
+        doc = json.loads(result.document)
+        if target == "redshift" and not bounded:
+            assert out.code == 1 and "recent" not in {
+                a["name"] for a in out.json["artifacts"]
+            }
+            assert result.status == "BLOCKED" and doc["artifact"] is None
+            assert "Redshift RANK" in doc["blockers"][0]["suggestion"]
+            continue
+        assert out.code == 0, out.json
+        assert result.status == "VERIFIED", doc
+        assert doc["sql"] == next(
+            a["sql"] for a in out.json["artifacts"] if a["name"] == "recent"
+        )
+        assert doc["sql"].count("RANK() OVER (ORDER BY ") == 1
+        if bounded:
+            with closing(sqlite3.connect(":memory:")) as db:
+                table = local_table(target)
+                db.execute(f"CREATE TABLE {table} (id INTEGER, amount INTEGER)")
+                db.executemany(
+                    f"INSERT INTO {table} VALUES (?,?)", [(3, None), (2, 5), (1, 5)]
+                )
+                assert db.execute(doc["sql"]).fetchall() == [(1, 1), (2, 1), (3, 3)]
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -449,6 +751,22 @@ def test_unsupported_warehouse_shapes_have_no_statement(
     top = src.read_text(encoding="utf-8").split("query recent:")[0] + "query recent:\n"
     for body in (
         "from sales\nselect:\n    calculated_sum = sum(amount * 2)",
+        "from sales\nselect n = sum(id if active else 0)",
+        "from sales\nselect n = sum(1 if not active else 0)",
+        "from sales\nselect n = coalesce(amount, id)",
+        "from sales\nselect n = coalesce(amount, id, 0)",
+        "from sales\nselect n = coalesce(amount * 0, 1)",
+        "from sales\nselect n = id * -1",
+        "from sales\nselect n = 0 - id",
+        "from sales\nselect n = (id + 1) - 1",
+        "from sales\nselect n = (9223372036854775807 + 1) * 0",
+        "from sales\nselect n = (-9223372036854775808 - 1) + 1",
+        "from sales\nselect n = (2 if active else 1) * 4611686018427387904",
+        "from sales\nselect n = count() + 1",
+        "from sales\nselect n = lag(id) window(order by id)",
+        "from sales\nselect n = dense_rank() window(order by id * 0)",
+        "from sales\nlet w = window(order by id)\nselect n = dense_rank() window w",
+        "from sales\nselect n = row_number() window(order by id)\nqualify n == 1",
         "from sales\nwhere id in (amount, 3)\nselect id",
         "from sales\nselect:\n    n = id + 1",
         "let s = sales\nfrom sales\nleft join s on s.id > sales.id\nselect sales.id",

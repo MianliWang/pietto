@@ -110,6 +110,16 @@ or service settings offline.
   A conditional such as `1 if active else 0` needs a Boolean test and
   two results of the same type. Use signed 64-bit integers, exact
   decimals within the limits above, Booleans and short text literals.
+- Use `coalesce(amount, 0)` with an integer column and an integer
+  constant. It fills NULLs, including those introduced by an outer
+  join. The project reports a non-null result even when an equivalent
+  conditional has a conservatively nullable type.
+- For integer `+`, `-` and `*`, every intermediate result must fit
+  signed 64 bits. The compiler checks ranges from integer constants
+  and conditional branches, treating a column as the full integer
+  domain. `(7 if active else -2) * 100` is admitted. `id + 1` and
+  `(id + 1) - 1` are refused because the first addition can overflow.
+  Multiplying a nullable integer by zero still gives NULL on a NULL row.
 - Compare a `Date` column to an ISO date such as `sold <= "2024-02-29"`.
   The SQL specifies the [Snowflake date format](https://docs.snowflake.com/en/sql-reference/functions/to_date)
   or uses a [typed DATE literal](https://trino.io/docs/current/language/types.html#date).
@@ -124,12 +134,13 @@ or service settings offline.
   A self-join keeps separate bindings for the two uses of the table.
 - Group by columns. Use `count()`, `count(field)`, single-argument
   `count_distinct`, `min` and `max` of integers, specified decimals or dates,
-  and [integer totals](#integer-totals) over direct columns.
+  and [integer totals](#integer-totals) over columns or conditional weights.
   An explicit-module project also admits `select distinct`. With text,
   use an ungrouped projection of columns for this operation.
 - Sort by fields or projected names. SQL spells out the position of
   NULLs. Sort on enough keys to resolve ties when taking a page.
   Use a constant `limit` of at most 2,147,483,647.
+- Project [ranking windows](#ranking-windows) over ordered columns.
 - A reader of an earlier relation uses a CTE. A statement has at most
   64 steps, 32 joins and 1,024 projections per step, and at most 1,000,000
   bytes of SQL. Expression and project limits can cause an earlier refusal.
@@ -168,8 +179,10 @@ The four offline targets refuse table-backed recursion.
 
 ## Integer totals
 
-For `total = sum(amount)` over a direct `Int` column, an empty input or
-all-NULL input gives zero. As for `count()`, require at most
+Use `total = sum(amount)` over a direct `Int` column or
+`paid = sum(1 if active else 0)` with a Boolean column and two
+integer constants. The latter keeps groups in which no row is active.
+An empty input or all-NULL input gives zero. As for `count()`, require at most
 9,223,372,036,854,775,807 rows per group, including any fan-out. Under
 that premise even the sum of absolute values fits in 38 decimal digits.
 The compiler widens before summing, so cancellation cannot overflow an
@@ -187,13 +200,35 @@ dropped by `having` or `limit`.
   by one for an in-range total and [by zero](https://docs.snowflake.com/en/sql-reference/functions/div0)
   for an out-of-range total, then returns `NUMBER(19,0)`.
 
+## Ranking windows
+
+Select `row_number()`, `rank()` or `dense_rank()` with an inline
+`window(...)`. Order by one or more columns and optionally partition
+by columns. The [usual tie rules](../language.md#rows-that-tie-in-an-order)
+apply. For example, with a unique `id`, use
+`seq = row_number() window(partition by region order by amount desc, id)`.
+To give equal amounts the same rank, leave `id` out and use
+`place = dense_rank() window(partition by region order by amount desc)`.
+Text keys use the same UTF-8 bytes as the final sort. The window order
+does not order the result. Add `order by` to the query when needed.
+
+Keep partition sizes within signed 64-bit range.
+[Redshift RANK](https://docs.aws.amazon.com/redshift/latest/dg/r_WF_RANK.html)
+returns a signed 32-bit integer. For this function on Redshift, the
+compiler requires proof of at most 2,147,483,647 input rows. Use literal
+rows, an earlier relation with a constant `limit`, or a single total.
+Another join can multiply the input and discards the bound. A `limit`
+on the ranking query itself applies too late. This narrower bound does
+not apply to `row_number()` or `dense_rank()`.
+
 ## Limits and artifacts
 
 Use `--literal-policy preserve` with the default `--rewrite-rules v2` or
 `off`. SQL and the echoed inputs can contain sensitive values. Keep them
 within the same access boundary as the project. Unsupported forms include
-bind slots, arithmetic with unproved ranges, sums of computed or
-decimal values, windows, ASOF, source-backed recursion and authored set
+bind slots, arithmetic with unproved ranges, sums of other computed or
+decimal values, named windows, window frames, navigation, `qualify`,
+ASOF, source-backed recursion and authored set
 operations. The compiler refuses these shapes
 without emitting a statement for the refused owner. Data-rule SQL and
 `emit-change` are unavailable for these targets.
@@ -216,6 +251,16 @@ A batch contains the corresponding single-owner documents. Select
 modes, CLI and Python, requests, refusals and physical mappings.
 The portable numeric subset also runs unchanged against local SQLite,
 including NULLs, duplicate matches, joins and aggregate results.
+From the repository root with the checkout's wheel installed, run
+`python -I scripts/verify_warehouse_sql.py` to compare both compilation
+paths and check conditional totals, arithmetic, integer defaults and
+rankings against a Python calculation. Use `--dialect redshift` for one
+target. The script requires an offline result for each statement in
+source order. It runs the emitted SQL unchanged in memory, using only
+synthetic data. The default covers zero to four rows, and `--max-rows 6`
+also exercises the five-row limit before ranking. It cannot check
+server parsing or vendor overflow behavior.
+
 An offline cross-check parsed each dialect with SQLGlot 30.41.0 and
 ran adapted statements locally on DuckDB 2.0.1. It compared results
 with independent Python calculations for 1,536 query cases and 3,400

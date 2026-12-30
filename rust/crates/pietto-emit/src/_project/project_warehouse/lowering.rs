@@ -4,12 +4,16 @@
 use super::super::project_sql_emission_contract::site_block;
 use super::{Arc, Ast, E, HashMap, Kind, Plan, Ref, Select, Tables};
 use pietto_ast::ast_nodes::{AuthoredJoinKind as J, Expr as Syntax, LiteralValue};
+use pietto_ir::ir::model::SymbolNamespace;
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLDefinition as Definition, ProjectSQLPlanRefKind as Tag,
 };
 use pietto_plan::_project::project_sql_plan_aggregation::{aggregate_call, filtered_function};
 use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLStageKind as Stage;
 use pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinRows as Rows;
+use pietto_plan::_project::project_sql_plan_windows::ProjectSQLWindow;
+use pietto_project_core::_project::window_semantics::WindowDependencyRole as Role;
+use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as Frame;
 use pietto_semantic::semantic::aggregates::callee_name;
 use pietto_sql::sql::warehouse::{Expr, Input, Join, JoinKind, Order, Result};
 use std::collections::HashSet;
@@ -60,6 +64,8 @@ impl Scope<'_> {
             Tag::ResultPort => &at!(result_ports).source,
             Tag::Projection => &at!(projections).expression,
             Tag::AggregateProjection => &at!(aggregate_projections).input,
+            Tag::WindowProjection => &at!(window_projections).input,
+            Tag::Window => return self.ranking(at!(windows), next),
             Tag::GroupKey => &at!(group_keys).input,
             Tag::LetValue => &at!(let_values).expression,
             Tag::JoinPort => &at!(join_ports).source,
@@ -168,6 +174,18 @@ impl Scope<'_> {
                             .resolve(&v.value, next)?
                             .between(self.resolve(&v.lower, next)?, self.resolve(&v.upper, next)?);
                     }
+                    E::ProjectSQLScalarCall(v)
+                        if v.callee_symbol.namespace == SymbolNamespace::Callable
+                            && v.callee_symbol.name == "coalesce"
+                            && callee_name(self.ast, v.expression) == "coalesce" =>
+                    {
+                        let [value, fallback] = v.arguments.as_slice() else {
+                            return Err(UNSUPPORTED);
+                        };
+                        return self
+                            .resolve(value, next)?
+                            .fill_int(self.resolve(fallback, next)?);
+                    }
                     E::ProjectSQLConditional(v) => {
                         return self.resolve(&v.condition, next)?.choose(
                             self.resolve(&v.when_true, next)?,
@@ -234,6 +252,61 @@ impl Scope<'_> {
             _ => return Err(MISSING),
         };
         self.resolve(read, next)
+    }
+
+    fn ranking(&mut self, window: &ProjectSQLWindow, depth: usize) -> Result<Expr> {
+        let p = self.plan;
+        let policy = p
+            .window_policies
+            .get(pos(&window.policy)?)
+            .filter(|v| {
+                Arc::ptr_eq(&v.r#ref, &window.policy) && Arc::ptr_eq(&v.window, &window.r#ref)
+            })
+            .ok_or(MISSING)?;
+        if !window.function.namespace.is_empty()
+            || !window.arguments.is_empty()
+            || policy.named_use.is_some()
+            || policy
+                .namespace
+                .as_ref()
+                .is_some_and(|n| !n.declarations.is_empty())
+            || !matches!(
+                policy.specification.frame,
+                Frame::ValidatedFrameNotApplicable(_)
+            )
+        {
+            return Err(UNSUPPORTED);
+        }
+        // Take the ports of this exact occurrence, not the spelling of a
+        // key, which can occur on both sides of a self-join.
+        let mut partition = Vec::new();
+        let mut order = Vec::new();
+        for id in &window.uses {
+            let item = p
+                .window_uses
+                .get(pos(id)?)
+                .filter(|v| Arc::ptr_eq(&v.r#ref, id) && Arc::ptr_eq(&v.window, &window.r#ref))
+                .ok_or(MISSING)?;
+            match item.role {
+                Role::RelationInput if item.input.is_none() => {}
+                Role::WindowPartition if item.role_position == partition.len() as i64 => {
+                    partition.push(self.resolve(item.input.as_ref().ok_or(MISSING)?, depth)?);
+                }
+                Role::WindowOrder if item.role_position == order.len() as i64 => {
+                    let key = policy.orders.get(order.len()).ok_or(MISSING)?;
+                    order.push(Order {
+                        expr: self.resolve(item.input.as_ref().ok_or(MISSING)?, depth)?,
+                        descending: key.effective_direction == "desc",
+                        nulls_first: self.ast.get(key.order_item).null_order().is_first(),
+                    });
+                }
+                _ => return Err(UNSUPPORTED),
+            }
+        }
+        if partition.len() != policy.partitions.len() || order.len() != policy.orders.len() {
+            return Err(MISSING);
+        }
+        Expr::ranking(&window.function.name, partition, order)
     }
 }
 
@@ -420,9 +493,15 @@ impl Scope<'_> {
                 .iter()
                 .find(|r| r.export == output.r#ref)
                 .map(|r| &r.r#ref);
-            let id = direct
-                .xor(aggregate)
-                .ok_or("Expected one projection per result column.")?;
+            let window = p
+                .window_projections
+                .iter()
+                .find(|r| r.export == output.r#ref)
+                .map(|r| &r.r#ref);
+            let id = match (direct, aggregate, window) {
+                (Some(id), None, None) | (None, Some(id), None) | (None, None, Some(id)) => id,
+                _ => return Err("Expected one projection per result column."),
+            };
             let value = self.read(id)?;
             columns.push((output.identity.name.clone(), value));
         }
@@ -524,14 +603,11 @@ pub(super) fn lower(ast: &Ast, plan: &Plan, tables: &Tables) -> Result<Vec<Selec
         || !plan.expression_block_uses.is_empty()
         || !plan.captures.is_empty()
         || !plan.single_matches.is_empty()
-        || !plan.windows.is_empty()
+        || plan.windows.iter().any(|window| window.selected.is_none())
         || !plan.set_bodies.is_empty()
         || !plan.collects.is_empty()
         || !plan.unnests.is_empty()
-        || plan
-            .blocks
-            .iter()
-            .any(|b| matches!(b.kind, Stage::Window | Stage::Qualify))
+        || plan.blocks.iter().any(|b| b.kind == Stage::Qualify)
         || plan.bindings.definitions.len() > 128
         || plan.expressions.len() > 4096
     {

@@ -5,6 +5,7 @@
 mod file;
 mod predicates;
 mod values;
+use crate::sql::sqlite_range as range;
 pub use file::emit_file;
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -133,14 +134,14 @@ impl Dialect {
     /// With at most i64::MAX rows, every partial sum has absolute
     /// value below 2^126 (38 decimal digits), even before cancellation.
     /// Narrow only the finished sum. A missing total means zero.
-    fn integer_sum(self, column: &str) -> String {
+    fn integer_sum(self, value: &str) -> String {
         let (wide, result) = match self {
             Self::BigQuery => ("BIGNUMERIC", "INT64"),
             Self::Trino | Self::Redshift => ("DECIMAL(38,0)", "BIGINT"),
             Self::Snowflake => {
                 // Snowflake BIGINT aliases NUMBER(38,0). Use a zero divisor
                 // outside the signed range and exact division by one inside.
-                let sum = format!("COALESCE(SUM(CAST({column} AS NUMBER(38,0))), 0)");
+                let sum = format!("COALESCE(SUM(CAST({value} AS NUMBER(38,0))), 0)");
                 return format!(
                     "CAST({sum} / (CASE WHEN {sum} BETWEEN {} AND {} THEN 1 ELSE 0 END) AS NUMBER(19,0))",
                     i64::MIN,
@@ -148,7 +149,7 @@ impl Dialect {
                 );
             }
         };
-        format!("COALESCE(CAST(SUM(CAST({column} AS {wide})) AS {result}), 0)")
+        format!("COALESCE(CAST(SUM(CAST({value} AS {wide})) AS {result}), 0)")
     }
 
     fn bytes(self, value: &str) -> String {
@@ -217,6 +218,7 @@ enum Term {
     Not(Arc<Expr>),
     Binary(Arc<Expr>, &'static str, Arc<Expr>),
     Aggregate(&'static str, Option<Arc<Expr>>),
+    Ranking(&'static str, Arc<[Expr]>, Arc<[Order]>),
 }
 
 impl Expr {
@@ -260,6 +262,24 @@ impl Expr {
         })
     }
     pub fn binary(self, op: &str, other: Self) -> Result<Self> {
+        if self.kind == Kind::Int && other.kind == Kind::Int {
+            let operator = match op {
+                "+" => Some("+"),
+                "-" => Some("-"),
+                "*" => Some("*"),
+                _ => None,
+            };
+            if let Some(operator) = operator {
+                let bounds = range::combine(operator, &[self.bounds(), other.bounds()]);
+                if !range::inside(&bounds) {
+                    return Err("Cannot prove this operation stays in signed 64-bit range.");
+                }
+                return Ok(Self {
+                    kind: Kind::Int,
+                    term: Term::Binary(Arc::new(self), operator, Arc::new(other)),
+                });
+            }
+        }
         let (left, other) = self.comparable(other)?;
         let ordered = left.kind != Kind::Bool;
         let operator = match op {
@@ -278,13 +298,51 @@ impl Expr {
             term: Term::Binary(Arc::new(left), operator, Arc::new(other)),
         })
     }
+
+    // These bounds apply to non-NULL results only. Each child operation has
+    // already passed its own check, including operations under a CASE.
+    fn bounds(&self) -> range::Bounds {
+        match &self.term {
+            Term::Integer(n) => (i128::from(*n), i128::from(*n)),
+            Term::Conditional(_, yes, no) => {
+                let (a, b) = yes.bounds();
+                let (c, d) = no.bounds();
+                (a.min(c), b.max(d))
+            }
+            Term::Binary(left, op, right) => range::combine(op, &[left.bounds(), right.bounds()]),
+            Term::Aggregate("COUNT" | "COUNT DISTINCT", _) => (0, range::MAX_INT),
+            Term::Ranking(..) => (1, range::MAX_INT),
+            _ => (range::MIN_INT, range::MAX_INT),
+        }
+    }
+
+    pub fn fill_int(self, fallback: Self) -> Result<Self> {
+        if self.kind != Kind::Int
+            || !matches!(self.term, Term::Column(..))
+            || !matches!(fallback.term, Term::Integer(_))
+        {
+            return Err("Expected an integer column and an integer literal.");
+        }
+        self.clone().is_null(true).choose(self, fallback)
+    }
+
+    fn integer_summand(&self) -> bool {
+        match &self.term {
+            Term::Column(..) => true,
+            Term::Conditional(test, yes, no) => {
+                matches!(test.term, Term::Column(..))
+                    && matches!(yes.term, Term::Integer(_))
+                    && matches!(no.term, Term::Integer(_))
+            }
+            _ => false,
+        }
+    }
+
     pub fn aggregate(function: &str, arg: Option<Self>) -> Result<Self> {
         let (kind, name) = match (function, arg.as_ref().map(|a| a.kind)) {
             ("count", _) => (Kind::Int, "COUNT"),
             ("count_distinct", Some(_)) => (Kind::Int, "COUNT DISTINCT"),
-            ("sum", Some(Kind::Int))
-                if matches!(arg.as_ref().map(|a| &a.term), Some(Term::Column(..))) =>
-            {
+            ("sum", Some(Kind::Int)) if arg.as_ref().is_some_and(Self::integer_summand) => {
                 (Kind::Int, "SUM")
             }
             ("min", Some(k @ (Kind::Int | Kind::Decimal { .. } | Kind::Date))) => (k, "MIN"),
@@ -294,6 +352,29 @@ impl Expr {
         Ok(Self {
             kind,
             term: Term::Aggregate(name, arg.map(Arc::new)),
+        })
+    }
+
+    /// The semantic layer has already checked whether ties can change
+    /// visible row numbers. Preserve the authored peers for both ranks.
+    pub fn ranking(function: &str, partition: Vec<Self>, order: Vec<Order>) -> Result<Self> {
+        let name = match function {
+            "row_number" => "ROW_NUMBER",
+            "rank" => "RANK",
+            "dense_rank" => "DENSE_RANK",
+            _ => return Err("Expected row_number, rank or dense_rank."),
+        };
+        if order.is_empty()
+            || partition
+                .iter()
+                .chain(order.iter().map(|o| &o.expr))
+                .any(|e| !matches!(e.term, Term::Column(..)))
+        {
+            return Err("A ranking window needs direct keys and an order.");
+        }
+        Ok(Self {
+            kind: Kind::Int,
+            term: Term::Ranking(name, partition.into(), order.into()),
         })
     }
 
@@ -352,12 +433,41 @@ impl Expr {
                 format!("({} {test})", a.render(d)?)
             }
             Term::Not(a) => format!("(NOT {})", a.render(d)?),
+            // Small literals and both arms of a CASE can otherwise select
+            // 32-bit arithmetic before the target sees the outer expression.
+            Term::Binary(a, op, b) if self.kind == Kind::Int => {
+                let ty = d.integer_type();
+                format!(
+                    "(CAST({} AS {ty}) {op} CAST({} AS {ty}))",
+                    a.render(d)?,
+                    b.render(d)?
+                )
+            }
             Term::Binary(a, op, b) => format!("({} {op} {})", a.key(d)?, b.key(d)?),
             Term::Aggregate("SUM", Some(a)) => d.integer_sum(&a.render(d)?),
             Term::Aggregate("COUNT", None) => "COUNT(*)".into(),
             Term::Aggregate("COUNT DISTINCT", Some(a)) => format!("COUNT(DISTINCT {})", a.key(d)?),
             Term::Aggregate(name, Some(a)) => format!("{name}({})", a.render(d)?),
             Term::Aggregate(_, None) => return Err("Missing aggregate argument."),
+            Term::Ranking(name, partition, order) => {
+                let mut sql = format!("{name}() OVER (");
+                for (i, key) in partition.iter().enumerate() {
+                    sql.push_str(if i == 0 { "PARTITION BY " } else { ", " });
+                    sql.push_str(&key.key(d)?);
+                    check_size(sql.len())?;
+                }
+                if !partition.is_empty() {
+                    sql.push(' ');
+                }
+                for (i, item) in order.iter().enumerate() {
+                    sql.push_str(if i == 0 { "ORDER BY " } else { ", " });
+                    sql.push_str(&item.expr.key(d)?);
+                    item.direction(&mut sql);
+                    check_size(sql.len())?;
+                }
+                sql.push(')');
+                sql
+            }
         };
         check_size(value.len())?;
         Ok(value)
@@ -387,11 +497,22 @@ pub struct Join {
     pub on: Option<Expr>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Order {
     pub expr: Expr,
     pub descending: bool,
     pub nulls_first: bool,
+}
+
+impl Order {
+    fn direction(&self, sql: &mut String) {
+        sql.push_str(if self.descending { " DESC" } else { " ASC" });
+        sql.push_str(if self.nulls_first {
+            " NULLS FIRST"
+        } else {
+            " NULLS LAST"
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -440,6 +561,38 @@ fn predicate(sql: &mut String, d: Dialect, clause: &str, expr: &Expr) -> Result<
 }
 
 impl Select {
+    /// Redshift computes RANK in a signed 32-bit integer. A LIMIT on
+    /// this SELECT applies *after* its windows. Only a prior limit bounds
+    /// their inputs, and another join could multiply even those rows.
+    fn check_redshift_rank(&self, bounded: &mut Vec<bool>) -> Result<()> {
+        let input_fits = self.joins.is_empty()
+            && match &self.from {
+                Input::Step(i) => bounded
+                    .get(*i)
+                    .copied()
+                    .ok_or("A query needs an earlier input.")?,
+                Input::Integers(_, rows) => rows.len() <= i32::MAX as usize,
+                Input::Table(_) => false,
+            };
+        if !input_fits
+            && self
+                .columns
+                .iter()
+                .any(|(_, e)| matches!(e.term, Term::Ranking("RANK", ..)))
+        {
+            return Err(
+                "Redshift RANK needs an input of at most 2,147,483,647 rows. Limit an earlier relation or use literal rows.",
+            );
+        }
+        let single = self.group.is_empty()
+            && self
+                .columns
+                .iter()
+                .any(|(_, e)| matches!(e.term, Term::Aggregate(..)));
+        bounded.push(input_fits || single || self.limit.is_some_and(|n| n <= i32::MAX as u64));
+        Ok(())
+    }
+
     fn append(&self, sql: &mut String, d: Dialect, position: usize) -> Result<()> {
         if self.columns.is_empty() || self.columns.len() > 1024 || self.joins.len() > 32 {
             return Err("Expected 1 to 1,024 columns and at most 32 joins.");
@@ -525,12 +678,16 @@ impl Select {
         }
         for (i, order) in self.order.iter().enumerate() {
             sql.push_str(if i == 0 { "\nORDER BY " } else { ", " });
-            if self.distinct {
+            if self.distinct || matches!(order.expr.term, Term::Ranking(..)) {
                 let col = self
                     .columns
                     .iter()
                     .position(|(_, expr)| expr == &order.expr)
-                    .ok_or("A DISTINCT sort must name an output.")?;
+                    .ok_or(if self.distinct {
+                        "A DISTINCT sort must name an output."
+                    } else {
+                        "A window sort must name a selected ranking."
+                    })?;
                 if group_distinct {
                     sql.push_str(&order.expr.key(d)?);
                 } else {
@@ -549,12 +706,7 @@ impl Select {
                 }
                 sql.push_str(&order.expr.key(d)?);
             }
-            sql.push_str(if order.descending { " DESC" } else { " ASC" });
-            sql.push_str(if order.nulls_first {
-                " NULLS FIRST"
-            } else {
-                " NULLS LAST"
-            });
+            order.direction(sql);
             check_size(sql.len())?;
         }
         if let Some(n) = self.limit {
@@ -572,6 +724,12 @@ pub fn render(d: Dialect, steps: &[Select]) -> Result<String> {
     let (last, prior) = steps.split_last().ok_or("Missing warehouse SELECT.")?;
     if steps.len() > 64 {
         return Err("At most 64 query steps are supported.");
+    }
+    if d == Dialect::Redshift {
+        let mut bounded = Vec::with_capacity(steps.len());
+        for step in steps {
+            step.check_redshift_rank(&mut bounded)?;
+        }
     }
     let mut sql = String::new();
     for (i, step) in prior.iter().enumerate() {

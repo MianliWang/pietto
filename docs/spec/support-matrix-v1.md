@@ -199,7 +199,9 @@ They are absent from the published 0.2.9 wheels.
 [Snowflake, BigQuery, Trino and Redshift](warehouse-sql-v1.md) are
 compile-only targets in a source build. The CLI accepts a file or a
 schema 2 project. Python accepts a project, batch or model request.
-Both file and project modes support [literal graph walks](warehouse-sql-v1.md#literal-graphs).
+Files and projects can use [integer totals](warehouse-sql-v1.md#integer-totals),
+[ranking windows](warehouse-sql-v1.md#ranking-windows) and
+[literal graph walks](warehouse-sql-v1.md#literal-graphs).
 The [offline checks](warehouse-sql-v1.md#evidence) qualify no service
 version or execution route. There is no driver, data check, change or
 result reader for these targets. The table below covers the four
