@@ -63,9 +63,11 @@ class ProjectSession(os.PathLike[str]):
     Pass the same instance as the project to compile_sql(), compile_all_sql(),
     compile_request() and pietto.execution's compile_query() and compile_checks().
     Each call reads the current inputs and checks any package dependencies.
-    Unchanged modules can reuse parsed syntax. Matching complete projects
-    can reuse semantic analysis, IR and verified plans. Contracts and SQL
-    are evaluated afresh. Discard the session to release its in-memory state.
+    Unchanged modules can reuse parsed syntax. Matching projects can reuse
+    semantic analysis, IR and verified plans. For a named query or table,
+    compile_sql() can also reuse that work after some private edits outside
+    its imports. Contracts and SQL are evaluated afresh. Discard the session
+    to release its in-memory state.
     """
 
     __slots__ = ("_parses", "_path")

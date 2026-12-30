@@ -12,7 +12,7 @@
 )] // Python names kept (RS-6)
 
 mod parses;
-pub use parses::ModuleParses;
+pub use parses::{ModuleParses, NamedSelection, SQLPrior};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1175,7 +1175,7 @@ pub fn parse_for_sql(
     settings: &[ConstantSetting],
     anchor_ints: bool,
     parses: Option<&mut ModuleParses>,
-    prior: Option<(&Ast, &Arc<ProjectParseCheckResult>)>,
+    prior: Option<SQLPrior<'_>>,
 ) -> (
     Arc<ProjectParseCheckResult>,
     Option<SignedInputs>,
@@ -1183,6 +1183,7 @@ pub fn parse_for_sql(
     Option<RuleInputs>,
 ) {
     let (mut signed, mut checks, mut rules) = (None, None, None);
+    let old = prior.as_ref().map(|p| p.parsed);
     let parsed = read_project(
         ast,
         root,
@@ -1199,7 +1200,7 @@ pub fn parse_for_sql(
         parses,
         prior,
     );
-    if prior.is_some_and(|(_, old)| Arc::ptr_eq(old, &parsed)) {
+    if old.is_some_and(|old| Arc::ptr_eq(old, &parsed)) {
         // This arena and its result were already checked together, including hints.
         return (parsed, None, None, None);
     }
@@ -1379,6 +1380,7 @@ impl SignedInputs {
             self.frames,
             self.read,
             &self.expanded,
+            None,
         );
         with_import_hints(ast, result)
     }
@@ -1457,6 +1459,7 @@ impl RuleInputs {
             self.frames,
             read,
             &Cell::new(0),
+            None,
         );
         with_import_hints(ast, result)
     }
@@ -1894,7 +1897,7 @@ fn read_project(
     checks: Option<&mut Option<CheckInputs>>,
     rules: Option<&mut Option<RuleInputs>>,
     parses: Option<&mut ModuleParses>,
-    prior: Option<(&Ast, &Arc<ProjectParseCheckResult>)>,
+    prior: Option<SQLPrior<'_>>,
 ) -> Arc<ProjectParseCheckResult> {
     let config_result = load_project_config(&package_root(root), frames);
     // The front half reads and verifies the disk bytes before any overlay is looked at, so an
@@ -1971,7 +1974,7 @@ fn read_selection(
     checks: Option<&mut Option<CheckInputs>>,
     rules: Option<&mut Option<RuleInputs>>,
     parses: Option<&mut ModuleParses>,
-    prior: Option<(&Ast, &Arc<ProjectParseCheckResult>)>,
+    prior: Option<SQLPrior<'_>>,
 ) -> Arc<ProjectParseCheckResult> {
     let (Some(pinned_root), Some(index)) =
         (&selection.pinned_root, &selection.selected_input_index)
@@ -2031,15 +2034,15 @@ fn read_selection(
         return selection_error(selection, vec![error]);
     }
     // The read and its budget belong to this call, including package pin checks,
-    // synthetic request text and constant validation. Only a complete identical
-    // selection can reuse the prior arena. Never graft its IDs into the new one.
-    if let Some((arena, previous)) = prior
+    // synthetic request text and constant validation. Reuse a whole arena or
+    // none of it. Never graft old node IDs into a different project.
+    if let Some(mut prior) = prior
         && parses.is_some()
         && overlays.is_empty()
-        && parses::same_inputs(previous, selection, &package, &read)
+        && prior.permits(ast, selection, &package, &read)
     {
-        *ast = arena.clone();
-        return Arc::clone(previous);
+        *ast = prior.arena.clone();
+        return Arc::clone(prior.parsed);
     }
     if signed.is_some() {
         ast.sign_least_int();
@@ -2067,8 +2070,9 @@ fn read_selection(
         .flatten();
     // Imports that fail stop the project before its semantics, and its checks with it.
     let models = imports
+        .as_ref()
         .filter(|imports| !imports.stop)
-        .and_then(|imports| model_modules(ast, &read, &imports));
+        .and_then(|imports| model_modules(ast, &read, imports));
     if let Some(slot) = checks.as_deref_mut() {
         let models = models.clone();
         if let Some(found) = check_inputs(ast, &read, explicit_modules, models, &expanded) {
@@ -2106,7 +2110,17 @@ fn read_selection(
             models: models.map(|modules| Arc::new(read_models(ast, modules))),
         });
     }
-    let project = finish_project(ast, selection, package, frames, read, &Cell::new(0));
+    // Model discovery just bound these same scripts. Hidden queries and
+    // signed literals have their own scripts and bind those independently.
+    let project = finish_project(
+        ast,
+        selection,
+        package,
+        frames,
+        read,
+        &Cell::new(0),
+        imports,
+    );
     if let Some(checks) = checks.and_then(Option::as_mut) {
         checks.own = model_reads(&project);
     }
@@ -2120,6 +2134,7 @@ fn finish_project(
     frames: u32,
     mut read: Vec<_Read>,
     expanded: &Cell<i64>,
+    imports: Option<_DefImports>,
 ) -> Arc<ProjectParseCheckResult> {
     let index = selection
         .selected_input_index
@@ -2128,7 +2143,7 @@ fn finish_project(
     let pinned_root = selection.pinned_root.as_ref().expect("pinned root");
     let explicit_modules = selection.compilation_mode == ProjectCompilationMode::ExplicitModules;
     let def_imports = if explicit_modules {
-        _def_imports(ast, index, &read, package_compilation.as_ref())
+        imports.or_else(|| _def_imports(ast, index, &read, package_compilation.as_ref()))
     } else {
         None
     };

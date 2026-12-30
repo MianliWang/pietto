@@ -20,6 +20,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -800,6 +801,121 @@ def test_project_session_rechecks_sources_selection_and_contract(
     assert compare().status == "INPUT_REJECTED"
     contract.write_bytes(data)
     assert compare() == original
+
+    # A private query outside the import closure can change its labels.
+    # Check both the selected statement and the whole-project source receipt.
+    private = (
+        b'from "main.pietto" import table result\n\n'
+        b"query other:\n    from result\n"
+        b"    select first_id = record_id, title = display_text\n"
+    )
+    extra.write_bytes(private)
+
+    def named(**overrides: str) -> dict[str, Any]:
+        selected = {**options, **overrides}
+        actual = compile_sql(session, **selected)
+        assert actual == compile_sql(root, **selected)
+        return json.loads(actual.document)
+
+    first = named()
+    assert first["status"] == "VERIFIED"
+    renamed = private.replace(b"first_id", b"last_id")
+    for content in (renamed, renamed + b"\n", b"\n" + renamed):
+        extra.write_bytes(content)
+        changed = named()
+        assert changed["sql"] == first["sql"]
+        assert changed["request"]["sources"][0] == {
+            "module": extra.name,
+            "byte_count": len(content),
+            "sha256": sha256(content).hexdigest(),
+        }
+    other = named(module=extra.name, name="other")
+    assert other["columns"][0]["label"] == "last_id"
+    extra.write_bytes(private)
+    assert named() == first
+    assert compare().status == "VERIFIED"
+    # Changing just a label can invalidate the *unselected* query too.
+    for bad in (
+        private.replace(b"first_id", b"title"),
+        private.replace(b"first_id", b"display_text").replace(b"title = ", b""),
+        private.replace(b"record_id", b"bad_field"),
+        private.replace(b"import table result", b"import table result, table result"),
+    ):
+        extra.write_bytes(bad)
+        blocked = named()
+        assert blocked["status"] == "BLOCKED" and blocked["diagnostics"]
+        extra.write_bytes(private)
+        assert named() == first
+    order = b"    order by first_id\n"
+    extra.write_bytes(private + order)
+    assert named()["status"] == "VERIFIED"
+    extra.write_bytes(renamed + order)
+    broken = named()
+    assert broken["status"] == "BLOCKED"
+    assert broken["diagnostics"][0]["code"] == "PIE-S2102"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_project_session_rebinds_physical_columns_and_parameter_ranges(
+    tmp_path: Path, target: str
+) -> None:
+    root, policy = project(
+        tmp_path, target, "Q_query_parameters", "bind", extra="\nexport source rows\n"
+    )
+    options = single(target, kind="query", literal_policy=policy)
+    session = compiler.ProjectSession(root)
+    left = root / "a.pietto"
+    right = root / "z.pietto"
+    private = (
+        b'from "main.pietto" import source rows\n\n'
+        b"query ids:\n    from rows\n    select raw_id = rows.id\n"
+    )
+    left.write_bytes(private)
+    right.write_bytes(private)
+
+    def current() -> dict[str, Any]:
+        actual = compile_sql(session, **options)
+        assert actual == compile_sql(root, **options)
+        assert actual.status == "VERIFIED"
+        return json.loads(actual.document)
+
+    first = current()
+    left.write_bytes(private.replace(b"raw_id", b"new_id"))
+    right.write_bytes(private.replace(b"raw_id = ", b""))
+    edited = current()
+    for key in ("sql", "columns", "parameters", "parameter_uses", "fixed_values"):
+        assert edited[key] == first[key]
+    sources = edited["request"]["sources"]
+    assert [s["module"] for s in sources] == [left.name, "main.pietto", right.name]
+    for i, path in ((0, left), (2, right)):
+        assert sources[i]["sha256"] == sha256(path.read_bytes()).hexdigest()
+
+    contract = root / "contract.json"
+    mapping = json.loads(contract.read_bytes())
+    mapping["sources"][0]["fields"][0]["column"] = "mapped_id"
+    contract.write_bytes(json.dumps(mapping).encode())
+    mapped = current()
+    assert "mapped_id" in mapped["sql"]
+    assert mapped["parameter_uses"] != first["parameter_uses"]
+    assert mapped["parameters"] == first["parameters"]
+
+    # Fit the document exactly, including the limit's own digits. A source
+    # receipt growing by a single digit must now block this same statement.
+    limit = {"artifact_bytes": 100_000}
+    mapping["environment"].append(
+        {"key": "resource_limits", "scope": "statement", "value": limit}
+    )
+    for _ in range(2):
+        contract.write_bytes(json.dumps(mapping).encode())
+        limit["artifact_bytes"] = len(compile_sql(root, **options).document)
+    contract.write_bytes(json.dumps(mapping).encode())
+    exact = compile_sql(session, **options)
+    assert exact.status == "VERIFIED" and len(exact.document) == limit["artifact_bytes"]
+    left.write_bytes(private.ljust(100, b"\n"))
+    blocked = compile_sql(session, **options)
+    assert blocked == compile_sql(root, **options)
+    assert blocked.status == "BLOCKED"
+    assert json.loads(blocked.document)["blockers"][0]["code"] == "PIE-B1007"
 
 
 def test_session_batch_resolves_a_relative_root_again(

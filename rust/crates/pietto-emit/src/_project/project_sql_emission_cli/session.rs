@@ -10,12 +10,44 @@ use std::sync::{Arc, Mutex};
 
 use pietto_plan::_project::project_sql_plan::MAX_EXPRESSIONS;
 use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable::ProjectSQLPlan;
-use pietto_project::_project::check::ModuleParses;
+use pietto_project::_project::check::{ModuleParses, NamedSelection};
+use pyvalue::json::{Key, Value};
 
 use super::{
     _EmissionContext, ConstantSetting, ProjectAdmission, ProjectDeclarationOccurrence,
     ProjectSQLLiteralPolicy, ProjectSQLPlanVerification,
 };
+use crate::_project::project_sql_emission::source_record;
+use crate::_project::project_sql_emission_contract::{canonical, retained_json};
+
+/// As for a generated request module, present the verified statement with
+/// the sources of this invocation. Require the exact receipt from the old
+/// arena at each changed position and preserve the verified byte budget.
+pub(super) fn with_current_sources(data: &[u8], named: &NamedSelection) -> Option<Vec<u8>> {
+    fn member<'a>(value: &'a mut Value, name: &str) -> Option<&'a mut Value> {
+        let Value::Object(items) = value else {
+            return None;
+        };
+        items
+            .iter_mut()
+            .find_map(|(key, value)| matches!(key, Key::Str(k) if *k == name).then_some(value))
+    }
+    let mut document = retained_json(data)?;
+    let request = member(&mut document, "request")?;
+    let Value::Array(sources) = member(request, "sources")? else {
+        return None;
+    };
+    for (position, old, current) in named.changes() {
+        let receipt = sources.get_mut(*position)?;
+        if canonical(receipt).ok()? != canonical(&source_record(old)?).ok()? {
+            return None;
+        }
+        *receipt = source_record(current)?;
+    }
+    let mut fresh = canonical(&document).ok()?;
+    fresh.push(b'\n');
+    (fresh.len() == data.len()).then_some(fresh)
+}
 
 #[derive(Default)]
 pub struct ProjectSession {
@@ -122,10 +154,95 @@ mod tests {
 
     use super::super::{
         _emit_owner, _prepare_emission_context_at, EMIT_OWNER_FRAMES, ProjectSQLLiteralPolicy,
-        ProjectSession, entry,
+        ProjectSession, Version, entry,
         forge_l5fp_emit1_cli::{project, scratch},
-        status,
+        run_project_emit_sql_reading, status,
     };
+
+    #[test]
+    fn a_private_label_can_change_without_replacing_the_selected_plan() {
+        let dir = scratch("session_labels");
+        let root = project(&dir, "example", "\nexport table result\n");
+        let side = root.join("a.pietto");
+        let body = "from \"main.pietto\" import table result\n\nquery ids:\n    from result\n    select raw_id = record_id\n";
+        fs::write(&side, body).expect("private query");
+        let args: Vec<_> = [
+            "--project",
+            root.to_str().unwrap(),
+            "--module",
+            "main.pietto",
+            "--kind",
+            "table",
+            "--name",
+            "result",
+            "--dialect",
+            "postgres",
+            "--emission-contract",
+            "contract.json",
+            "--format",
+            "json",
+            "--rewrite-rules",
+            "off",
+        ]
+        .into_iter()
+        .map(pyvalue::PyStr::from)
+        .collect();
+        let mut session = ProjectSession::default();
+        let compile = |session: &mut ProjectSession| {
+            let run = |parses| {
+                run_project_emit_sql_reading(&args, 80, Version::ANCHOR, parses, None, &mut || None)
+                    .expect("emission")
+            };
+            let fresh = run(None);
+            let actual = run(Some(session));
+            assert_eq!(actual, fresh);
+            assert_eq!(
+                actual.exit_code,
+                0,
+                "{}",
+                String::from_utf8_lossy(&actual.stdout)
+            );
+            let (_, context) = session.previous.as_ref().expect("retained");
+            let plans = context.plans.as_ref().unwrap().0.lock().unwrap();
+            (
+                actual,
+                Arc::clone(context),
+                Arc::clone(&plans.front().expect("selected plan").1),
+            )
+        };
+        let (original, first, kept) = compile(&mut session);
+        for edit in [
+            body.replace("raw_id", "new_id"),
+            format!("{body}\n"),
+            format!("\n{body}"),
+            body.replace("raw_id = ", ""),
+        ] {
+            fs::write(&side, edit).expect("rename or newline");
+            let (current, after, hit) = compile(&mut session);
+            assert_ne!(current.stdout, original.stdout);
+            assert!(Arc::ptr_eq(&first.completed, &after.completed));
+            assert!(Arc::ptr_eq(&first.bundle, &after.bundle));
+            assert!(Arc::ptr_eq(&kept, &hit));
+        }
+        // A replacement at the same logical path is a new physical source.
+        let replacement = root.join("replacement");
+        fs::write(&replacement, body).unwrap();
+        fs::rename(replacement, &side).unwrap();
+        let (same, replaced, _) = compile(&mut session);
+        assert_eq!(same, original);
+        assert!(!Arc::ptr_eq(&first.completed, &replaced.completed));
+        // A change of the receipt's own byte budget needs full verification.
+        let longer = body.replace("raw_id", "published_id");
+        fs::write(&side, &longer).unwrap();
+        let (_, enlarged, _) = compile(&mut session);
+        assert!(!Arc::ptr_eq(&replaced.completed, &enlarged.completed));
+        // With the same budget, changing the input field still invalidates analysis.
+        fs::write(&side, longer.replace("record_id", "display_text")).unwrap();
+        let (_, fresh, other) = compile(&mut session);
+        assert!(!Arc::ptr_eq(&enlarged.completed, &fresh.completed));
+        assert!(!Arc::ptr_eq(&kept, &other));
+        fs::remove_dir_all(dir).expect("remove project");
+    }
 
     #[test]
     fn unchanged_inputs_reuse_one_arena_and_bounded_verified_plans() {

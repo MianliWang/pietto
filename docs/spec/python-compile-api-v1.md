@@ -160,7 +160,7 @@ after = compile_sql(project, module="main.pietto", kind="query",
 Each call resolves the path from the current directory and reopens the
 configuration, selected sources, request file and contract it needs.
 Schema-4 package trees go through manifest, asset and dependency pin checks
-on each call. A session can reuse work at two levels.
+on each call. The extent of reuse depends on what changed.
 
 * For an unchanged module, the pinned root, relative path and exact source
   text must match. It still spends its share of the project's parser budget.
@@ -169,9 +169,23 @@ on each call. A session can reuse work at two levels.
   sources, package tree and compilation inputs must match. These include
   the generated request module, constant settings, target and available
   recursion budget. The session can reuse the same semantic identities,
-  IR and verified plans for matching owners and literal policies. A change
-  to any module invalidates the analysis. An error in an unselected query
-  can still block the requested one.
+  IR and verified plans for matching owners and literal policies.
+* For a named schema-2 table or query, `compile_sql` can also reuse that
+  work across certain edits outside the selected module and its transitive
+  imports. For example, a module whose only declaration is a private query
+  can change `select raw_id = id` to `select new_id = id` or `select id`.
+  The query must read the same fields in order from the same input. Its
+  labels must stay unique and have no readers. Blank lines can move this
+  projection without changing its meaning. Trailing line breaks alone can
+  also change in other unselected files.
+
+  The compiler still checks the edited input and reports its current
+  digest and byte count. It checks the full project again if you replace
+  a file, change the size of a source record or edit a project whose last
+  analysis reported diagnostics. A duplicate label or an unknown field in
+  another module can still block the selected query. Selecting the edited
+  query itself, compiling a batch or preparing execution requires the full
+  current analysis.
 
 The contract and rendering are evaluated again. The session holds at most
 one project analysis and eight verified plans subject to a shared expression

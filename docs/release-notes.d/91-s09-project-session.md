@@ -5,7 +5,7 @@ whole-project semantic analysis, IR and a bounded set of verified plans.
 When a batch selects more than eight tables and queries, later items can
 still use cached plans without displacing the first eight on every pass.
 Each call reopens inputs and verifies package manifests and dependency
-pins. Editing a module invalidates the project analysis and plans.
+pins.
 
 With `pietto emit-sql --project ROOT --format json --session`, keep the
 arguments fixed and write one `compile` line per request. Each response

@@ -39,8 +39,8 @@ use pietto_plan::_project::project_sql_plan_verification::{
 };
 mod session;
 use pietto_project::_project::check::{
-    CheckInputs, ProjectAdmission, RuleInputs, SignedInputs, last_completed, parse_for_sql,
-    read_memory_project,
+    CheckInputs, NamedSelection, ProjectAdmission, RuleInputs, SQLPrior, SignedInputs,
+    last_completed, parse_for_sql, read_memory_project,
 };
 use pietto_project::_project::constants::ConstantSetting;
 use pietto_project::_project_explain::lineage::AuthoredLineage;
@@ -727,6 +727,8 @@ pub fn _run_project_emit_sql_single(
                 required("name"),
             ),
         };
+        let mut named = (parses.is_some() && request.is_none() && output.is_none() && !text)
+            .then(|| NamedSelection::new(&module));
         let (outcome, protected, ..) = _emit_selected(
             &required("project"),
             &module,
@@ -740,7 +742,7 @@ pub fn _run_project_emit_sql_single(
             false,
             false,
             request.as_ref(),
-            parses,
+            parses.map(|session| (session, named.as_mut())),
         );
         let outcome = match outcome {
             Outcome::EmissionOutcome(base) if advice || stats.is_some() => {
@@ -748,7 +750,7 @@ pub fn _run_project_emit_sql_single(
             }
             unchanged => unchanged,
         };
-        _finish(
+        let mut result = _finish(
             &outcome,
             &protected,
             output,
@@ -756,7 +758,38 @@ pub fn _run_project_emit_sql_single(
             dialect.as_deref(),
             rewrite_rules,
             request.as_ref(),
-        )
+        );
+        if result.exit_code == 0
+            && let Some(named) = named.filter(|n| !n.changes().is_empty())
+        {
+            let Some(data) = session::with_current_sources(&result.stdout, &named) else {
+                use crate::_project::project_sql_emission_contract::BlockerSubject;
+                let blocker = Blocker::new(
+                    "PIE-B1008",
+                    "internal_artifact_correspondence",
+                    BlockerSubject::Other,
+                    None,
+                );
+                let refused = _normalized_failure(
+                    "BLOCKED",
+                    &[],
+                    &[],
+                    &[Arc::new(blocker)],
+                    dialect.as_deref(),
+                );
+                return _finish(
+                    &Outcome::EmissionOutcome(refused),
+                    &[],
+                    None,
+                    false,
+                    dialect.as_deref(),
+                    rewrite_rules,
+                    None,
+                );
+            };
+            Arc::make_mut(&mut result).stdout = data;
+        }
+        result
     })
 }
 
@@ -1107,7 +1140,14 @@ pub fn emit_project_with_inputs(
     let (at, frames) = selection_depth(true);
     let settings = ConstantSetting::of(settings);
     let context = match selected_context(
-        project, dialect, contract, &settings, frames, true, None, parses,
+        project,
+        dialect,
+        contract,
+        &settings,
+        frames,
+        true,
+        None,
+        parses.map(|p| (p, None)),
     ) {
         Ok(context) => context,
         Err(common) => return (Outcome::EmissionOutcome(common), None, false, None),
@@ -1368,7 +1408,8 @@ pub(crate) fn owner_name<'a>(ast: &'a Ast, owner: &ProjectDeclarationOccurrence)
 
 /// py: `_project/project_sql_emission_cli.py:484`; `rewrite_rules` is `--rewrite-rules`, which
 /// only the command and the compile API pass. The module of `request` is in the project too.
-pub fn _emit_selected(
+/// Only the JSON entry can project a prior analysis: it also binds the current source receipts.
+fn _emit_selected(
     project: &PyStr,
     module: &PyStr,
     kind: &str,
@@ -1381,7 +1422,7 @@ pub fn _emit_selected(
     read_sources_only: bool,
     as_main: bool,
     request: Option<&Request>,
-    parses: Option<&mut ProjectSession>,
+    parses: Option<(&mut ProjectSession, Option<&mut NamedSelection>)>,
 ) -> (Outcome, _Protected, Option<bool>, bool) {
     let (at, frames) = selection_depth(as_main);
     let context = selected_context(
@@ -1417,7 +1458,7 @@ pub(super) fn selected_context(
     frames: u32,
     as_main: bool,
     request: Option<&Request>,
-    parses: Option<&mut ProjectSession>,
+    parses: Option<(&mut ProjectSession, Option<&mut NamedSelection>)>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
     prepare_context(
         &encoded_project(project)?,
@@ -1513,7 +1554,14 @@ pub fn compile_project_checks(
     let (_, frames) = selection_depth(true);
     let settings = ConstantSetting::of(settings);
     let context = selected_context(
-        project, dialect, contract, &settings, frames, false, None, parses,
+        project,
+        dialect,
+        contract,
+        &settings,
+        frames,
+        false,
+        None,
+        parses.map(|p| (p, None)),
     )
     .map_err(of_none)?;
     let catalog = checks::catalog(&context);
@@ -2027,7 +2075,7 @@ pub fn _prepare_emission_context_at(
         Some(dialect),
         false,
         &mut None,
-        parses,
+        parses.map(|p| (p, None)),
     )
     .and_then(|context| for_dialect(context, dialect, contract))
 }
@@ -2128,8 +2176,9 @@ fn prepare_context(
     dialect: Option<&str>,
     retain_mysql_original: bool,
     checked: &mut Option<bool>,
-    mut parses: Option<&mut ProjectSession>,
+    reuse: Option<(&mut ProjectSession, Option<&mut NamedSelection>)>,
 ) -> Result<Arc<_EmissionContext>, Arc<EmissionOutcome>> {
+    let (mut parses, named) = reuse.unzip();
     let mode = parses.as_ref().map(|_| session::Mode {
         settings: settings.to_vec(),
         frames,
@@ -2163,7 +2212,15 @@ fn prepare_context(
         settings,
         anchor_ints,
         parses.as_deref_mut().map(|p| &mut p.syntax),
-        previous.as_ref().map(|saved| (&*saved.ast, &saved.parsed)),
+        previous.as_ref().map(|saved| SQLPrior {
+            arena: &saved.ast,
+            parsed: &saved.parsed,
+            // A warning may mention an unselected module or one of its spans.
+            // Keep only exact reuse when the previous check reported anything.
+            named: named
+                .flatten()
+                .filter(|_| saved.diagnostics.is_empty() && saved.completed.diagnostics.is_empty()),
+        }),
     );
     let diagnostics = parsed.diagnostics.clone();
     if !parsed.errors.is_empty() {
@@ -2249,8 +2306,8 @@ fn prepare_context(
         protected.push((contract_path, (found.device, found.inode)));
     }
     // Contract I/O, file protections and target realization always belong to
-    // this invocation. Reuse only if the project reader returned the very same
-    // analysis inputs after reopening the entire selection.
+    // this invocation. The reader proved either identical inputs or an
+    // equivalent projection of this one named owner after a complete read.
     let mut context =
         if let Some(mut old) = previous.filter(|old| Arc::ptr_eq(&old.parsed, &parsed)) {
             *checked = Some(true);
