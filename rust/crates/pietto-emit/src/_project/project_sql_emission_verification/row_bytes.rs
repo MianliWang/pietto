@@ -1,7 +1,7 @@
 #![allow(clippy::mutable_key_type)] // plan objects hash by identity (their address), not by interior state
 
 use super::*;
-use crate::_project::project_asof_joins::only_scanned;
+use crate::_project::project_asof_joins::{AsofPage, mysql_page, only_scanned};
 use crate::_project::project_needed_rows::partner_groups;
 use crate::_project::project_sql_emission_aggregation::{
     AggregateKeyColumn, AggregateValueColumn, StageKey,
@@ -134,6 +134,7 @@ fn unnamed(unit: &Unit) -> Check<bool> {
     Ok(false)
 }
 
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub(super) fn verify(
     ast: &Ast,
     query: &crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery,
@@ -218,6 +219,7 @@ pub(super) fn verify(
         markers: HashMap::new(),
         stored: HashSet::new(),
         asof_windows: Vec::new(),
+        asof_page: mysql_page(writer, units),
         lean: HashSet::new(),
         cut,
         fenced,
@@ -675,6 +677,7 @@ struct RowBytes<'a> {
     stored: HashSet<Unit>,
     /// The JOINs with the window of an asof JOIN in the statement.
     asof_windows: Vec<RenderSubject>,
+    asof_page: Option<AsofPage>,
     /// The asof JOINs of a PostgreSQL statement that end in OFFSET 0 where they are not in `cut`.
     lean: HashSet<Unit>,
     /// The CTEs that only the size of what the server merges has it store, and those that it has

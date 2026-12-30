@@ -440,6 +440,29 @@ fn rewritten<'a>(
     (statement, count)
 }
 
+/// The early LIMIT counts orders with a match, using exactly the final order and count.
+#[test]
+fn row_verifier_refuses_a_different_asof_page() {
+    let artifact = mysql_result(
+        "verification_asof_page",
+        "query result:\n    from rows\n    let o = others\n    asof inner join o on rows.key == o.key and rows.at >= o.at\n    select id = rows.id, other = o.id\n    order by rows.id desc\n    limit 12\n",
+    );
+    let base = artifact.base().expect("base");
+    let verdict =
+        |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+    assert!(verdict(&base.rendered));
+    for (old, new) in [
+        ("MIN(", "MAX("),
+        (" >= ", " > "),
+        ("asof_direction", " ASC"),
+        ("asof_count", "11"),
+    ] {
+        let (mutant, changes) = reformed(&base.rendered, &[(old, new)]);
+        assert_eq!(changes, 1, "{old}");
+        assert!(!verdict(&mutant), "{old}");
+    }
+}
+
 /// The window of an asof JOIN verifies only with the side of each row in its order, with the
 /// joined rows at the last earlier time, and with each None test: without one of them it returns
 /// other rows.

@@ -38,6 +38,7 @@ use crate::py::ResultColumnOrResultGroupColumn as R;
 use pietto_plan::_project::project_sql_plan::CompiledSQLPort;
 use pietto_project_base::_project::project_compiled_schema::{Record, SchemaError, Value};
 use pietto_project_core::_project::project_completed_semantics::_Compiled;
+use pietto_project_core::_project::project_ir_relational_properties::ProjectIROutputCandidateKey;
 use pietto_project_core::moved::_project::project_query_block_ir::CompiledIRReference;
 
 use crate::_project::project_sql_emission_aggregation as grouping;
@@ -530,8 +531,8 @@ pub fn settled_window(body: &RowBody, window: &WindowSpecification) -> bool {
 
 /// Whether `body` takes its rows one by one from one source, and `fields` of that source, by their
 /// ordinals, hold every field of a `unique` key of it whose fields are never None.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn hold_key(body: &RowBody, fields: &mut dyn Iterator<Item = Option<i64>>) -> bool {
-    use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
     let mut rows = body;
     let source = loop {
         match (&rows.scan, &rows.aggregation) {
@@ -544,7 +545,17 @@ fn hold_key(body: &RowBody, fields: &mut dyn Iterator<Item = Option<i64>>) -> bo
         OrCompiled::Project(source) => &source.source.active_properties.relational.keys,
         OrCompiled::Compiled(source) => &source.source.properties.relational.keys,
     };
-    let fields: HashSet<i64> = fields.flatten().collect();
+    strict_key(keys, fields.flatten())
+}
+
+/// Whether these source field ordinals determine one row even in the presence of NULLs.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn strict_key(
+    keys: &[Arc<ProjectIROutputCandidateKey>],
+    fields: impl Iterator<Item = i64>,
+) -> bool {
+    use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
+    let fields: HashSet<i64> = fields.collect();
     keys.iter().any(|key| {
         key.strength == ProjectRowUniquenessStrength::Strict
             && (key.determinants.iter())

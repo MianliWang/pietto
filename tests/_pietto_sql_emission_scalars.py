@@ -1531,7 +1531,7 @@ class _Scalars(_State):
             ]
         return []
 
-    def member_lookup(self, node, start):
+    def member_lookup(self, node, start, compared):
         """An inner EXISTS over a stored CTE filtered by a membership set."""
         if (
             self.family != "mysql"
@@ -1541,18 +1541,26 @@ class _Scalars(_State):
         ):
             return False
         key, lookup = node["operands"]
+        if key["kind"] == "exists":
+            key, lookup = lookup, key
         read = lookup.get("correlated")
         if lookup["kind"] != "exists" or not read or read["scan"] is not None:
             return False
         outer = self.any_frames[0]
-        for test, parent in ((key, None), (read["predicate"], outer)):
+        for test, own, parent in (
+            (key, outer["alias"], None),
+            (read["predicate"], f"e{lookup['use']['position']}", outer),
+        ):
             if test["kind"] != "comparison" or test["operator"] != " = ":
                 return False
             left, right = test["operands"]
+            if left["kind"] != "reference" or right["kind"] != "reference":
+                return False
+            if left["frame"] is parent:
+                left, right = right, left
             if (
-                left["kind"] != "reference"
-                or right["kind"] != "reference"
-                or left["frame"] is None
+                not left["frame"]
+                or left["frame"]["alias"] != own
                 or right["frame"] is not parent
             ):
                 return False
@@ -1567,6 +1575,10 @@ class _Scalars(_State):
         for _, name, cells, *_ in reversed(self.cte_copies):
             if names == [name]:
                 if any(token["role"] == "member_set_open" for token, _ in cells):
+                    _need(
+                        compared == [lookup["expression"]],
+                        "only the nested lookup compares with zero",
+                    )
                     return True
                 names = [
                     text
@@ -1583,17 +1595,14 @@ class _Scalars(_State):
         node = self.row_parse(block, port_kind)
         self.kept = kept
         test = place == "test"
-        if test and self.compared_tests[begin:] and self.member_lookup(node, start):
+        compared = self.compared_tests[begin:]
+        if test and compared and self.member_lookup(node, start, compared):
             # The CTE's required LIMIT is settled before this last comparison.
-            _need(
-                self.compared_tests[begin:] == [node["operands"][1]["expression"]],
-                "only the nested lookup compares with zero",
-            )
-            del self.compared_tests[begin:]
+            compared = []
         self.conditions.append(
             (
                 self.semijoins(node),
-                self.compared_tests[begin:],
+                compared,
                 None if test else self.condition_cte[0],
                 not test and self.outer_on[0],
                 place,

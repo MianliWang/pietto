@@ -91,6 +91,70 @@ fn read(w: &mut _Writer<'_>, item: &JoinInput, scope: &str, r#use: &Subject) -> 
     }
 }
 
+/// Keep orders that can match before counting the page. MIN ignores missing times
+/// and the ordinary equalities reject missing keys, just as the final JOIN does.
+fn first_matches(
+    w: &mut _Writer<'_>,
+    page: AsofPage,
+    unit: &JoinBody,
+    named: &[(String, LatestTest, Marks)],
+    time: &LatestTest,
+) -> Raises<()> {
+    let (left, right) = &unit.inputs;
+    let row = &left.symbol.name;
+    let on = Subject::from(&unit.join.r#ref());
+    w.syntax(" INNER JOIN (SELECT ", "asof_page_open", &on)?;
+    for (name, key, _) in named {
+        field(w, "y", &key.joined, "asof_key", &on)?;
+        w.syntax(" AS ", "asof_alias", &on)?;
+        w.identifier(name, "asof_key", &on)?;
+        w.syntax(", ", "asof_separator", &on)?;
+    }
+    w.syntax("MIN(", "asof_bound", &on)?;
+    field(w, "y", &time.joined, "asof_time", &on)?;
+    w.syntax(") AS ", "asof_bound", &on)?;
+    w.identifier("lo", "asof_time", &on)?;
+    w.syntax(" FROM ", "asof_from", &on)?;
+    read(w, right, "y", &Subject::from(&right.original.r#ref()))?;
+    for (n, (_, key, _)) in named.iter().enumerate() {
+        let before = if n == 0 { " GROUP BY " } else { ", " };
+        w.syntax(before, "asof_group", &on)?;
+        field(w, "y", &key.joined, "asof_key", &on)?;
+    }
+    w.syntax(") AS ", "asof_bound_close", &on)?;
+    w.identifier("lb", "asof_scope", &on)?;
+    w.syntax(" ON ", "asof_on", &on)?;
+    for (name, key, _) in named {
+        field(w, row, &key.earlier, "asof_key", &on)?;
+        w.syntax(" = ", "asof_operator", &on)?;
+        column(w, "lb", name, "asof_key", &on)?;
+        w.syntax(" AND ", "asof_and", &on)?;
+    }
+    field(w, row, &time.earlier, "asof_time", &on)?;
+    w.syntax(" >= ", "asof_operator", &on)?;
+    column(w, "lb", "lo", "asof_time", &on)?;
+    for (n, (item, field)) in page.order.iter().enumerate() {
+        let key = Subject::from(&item.item.r#ref());
+        w.syntax(if n == 0 { " ORDER BY " } else { ", " }, "asof_order", &key)?;
+        w.identifier(row, "asof_scope", &Subject::from(&field.r#match.r#ref()))?;
+        w.syntax(".", "asof_qualifier", &key)?;
+        w.identifier(
+            &field.read.name,
+            "asof_column",
+            &Subject::from(&field.read.terminal),
+        )?;
+        w.syntax(direction(&item.direction)?, "asof_direction", &key)?;
+    }
+    let limit = Subject::from(&page.limit.limit.r#ref());
+    let count = page
+        .limit
+        .count()
+        .ok_or_else(|| unrenderable("asof LIMIT"))?;
+    w.syntax(" LIMIT ", "asof_limit", &limit)?;
+    w.emit(&count.to_string(), "literal", "asof_count", &limit)?;
+    w.syntax(")", "asof_page_close", &on)
+}
+
 /// The FROM of an asof JOIN after its keyword. `w` holds each earlier row with the latest time of
 /// the joined relation for its keys: the running maximum over the times of both relations, a joined
 /// row (side 0) before an earlier one (side 1) of the same time. So the earlier relation is read
@@ -177,7 +241,12 @@ pub(super) fn latest_rows(
     let frame = " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS ";
     w.syntax(frame, "asof_window", &on)?;
     w.identifier("best", "asof_time", &on)?;
-    w.syntax(" FROM (SELECT ", "asof_rows", &on)?;
+    let rows = if w.asof_page.is_some() {
+        " FROM ((SELECT "
+    } else {
+        " FROM (SELECT "
+    };
+    w.syntax(rows, "asof_rows", &on)?;
     join_items(
         w,
         &Unit::Join(unit.clone()),
@@ -254,6 +323,9 @@ pub(super) fn latest_rows(
     }
     w.syntax(" FROM ", "asof_from", &on)?;
     _join_relation(w, left)?;
+    if let Some(page) = w.asof_page.take() {
+        first_matches(w, page, unit, &named, time)?;
+    }
     if postgres {
         w.syntax(" FULL JOIN (SELECT ", "asof_union", &on)?;
     } else {

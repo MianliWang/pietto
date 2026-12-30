@@ -7048,6 +7048,7 @@ pub fn compiled_statement_units(query: &CompiledSQLQuery) -> &[Unit] {
 /// The most columns that the stages of a statement with earlier tests (`tests_first`) have together.
 const STAGED_COLUMNS: usize = 1_000;
 
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn written_units(
     ast: &Ast,
     request: WriterRequest<'_>,
@@ -7121,6 +7122,7 @@ fn written_units(
     // A retry can also omit tests around a value read only inside a conditional.
     *same_tests = !moved
         && !copies
+        && super::project_asof_joins::mysql_page(request, &written).is_none()
         && super::project_sql_emission_branches::branch_outputs(ast, family, &written).is_empty();
     written
 }

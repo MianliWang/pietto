@@ -557,18 +557,27 @@ table kept:
     select id
 query result:
     from lhs
-    where any(z.id == lhs.key and any(c.id == z.key for c in kept) for z in rhs)
+    where any({test} for z in rhs)
     select id
 """
-    sql = emit(tmp_path, "mysql", body, policy=policy)["sql"]
-    assert "materialization=off" in sql
-    assert sql.count("EXISTS (") == 2
-    assert sql.count(") <> 0)") == 1
-    assert "NOT IN (SELECT " in sql and "FROM (SELECT DISTINCT * FROM " in sql
-    # Referencing the root row skips the intermediate lookup.
-    other = body.replace("c.id == z.key", "c.id == lhs.key")
-    sql = emit(tmp_path, "mysql", other, policy=policy)["sql"]
-    assert "DISTINCT" in sql and ") <> 0)" not in sql
+
+    def lookup(test):
+        sql = emit(tmp_path, "mysql", body.format(test=test), policy=policy)["sql"]
+        assert "materialization=off" in sql
+        assert sql.count("EXISTS (") == 2
+        assert "NOT IN (SELECT " in sql and "FROM (SELECT DISTINCT * FROM " in sql
+        return sql.count(") <> 0)")
+
+    for key in ("z.id == lhs.key", "lhs.key == z.id"):
+        for equality in ("c.id == z.key", "z.key == c.id"):
+            inner = f"any({equality} for c in kept)"
+            assert lookup(f"{key} and {inner}") == 1
+            assert lookup(f"{inner} and {key}") == 1
+    # Referencing the root row skips the intermediate lookup in either direction.
+    for equality in ("c.id == lhs.key", "lhs.key == c.id"):
+        assert lookup(f"z.id == lhs.key and any({equality} for c in kept)") == 0
+    assert lookup("any(z.key == c.id for c in kept) or lhs.key == z.id") == 0
+    assert lookup("any(z.key == c.id for c in kept) and lhs.key < z.id") == 0
 
 
 @pytest.mark.parametrize(

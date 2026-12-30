@@ -240,6 +240,7 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     }
     w.handed = enums::handed(w.family(), units);
     if w.family() == "mysql" {
+        w.asof_page = mysql_page(w.request, units);
         w.nullable = nullable_units(units);
         w.equated = equated_types(w.ast, units);
         w.late = late_arguments(units);

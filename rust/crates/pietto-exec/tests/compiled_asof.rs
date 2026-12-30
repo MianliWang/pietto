@@ -91,6 +91,29 @@ fn a_compiled_asof_join_runs_the_emitted_window() {
                 );
                 let (sql, _) = compiled(&main, &contract, family);
                 assert_eq!(sql.contains(" OVER ("), window, "{family} {earlier} {key}");
+                if earlier == "rows" && key == "id" {
+                    let ordered =
+                        main.replace("    id: Int\n", "    id: Int\n    row_key = unique(id)\n");
+                    let page = format!("{ordered}    order by rows.id desc\n    limit 20\n");
+                    let (sql, _) = compiled(&page, &contract, family);
+                    let early = family == "mysql" && kind == "inner";
+                    assert_eq!(sql.matches(" LIMIT 20").count(), if early { 2 } else { 1 });
+                    assert_eq!(sql.contains("MIN("), early);
+                    if early {
+                        let checked = contract.replace("my_bigint", "my_ubigint");
+                        let limit = sql.len() - 1;
+                        let tight = contract.replace(
+                            r#""environment":["#,
+                            &format!(r#""environment":[{{"key":"resource_limits","scope":"statement","value":{{"sql_bytes":{limit}}}}},"#),
+                        );
+                        // Keep checked reads and the original statement's size budget.
+                        for fallback in [checked, tight] {
+                            let (sql, _) = compiled(&page, &fallback, family);
+                            assert_eq!(sql.matches(" LIMIT 20").count(), 1);
+                            assert!(!sql.contains("MIN("));
+                        }
+                    }
+                }
             }
         }
     }

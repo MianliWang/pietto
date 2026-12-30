@@ -538,6 +538,88 @@ def test_a_project_asof_join_finds_the_latest_rows_with_one_window(
     )
 
 
+_MYSQL_ASOF_PAGE = (
+    CANONICAL.replace("postgres.table", "mysql.table")
+    .replace("    id: Int\n", "    id: Int\n    order_key = unique(id)\n")
+    .replace("asof left", "asof inner")
+)
+
+
+@pytest.mark.parametrize(
+    "key, order, count",
+    [
+        ("id", "orders.id", 1),
+        ("id", "order_id desc", 20),
+        ("product_id, id", "orders.product_id, orders.id desc", 1000),
+    ],
+)
+def test_a_mysql_project_takes_the_first_matching_orders_before_the_asof_window(
+    tmp_path: Path, key: str, order: str, count: int
+) -> None:
+    source = _MYSQL_ASOF_PAGE.replace("unique(id)", f"unique({key})").replace(
+        TIME, "price.valid_from <= orders.ordered_at"
+    )
+    source += f"    order by {order}\n    limit {count}\n"
+    root = cli_public.project(tmp_path, {"contract.json": project_contract("mysql")})
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    text = _asof_document(root, "mysql")
+    sql = json.loads(text)["sql"]
+    page, window = sql.split(" UNION ALL SELECT ")
+    assert "MIN(`y`.`valid_from`)" in page
+    assert "`m0`.`ordered_at` >= `lb`.`lo`" in page
+    keys = "`m0`.`product_id` ASC, " if "," in order else ""
+    direction = "DESC" if order.endswith("desc") else "ASC"
+    assert page.endswith(f" ORDER BY {keys}`m0`.`id` {direction} LIMIT {count})")
+    assert "`m1`.`valid_from` = `w`.`best`" in window
+    assert window.endswith(f" {direction} LIMIT {count}")
+    for old, new in [
+        (b"MIN(", b"MAX("),
+        (b" >= ", b" >  "),
+        (f" LIMIT {count})".encode(), f" LIMIT {count + 1})".encode()),
+    ]:
+        with pytest.raises(ValueError):
+            emission_public.decode_public(text.replace(old, new, 1))
+
+
+@pytest.mark.parametrize(
+    "test, amount, order, count",
+    [
+        ("", "price.amount_cents", "orders.id", 1001),
+        ("", "price.amount_cents", "price.amount_cents, orders.id", 20),
+        ("", "price.amount_cents + 1", "orders.id", 20),
+        ("where price.amount_cents > 0", "price.amount_cents", "orders.id", 20),
+        ("where orders.id + 1 > 0", "price.amount_cents", "orders.id", 20),
+    ],
+)
+def test_a_mysql_project_keeps_the_whole_asof_window_for_a_late_page(
+    tmp_path: Path, test: str, amount: str, order: str, count: int
+) -> None:
+    source = (
+        _MYSQL_ASOF_PAGE.replace("    select ", f"    {test}\n    select ").replace(
+            "price_cents = price.amount_cents", f"price_cents = {amount}"
+        )
+        + f"    order by {order}\n    limit {count}\n"
+    )
+    root = cli_public.project(tmp_path, {"contract.json": project_contract("mysql")})
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    sql = _asof_project(root, "mysql")
+    assert "MIN(" not in sql and sql.count(" LIMIT ") == 1
+
+
+def test_a_mysql_asof_page_needs_a_key_of_the_earlier_table(tmp_path: Path) -> None:
+    # Every selected column is ordered, but two different orders can share that id.
+    source = (
+        _MYSQL_ASOF_PAGE.replace("unique(id)", "unique(product_id, id)").replace(
+            ", price_cents = price.amount_cents", ""
+        )
+        + "    order by orders.id\n    limit 20\n"
+    )
+    root = cli_public.project(tmp_path, {"contract.json": project_contract("mysql")})
+    (root / "main.pietto").write_text(source, encoding="utf-8")
+    sql = _asof_project(root, "mysql")
+    assert "MIN(" not in sql and sql.count(" LIMIT ") == 1
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_a_project_keeps_a_test_that_can_fail_above_an_asof_join(
     tmp_path: Path, dialect: str

@@ -5331,6 +5331,10 @@ For `any(z.id == t.b and any(c.id == z.a for c in kept) for z in u)` testing
 a row of `t`, the inner `any` can also become `(EXISTS (...) <> 0)`. This
 applies when `u` is a source, both equalities are on `Int` fields in those
 scopes, and MySQL already stores `kept` filtered by the membership above.
+Each equality can be reversed. The inner `any` can also come first, as in
+`any(any(z.a == c.id for c in kept) and t.b == z.id for z in u)`.
+Pietto keeps the terms in the order written. Testing
+`c.id == t.b` instead skips the intermediate row and does not qualify.
 An `EXISTS` always answers yes or no. This form let MySQL use a hash join
 on `z.id == t.b` in place of scanning all of `u` for each `t`.
 
@@ -5346,6 +5350,17 @@ for the nested `any`. With 100,000 rows per table, indexes and 5,000 NULL
 keys, the nullable `not in` took 72 ms in place of 2.57 s. The extra work
 can cost more than it saves. With indexes, 5,000 rows and no NULLs in the
 right key, one nested `any` took 5.56 ms in place of 3.57 ms.
+
+Another 8,960 runs on MySQL 8.4.13 checked all eight spellings of the
+nested `any` against independent counts of each result row. All agreed.
+They covered 70 input pairs, four index layouts, filtered and unfiltered
+membership inputs, and preserved and bound literals. With 5,000 rows per
+table, one NULL in 20 right keys and no indexes, the example with both
+equalities reversed and the inner `any` first took 27.86 ms where its
+previous SQL exceeded 2.4 seconds. With an index on `u(id, a)` it took
+30.10 ms in place of 29.22 ms. With the same index but no matching
+outer key, it took 7.31 ms in place of 7.39 ms. The times are medians of
+three runs after warmup. An index alone cannot predict the gain.
 
 Earlier measurements of the repeated scans used the original membership SQL.
 With 5,000 rows on each side and no index on the relation's column, such statements took 5 to 11 s in
@@ -6862,8 +6877,8 @@ query order_prices:
   tests it. A total or a window is computed before any test of it. Of the relations that a
   statement joins, or reads in an `any(...)`, each value counts: a server that no longer sees
   `k == 3` beside a JOIN by `k` may compute it for every `k`.
-- **The first rows by an order.** An `order by` with a `limit` leaves the window of a
-  project all rows: the first of 1,000,000, against as many joined rows with an index, took
+- **The first rows by an order.** In a project an `order by` with a `limit` usually leaves
+  all rows in the window. The first of 1,000,000, against as many joined rows with an index, took
   4.4 s in a PostgreSQL 18.6 project and 18 s in one of MySQL 8.4.12. Choose the rows in
   a table before the JOIN, which then took about 0.01 s on both, and keep the `order by` and the `limit`
   of the query. An `asof inner join`, or a test of the joined row, drops rows after that table has counted
@@ -6893,6 +6908,19 @@ query order_prices:
   0.25 s in place of 1.20 s on PostgreSQL 18.7 and 0.24 s in place of 4.13 s on MySQL
   8.4.13. Grouping can cost more than it saves. With 25 of 50,000 orders left by a filter
   and 100,000 distinct price keys without an index, MySQL took 90 ms in place of 73 ms.
+
+  A MySQL project can also count matching orders before the window. The same JOIN and
+  page limits apply. The query must have no filter and project only `Int`, `Date` or
+  `Timestamp` fields without casts. The order must use non-null `Int` fields of the
+  orders and include a declared key that makes the order unique. The SQL groups the
+  prices by key to find the earliest price times. It keeps the original upper bound on
+  price times and still joins back all latest prices. Lowering the SQL or artifact byte
+  limit in the emission contract keeps the shorter form with the full window.
+
+  For a project with the same million orders and 100,000 prices, the median of three
+  runs of `limit 20` on MySQL 8.4.13 fell from 3.36 s to 0.58 s with an index on the
+  price key and time, and from 6.43 s to 0.93 s without it. With just five orders and
+  no such index, grouping the 100,000 prices raised the time from 107 ms to 173 ms.
 
   For a query outside these cases, put a JOIN that filters the earlier rows before the
   asof JOIN. An `inner join` with a table of 20 orders took

@@ -1455,8 +1455,17 @@ subquery after it. The additive `ranges` roles of the window are, in the order o
   `asof_match_close` (` IS NULL THEN 0 ELSE 1 END <> 0`) around the time of the joined
   source, for `asof inner join`, and `asof_fence` (` OFFSET 0`) where the CTE is not stored;
 - the `identifier` roles `asof_scope`, `asof_column` (a column of the earlier relation in
-  the window), `asof_key`, `asof_time` and `asof_side`, and for the second reads of the
+  the window), `asof_key`, `asof_time` and `asof_side`, and for further reads of the
   inputs `asof_namespace` and `asof_relation` of a source and `asof_reference` of a CTE.
+
+For the [first matches of a MySQL inner asof JOIN](../language.md#backward-asof-join),
+`asof_rows` opens a parenthesis around the first SELECT. Before `asof_union`, the
+`syntax` role `asof_page_open` starts a JOIN to the earliest time per key, with
+`asof_bound` for the minimum. The `syntax` roles `asof_order` and `asof_direction`
+refer to the final `order_item` of each key. The `syntax` role `asof_limit` and
+`literal` role `asof_count` refer to the final `result_limit`. The `syntax` role
+`asof_page_close` closes the first SELECT. The final order and limit keep their
+own ranges.
 
 The earlier relation has its `join_*` roles inside the window, and its items their
 `join_column*` roles. In the items of the JOIN itself, a column of the earlier relation is

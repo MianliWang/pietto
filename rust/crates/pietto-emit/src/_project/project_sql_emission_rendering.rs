@@ -28,6 +28,7 @@ use pietto_plan::_project::project_sql_plan_source_maps::{
 };
 use pietto_plan::py::ProjectSQLPlanScopeOrProjectSQLPlanRef as MapSubject;
 
+use crate::_project::project_asof_joins::{AsofPage, mysql_page};
 use crate::_project::project_sql_emission_aggregation::{
     self as grouping, AggregateStage, AggregateValueColumn, StageKey,
 };
@@ -338,6 +339,7 @@ pub struct _Writer<'a> {
     /// fence is enough (`render_all`).
     tested: HashSet<Unit>,
     lean: HashSet<Unit>,
+    asof_page: Option<AsofPage>,
     /// `stored_readers` of a MySQL statement, and where the equalities being written stand.
     readers: HashSet<Unit>,
     place: Standing,
@@ -499,6 +501,7 @@ impl<'a> _Writer<'a> {
             settled: HashSet::new(),
             tested: HashSet::new(),
             lean: HashSet::new(),
+            asof_page: None,
             readers: HashSet::new(),
             place: Standing::default(),
             guards: Guards::default(),

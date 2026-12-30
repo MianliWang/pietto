@@ -974,7 +974,10 @@ fn nested_lookup(
     let RowValue::SQLOperation(both) = outer.predicate.as_ref()? else {
         return None;
     };
-    let [key, RowValue::SQLBlockRead(inner)] = both.operands.as_slice() else {
+    // Recognize either spelling without reordering the authored operands.
+    let ([key, RowValue::SQLBlockRead(inner)] | [RowValue::SQLBlockRead(inner), key]) =
+        both.operands.as_slice()
+    else {
         return None;
     };
     let Producer::Unit(target) = &inner.target.producer else {
@@ -991,11 +994,11 @@ fn nested_lookup(
         else {
             return false;
         };
+        let scopes = (left.scope.as_ref(), right.scope.as_ref());
         test.original.operator(ast) == Some("==")
             && left.realization.tag == "Int"
             && right.realization.tag == "Int"
-            && left.scope.as_ref() == Some(own)
-            && right.scope.as_ref() == parent
+            && (scopes == (Some(own), parent) || scopes == (parent, Some(own)))
     };
     if outer.kind != "exists"
         || outer.target.source.is_none()

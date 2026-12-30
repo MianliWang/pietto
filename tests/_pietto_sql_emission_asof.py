@@ -49,6 +49,29 @@ def own_tokens(tokens):
         yield token
 
 
+def matching_page(own, rest):
+    """Resolve the final ordering through its projection to the earlier table."""
+    source = {
+        own[i + 2][1]: own[i - 2 : i + 1]
+        for i, (token, _) in enumerate(own)
+        if token["role"] == "join_column"
+    }
+    projection = {
+        rest[i + 2][1]: name
+        for i, (token, name) in enumerate(rest)
+        if token["role"] in {"carry_column", "value_column"}
+    }
+    expected = []
+    for i, (token, name) in enumerate(rest):
+        if token["role"] == "order_column":
+            direction, text = rest[i + 1]
+            _need(direction["role"] == "order_direction")
+            expected.append((direction["subject"], source[projection[name]], text))
+    count, value = rest[-1]
+    _need(expected and count["role"] == "limit_value" and 1 <= int(value) <= 1000)
+    return expected, count["subject"], value
+
+
 def conjuncts(tokens):
     """The parts of the `and` tree that `tokens` start with."""
     first, _ = tokens[0]
@@ -296,6 +319,12 @@ class _Asof(_State):
         source = after("asof_from", rows) + 1
         union = after("asof_union", source)
         own, named = self.lexical[rows:keyed], self.lexical[source:union]
+        page = None
+        if any(token["role"] == "asof_page_open" for token, _ in named):
+            _need(self.family == "mysql" and relation[0][1] == " INNER JOIN ")
+            _need(named[0][0]["role"] == "join_namespace")
+            page = matching_page(own, self.lexical[end:])
+            named = named[:5]
         # On PostgreSQL each of these is in a COALESCE, as is the side, which reads no input.
         before = (
             ("asof_either", "COALESCE(")
@@ -439,6 +468,7 @@ class _Asof(_State):
                 keys,
                 (time, earlier, joined),
                 wide,
+                page,
             )
             if inner:
                 _need(self.family == "postgres", "the match test of an asof JOIN")
@@ -478,7 +508,7 @@ class _Asof(_State):
                     found[0],
                     *found[rows - start : keyed - start],
                     *found[last - start : opened - start],
-                    *found[source - start : union - start],
+                    *found[source - start : source - start + len(named)],
                     (found[at_kind][0], " INNER JOIN " if inner else relation[0][1]),
                     *found[at_kind + 1 : at_kind + 7],
                     *tree,
@@ -486,7 +516,7 @@ class _Asof(_State):
         return check
 
     def asof_tokens(
-        self, on, outer, time_type, left, joined, use, bound, keys, time, wide
+        self, on, outer, time_type, left, joined, use, bound, keys, time, wide, page
     ):
         """The tokens of the FROM."""
         found = []
@@ -572,7 +602,7 @@ class _Asof(_State):
         frame = " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS "
         put("asof_window", frame)
         name("asof_time", "best")
-        put("asof_rows", " FROM (SELECT ")
+        put("asof_rows", " FROM ((SELECT " if page else " FROM (SELECT ")
         found.extend(spelled_token(token) for token in own)
         for n, (_, read, *_) in enumerate(keys):
             if postgres:
@@ -602,6 +632,40 @@ class _Asof(_State):
             name("asof_column", "wide")
         put("asof_from", " FROM ")
         found.extend(spelled_token(token) for token in named)
+        if page:
+            _need(keys and not any(collated for *_, collated in keys))
+            put("asof_page_open", " INNER JOIN (SELECT ")
+            keyed("y", [read for _, _, read, _ in keys])
+            put("asof_bound", "MIN(")
+            field("y", "asof_time", time[1])
+            put("asof_bound", ") AS ")
+            name("asof_time", "lo")
+            put("asof_from", " FROM ")
+            found.extend(reads_again(joined[1:6], "y"))
+            for n, (_, _, read, _) in enumerate(keys):
+                put("asof_group", ", " if n else " GROUP BY ")
+                field("y", "asof_key", read)
+            put("asof_bound_close", ") AS ")
+            name("asof_scope", "lb")
+            put("asof_on", " ON ")
+            for n, (_, read, *_) in enumerate(keys):
+                field(outer, "asof_key", read)
+                put("asof_operator", " = ")
+                generated("lb", "asof_key", f"k{n}")
+                put("asof_and", " AND ")
+            field(outer, "asof_time", time[0])
+            put("asof_operator", " >= ")
+            generated("lb", "asof_time", "lo")
+            order, limit, count = page
+            for n, (item, read, direction) in enumerate(order):
+                put("asof_order", ", " if n else " ORDER BY ", item)
+                name("asof_scope", outer, read[0][0]["subject"])
+                put("asof_qualifier", ".", item)
+                name("asof_column", read[2][1], read[2][0]["subject"])
+                put("asof_direction", direction, item)
+            put("asof_limit", " LIMIT ", limit)
+            put("asof_count", count, limit, "literal")
+            put("asof_page_close", ")")
         if postgres:
             put("asof_union", " FULL JOIN (SELECT ")
         else:

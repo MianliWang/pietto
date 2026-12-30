@@ -2,7 +2,7 @@
 //! dialect's latest-row form (`docs/language.md`, Backward asof JOIN).
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, AuthoredJoinKind};
@@ -11,12 +11,15 @@ use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression as
 use pietto_plan::_project::project_sql_plan_expressions::{ProjectSQLAny, ProjectSQLComparison};
 use pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoin;
 
-use crate::_project::project_sql_emission_ast::{Producer, Scan, Unit};
+use crate::_project::project_sql_emission_ast::{Producer, ResourceLimits, RowColumn, Scan, Unit};
 use crate::_project::project_sql_emission_joins::{JoinBody, JoinColumn, JoinInput, JoinOutput};
-use crate::_project::project_sql_emission_rendering::RenderingEvent;
+use crate::_project::project_sql_emission_rendering::{RenderingEvent, WriterRequest};
+use crate::_project::project_sql_emission_results::{
+    LimitValue, ResultLimit, ResultOrderItem, strict_key,
+};
 use crate::_project::project_sql_emission_rows::{
-    _decimal_domain, RowValue, SQLBlockRead, SQLOperation, SQLStageReference, constant_of, get,
-    int_of, reads_placeholder,
+    _decimal_domain, PlanRef, RowValue, SQLBlockRead, SQLOperation, SQLStageReference, constant_of,
+    get, int_of, reads_placeholder,
 };
 
 /// An `inner` or `left` asof JOIN: its authored tests and the latest-row `any(...)` that
@@ -158,6 +161,134 @@ pub struct LatestRows {
     pub(crate) tests: Vec<LatestTest>,
     /// The `any(...)` whose second read of the joined source the window's other side makes.
     pub(crate) any: Arc<SQLBlockRead>,
+}
+
+/// A final page ordered by a key of the earlier table. Each order item reads its
+/// source field unchanged through the projection and the JOIN.
+pub(super) struct AsofPage {
+    pub order: Vec<(Arc<ResultOrderItem>, Arc<JoinColumn>)>,
+    pub limit: Arc<ResultLimit>,
+}
+
+/// In this shape each earlier row with a match contributes at least one result row.
+/// Taking the first N such rows before the window cannot exclude any of the final N.
+/// Keep the outer LIMIT too, so even tied latest prices count as separate rows.
+pub(super) fn mysql_page(request: WriterRequest<'_>, units: &[Unit]) -> Option<AsofPage> {
+    let [Unit::Join(join), Unit::Row(row), Unit::Result(result)] = units else {
+        return None;
+    };
+    let tests = &join.latest.as_ref()?.tests;
+    let (time, keys) = tests.split_last()?;
+    let (left, right) = &join.inputs;
+    let limit = result.limit.as_ref()?;
+    let order = &result.order.as_ref()?.items;
+    // A compiled query has no size retry. Keep both renderings on the shorter
+    // form when the contract lowers the byte budget.
+    let premises = match request {
+        WriterRequest::Project(r) if r.family == "mysql" && r.early => &r.premises,
+        WriterRequest::Compiled(r) if r.family == "mysql" => &r.premises,
+        _ => return None,
+    };
+    let defaults = ResourceLimits::for_server("mysql");
+    let budget = defaults.checked(premises)?;
+    if join.kind() != AuthoredJoinKind::Inner
+        || budget.sql_bytes < defaults.sql_bytes
+        || budget.artifact_bytes < defaults.artifact_bytes
+        || !matches!(left.producer, Producer::Source(_))
+        || !matches!(right.producer, Producer::Source(_))
+        || tests.iter().any(|test| {
+            test.earlier.column.char_source().is_some()
+                || test.joined.column.char_source().is_some()
+        })
+        || keys.is_empty()
+        || keys
+            .iter()
+            .any(|key| key.earlier.realization.tag != "Int" || key.joined.realization.tag != "Int")
+        || !matches!(time.earlier.realization.tag.as_str(), "Date" | "Timestamp")
+        || time.earlier.realization.tag != time.joined.realization.tag
+        || !matches!(&row.scan, Scan::Join(scan) if Arc::ptr_eq(&scan.body, join))
+        || !Arc::ptr_eq(&result.scan.body, row)
+        || row.predicate.is_some()
+        || row.aggregation.is_some()
+        || row.window.is_some()
+        || !row.laterals.is_empty()
+        || result.distinct.is_some()
+        || !result.r#final
+        || !matches!(limit.value, LimitValue::Static(1..=1000))
+        || order.is_empty()
+    {
+        return None;
+    }
+    // No expression, cast or other computation may fail on a row left off the page.
+    let mut projection = HashMap::new();
+    for column in &row.columns {
+        if !matches!(column, RowColumn::Carry(_) | RowColumn::Value(_)) {
+            return None;
+        }
+        let read = column.copied()?;
+        if !matches!(
+            read.realization.as_ref()?.tag.as_str(),
+            "Int" | "Date" | "Timestamp"
+        ) {
+            return None;
+        }
+        projection.insert(&column.column().name, read);
+    }
+    let mut earlier = HashMap::new();
+    for column in &join.columns {
+        let JoinOutput::Column(column) = column else {
+            return None;
+        };
+        if column.read.char_source().is_some() {
+            return None;
+        }
+        if column
+            .scope
+            .as_ref()
+            .is_some_and(|scope| Arc::ptr_eq(scope, &left.symbol))
+        {
+            earlier.insert(&column.label, column);
+        }
+    }
+    let mut fields = Vec::new();
+    let mut page = AsofPage {
+        order: Vec::new(),
+        limit: limit.clone(),
+    };
+    for item in order {
+        let read = projection.get(&item.read.name)?;
+        let column = *earlier.get(&read.name)?;
+        let kind = column.read.realization.as_ref()?;
+        if column.column.terminal != read.terminal || kind.tag != "Int" || !kind.nullable_false() {
+            return None;
+        }
+        fields.push(column.read.field.as_ref()?.ordinal);
+        page.order.push((item.clone(), column.clone()));
+    }
+    let source = left.source.as_ref()?;
+    let holds = match (request, source) {
+        (WriterRequest::Project(r), PlanRef::Project(id)) => {
+            let plan = r.plan().ok()?;
+            let source = plan.sources.iter().find(|s| Arc::ptr_eq(&s.r#ref, id))?;
+            strict_key(
+                &source.source.active_properties.relational.keys,
+                fields.into_iter(),
+            )
+        }
+        (WriterRequest::Compiled(r), PlanRef::Compiled(id)) => {
+            let source = r
+                .plan()
+                .sources
+                .iter()
+                .find(|s| Arc::ptr_eq(&s.r#ref, id))?;
+            strict_key(
+                &source.source.properties.relational.keys,
+                fields.into_iter(),
+            )
+        }
+        _ => false,
+    };
+    holds.then_some(page)
 }
 
 /// The most bytes of a value that MySQL sorts with its row (a BLOB or a TEXT).

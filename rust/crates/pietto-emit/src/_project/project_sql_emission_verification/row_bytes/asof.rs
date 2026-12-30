@@ -1,4 +1,5 @@
 //! Re-read of the window that finds the latest rows of an asof JOIN.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use super::joins::shown_columns;
 use super::*;
@@ -196,7 +197,14 @@ impl RowBytes<'_> {
                 " ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS ",
             ),
             Name("asof_time", "best"),
-            Text("asof_rows", " FROM (SELECT "),
+            Text(
+                "asof_rows",
+                if self.asof_page.is_some() {
+                    " FROM ((SELECT "
+                } else {
+                    " FROM (SELECT "
+                },
+            ),
         ]);
         self.parts(unit, &parts)?;
         self.join_items(&Unit::Join(unit.clone()), own.into_iter(), None)?;
@@ -251,6 +259,77 @@ impl RowBytes<'_> {
         parts.push(Text("asof_from", " FROM "));
         self.parts(unit, &parts)?;
         self.join_relation(left)?;
+
+        if let Some(page) = self.asof_page.take() {
+            // The lower bound is the first price per key. It must neither drop an
+            // eligible order nor multiply one whose key has several prices.
+            let mut first = vec![Text("asof_page_open", " INNER JOIN (SELECT ")];
+            for (name, key) in names.iter().zip(keys) {
+                first.extend([
+                    Field("y", "asof_key", &key.joined),
+                    AS,
+                    Name("asof_key", name),
+                    COMMA,
+                ]);
+            }
+            first.extend([
+                Text("asof_bound", "MIN("),
+                Field("y", "asof_time", valid),
+                Text("asof_bound", ") AS "),
+                Name("asof_time", "lo"),
+                Text("asof_from", " FROM "),
+                Input(right, "y", sub(&right.original.r#ref())),
+            ]);
+            for (n, key) in keys.iter().enumerate() {
+                let before = if n == 0 { " GROUP BY " } else { ", " };
+                first.extend([
+                    Text("asof_group", before),
+                    Field("y", "asof_key", &key.joined),
+                ]);
+            }
+            first.extend([
+                Text("asof_bound_close", ") AS "),
+                Name("asof_scope", "lb"),
+                Text("asof_on", " ON "),
+            ]);
+            for (name, key) in names.iter().zip(keys) {
+                first.extend([
+                    Field(row, "asof_key", &key.earlier),
+                    EQUAL,
+                    Read("lb", "asof_key", name),
+                    AND,
+                ]);
+            }
+            first.extend([
+                Field(row, "asof_time", time),
+                Text("asof_operator", " >= "),
+                Read("lb", "asof_time", "lo"),
+            ]);
+            self.parts(unit, &first)?;
+            for (item, field) in &page.order {
+                let key = sub(&item.item.r#ref());
+                let before = if item.position == 0 {
+                    " ORDER BY "
+                } else {
+                    ", "
+                };
+                self.syn("asof_order", &key, before)?;
+                self.ident("asof_scope", &sub(&field.r#match.r#ref()), row)?;
+                self.syn("asof_qualifier", &key, ".")?;
+                self.ident("asof_column", &sub(&field.read.terminal), &field.read.name)?;
+                self.syn("asof_direction", &key, direction(&item.direction)?)?;
+            }
+            let limit = sub(&page.limit.limit.r#ref());
+            let count = page
+                .limit
+                .count()
+                .ok_or("ValueError: asof LIMIT")?
+                .to_string();
+            self.syn("asof_limit", &limit, " LIMIT ")?;
+            self.t
+                .take("literal", "asof_count", &limit, Some(&count), false)?;
+            self.syn("asof_page_close", &on, ")")?;
+        }
 
         let nulls = "NULL, ".repeat(labels.len());
         parts = if pg {
