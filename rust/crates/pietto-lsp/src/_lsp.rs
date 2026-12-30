@@ -1074,6 +1074,7 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     creates_files: bool,
     /// The client registers more documents to send the events of.
     registers: bool,
+    incremental: bool,
     features: features::Support,
     /// The contract files, relative to a root, whose events the client was asked to send, and the
     /// id of the request that it has not answered yet, with whether that is the last one: code
@@ -1081,10 +1082,10 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     registered: Vec<String>,
     registering: Option<(Value, bool)>,
     documents: IndexMap<PyStr, _Document>,
-    /// The last change of each document that is not open, with the document events since. The
+    /// Pending changes before open, aged from the first required buffer. The
     /// standard client can let the first change overtake the open when it maps paths, and one edit
     /// of several files lets each of them.
-    early: IndexMap<PyStr, (usize, Value)>,
+    early: IndexMap<PyStr, (usize, Vec<Value>)>,
     dirty: BTreeSet<_Key>,
     epochs: HashMap<_Key, i64>,
     snapshots: BTreeMap<_Key, _EditorSnapshot>,
@@ -1228,6 +1229,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             code_actions: false,
             creates_files: false,
             registers: false,
+            incremental: false,
             features: features::Support::default(),
             registered: Vec::new(),
             registering: None,
@@ -1402,6 +1404,10 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         }
     }
 
+    fn sync_kind(&self) -> Value {
+        int(if self.incremental { 2 } else { 1 })
+    }
+
     fn _initialize(&mut self, request_id: Value, params: &Value) -> Done {
         // No options, or no projectRoots, is no roots; any other shape fails.
         let roots: Option<&[Value]> = match _get(params, "initializationOptions") {
@@ -1466,10 +1472,12 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             capability(&["capabilities", "textDocument", "synchronization"], "dynamicRegistration"),
             Some(Value::Bool(true))
         );
+        self.incremental =
+            matches!(_get(_field(params, &["initializationOptions"]), "incrementalSync"), Some(Value::Bool(true)));
         self.state = State::Running;
         let mut providers = vec![
             ("positionEncoding", text("utf-16")),
-            ("textDocumentSync", _object(vec![("openClose", Value::Bool(true)), ("change", int(1))])),
+            ("textDocumentSync", _object(vec![("openClose", Value::Bool(true)), ("change", self.sync_kind())])),
             ("completionProvider", _object(vec![("triggerCharacters", Value::Array(vec![text(".")]))])),
             ("hoverProvider", Value::Bool(true)),
             ("definitionProvider", Value::Bool(true)),
@@ -1530,12 +1538,20 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                     self.documents.insert(uri.clone(), document);
                     self._touch(uri);
                     if let Some((_, early)) = self.early.shift_remove(uri) {
-                        self._notification(&PyStr::from("textDocument/didChange"), &early, true)?;
+                        for change in early {
+                            self._notification(&PyStr::from("textDocument/didChange"), &change, true)?;
+                        }
                     }
                 }
             }
             "textDocument/didChange" if !self.documents.contains_key(uri) => {
-                self.early.insert(uri.clone(), (0, params.clone()));
+                // The next range addresses the result of the previous change. A full-sync
+                // client supplies an independent replacement, so only the last one matters.
+                if self.incremental {
+                    self.early.entry(uri.clone()).or_default().1.push(params.clone());
+                } else {
+                    self.early.insert(uri.clone(), (0, vec![params.clone()]));
+                }
             }
             "textDocument/didChange" => {
                 let Some(document) = self.documents.get_mut(uri).filter(|document| !document.refused) else {
@@ -1549,27 +1565,21 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 if let Some(version) = &version {
                     document.version = Some(version.clone());
                 }
-                let change = match _get(params, "contentChanges") {
-                    Some(Value::Array(changes)) if changes.len() == 1 => match &changes[0] {
-                        change @ Value::Object(_) if _get(change, "range").is_none() => match _get(change, "text") {
-                            Some(Value::Str(text)) => Some(text),
-                            _ => None,
-                        },
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(text) = change {
-                    let new = _replace_lone_surrogates(text).as_str().expect("replaced").to_owned();
+                if let Some((new, replaced)) = changes::apply(document, params, self.incremental) {
                     let old = std::mem::replace(&mut document.text, new.clone());
-                    document.replaced = text.has_surrogates();
+                    document.replaced = replaced;
                     let path = document.path.clone();
                     self._edited(uri, path.as_ref(), &old, &new);
                 } else {
                     document.refused = true;
                     if !document.contract {
                         let path = document.path.clone();
-                        let diagnostics = vec![_editor_diagnostic(PyStr::from(_WHOLE_CHANGES))];
+                        let reason = if self.incremental {
+                            "Pietto could not apply these edits. Reopen this file."
+                        } else {
+                            _WHOLE_CHANGES
+                        };
+                        let diagnostics = vec![_editor_diagnostic(PyStr::from(reason))];
                         self._publish(uri, _Key::Refused(uri.clone()), path, diagnostics, version)?;
                     }
                 }
@@ -3052,6 +3062,7 @@ pub(crate) mod seam {
     }
 }
 
+mod changes;
 mod contract;
 mod earlier;
 mod features;

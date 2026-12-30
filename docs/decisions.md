@@ -9649,3 +9649,33 @@ published wheels stay at 0.2.9.
 * Share the Linux DuckDB dependencies across its test binaries. Retain
   the test selections and independent collection. Compress test inputs
   only with identical decoded bytes and retain each distinct invocation.
+
+## Incremental compilation and review tools, 2026-12-30
+
+The owner authorized compatible extensions in the twelve reviewed areas
+on `de60eed43e`, with local and Teach development checks on synthetic
+data. Keep platform qualification and server version checks unchanged.
+Preparation of the four 0.2.10 wheels includes validation on the release
+commit. Publishing them on GitHub and PyPI requires separate approval of
+the file hashes.
+
+* Bound [session reuse](references/incremental-compilation.md) by the
+  current project, request and authority. Recheck any reader whose inputs
+  could change. Keep partial analyses in memory. Accept editor ranges
+  only by [opt-in](editor-lsp.md) and apply a notification atomically.
+* Keep user ordering and ties when [importing reports](import.md). Explain
+  written joins and local relations in source order. Preserve the
+  distinction between an unavailable fact and an empty collection.
+* For [table distances](language.md#vertices-from-tables), every reachable
+  vertex has a shortest path with no repeated edge. Count distinct
+  endpoint pairs in the same statement to bound expansion. Keep walk
+  bounds outside the set of replaceable values. Limit SQL rewrites to
+  verified cases and use explicit statistics for cost choices.
+* Describe [model](models.md) contributions and recomputation per output.
+  A ratio of totals needs both totals. A rounded floating sum may depend
+  on grouping. Preserve fixed report grain in dbt and Cube. Limit
+  [MCP lineage](../tools/pietto-review/MCP.md#trace-query-fields) to a
+  selected query with detail permission. Keep SQL hidden by default.
+* Compile [warehouse SQL](spec/warehouse-sql-v1.md) offline. Bind each
+  synthetic SQLite input to the approved [federation plan](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join).
+  The caller remains responsible for the consistency of the snapshots.

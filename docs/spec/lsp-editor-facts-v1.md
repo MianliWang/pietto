@@ -793,7 +793,7 @@ of this server sends the events of `*.pietto` documents alone. If the client
 declares `textDocument.synchronization.dynamicRegistration`, the server
 therefore sends one `client/registerCapability` request before it answers the
 first `textDocument/codeAction` that asks for quick fixes, with
-`textDocument/didOpen`, `textDocument/didChange` (`syncKind` 1) and
+`textDocument/didOpen`, `textDocument/didChange` (`syncKind` 1 by default, 2 with [incremental sync](lsp-diagnostics-v1.md#documents-paths-and-freshness)) and
 `textDocument/didClose` for the contract files that the `[contract.FAMILY]`
 tables of the roots name. The pattern of each is `**/` and the file's path in
 its project root, with a glob character in brackets. It names no root, because

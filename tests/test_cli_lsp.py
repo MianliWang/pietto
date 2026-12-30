@@ -541,6 +541,84 @@ def test_an_edit_of_100_files_that_overtakes_their_opens_counts_in_each(
     assert client.finish() == 0
 
 
+def test_incremental_sync_applies_a_batch_to_successive_utf16_snapshots(
+    tmp_path: Path,
+) -> None:
+    uri, control = ((tmp_path / f"{name}.pietto").as_uri() for name in ("edit", "full"))
+    client = ProcessClient()
+    start = init()
+    start["params"]["initializationOptions"]["incrementalSync"] = True
+    client.send(start, notify("initialized"))
+
+    def edit(
+        first: tuple[int, int], last: tuple[int, int], text: str, length: int
+    ) -> Message:
+        return {
+            "range": {
+                "start": {"line": first[0], "character": first[1]},
+                "end": {"line": last[0], "character": last[1]},
+            },
+            "rangeLength": length,
+            "text": text,
+        }
+
+    def change(version: int, *parts: Message) -> Message:
+        return notify(
+            "textDocument/didChange",
+            textDocument={"uri": uri, "version": version},
+            contentChanges=list(parts),
+        )
+
+    def published(name: str, version: int) -> list[Message]:
+        while not any(
+            p.get("version") == version for p in publishes(client.received, name)
+        ):
+            assert client.receive() is not None
+        return publishes(client.received, name)[-1]["diagnostics"]
+
+    # An early edit needs the opening text. Include a BOM, a surrogate pair and both CRLF and CR.
+    source = '\ufeff"🍏"\r\nreplace\r' + SINGLE
+    client.send(
+        change(1, edit((0, 2), (0, 4), "abc", 2)),
+        change(2, edit((0, 2), (0, 5), "a", 3), edit((0, 1), (2, 0), "", 13)),
+        opened(uri, source, 0),
+        opened(control, "\ufeff" + SINGLE),
+    )
+    shown = published(uri, 2)
+    assert shown == published(control, 1) and shown
+    assert (
+        response(client.received, 0)["result"]["capabilities"]["textDocumentSync"][
+            "change"
+        ]
+        == 2
+    )
+    line = SINGLE.splitlines()[8]
+    col = line.index("nope_u")
+    client.send(
+        change(1, {"text": "ignored"}),
+        change(3, edit((8, col), (8, col + 6), "email", 6)),
+    )
+    assert published(uri, 3) == []
+    for bad in [
+        edit((0, 1), (0, 2), "", 1),  # inside a UTF-16 pair
+        edit((0, 0), (0, 2), "", 1),  # wrong rangeLength
+        {"text": "", "rangeLength": -1},
+        {"text": "", "rangeLength": 2},  # length without a range
+        edit((0, 2), (0, 0), "", 0),
+        edit((1, 0), (1, 0), "", 0),
+        edit((0, 0), (0, 2), "\ud800", 2),
+    ]:
+        client.send(change(4, {"text": "🍏"}, bad))
+        [refusal] = published(uri, 4)
+        assert "could not apply" in refusal["message"]
+        client.send(changed(uri, "", 5), opened(uri, "", 6))
+        assert published(uri, 6) == []
+        assert not any(p.get("version") == 5 for p in publishes(client.received, uri))
+        client.send(opened(uri, "", 3))
+        client.received.clear()
+    assert client.finish() == 0
+
+
 def test_versions_increase_and_the_last_publish_is_the_last_version(
     tmp_path: Path,
 ) -> None:

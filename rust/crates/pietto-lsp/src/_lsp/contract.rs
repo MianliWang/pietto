@@ -151,7 +151,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let registrations = ["didOpen", "didChange", "didClose"].map(|event| {
             let mut options = vec![("documentSelector", Value::Array(selector.clone()))];
             if event == "didChange" {
-                options.push(("syncKind", int(1)));
+                options.push(("syncKind", self.sync_kind()));
             }
             _object(vec![
                 ("id", text(&format!("{id}-{event}"))),

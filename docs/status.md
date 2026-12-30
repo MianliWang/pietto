@@ -22,7 +22,7 @@ the conditions for further work.
 | Work | Scope and evidence |
 | --- | --- |
 | Phases 84–87 | `COMPLETED / PUBLISHED` on `main`. See the audits for [package fetch and exports](phases/phase-84/completion-audit.md), [shared dependencies](phases/phase-85/completion-audit.md), [sparse COO](phases/phase-86/completion-audit.md) and [declared-key verification](phases/phase-87/completion-audit.md). |
-| Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. Version 0.2.9 enables [v2 rewrites](language.md#rewrite-rules) by default on PostgreSQL and MySQL. The checkout adds [offline index advice and one statistics-based MySQL choice](spec/index-advice-v1.md). Join ordering remains open. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
+| Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. Version 0.2.9 enables [v2 rewrites](language.md#rewrite-rules) by default on PostgreSQL and MySQL. The checkout adds [offline index advice and statistics-based MySQL choices](spec/index-advice-v1.md). Join ordering remains open. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
 | Phase89 | [Design and measurements](phases/phase-89/route.md) are on `main`. Each physical strategy needs a separate Gate 1 addendum. |
 | Phase90 | The [native implementation](phases/phase-90/completion-audit.md) became the sole compiler in `0.2.4`. |
 | Phases 91 and 93 | [Batch emission](phases/phase-91/completion-audit.md) reduces copying and repeated parsing. [Optional local reuse](../tools/pietto-review/CACHE.md) is separate from installed commands. [Two rewrite laws](phases/phase-93/completion-audit.md) have independent proofs under stated premises. |
@@ -40,12 +40,14 @@ separately on Linux.
 
 | Work | Scope and limits |
 | --- | --- |
-| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile a subset that includes bounded integer expressions and ranking windows. The checks run offline. No live service has been qualified. |
-| Model requests | An [MCP server](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) can accept structured filters, grouping, sorting, limits and cursors over authorized fields. It reports selected types, nullability and the scope of each contribution. SQL stays hidden by default. |
-| Recursive queries | [Graph walks](language.md#recursive-relation-lets) accept integer and text keys with up to four components. See [paths and distances](language.md#paths-and-distances) for the difference between a depth bound and shortest distances on a complete literal graph. Files can use bounded table walks and [`explain`](language.md#checking-and-inspecting-a-walk). |
-| Cross-database reports | [Review plans](../tools/pietto-review/FEDERATION.md) offline. The standalone tool can also [test one join](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join) over two separately approved synthetic SQLite snapshots in memory. No coordinated snapshot or live provider access. |
-| Export one report | [dbt or Cube](models.md#export-one-report-at-its-original-grain) can receive a fixed PostgreSQL request or one model member at its original grain, including measures that cannot be regrouped safely. |
-| Incremental compilation | Explicit [Python](spec/python-compile-api-v1.md#incremental-parsing), [CLI](spec/project-cli-json-v2.md#project-emission-sessions) and [batch tool](../tools/pietto-review/CACHE.md) sessions can reuse syntax, project analysis and verified plans after rechecking inputs. A named query can keep its plan after some edits to unrelated private projections. The language server reuses unchanged local syntax. |
+| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile bounded expressions, selected window frames and filters, keyed date ASOF joins and explicit project parameters. All checks are offline. No live service has been qualified. |
+| Model requests | [MCP](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) supports structured filters, grouping, sorting, limits and cursors over authorized fields. A model can report the inputs of a ratio and why a total needs to be recomputed. SQL stays hidden by default. |
+| Explain and lineage | Single-file `explain` covers explicit joins and mixed ordinary and recursive lets. The [MCP server](../tools/pietto-review/MCP.md) can trace an output column when the launcher enables query details. |
+| Recursive queries | [Graph walks](language.md#recursive-relation-lets) accept integer and text keys with up to four components. [Paths and distances](language.md#paths-and-distances) distinguish a walk bounded at 0–12 steps from complete shortest distances over literal or table edges. Engine recursion limits still apply. |
+| Cross-database reports | [Review plans](../tools/pietto-review/FEDERATION.md) offline. The standalone tool can also test joins, filters, groups and ordering over two to four approved synthetic SQLite inputs in memory. The caller attests snapshot consistency. No live provider access. |
+| Export one report | [dbt or Cube](models.md#export-one-report-at-its-original-grain) can receive a fixed PostgreSQL request or one model member at its original grain. Cube can also take [selected SQLite reports](spec/cube-export-v1.md). |
+| Incremental compilation | [Project sessions](references/incremental-compilation.md) can reuse plans across independent declaration edits and alternating model requests. The language server accepts opt-in UTF-16 range edits. The Linux review cache can explain a miss. |
+| SQL migration | [Grouped reports](import.md) can sort on an aggregate outside the projection. Review precision changes and supply the intended tie order before limiting a report. |
 
 ## Alpha features in `0.2.9`
 

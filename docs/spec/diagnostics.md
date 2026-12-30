@@ -1353,11 +1353,11 @@ parameter or `in` a relation.
 
 `pietto lsp` publishes the diagnostics of `pietto check` with their codes
 (D75.09): no `PIE-B` code reaches it, since it emits no SQL. Beside them it
-publishes the five messages below of its own (D75.12). They have no `code`
+publishes the messages below of its own (D75.12). They have no `code`
 and reserve no PIE code, their `source` is `pietto`, and no CLI command
 reports them. The [LSP diagnostics contract](lsp-diagnostics-v1.md#diagnostics)
 states when each is published; this list is their catalog. From the freeze
-release `0.2.3` the five messages stay alpha, as partial analysis does
+release `0.2.3` the editor messages stay alpha, as partial analysis does
 ([LSP stability](lsp-diagnostics-v1.md#stability)): their texts may change in
 any `0.2.x` release, and so may where partial analysis publishes the last, but
 none takes a PIE code. In the messages,
@@ -1371,7 +1371,8 @@ the names and the modules in code-point order.
 | Two or more configured roots select one file | Error, zero-length at the document start; it replaces the file's other diagnostics | ``This file belongs to <n> project roots: <names>. Keep one of them in projectRoots.`` |
 | A file that a root selects or publishes diagnostics for is open under two or more URIs | Error, as above, under each of those URIs | ``This file is open under <n> URIs: <names>. Keep one of them open.`` |
 | Two or more selected names differ only in letter case where paths ignore case | Error, as above | ``This file is selected under <n> names that differ only in letter case: <names>. Rename one of them.`` |
-| A `didChange` that is not one whole-document change refuses the document until a new `didOpen` | Error, as above | ``Pietto needs whole-document changes; reopen this file.`` |
+| In full sync a `didChange` that is not one whole-document change refuses the document until a new `didOpen` | Error, as above | ``Pietto needs whole-document changes; reopen this file.`` |
+| An invalid [incremental edit](lsp-diagnostics-v1.md#documents-paths-and-freshness) refuses the document until a new `didOpen` | Error, as above | `Pietto could not apply these edits. Reopen this file.` |
 | Partial project analysis leaves out a module because a module it imports, directly or through others, has errors | Information, at the module path of its first import of a module left out | ``Not checked: this module imports <names>, which has errors.``, `<names>` the modules with errors that it imports (`which have errors.` for more than one) |
 
 The project loading and configuration errors that `pietto lsp` shows as

@@ -166,6 +166,13 @@ notifications cause a new analysis. The
 [editor facts contract](spec/lsp-editor-facts-v1.md) defines the exact
 availability and client-capability rules.
 
+Clients can set `initializationOptions.incrementalSync` to `true` and
+send [UTF-16 range edits](spec/lsp-diagnostics-v1.md#documents-paths-and-freshness)
+after the server replies with `textDocumentSync.change` 2. Each edit in a
+notification applies to the result of the one before it. Diagnostics use
+the final buffer and version. Reopen the file if an edit is refused.
+Full-document synchronization remains the default.
+
 For schema-2 projects the server can reuse a module's parsed syntax
 while you edit another file. Each root has its own in-memory cache.
 The server chooses the current open buffer or disk text for each path

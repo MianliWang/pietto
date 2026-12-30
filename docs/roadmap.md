@@ -819,17 +819,17 @@ depends on recursion, multiple providers, policies or side effects.
 
 | Tentative phase | Owner |
 | ---: | --- |
-| 91 | Extend [session reuse](spec/python-compile-api-v1.md#incremental-parsing) to changes within the selected import tree only with evidence for every dependent declaration and the complete package. |
-| 92 | Require evidence for types, equality, termination and target verification before extending [recursive lets](language.md#recursive-relation-lets) beyond direct integer and text fields or reporting shortest distances on unbounded table inputs. |
+| 91 | Extend [session reuse](references/incremental-compilation.md) to edits of a used declaration. Preserve scope, diagnostics and source positions for every reader. Evaluate a versioned representation before sharing partial analyses across processes. |
+| 92 | Measure [table walks](language.md#vertices-from-tables) on long paths and dense cycles. Require evidence for equality, termination, engine limits and target verification before adding new vertex types or increasing walk bounds. |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Validate [provider evidence](phases/phase-94/completion-audit.md) against coordinated snapshots before proposing physical transport. Keep the [synthetic join](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join) separate from live providers. |
 | 95 | Extend [change blocks](phases/phase-95/completion-audit.md) with checked target bindings, transaction premises and recovery evidence before considering any execution. |
 | 96 | Recheck [reader evidence](phases/phase-96/completion-audit.md) against actual policy versions, grants and revocations for permitted projects. |
 | 97 | Use [finite event traces](phases/phase-97/completion-audit.md) to specify recovery, retention and delivery before considering continuous operation. |
-| 98 | Recheck [MCP review](../tools/pietto-review/MCP.md) when the CLI, protocol or disclosure rules change. |
+| 98 | Check [MCP review](../tools/pietto-review/MCP.md) with additional clients. Evaluate cancellation during compilation while preserving response ordering and the disclosure limits of each grant. |
 | 99 | Recheck the [review skill](../skills/pietto-review/SKILL.md) when the CLI workflow changes. |
 | 100 | Evaluate [manual proposals](phases/phase-100/completion-audit.md) with operators. Keep publication and deployment decisions separate. |
-| 101 | Q15 starts [models and measures](models.md) after `0.2.8` (V5-13). Require an explicit choice of grain and fan-out behavior before promoting a pattern into a shared metric. |
+| 101 | Extend [model rollups](models.md) only where a measure has an exact combination rule across grains. Require explicit evidence for disjointness, missing groups and fan-out. |
 | 102 | Assess nested results against reports needing more than one grain. Specify empty, NULL and ordering behavior before adding syntax. |
 | 103 | Prioritize missing expressions by blocked reports. Check source versions, target arithmetic, collation and NULL handling against native engines. |
 | 104 | Extend the [offline contract comparison](import.md#compare-two-contracts) with evidence from user model tests and reader dependencies. Verify key and nullability assumptions against permitted data. |

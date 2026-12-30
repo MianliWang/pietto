@@ -30,13 +30,13 @@ release does not change the `pietto lsp` command, the JSON-RPC protocol and
 its framing, the lifecycle, full-document synchronization, the UTF-16
 position encoding or how compiler diagnostics are published.
 
-Partial project analysis and the five messages of the editor-only
+Opt-in incremental synchronization, partial project analysis and the editor-only
 [catalog](diagnostics.md#editor-only-messages) stay alpha:
-`Not checked: ...` and the four messages of the [diagnostics](#diagnostics)
+`Not checked: ...` and the messages of the [diagnostics](#diagnostics)
 table before `project error:`, which reports a CLI input error. So do the
 editor features of [editor facts v1](lsp-editor-facts-v1.md#stability).
 A `0.2.x` release may change the capabilities that `initialize` advertises
-beside `positionEncoding` and `textDocumentSync`, which diagnostics partial
+beside `positionEncoding` and the default `textDocumentSync`, which diagnostics partial
 analysis publishes, and the text of an editor-only message. Editor consumers
 must not infer facts or stability beyond the advertised, specified
 capabilities.
@@ -156,19 +156,40 @@ The server consumes `textDocument/didOpen`, `textDocument/didChange`, and
 or a snapshot that the [`[contract]` table](pietto-config-v1.md#contract-table)
 of a root names is not checked as Pietto source, as [contract
 help](lsp-editor-facts-v1.md#contract-help) states. That section also has the
-only requests that the server sends to the client. A supported
+only requests that the server sends to the client. By default a supported
 change has exactly one `contentChanges` item with a string `text` and no
 `range`; an empty text string is valid. A ranged change, an empty or multi-item
 `contentChanges` list, or another malformed change refuses the document until
 a new `didOpen` arrives. The refusal publishes the editor-only message in the
 table below.
 
+A client can opt in to incremental synchronization with
+`initializationOptions.incrementalSync` set to the boolean `true`.
+The server advertises `textDocumentSync.change` 2 and registers contract
+changes with the same sync kind. Other clients keep 1. In incremental mode
+a nonempty list can mix replacements and ranges. The server applies the
+changes in order and checks the final text. Each range refers to the
+buffer produced by the preceding edits. Lines and UTF-16 character offsets
+start at zero. CRLF, CR and LF each end one line. An initial BOM counts
+as a character. A character past the end of a line means the end of that
+line. Only a range edit may include `rangeLength`. It counts UTF-16 units
+in the replaced text, including both units of CRLF.
+
+A missing line, reversed range, split surrogate pair, incorrect length
+or malformed change refuses the entire notification. Range edits also
+require a buffer and replacement free of unpaired surrogates. Within one
+notification the sum of the UTF-8 buffer sizes before each range edit must
+fit in 64 MiB. Send a whole replacement for a larger batch. After a refusal
+the client must reopen the document.
+
 When document versions are integers, a change whose version is no newer than
 the stored version is ignored. A change of a document that is not open is
 ignored too, unless one of the next 100 document events opens that document:
 some clients send the first change before the open, that of each file where one
 edit changes several. The last such change then applies to the opened text under
-the same version rule. A close of the document drops it. A diagnostic set
+the same version rule. In incremental mode all changes since the first pending
+one replay in order if the open arrives within that first change's window.
+A close of the document drops it. A diagnostic set
 calculated for an older document epoch is dropped, rather than published after a
 newer open, change, or close. Each published set for a versioned open document
 carries that document version.
@@ -246,7 +267,7 @@ it exists, otherwise once through `window/showMessage` as
 
 The following diagnostics have no `code`, use `source: "pietto"`, LSP Error
 severity `1`, and a zero-length range at the document start unless noted
-otherwise. They do not reserve a `PIE-*` code. The first four are
+otherwise. They do not reserve a `PIE-*` code. The first five are
 editor-only messages; the last publishes a CLI input error and is not one.
 
 | Condition | Message |
@@ -254,7 +275,8 @@ editor-only messages; the last publishes a CLI input error and is not one.
 | Two or more roots select one file | `This file belongs to <n> project roots: <roots>. Keep one of them in projectRoots.` |
 | One file that a root selects or publishes diagnostics for is open under two or more URIs | `This file is open under <n> URIs: <uris>. Keep one of them open.` |
 | A case-insensitive path represents two or more selected names that differ only by letter case | `This file is selected under <n> names that differ only in letter case: <names>. Rename one of them.` |
-| Unsupported partial `didChange` | `Pietto needs whole-document changes; reopen this file.` |
+| Unsupported `didChange` in full sync | `Pietto needs whole-document changes; reopen this file.` |
+| Invalid batch in incremental sync | `Pietto could not apply these edits. Reopen this file.` |
 | Project loading/configuration failure | `project error: <kind>: <message>` |
 
 In the first three, `<n>` is `two` for two items and the number in digits

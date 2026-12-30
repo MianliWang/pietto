@@ -1,17 +1,15 @@
 # Capabilities by mode and target
 
-Use this guide to see what **Pietto 0.2.9** and a newer source build
-can check and emit. For the
-builds, interpreters and execution routes covered by tests, use the
+This guide describes the **current source build**. For Pietto 0.2.9,
+use the [guide at that release](https://github.com/MianliWang/pietto/blob/v0.2.9/docs/capabilities.md).
+For the builds, interpreters and execution routes covered by tests, use the
 [support matrix](spec/support-matrix-v1.md). The [language reference](language.md)
 and each target's contract give the full rules. These tables describe
 examples. Combining two supported forms can require additional evidence.
 
-A local build after 0.2.9 also supports [offline warehouse SQL](spec/warehouse-sql-v1.md)
-in files and schema 2 projects. Snowflake, BigQuery, Trino and Redshift
-accept a read-only subset including bounded integer arithmetic and
-ordered ranking windows. No live execution or result reading is available
-for those targets. The four-engine tables below describe the other targets.
+The four targets in the main tables are PostgreSQL, MySQL, SQLite and
+DuckDB. [Offline warehouse SQL](#offline-warehouse-sql) has separate rules
+for Snowflake, BigQuery, Trino and Redshift.
 
 ## Choose an entry point
 
@@ -19,20 +17,22 @@ for those targets. The four-engine tables below describe the other targets.
 | --- | --- | --- |
 | Check Pietto source | `check FILE` or `check --project ROOT` | Checks the file or project before target SQL generation. |
 | Move a source to this release | [`migrate --since RELEASE`](language.md#keeping-an-older-meaning) | Rewrites affected sums in one file and flags MySQL enum orderings and UUID comparisons for review. `--list` lists affected expressions in files or a project. |
-| Generate query SQL for one file | `emit-sql FILE --dialect DIALECT` | [PostgreSQL and MySQL](#postgresql-and-mysql) or [SQLite](#sqlite-single-files). DuckDB requires a project. |
+| Inspect a checked file | [`explain FILE --format json`](spec/semantic-metadata-artifact-v1.md) | Inspect written JOINs, local tables and recursive walks. Use [`explain --lineage`](spec/lineage-v1.md) to trace columns to their sources. |
+| Generate query SQL for one file | `emit-sql FILE --dialect DIALECT` | [PostgreSQL and MySQL](#postgresql-and-mysql), [SQLite](#sqlite-single-files) or an [offline warehouse](#offline-warehouse-sql). DuckDB requires a project. |
 | Generate data rule SQL for one file | [`emit-sql FILE --dialect DIALECT --kind check`](language.md#the-sql-of-data-rules) | PostgreSQL, MySQL or SQLite. Counts and selects the rows that violate each rule. `--name QUERY` selects [those that a query relies on](language.md#the-rules-that-a-query-relies-on). |
 | Generate data rule SQL for a project | [`emit-sql --project ROOT --all --kind check`](language.md#data-rules-of-a-project) | All four targets with a matching emission contract. Tests each field against the contract's domain too. With `--name QUERY`, those that a query relies on. |
 | Run a project's data rules | [`compile_checks` and `check`](execution.md#data-checks) | All five routes of [Execution](execution.md). Counts the violations of each rule in one read-only attempt and, with `samples`, returns some of the violating rows. |
-| Generate project SQL | [`emit-sql --project ROOT`](project-package.md#project-sql-emission) | All four targets with a matching emission contract. Use the [Python compile API](spec/python-compile-api-v1.md) for the same documents. |
-| Compile repeatedly (source build after 0.2.9) | [`emit-sql --project ROOT --format json --session`](spec/project-cli-json-v2.md#project-emission-sessions) or [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing) | Reopen current inputs, reuse unchanged syntax and reuse plans when the selected inputs still match. Some edits to private queries outside the selected imports also qualify. |
-| Generate project SQL without a query | [`emit-sql --project ROOT --request FILE`](spec/request-v1.md) | All four targets. A JSON document names a model, its dimensions and measures, and the conditions. |
-| Check one query against a contract | [`capabilities --project ROOT`](spec/capability-report-v1.md) | All four targets in explicit-module projects (`schema_version = 2`). |
+| Generate project SQL | [`emit-sql --project ROOT`](project-package.md#project-sql-emission) | Supply a matching contract. The [Python compile API](spec/python-compile-api-v1.md) gives the same documents. Warehouse emission requires explicit modules. |
+| Compile repeatedly | [`emit-sql --project ROOT --format json --session`](spec/project-cli-json-v2.md#project-emission-sessions) or [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing) | Reopen the inputs on each call and [reuse syntax, analysis and verified plans](#compile-again-after-an-edit) in memory. |
+| Generate project SQL without a query | [`emit-sql --project ROOT --request FILE`](spec/request-v1.md) | A JSON document selects dimensions and measures of one model. The [measure plan](#can-i-add-the-groups) explains which outputs can be added. Warehouse targets admit a subset. |
+| Check one query against a contract | [`capabilities --project ROOT`](spec/capability-report-v1.md) | All eight dialects in explicit-module projects (`schema_version = 2`). |
 | Review a change | [`emit-change`](spec/cli-json-v1.md#emit-change) | One named change in one file or project module. All four dialects, including DuckDB for a single file. |
 | List models | [`describe`](spec/semantic-catalog-v1.md) | The models of one file or project, with their proofs, types and grains. No dialect. |
 | Run a project query | [`compile_query` and `execute`](execution.md) | PostgreSQL or MySQL connections, [DuckDB over Arrow](#duckdb-local-path), or [SQLite over a checked file](#sqlite-projects). |
 
-Each physical source specifies its database family. A single file rejects
-a different family's source at emission with PIE-B1000. A `duckdb.arrow`
+Each physical source specifies its database family. For the four targets
+in the main tables, a single file rejects a different family's source at
+emission with PIE-B1000. A `duckdb.arrow`
 source in a single file fails checking with PIE-S2306. Project emission
 reports PIE-B1001 `source_family_mismatch` for a source of another
 family. A contract for the wrong dialect gives `emission_contract_schema`.
@@ -43,10 +43,42 @@ On all four targets, a calculation that only the branches of a conditional
 read can skip rows that take another branch. See [conditional reads](language.md#conditional-reads)
 for row `let` values, queries read by `from` and the limits on repeating a test.
 
+### Compile again after an edit
+
+A session reparses edited modules and rechecks the current contract and
+package pins. For a named schema 2 query or table, a change to a private
+projection in the same module or an import can leave the selected plan
+valid. For example, changing the threshold of an integer filter can
+qualify when all readers of that table are unselected direct projections
+in the same module. Selecting a reader later picks up the new filter.
+A path to the selected query or an export requires a full check.
+
+Within the [session limits](spec/python-compile-api-v1.md#incremental-parsing),
+the session can keep two alternating model requests and reuse their
+analyses. All selections share a budget of up to eight verified plans.
+CLI arguments stay fixed, so edit the file named by `--request` between
+calls. Each response uses the current source locations. The session
+stores neither emitted SQL nor query results.
+
+### Can I add the groups?
+
+Use [`measures.rollups`](spec/project-cli-json-v2.md#adding-groups-in-a-model-request)
+for a selected model measure. A `sum` decision requires an exact sum or
+count and disjoint inputs. Include every group exactly once. A page or
+`having` filter can omit groups. For `recompute`, request the measure at
+the desired grain. An expression written in the request itself has no
+such decision.
+
+For example, [grouping orders by shipping mode](models.md#can-i-add-the-groups)
+can put the same order in two groups while each line belongs to one.
+Each component identifies its contribution, its role in a ratio, its
+scope and its overlap keys. A contribution with `additive: true` alone
+cannot justify adding ratios, global totals or `Float` sums.
+
 ### Compare the same file in two modes
 
-The [example projects](../examples/README.md) each have a `main.pietto`.
-The first two commands below take that module as a standalone file.
+The first two commands below take each [example project's](../examples/README.md)
+query module as a standalone file.
 Use `--format json` to see the error codes and pass the listed
 `--dialect` to each `emit-sql` command.
 The project columns use the example's query and contract, first with
@@ -69,7 +101,7 @@ The [order reports](models.md) import their models. Outside the project,
 reports the missing relation. The ellipsis stands for further diagnostics
 from checking the module without its imports.
 
-DuckDB requires project mode for any query SQL. Both local targets
+DuckDB requires project mode for query SQL. DuckDB, SQLite and BigQuery
 refuse `bind-safe` with `literal_policy_not_admitted`.
 Use [declared query parameters](execution.md#parameters) for values
 that change between runs. The PostgreSQL and MySQL examples have no
@@ -106,6 +138,24 @@ The equality join also emits VERIFIED SQL. Replace `==` with `<` and
 literals and no rewrites. Execution and result reading remain `unknown`
 even for a VERIFIED result. The report does not connect to the database.
 
+### Inspect JOINs and local relations
+
+In a single file, [`explain`](spec/semantic-metadata-artifact-v1.md#joined-relations)
+lists the inputs of a written JOIN in order. Each field read identifies
+its input, so the two sides of the `pairs` self-join above stay distinct.
+For `pairs`, input 0 is `entries`, input 1 is `r` and the FULL JOIN's
+`null_extends` is `[0, 1]`. Both output fields are nullable. The JOIN
+records also show the condition's field reads and the time field of an
+ASOF match. A `where any(...)` or `where not any(...)` before a later
+JOIN appears at its own step.
+
+Closed SELECT relation lets and recursive lets can appear together.
+Find local tables by owner and name in
+[`metadata.locals`](spec/semantic-metadata-artifact-v1.md#local-relations)
+and walks in [`metadata.walks`](language.md#checking-and-inspecting-a-walk).
+Plain file `explain` still refuses explicit VALUES and set operations.
+Implicit model JOINs and grouping sets still give PIE-I1000.
+
 ### Changes and recursive relations
 
 - A [change block](language.md#change-blocks) can create, alter or drop a
@@ -127,33 +177,33 @@ even for a VERIFIED result. The report does not connect to the database.
   type, enum and shape rule that its sources imply, for PostgreSQL, MySQL and
   SQLite. `emit-sql --project ROOT --kind check` does so for a
   [project](language.md#data-rules-of-a-project) on DuckDB too, and tests each
-  field against its emission contract's domain; the rules that are not a fixed
-  statement have the limits of the target's project SQL. No command runs a check, and a file
-  whose only declarations are checks has no query SQL to emit.
-- For a [literal graph](../examples/queries/reachable.pietto),
-  `recursive union distinct` emits each reachable vertex once.
-  `recursive union all limit N` preserves repeated paths and their depth.
-  Use a PostgreSQL, MySQL or SQLite single file or an explicit-module
-  project on any of the four targets. A source build also supports
-  [integer literal graphs in all four offline dialects](spec/warehouse-sql-v1.md#literal-graphs)
-  in either mode.
-  The compiler expands a literal graph into typed VALUES. The maximum
-  depth for ALL is 256, with at most 1,000 expanded rows per graph.
-- For [table walks](language.md#vertices-from-tables), 0.2.9 supports
-  one integer component in an explicit-module project on any of the
-  four targets. `union all limit N` keeps every visit through depth
-  N from 0 to 8. A source build adds `union distinct` in those projects
-  and in PostgreSQL, MySQL and SQLite files. DISTINCT keeps one row per
-  reachable vertex. MySQL can fail at its session recursion limit.
-  Those three file targets also support bounded ALL in a source build.
-  Plain [`explain`](language.md#checking-and-inspecting-a-walk) can
-  describe the walks when every relation let is recursive.
-- In a source build a vertex can have one to four components. Each
-  position holds integers or text, optionally nullable. Text must match
-  exactly. A NULL prevents an edge match. [`as paths`](language.md#paths-and-distances)
-  keeps the sequence of vertices for ALL through depth 8. `as distances`
-  reports the minimum depth within the bound for ALL. With DISTINCT it
-  gives shortest distances over a complete literal graph.
+  field against its emission contract's domain. The target's project SQL
+  limits apply to rules that require query compilation. Use the Python
+  [data checks](execution.md#data-checks) to run them. A file containing
+  only checks has no query SQL to emit.
+
+For a [literal graph](../examples/queries/reachable.pietto) or a
+[walk over tables](language.md#vertices-from-tables), use a PostgreSQL,
+MySQL or SQLite file or an explicit-module project on any of the four
+targets. Vertices have one to four `Int` or `Text` components, each
+optionally nullable. Text must match exactly. A NULL prevents an edge
+match. Table walks read direct fields from one seed source and one edge
+source, which can be the same table.
+
+| [Recursive form](language.md#paths-and-distances) | Result | Literal graph | Tables |
+| --- | --- | --- | --- |
+| `recursive union distinct` | Each reachable vertex once | No limit clause | No limit clause |
+| `recursive union distinct as distances` | Minimum distance from any seed to every reachable vertex | No limit clause | No limit clause |
+| `recursive union all limit N` | All visits including repeats, with depth | 0–256 | 0–12 |
+| `recursive union all limit N as paths` | Each visit with the sequence of vertices | 0–12 | 0–12 |
+| `recursive union all limit N as distances` | Minimum depth per vertex reached within N edges | 0–256 | 0–12 |
+
+The compiler expands at most 1,000 rows per literal graph. For shortest
+distances over tables, the SQL counts distinct edges in the same statement
+to bound the search. Database resource limits still apply, including
+MySQL's `cte_max_recursion_depth`. With [`bind-safe`](execution.md#values),
+PostgreSQL and MySQL projects keep generated walk depths and filters in
+the SQL. Check the current slots before supplying replacement values.
 
 ### Packages, rewrites and exports
 
@@ -161,14 +211,18 @@ even for a VERIFIED result. The report does not connect to the database.
 | --- | --- |
 | [Fetch pinned dependencies](project-package.md#fetching-dependencies) | `pietto fetch` places absent dependencies of a schema 4 package-root project from local streams or HTTPS. Only `--sources` consults manifest locations. HTTPS needs `--ca-file`. Review locations before use. Each dependency has a pin in its manifest. |
 | [Pack and re-pin packages](project-package.md#re-pinning-edited-packages) | `pietto package pack` writes the stream of one package directory and prints its pin. `pietto package repin` writes the new pins of the edited packages that you name into every manifest above them and keeps them only if the project checks. [`pietto package update`](project-package.md#updating-a-dependency) replaces one dependency by another version from its stream, on Linux and macOS, places the packages that this version newly declares, and reports what that changes: exports, contract entries and the readers of each changed field. |
-| [Computes only what the result needs](language.md#computes-only-what-the-result-needs) | Single files and projects on PostgreSQL and MySQL, by default: a relation with groups or windows computes only those whose key its reader can keep (on MySQL by a joined table only where the grouped column has a declared `index` or `unique` key), and a `left join` joins only the rows that pass a test which all aggregates over them share. A statement that adds up Floats over these rows stays as authored, and so does one in which a test, or most values, can fail, such as `10 / x > 1`. `--rewrite-rules off` writes the statement as authored. |
+| [Restrict groups and windows](language.md#computes-only-what-the-result-needs) | In PostgreSQL and MySQL files and projects, the default rules can restrict groups or partitions to keys a reader needs. MySQL requires a declared index or unique key on the grouped column for this restriction by a joined table. A left join can use a filter shared by all aggregates over the joined rows. A `Float` sum or a potentially failing expression can prevent these changes. Compare with `--rewrite-rules off`. |
+| [Filter PostgreSQL groups by integer keys](language.md#computes-only-what-the-result-needs) | In files and projects with one inner equality join, rule K can copy a list of 2–8 literal integers from a filter on the partner's unique join key into a table before grouping. A filter on 1–2 values of another unique integer field can restrict the groups by matching join keys, even if those repeat. The original join and filter remain. |
+| [Review indexes and MySQL statistics](spec/index-advice-v1.md#where-the-options-apply) | `--index-advice` adds JSON advice for one named PostgreSQL or MySQL project query or table. Only MySQL accepts inline `--statistics` with preserved literals and rewrite rules v2. Estimates can choose among verified plans. They cannot establish a key or authorize execution. |
 | [One read of a relation beside its own total](language.md#one-read-of-a-relation-beside-its-own-total) | Single files and projects on MySQL, by default: a relation that is joined with its own total, or with its own row one key before, is read once, by a window. A statement that adds up Floats over its rows stays as authored. `--rewrite-rules off` writes the statement as authored. |
-| [Rewrite eligible SQL](language.md#rewrite-rules) | PostgreSQL project emission only. The opt-in `--rewrite-rules v1` covers guarded NOT EXISTS reads and removal of redundant DISTINCT after proof. |
+| [Use rewrite rules v1](language.md#rewrite-rules) | Only PostgreSQL projects accept `--rewrite-rules v1`. This option covers guarded NOT EXISTS reads and removal of redundant DISTINCT after proof. |
 | [Export Cube YAML](spec/cube-export-v1.md) | `export-cube` writes PostgreSQL cubes to stdout. [Models](spec/cube-export-v1.md#models) add keys, joins, dimensions, measures and views named after the models. A view needs a resolvable starting cube. The export lists each ambiguous path and explains every omission. If the ambiguous path entries exceed 64 MiB, the command writes no YAML. Map every source field in declaration order, even with `--kind source`. Use `--time-dimensions` for calendar grouping and `--lineage` to record the source fields each public dimension or measure reads and the declared rules its query relies on. |
 | [Export dbt models](spec/dbt-export-v1.md) | `export-dbt` writes selected VERIFIED PostgreSQL tables and queries to a new package directory. For a model it adds [MetricFlow semantic models, metrics and a day spine](spec/dbt-export-v1.md#semantic-models) and lists omissions with their reasons. Add `--model-checks` for dependencies and column tests, `--data-tests` for tests of the source tables by their [data rules](language.md#data-rules) and the declared checks, and `--lineage` to record the source fields each column reads and the declared rules each model relies on. Run dbt separately. |
-| [Export a fixed report](models.md#export-one-report-at-its-original-grain) | In a source build after 0.2.9, pass `--request` or `--module MODULE --name MODEL --fixed-member MEMBER` to `export-dbt` or `export-cube`. Keep the PostgreSQL report at its original grain. |
+| [Export a fixed report](models.md#export-one-report-at-its-original-grain) | Pass `--request FILE` or [`--module MODULE --name MODEL --fixed-member MEMBER`](spec/request-v1.md#generate-a-report-for-one-member) to `export-dbt` or `export-cube` for PostgreSQL. Choose a measure, declared dimension, named strict key or path. A dimension report keeps the model key beside each value, even when the value is NULL. Metadata preserves the grain, column types and measure plan. dbt writes one SQL model. Cube exposes outputs as dimensions. Request the report again to change its grain. |
+| [Export a fixed SQLite report to Cube](spec/cube-export-v1.md#sqlite-reports) | Use `export-cube --dialect sqlite` with either fixed report selector. Cube displays integers, decimal text, dates and text as string dimensions, with lexical sorting. Final ordering, limits, `--time-dimensions` and reserved template characters are refused. Ordinary Cube exports and all dbt exports require PostgreSQL. |
 | [Draft and check contracts offline](spec/contract-snapshot-v1.md) | `pietto contract snapshot-query` prints a read-only catalog query that you run with your own client; `pietto contract draft` drafts an emission contract from its result, or from a schema dump, dbt artifacts or an Arrow or Parquet file, listing each promise for review, and `pietto contract check` reports drift. Pietto never connects. |
-| [Import existing SQL](import.md) | `pietto import scan` lists the SQL files of a directory, `pietto import convert` converts one SELECT statement of [the listed forms](import.md#see-what-converts) into a new project on the same target, with the unique keys that `--from` finds in a catalog snapshot or a schema dump, with `--project` into [a new module of a project](import.md#add-a-report-to-a-project) over its sources and relationships, or with `--draft` writes a project with a gap at each part that has no rule, `pietto import dbt` converts [a built dbt project](import.md#convert-a-dbt-project) from its artifacts, each model into a query, `ref()` into an import and dbt's own tests into keys, types and checks, `pietto import compare-contracts` compares two emission contracts, and `pietto import compare-results` the rows of two result files. A refusal names its place in the SQL. Pietto never connects and runs neither query. The installed `pietto migrate` command takes Pietto source. |
+| [Import existing SQL](import.md) | `pietto import scan` lists SQL files. `import convert` converts one [supported SELECT](import.md#see-what-converts) to a project on the same target. Use `--from` for keys, `--project` for a [new module](import.md#add-a-report-to-a-project) or `--draft` to mark gaps. [`import dbt`](import.md#convert-a-dbt-project) reads built artifacts and converts models, references and tests. |
+| [Review imported reports](import.md#choose-which-rows-survive-a-tie) | Both converters can sort an ordinary grouped report without DISTINCT by an aggregate outside its SELECT list. Where ties can affect a LIMIT, PIE-S2389 can suggest column positions. The author chooses the order. Use `import compare-contracts` for contracts and [`import compare-results`](import.md#compare-the-numbers) for saved rows. Comparison is exact by default. Check `quotient_places` for possible rounding differences. Neither command runs the query. |
 | [Review legacy SQL](../tools/pietto-review/README.md) | Separately built Linux tools review scripts, plans and approvals, and include a local MCP server. |
 
 ### Reading the tables
@@ -313,6 +367,15 @@ with PIE-B1004 if the compiler cannot establish a text result bound.
 | `Float` `+`, `-`, `*`, `/`, `%` and a sign over a `percent_rank` or `cume_dist` result of another table | yes, but `%` refused PIE-B1000 | as PostgreSQL | yes | BLOCKED PIE-B1003 | [Projects](project-package.md#emission-rules) |
 | `asof left join`, `asof inner join` | yes | yes; in a relation with a FULL JOIN refused PIE-B1000, but yes in the seven qualified files of [Backward asof JOIN](language.md#backward-asof-join) | yes | yes | [0.1.9](release-notes-archive.md#equality-nullability-and-asof-join-public-alpha-release-notes--019), [0.1.10](release-notes-archive.md#asof-join-on-mysql), [0.1.12](release-notes-archive.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files) |
 
+For a short [backward inner ASOF page](language.md#backward-asof-join),
+PostgreSQL and MySQL files and MySQL projects can identify matching
+orders before finding their latest prices. An eligible MySQL query in a
+project uses an unfiltered projection of two sources, integer equality keys,
+a unique order on non-null integer fields of the earlier input and a
+limit of 1–1,000. A matching [ASOF statistics snapshot](spec/index-advice-v1.md#choosing-the-asof-window)
+can select the full window for a small earlier input and many prices
+without a suitable index. The final limit still counts result rows.
+
 ### Relations, parameters and modules
 
 | Feature | Single file, PostgreSQL | Single file, MySQL | Project, PostgreSQL | Project, MySQL | Stated in |
@@ -352,8 +415,8 @@ Queries of all four targets have [bundles](execution.md#query-bundles). Saved
 results, jobs, relay and R2 take PostgreSQL and MySQL queries only.
 
 A [legacy schema 1 project](project-package.md#schema-compatibility)
-refuses JOIN and `any(...)` with PIE-S2334. Project SQL emission needs
-schema 2 or 4. Single-file `explain` refuses a JOIN relation with PIE-I1000.
+refuses JOIN and `any(...)` with PIE-S2334. Project SQL emission for
+the four targets needs schema 2 or 4.
 
 ## SQLite single files
 
@@ -403,6 +466,16 @@ determines which forms can pass checking.
 | A read of a `Decimal` or `UUID` field | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 | Every table and query of a file that declares a top-level constant | refused PIE-B1000 | [SQLite single files](language.md#sqlite-single-files) |
 
+A [first-row lookup](language.md#sqlite-tables-queries-and-relation-lets)
+on the right of a join can use `MIN` or `MAX` for an ascending or
+descending order. The numbered input needs one reader, a non-null
+integer partition key and a unique non-null integer order key. The
+reader or an intervening projection must keep only row number 1.
+The SQL still reads the ordering column. A left join can also skip
+computing unused groups when a single integer equality guarantees one
+result per left row. Column access checks remain in place. A check that
+could fail prevents these changes.
+
 ## SQLite projects
 
 A [SQLite project](spec/sqlite-project-v1.md#admission) can emit more forms
@@ -414,6 +487,7 @@ lists blocker codes and their locations.
 | Feature | Project rule |
 | --- | --- |
 | Inputs | Use `sqlite.table`, [typed VALUES](spec/sqlite-project-v1.md#literal-relations-and-projected-inputs) or another [table or query](spec/sqlite-project-v1.md#queries-over-tables-and-queries), which may group, deduplicate, order, limit, use windows, join or compute. Their order in the file does not matter. A statement with only literal inputs has an empty contract source list. A JOIN and an `any(...)` read them as well. |
+| [Sorting a page](spec/sqlite-project-v1.md#sql) | For a final `order by` with `limit`, SQL can omit NULL placement for a proven non-null key. An outer join can invalidate the proof. Windows, groups and DISTINCT keep explicit placement. |
 | Existence tests | [`any(...)` and `not any(...)`](spec/sqlite-project-v1.md#existence-tests) over a source, typed VALUES, a table or a query, in `where`, `on`, `let` or the `select` of a relation without grouping, also over JOINs and nested, write `EXISTS` and `NOT EXISTS`. `check` refuses them in `having` and `qualify` (PIE-S2334). |
 | Relation reads | [`exists r`, `value in r`, `value not in r` and `scalar r.c`](spec/sqlite-project-v1.md#reads-of-a-whole-relation) over a source, typed VALUES, a table, a query or a `let` relation, in `where` or the `select` of a relation without grouping. `check` refuses them elsewhere (PIE-S2348 to PIE-S2350). `in` reads one column of the value's type, `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Instant`. `scalar` over a relation that can have more than one row gives PIE-B1003 `expression_not_admitted`. |
 | Set operations | [`union`, `intersect` and `except`](spec/sqlite-project-v1.md#set-operations), each with `all` or `distinct`, over 2 to 500 sources, typed VALUES, tables, queries and other sets. Text compares by its bytes, whatever collation the column has. All six take a `UUID`; `Bytes` stands in `union all` alone. |
@@ -525,6 +599,27 @@ the `unique(...)` keys on which the query relies, with or without a JOIN,
 and no other key (PIE-R2007 `source_key_duplicate`). An overflowing signed integer
 sum fails with PIE-R3003. Output limits apply by batch and can stop a
 read with PIE-R3004. Saved results, relay, jobs and R2 exclude this route.
+
+## Offline warehouse SQL
+
+[Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) accept
+a read-only subset in files and schema 2 projects. Use a project contract
+with `target.release` set to `"offline"` and preserve literals. A VERIFIED
+project document covers SQL generation only. `capabilities` reports
+`unsupported` for execution and result reading. No service version has
+been qualified.
+
+| Feature | Boundary |
+| --- | --- |
+| [Queries and models](spec/warehouse-sql-v1.md#expressions-and-queries) | Use joins, groups, direct model measures such as `count()`, bounded integer arithmetic and [integer sums](spec/warehouse-sql-v1.md#integer-totals). Text sorts by UTF-8 bytes. Use a constant limit and resolve ties that could change the page. |
+| [Backward ASOF](spec/warehouse-sql-v1.md#backward-asof-joins) | One inner or left match to a table, with 1–32 direct equality keys, two `Date` fields and the required unique key. A NULL key or date cannot match. A left join retains unmatched rows. |
+| [Windows and filters](spec/warehouse-sql-v1.md#navigation-aggregates-and-window-filters) | Named or inline windows support ranking, navigation and moving aggregates. Use an ordered `rows` frame for a moving total across all four dialects. `qualify` filters before DISTINCT, sorting and limiting. [Redshift rank](spec/warehouse-sql-v1.md#ranking-windows) needs a proven input row bound. |
+| [Query parameters](spec/warehouse-sql-v1.md#query-parameters) | Projects accept `Int`, `Bool`, `Text` and `Date`, optionally nullable, in projections and comparisons. Follow `parameter_uses` in SQL order, once per emitted occurrence. Use constants for limits and window offsets. |
+| [Literal graphs](spec/warehouse-sql-v1.md#literal-graphs) | Use the literal bounds [above](#changes-and-recursive-relations) with one to four nullable integer components. Text components and table walks are refused. |
+
+These targets have no data-rule SQL or `emit-change`. See the
+[limits](spec/warehouse-sql-v1.md#limits-and-artifacts) for other
+refusals, including automatic literal binding and authored set operations.
 
 ## Platforms and qualification
 

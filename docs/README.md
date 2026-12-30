@@ -14,6 +14,7 @@ to read the guides, examples and reference in a browser without a server.
 | Install or upgrade | [Install](../README.md#install) · [Upgrade](upgrading.md) | [Interpreter, platform and wheel availability](spec/support-matrix-v1.md#interpreters-and-platforms) |
 | Write and format a query | [Style](style.md) · [Worked example](worked-example.md) · [Language](language.md) | [Diagnostics](spec/diagnostics.md) · [Editor and VS Code](editor-lsp.md) |
 | Move from one file to modules | [Projects and packages](project-package.md) · [Configuration](spec/pietto-config-v1.md) | [Bind a database contract](project-package.md#writing-a-contract-for-an-existing-database) |
+| Recompile after edits | [Incremental compilation and its limits](references/incremental-compilation.md) | Choose among editor synchronization, a project session and the Linux review cache. |
 | Select a database | [One payment report on four targets](payments/README.md) · [Feature overview](capabilities.md) | [Numbers and precision](numeric-types.md) · [Target versions and evidence](spec/support-matrix-v1.md#targets-and-accepted-releases) |
 | Compile warehouse SQL | [BigQuery example](spec/warehouse-sql-v1.md#try-it) · [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md#choose-the-target) | [Offline limits](spec/warehouse-sql-v1.md#limits-and-artifacts), source build only |
 | Investigate a refusal | [Check and emission by mode](capabilities.md) | [Check a project query against its target](spec/capability-report-v1.md) |
