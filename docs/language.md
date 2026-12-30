@@ -7349,7 +7349,8 @@ requires an inclusive maximum depth. Every matching edge for every incoming
 row contributes a row. Duplicate anchors and parallel edges count. Cycles
 can grow the result quickly. Write `order by` to request a result order.
 
-The source build after `0.2.9` adds text and tuple keys, paths and distances.
+The source build after `0.2.9` adds text and tuple keys, paths, distances,
+single-file bounded table walks and ordinary single-file `explain`.
 
 Write all `anchor` lines before the `step` lines. A step lists the source
 and destination in that order. A scalar vertex gives one column, `vertex`.
@@ -7455,7 +7456,7 @@ still apply. In particular MySQL can fail the statement with error
 3636 at `cte_max_recursion_depth`. Pietto leaves this setting unchanged.
 
 For a table walk with `union all limit N`, use N from 0 through 8 in a
-project. The compiler generates one layer per depth
+single file or a project. The compiler generates one layer per depth
 using joins and `UNION ALL`. At limit 0 only anchors contribute rows.
 The query still requires access to every seed, edge source and destination
 field, even when it selects only `depth`. The row count depends on the data.
@@ -7473,6 +7474,15 @@ declaration and 16 nested reads also apply. Diagnostics refer back to
 the written let. The anchor and step of a distinct table walk are
 parallel inputs. If both exceed the nesting limit, each has its own
 diagnostic at the same let.
+
+### Checking and inspecting a walk
+
+For a single file, use `check` and `emit-sql` as usual. Plain `explain`
+describes the [authored walks](spec/semantic-metadata-artifact-v1.md#recursive-walks)
+in `metadata.walks` when every relation let is recursive and the file
+otherwise fits that command. Separate JOIN, set operation, VALUES and
+grouping sets restrictions still apply. To trace which columns supply
+the vertices and control the walk, use [`explain --lineage`](spec/lineage-v1.md).
 
 Literal graphs work on the same file and project targets as table walks.
 [Offline warehouse SQL](spec/warehouse-sql-v1.md#literal-graphs)
@@ -7545,9 +7555,10 @@ including its local bodies, gives PIE-S2334. This holds for both `lines` and
 `orders.lines`. A separate declaration without local relations can still use these tests. Mixing
 these blocks with `capture`, query parameters or other
 project-only syntax keeps the original refusals for the whole file.
-Single-file `explain` and schema-version-1
-projects keep PIE-S2345 for a local relation and PIE-S2347 for a VALUES
-body.
+Single-file `explain` and schema-version-1 projects keep PIE-S2345 for
+an ordinary local relation and PIE-S2347 for a VALUES body. See
+[recursive lets](#checking-and-inspecting-a-walk) for the single-file
+`explain` exception.
 
 ### Relation blocks in projects
 

@@ -23,6 +23,32 @@ def _errors(source: str) -> list[tuple[str, int, int, str]]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("mode", "endpoint", "name"),
+    [
+        ("distinct", "events.id", "edge_key"),
+        ("distinct", "(events.id, events.note)", "edge_key_2"),
+        ("all limit 2 as distances", "events.id", "depth"),
+    ],
+)
+def test_only_authored_or_visible_walk_outputs_reserve_names(
+    mode: str, endpoint: str, name: str
+) -> None:
+    source = f"""{name}: Int = 44
+query q:
+    let walk:
+        recursive union {mode}:
+            anchor {endpoint}
+            step {endpoint}, {endpoint}
+    from walk
+    select bonus = {name}
+"""
+    assert _errors(source) == []
+    assert [error[0] for error in _errors(source.replace("bonus", name))] == [
+        "PIE-S2391"
+    ]
+
+
 def test_a_date_or_timestamp_read_is_typed_as_declared() -> None:
     source = SHAPE.format(dialect="postgres") + CONSTANTS + QUERY
     types = {

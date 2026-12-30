@@ -142,6 +142,7 @@ fn explain_metadata_matches_the_oracle() {
             &semantic,
             &ir,
             &diags,
+            Default::default(),
         )
         .unwrap();
         let actual_json =

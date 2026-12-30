@@ -29,7 +29,7 @@ use crate::sql::expressions::{
 };
 use crate::sql::grouping_sets;
 use crate::sql::joins::{JoinTarget, POSTGRESQL, render_conjunction_sql, render_join_sql};
-use crate::sql::latest_rows::{latest_stage, native_form, outer_join_tests};
+use crate::sql::latest_rows::{conjuncts, latest_stage, native_form, outer_join_tests};
 use crate::sql::mysql_expressions::{column, node_id};
 use crate::sql::mysql_relations::derived_name;
 use crate::sql::null_order::{NullOrderDialect, order_key_sql, settle_tested_keys};
@@ -261,7 +261,8 @@ pub(super) fn row_marker(relation: &RelationIR) -> SqlResultOf<String> {
     let width = relation.row_schema.fields.len();
     let mut sql = String::new();
     for item in relation.projections.iter().skip(width) {
-        let marker = _render_projection(&item.expression, item.name.as_deref(), None, false)?;
+        let marker =
+            _render_projection(&item.expression, item.name.as_deref(), None, false, false)?;
         sql.push_str(", ");
         sql.push_str(&marker);
     }
@@ -324,6 +325,27 @@ fn render_values(relation: &RelationIR, rows: &[Vec<StaticValue>]) -> SqlResultO
     ))
 }
 
+/// A walk's edge may have a different collation from its seed. PostgreSQL
+/// needs an explicit collation on the comparison even for a CTE key in C.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn walk_condition(condition: &ExpressionIR) -> SqlResultOf<String> {
+    let tests = conjuncts(condition).into_iter().map(|test| match test {
+        ExpressionIR::ComparisonIR(eq)
+            if eq.operator == "==" && eq.left.value_type().canonical_name == "Text" =>
+        {
+            Ok(format!(
+                r#"{} COLLATE "C" = {}"#,
+                render_expression_sql(&eq.left)?,
+                render_expression_sql(&eq.right)?
+            ))
+        }
+        _ => render_expression_sql(test),
+    });
+    Ok(render_conjunction_sql(
+        &tests.collect::<SqlResultOf<Vec<_>>>()?,
+    ))
+}
+
 /// `shown` names the outputs whose declared type a reader shows, all of them where it is None.
 pub(crate) fn render_file_relation(
     relation: &Arc<RelationIR>,
@@ -363,6 +385,7 @@ pub(crate) fn render_file_relation(
         Vec::new()
     };
     let read = relation;
+    let walk = blocks.walk_layers.contains(&relation.name);
     let (mut rest, mut tests) = (None, Vec::new());
     let (join_lines, mut conjuncts) = if relation.joins.is_empty() {
         (Vec::new(), Vec::new())
@@ -406,7 +429,11 @@ pub(crate) fn render_file_relation(
             rest = Some(Arc::new(after));
         }
         let relation = rest.as_ref().unwrap_or(relation);
-        render_join_sql(relation, &inputs, &POSTGRESQL, None, false, false)?
+        let mut target = POSTGRESQL;
+        if walk {
+            target.render = &walk_condition;
+        }
+        render_join_sql(relation, &inputs, &target, None, false, false)?
     };
     conjuncts.extend(tests);
     let relation = rest.as_ref().unwrap_or(relation);
@@ -474,7 +501,8 @@ pub(crate) fn render_file_relation(
                 &projection.expression,
                 name,
                 named_decision.as_deref(),
-                shown
+                shown,
+                walk,
             )?
         ))
     });
@@ -1578,6 +1606,7 @@ pub fn _render_projection(
     name: Option<&str>,
     named_decision: Option<&NamedWindowLoweringDecision>,
     shown: bool,
+    walk: bool,
 ) -> SqlResultOf<String> {
     if is_window(expression) && name.is_none() {
         return Err(value_error(
@@ -1609,7 +1638,9 @@ pub fn _render_projection(
     } else {
         render_expression_sql(expression)?
     };
-    let sql = if shown || checked(expression).is_some() {
+    let sql = if walk && expression.value_type().canonical_name == "Text" {
+        format!(r#"{sql} COLLATE "C""#)
+    } else if shown || checked(expression).is_some() {
         output_sql(expression, sql)
     } else {
         sql

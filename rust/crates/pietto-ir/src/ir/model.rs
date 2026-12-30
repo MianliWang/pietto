@@ -17,6 +17,8 @@
 #[derive(Debug, Clone, Default)]
 pub struct FileRelationsIR {
     pub locals: std::collections::BTreeSet<String>,
+    /// Generated walk relations whose vertex comparisons require exact equality.
+    pub walk_layers: std::collections::BTreeSet<String>,
     pub values: std::collections::BTreeMap<String, Vec<Vec<StaticValue>>>,
     /// The relations that PostgreSQL stores: groups that a partner's keys pick.
     pub stored: std::collections::BTreeSet<String>,

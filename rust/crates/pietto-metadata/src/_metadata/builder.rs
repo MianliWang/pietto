@@ -1,6 +1,8 @@
 //! Mirror of `pietto._metadata.builder` (`src/pietto/_metadata/builder.py`, 561 lines; Pietto 191f0eed).
 //! Private builder for Semantic Metadata Artifact v1 success data.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use indexmap::IndexSet;
@@ -11,6 +13,7 @@ use pietto_ir::ir::model::{
     RelationKindIR, RowSchemaIR, ScriptIR, SourceIR, TypeKindIR, TypeRefIR,
 };
 use pietto_semantic::semantic::model::SemanticResult;
+use pietto_semantic::semantic::source_connectors::{FILE_SET, FILE_VALUES};
 use pyvalue::{PyError, PyErrorKind};
 
 use crate::_metadata::model::{
@@ -21,7 +24,7 @@ use crate::_metadata::model::{
     SemanticMetadataLocation, SemanticMetadataOrderBy, SemanticMetadataPayload,
     SemanticMetadataProjection, SemanticMetadataQuery, SemanticMetadataRelation,
     SemanticMetadataRelationInput, SemanticMetadataSchema, SemanticMetadataSource,
-    SemanticMetadataSourceIdentity, SemanticMetadataType,
+    SemanticMetadataSourceIdentity, SemanticMetadataType, SemanticMetadataWalk,
 };
 use crate::py::SpanOrSourceSpan;
 
@@ -46,6 +49,13 @@ fn value_error(message: String) -> PyError {
     }
 }
 
+/// Names keyed by the resolved private symbol. Two declarations may use the same local name.
+#[derive(Default)]
+pub struct RecursiveLets {
+    pub names: BTreeMap<String, String>,
+    pub walks: Vec<SemanticMetadataWalk>,
+}
+
 /// py: `_metadata/builder.py:108` — build private success metadata from an already-successful
 /// pipeline.
 ///
@@ -58,16 +68,24 @@ pub fn build_semantic_metadata_artifact(
     semantic_result: &SemanticResult,
     ir: &ScriptIR,
     diagnostics: &[Arc<Diagnostic>],
+    recursive: RecursiveLets,
 ) -> Result<Arc<SemanticMetadataArtifact>, PyError> {
     let all_diagnostics = diagnostics.to_vec();
     _require_success(&all_diagnostics)?;
     _require_success(&semantic_result.diagnostics)?;
 
     let source_path = source_path(path);
+    let mut private: BTreeSet<_> = recursive.names.keys().collect();
     let sources: Vec<_> = ir
         .definitions
         .iter()
         .filter_map(|definition| match definition {
+            DefinitionIR::SourceIR(source)
+                if matches!(source.connector.name.as_str(), FILE_VALUES | FILE_SET) =>
+            {
+                private.insert(&source.name);
+                None
+            }
             DefinitionIR::SourceIR(source) => Some(_source_metadata(source)),
             _ => None,
         })
@@ -76,18 +94,19 @@ pub fn build_semantic_metadata_artifact(
         .definitions
         .iter()
         .filter_map(|definition| match definition {
-            DefinitionIR::RelationIR(relation) => {
-                Some(_relation_metadata(relation, &ir.definitions))
-            }
+            DefinitionIR::RelationIR(relation) if !private.contains(&relation.name) => Some(
+                _relation_metadata(relation, &ir.definitions, &recursive.names),
+            ),
             _ => None,
         })
         .collect();
-    let definitions = ast
+    let mut definitions = ast
         .get(script)
         .definitions
         .iter()
         .map(|definition| _definition_metadata(ast, *definition))
         .collect::<Result<Vec<_>, _>>()?;
+    definitions.retain(|definition| !private.contains(&definition.name));
     let types = _collect_types(&sources, &relations);
     let payload = SemanticMetadataPayload {
         source: Arc::new(SemanticMetadataSourceIdentity {
@@ -97,6 +116,7 @@ pub fn build_semantic_metadata_artifact(
         sources,
         relations,
         types,
+        walks: recursive.walks,
     };
     Ok(Arc::new(SemanticMetadataArtifact {
         artifact: SEMANTIC_METADATA_ARTIFACT_NAME.to_owned(),
@@ -185,38 +205,49 @@ pub fn _source_metadata(source: &SourceIR) -> Arc<SemanticMetadataSource> {
 pub fn _relation_metadata(
     relation: &RelationIR,
     definitions: &[DefinitionIR],
+    names: &BTreeMap<String, String>,
 ) -> Arc<SemanticMetadataRelation> {
-    let source_definition = _find_definition(definitions, &relation.source.name);
+    let target = &relation.source.target.name;
+    let local = names.get(target);
+    let source_definition = _find_definition(
+        definitions,
+        if local.is_some() {
+            target
+        } else {
+            &relation.source.name
+        },
+    );
+    let projections: Vec<_> = relation
+        .projections
+        .iter()
+        .map(|projection| _projection_metadata(projection, names))
+        .collect();
+    let lineage = projections
+        .iter()
+        .map(|projection| {
+            Arc::new(SemanticMetadataLineage {
+                output: projection.name.clone(),
+                field_leaves: projection.field_leaves.clone(),
+            })
+        })
+        .collect();
     Arc::new(SemanticMetadataRelation {
         name: relation.name.clone(),
         kind: relation.kind.value().to_owned(),
         input: Arc::new(SemanticMetadataRelationInput {
-            name: relation.source.name.clone(),
+            name: local.unwrap_or(&relation.source.name).clone(),
             kind: _input_kind(source_definition).to_owned(),
         }),
         input_schema: _input_schema(source_definition),
         output_schema: _schema_metadata(&relation.row_schema),
-        projections: relation
-            .projections
-            .iter()
-            .map(|projection| _projection_metadata(projection))
-            .collect(),
-        query: _query_metadata(relation),
+        projections,
+        query: _query_metadata(relation, names),
         aggregates: relation
             .projections
             .iter()
-            .flat_map(|projection| _aggregate_metadata(projection))
+            .flat_map(|projection| _aggregate_metadata(projection, names))
             .collect(),
-        lineage: relation
-            .projections
-            .iter()
-            .map(|projection| {
-                Arc::new(SemanticMetadataLineage {
-                    output: projection.name.clone(),
-                    field_leaves: _field_leaves(&projection.expression, None),
-                })
-            })
-            .collect(),
+        lineage,
         location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&relation.span))),
     })
 }
@@ -323,7 +354,10 @@ pub fn _support_posture(type_ref: &TypeRefIR) -> &'static str {
 }
 
 /// py: `_metadata/builder.py:328`
-pub fn _query_metadata(relation: &RelationIR) -> Arc<SemanticMetadataQuery> {
+pub fn _query_metadata(
+    relation: &RelationIR,
+    names: &BTreeMap<String, String>,
+) -> Arc<SemanticMetadataQuery> {
     Arc::new(SemanticMetadataQuery {
         r#where: Arc::new(SemanticMetadataClausePresence {
             present: relation.filter.is_some(),
@@ -331,7 +365,7 @@ pub fn _query_metadata(relation: &RelationIR) -> Arc<SemanticMetadataQuery> {
         group_keys: relation
             .group_keys
             .iter()
-            .flat_map(|key| _field_leaves(key, Some(&relation.source.name)))
+            .flat_map(|key| _field_leaves(key, Some(&relation.source.name), names))
             .collect(),
         satisfying: Arc::new(SemanticMetadataClausePresence {
             present: relation.result_predicate.is_some(),
@@ -339,7 +373,7 @@ pub fn _query_metadata(relation: &RelationIR) -> Arc<SemanticMetadataQuery> {
         order_by: relation
             .order_by
             .iter()
-            .map(|item| _order_by_metadata(relation, item))
+            .map(|item| _order_by_metadata(relation, item, names))
             .collect(),
         limit: relation.limit.as_ref().map(|limit| {
             Arc::new(SemanticMetadataLimit {
@@ -354,6 +388,7 @@ pub fn _query_metadata(relation: &RelationIR) -> Arc<SemanticMetadataQuery> {
 pub fn _order_by_metadata(
     relation: &RelationIR,
     item: &OrderItemIR,
+    names: &BTreeMap<String, String>,
 ) -> Arc<SemanticMetadataOrderBy> {
     Arc::new(SemanticMetadataOrderBy {
         scope: if relation.group_keys.is_empty() {
@@ -364,13 +399,16 @@ pub fn _order_by_metadata(
         .to_owned(),
         direction: item.direction.value().to_uppercase(),
         expression_kind: _expression_kind(&item.expression).to_owned(),
-        field_leaves: _field_leaves(&item.expression, None),
+        field_leaves: _field_leaves(&item.expression, None, names),
         location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&item.span))),
     })
 }
 
 /// py: `_metadata/builder.py:366`
-pub fn _projection_metadata(projection: &ProjectionIR) -> Arc<SemanticMetadataProjection> {
+pub fn _projection_metadata(
+    projection: &ProjectionIR,
+    names: &BTreeMap<String, String>,
+) -> Arc<SemanticMetadataProjection> {
     let type_ref = projection
         .type_ref
         .as_ref()
@@ -379,13 +417,16 @@ pub fn _projection_metadata(projection: &ProjectionIR) -> Arc<SemanticMetadataPr
         name: projection.name.clone(),
         expression_kind: _expression_kind(&projection.expression).to_owned(),
         r#type: Some(_type_metadata(type_ref)),
-        field_leaves: _field_leaves(&projection.expression, None),
+        field_leaves: _field_leaves(&projection.expression, None, names),
         location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&projection.span))),
     })
 }
 
 /// py: `_metadata/builder.py:376`
-pub fn _aggregate_metadata(projection: &ProjectionIR) -> Vec<Arc<SemanticMetadataAggregate>> {
+pub fn _aggregate_metadata(
+    projection: &ProjectionIR,
+    names: &BTreeMap<String, String>,
+) -> Vec<Arc<SemanticMetadataAggregate>> {
     _walk_expressions(&projection.expression)
         .into_iter()
         .filter_map(|expression| match expression {
@@ -394,7 +435,11 @@ pub fn _aggregate_metadata(projection: &ProjectionIR) -> Vec<Arc<SemanticMetadat
             {
                 Some(Arc::new(SemanticMetadataAggregate {
                     function: call.function.clone(),
-                    arguments: call.arguments.iter().map(_expression_summary).collect(),
+                    arguments: call
+                        .arguments
+                        .iter()
+                        .map(|arg| _expression_summary(arg, names))
+                        .collect(),
                     result_type: _type_metadata(&call.value_type),
                     projection_name: projection.name.clone(),
                     location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&call.span))),
@@ -406,11 +451,14 @@ pub fn _aggregate_metadata(projection: &ProjectionIR) -> Vec<Arc<SemanticMetadat
 }
 
 /// py: `_metadata/builder.py:395`
-pub fn _expression_summary(expression: &ExpressionIR) -> Arc<SemanticMetadataExpressionSummary> {
+pub fn _expression_summary(
+    expression: &ExpressionIR,
+    names: &BTreeMap<String, String>,
+) -> Arc<SemanticMetadataExpressionSummary> {
     Arc::new(SemanticMetadataExpressionSummary {
         expression_kind: _expression_kind(expression).to_owned(),
         r#type: Some(_type_metadata(expression.value_type())),
-        field_leaves: _field_leaves(expression, None),
+        field_leaves: _field_leaves(expression, None, names),
         location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(expression.span()))),
     })
 }
@@ -441,11 +489,12 @@ pub fn _expression_kind(expression: &ExpressionIR) -> &'static str {
 pub fn _field_leaves(
     expression: &ExpressionIR,
     fallback_relation: Option<&str>,
+    names: &BTreeMap<String, String>,
 ) -> Vec<Arc<SemanticMetadataFieldLeaf>> {
     _walk_expressions(expression)
         .iter()
         .filter_map(|item| match item {
-            ExpressionIR::FieldRefIR(field) => _field_leaf(field, fallback_relation),
+            ExpressionIR::FieldRefIR(field) => _field_leaf(field, fallback_relation, names),
             _ => None,
         })
         .collect()
@@ -455,6 +504,7 @@ pub fn _field_leaves(
 pub fn _field_leaf(
     expression: &FieldRefIR,
     fallback_relation: Option<&str>,
+    names: &BTreeMap<String, String>,
 ) -> Option<Arc<SemanticMetadataFieldLeaf>> {
     let (relation, field) = match &expression.field {
         None => (fallback_relation?, &expression.name),
@@ -464,7 +514,10 @@ pub fn _field_leaf(
         },
     };
     Some(Arc::new(SemanticMetadataFieldLeaf {
-        relation: relation.to_owned(),
+        relation: names
+            .get(relation)
+            .map_or(relation, String::as_str)
+            .to_owned(),
         field: field.clone(),
         qualifier: expression.qualifier.clone(),
         location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&expression.span))),

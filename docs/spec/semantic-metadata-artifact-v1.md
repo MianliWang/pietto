@@ -135,6 +135,7 @@ The success payload is:
 | `$.metadata.sources` | array | yes | source definition order | IR-derived summary. |
 | `$.metadata.relations` | array | yes | table/query definition order | IR-derived summary. |
 | `$.metadata.types` | array | yes | first referenced order | Semantic/IR-derived summary. |
+| `$.metadata.walks` | array | only for recursive lets | declaration order | Written recursive lets in checked tables and queries. |
 
 ### Source Identity Object
 
@@ -200,6 +201,67 @@ A table or query that Pietto writes in
 kind `table`, also in `$.metadata.definitions`, and reads the last one. A stage has a name that no declaration can have:
 `$rows$N`, `$groups$N` or `$windows$N`, where `N` is the name of the table or query, or its
 place in the file. Which queries have stages can change between releases.
+
+### Recursive walks
+
+For [recursive relation lets](../language.md#recursive-relation-lets), ordinary
+`explain` lists each written walk once, even at depth zero or when its
+result is empty. `metadata.walks` is absent in files without a recursive
+let. An ordinary relation let, a written VALUES body or a set operation in
+the same file keeps the previous refusal. A user-written JOIN or grouping
+sets still cause an IR failure. The joins inside a walk are private.
+
+| Field | Meaning |
+|---|---|
+| `owner` | Name of the containing table or query. |
+| `name` | Local name, scoped to that owner. |
+| `quantifier` | `all` or `distinct`. |
+| `limit` | Integer maximum depth for `all`, including zero, or `null` for `distinct`. |
+| `output` | `visits` by default, `paths` or `distances`. |
+| `vertex_width` | Number of components, from 1 through 4. |
+| `anchor`, `step_from`, `step_to` | Arrays of `source.field` names in component order, including repeated names. All three are empty for literals. |
+| `location` | Source location of the entire written `let`. |
+
+A relation reading a walk has input kind `table`. Its input name and its
+direct field leaves use the local name. The input schema describes the
+walk's columns. The walk's generated relations, shapes, sources and
+literal values are omitted. For column-level value and row dependencies
+use [`explain --lineage`](lineage-v1.md).
+
+For example, this query asks for minimum distances within two steps.
+A smaller bound can leave out a reachable vertex. Only a `distinct`
+walk over literals can report complete distances.
+
+```pietto
+query reached:
+    let walk:
+        recursive union all limit 2 as distances:
+            anchor 1
+            step 1, 2
+            step 2, 3
+    from walk
+    select vertex, distance
+```
+
+With the query saved as `walk.pietto`, `pietto explain walk.pietto --format json`
+includes this `metadata.walks` array.
+
+```json
+[
+  {
+    "owner": "reached",
+    "name": "walk",
+    "quantifier": "all",
+    "limit": 2,
+    "output": "distances",
+    "vertex_width": 1,
+    "anchor": [],
+    "step_from": [],
+    "step_to": [],
+    "location": {"path": "walk.pietto", "line": 2, "column": 5, "end_line": 6, "end_column": 22}
+  }
+]
+```
 
 ### Schema And Field Objects
 
@@ -346,6 +408,7 @@ Artifact v1 is single-file only.
 | `definitions` | Single-file source/IR definition order. |
 | `sources` | Source definition order. |
 | `relations` | Table/query definition order. |
+| `walks` | Written relation let order, then vertex component order in each field list. |
 | `schema.fields` | Existing row-field order. |
 | `projections` | Projection order. |
 | `group_keys` | GROUP BY item order after current semantic normalization, then field-leaf encounter order within each item; repeated occurrences remain. |
@@ -393,10 +456,11 @@ changing nullability, changing allowed values, changing field meaning, changing
 fail-closed metadata absence, or exposing excluded fields is breaking and
 requires a future Artifact schema version.
 
-A new top-level or nested field comes only in a parallel new Artifact schema
-version that a caller chooses
-([compatibility policy](compatibility-policy-v1.md#compatible-changes));
-`schema_version: 1` gains none.
+Under the [pre-stable policy](compatibility-policy-v1.md#before-the-first-stable-release),
+`metadata.walks` is a specific addition for previously refused files with
+recursive lets. Other new top-level or nested fields require a parallel new
+Artifact schema version that a caller chooses under the
+[compatibility policy](compatibility-policy-v1.md#compatible-changes).
 
 Existing CLI JSON v1 remains unchanged. Future project-level JSON v2 remains
 separate Phase 33 work and must not inherit Artifact v1 fields implicitly.

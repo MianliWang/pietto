@@ -64,8 +64,12 @@ pub(crate) fn read_outputs(
             if !targets.contains(&relation.symbol) {
                 continue;
             }
-            // A DISTINCT compares every output, and the rows of a VALUES hold them all.
-            if relation.distinct.is_none() && !file.blocks.values.contains_key(&relation.name) {
+            // DISTINCT and VALUES keep complete rows. A walk must still
+            // authorize every endpoint field when only its depth is read.
+            if relation.distinct.is_none()
+                && !file.blocks.values.contains_key(&relation.name)
+                && !file.blocks.walk_layers.contains(&relation.name)
+            {
                 let owner = Some(relation.symbol.clone());
                 let read = |name: &String| read.contains(&(owner.clone(), name.clone()));
                 relation = Arc::new(match &relation.set {

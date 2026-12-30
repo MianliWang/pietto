@@ -15,8 +15,9 @@ fn field_leaves_match_the_oracle() {
     let mut calls = 0;
     for record in text.lines().map(parse) {
         let fallback = opt(get(&record, "fallback_relation"), |v| s_ref(v).to_owned());
+        let expression = expr(get(&record, "expression"));
         let actual: Vec<String> =
-            _field_leaves(&expr(get(&record, "expression")), fallback.as_deref())
+            _field_leaves(&expression, fallback.as_deref(), &Default::default())
                 .iter()
                 .map(|leaf| {
                     let location = leaf.location.as_ref().map(|location| {

@@ -433,6 +433,176 @@ def test_non_let_cli_json_metadata_shape_remains_stable(
     )
 
 
+_WALK = """query visits:
+    let walk:
+        recursive union all limit 2 as paths:
+            anchor (orders.status, orders.id)
+            step (orders.status, orders.id), (orders.status, orders.amount)
+"""
+
+
+def test_explain_keeps_walks_local_and_hides_the_expansion(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = (
+        _WALK
+        + """    from walk
+    select walk.vertex_1, vertex_2, depth, path_0_1
+
+table first_visit:
+    let walk:
+        recursive union distinct as distances:
+            anchor "private_start$let$"
+            step "private_start$let$", "private_end"
+    from walk
+    select vertex, distance
+"""
+    )
+    prefix = SOURCE_PREFIX.replace('"orders"', '"private_table"')
+    path = _write_source(tmp_path, "walks.pietto", source, prefix)
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    result = capsys.readouterr()
+    assert result.err == ""
+    document = json.loads(result.out)
+    assert tuple(document) == EXPLAIN_JSON_KEYS
+    metadata = document["metadata"]
+    assert tuple(metadata) == (*METADATA_KEYS, "walks")
+    assert [d["name"] for d in metadata["definitions"]] == [
+        "Order",
+        "orders",
+        "visits",
+        "first_visit",
+    ]
+    assert [s["name"] for s in metadata["sources"]] == ["orders"]
+    visits, first = metadata["walks"]
+    assert visits == {
+        "owner": "visits",
+        "name": "walk",
+        "quantifier": "all",
+        "limit": 2,
+        "output": "paths",
+        "vertex_width": 2,
+        "anchor": ["orders.status", "orders.id"],
+        "step_from": ["orders.status", "orders.id"],
+        "step_to": ["orders.status", "orders.amount"],
+        "location": {
+            "path": str(path),
+            "line": 8,
+            "column": 5,
+            "end_line": 11,
+            "end_column": len(_WALK.splitlines()[-1]) + 1,
+        },
+    }
+    assert (first["owner"], first["name"], first["location"]["line"]) == (
+        "first_visit",
+        "walk",
+        16,
+    )
+    assert (first["quantifier"], first["limit"], first["output"]) == (
+        "distinct",
+        None,
+        "distances",
+    )
+    assert first["vertex_width"] == 1
+    assert first["anchor"] == first["step_from"] == first["step_to"] == []
+    rows, distances = metadata["relations"]
+    for relation in (rows, distances):
+        assert relation["input"] == {"name": "walk", "kind": "table"}
+        assert relation["lineage"][0]["field_leaves"][0]["relation"] == "walk"
+    assert [f["name"] for f in distances["input_schema"]["fields"]] == [
+        "vertex",
+        "distance",
+    ]
+    assert rows["projections"][0]["field_leaves"][0]["qualifier"] == ["walk"]
+    assert cli.main(["explain", str(path)]) == 0
+    text = capsys.readouterr()
+    assert text.err == ""
+    assert "visits.walk: union all limit 2 output=paths vertex_width=2" in text.out
+    assert "step: orders.status, orders.id -> orders.status, orders.amount" in text.out
+    assert (
+        "first_visit.walk: union distinct output=distances vertex_width=1" in text.out
+    )
+    for hidden in ("$let", "$walk", "private_start", "private_end", "private_table"):
+        assert hidden not in text.out and hidden not in result.out
+
+
+def test_walk_explain_maps_group_aggregate_and_order_reads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = _WALK.replace("2 as paths", "0").replace("orders.status", "orders.id") + (
+        "    from walk\n    group by vertex_1\n"
+        "    select vertex_1, first_depth = min(depth)\n    order by vertex_1\n"
+    )
+    path = _write_source(tmp_path, "group.pietto", body)
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    (walk,) = document["metadata"]["walks"]
+    assert (walk["limit"], walk["output"]) == (0, "visits")
+    assert walk["anchor"] == walk["step_from"] == ["orders.id", "orders.id"]
+    (relation,) = document["metadata"]["relations"]
+    query = relation["query"]
+    assert query["group_keys"][0]["relation"] == "walk"
+    assert query["order_by"][0]["field_leaves"][0]["relation"] == "walk"
+    (argument,) = relation["aggregates"][0]["arguments"]
+    assert argument["field_leaves"][0]["relation"] == "walk"
+
+
+@pytest.mark.parametrize(
+    ("body", "stage", "expected"),
+    [
+        (
+            "    from walk\n    inner join orders on walk.vertex_2 == orders.id\n"
+            "    select walk.vertex_1\n",
+            "ir",
+            [("PIE-I1000", 7, 1)],
+        ),
+        (
+            "    from walk\n    group by rollup(vertex_1)\n"
+            "    select vertex_1, n = count()\n",
+            "ir",
+            [("PIE-I1000", 7, 1)],
+        ),
+        (
+            "    let other:\n        from walk\n        select vertex_1\n"
+            "    from other\n    select vertex_1\n",
+            "semantic",
+            [("PIE-S2345", 8, 5), ("PIE-S2345", 12, 5)],
+        ),
+        (
+            "    from walk\n    select vertex_1\n"
+            "table example:\n    values (id: Int):\n        (1)\n",
+            "semantic",
+            [("PIE-S2345", 8, 5), ("PIE-S2347", 15, 5)],
+        ),
+        (
+            "    from walk\n    select vertex_1\n"
+            "query merged:\n    union all visits, visits\n",
+            "semantic",
+            [("PIE-S2345", 8, 5)],
+        ),
+        ("    from walk\n    select edge_key\n", "semantic", [("PIE-S2102", 13, 12)]),
+    ],
+)
+def test_walk_explain_keeps_other_refusals_without_partial_metadata(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    body: str,
+    stage: str,
+    expected: list[tuple[str, int, int]],
+) -> None:
+    path = _write_source(tmp_path, "refused.pietto", _WALK + body)
+    assert cli.main(["explain", str(path), "--format=json"]) == 1
+    result = capsys.readouterr()
+    assert result.err == "" and "$let" not in result.out and "$walk" not in result.out
+    document = json.loads(result.out)
+    assert "metadata" not in document
+    assert document["error"]["stage"] == stage
+    assert [
+        (d["code"], d["location"]["line"], d["location"]["column"])
+        for d in document["diagnostics"]
+    ] == expected
+
+
 def _write_source(
     tmp_path: Path,
     filename: str,

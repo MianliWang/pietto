@@ -7,8 +7,7 @@ use pietto_ast::ast_nodes::{
     AnyExpr, Ast, BlockRelationDef, CallExpr, Definition, DottedNameExpr, Expr, FieldDef,
     FromClause, Id, LiteralExpr, LiteralValue, ModuleDeclarationKind, NameExpr, NameOrDotted,
     QueryLetDeclaration, RelationBody, Script, SelectBody, SelectFrom, SelectItem, SetOperand,
-    SetOperationBody, SetOperationKind, SetRelationDef, ShapeDef, ShapeItem, SourceDef, Span,
-    ValuesRelationDef,
+    SetOperationBody, SetRelationDef, ShapeDef, ShapeItem, SourceDef, Span, ValuesRelationDef,
 };
 use pietto_ast::syntax_admission::{
     MAX_RELATION_LETS, excess_relation_lets, recursive_let_owner, source_order,
@@ -40,6 +39,8 @@ pub struct FileRelations {
     pub script: Id<Script>,
     /// Private relation symbol to the author's block-local name.
     pub locals: BTreeMap<String, String>,
+    /// Private symbols assigned to the parser's intermediate walk relations.
+    pub walk_layers: BTreeSet<String>,
     pub values: BTreeMap<String, Arc<ProjectValuesRelation>>,
     /// The names of the set operations.
     sets: BTreeSet<String>,
@@ -52,6 +53,7 @@ impl FileRelations {
         Self {
             script,
             locals: BTreeMap::new(),
+            walk_layers: BTreeSet::new(),
             values: BTreeMap::new(),
             sets: BTreeSet::new(),
             unread: Vec::new(),
@@ -116,21 +118,6 @@ fn private_prefix(ast: &Ast) -> String {
     format!("${prefix}$")
 }
 
-/// Bounded table walks remain project-only. Their private layers form a
-/// UNION ALL, while a fixed point has its own RecursiveUnion operator.
-#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
-fn bounded_table_walk(ast: &Ast, body: RelationBody) -> bool {
-    let RelationBody::SetOperationBody(id) = body else {
-        return false;
-    };
-    let set = ast.get(id);
-    set.kind != SetOperationKind::RecursiveUnion
-        && set
-            .operands
-            .iter()
-            .any(|operand| ast.get(*operand).relation_name.contains('$'))
-}
-
 /// Keep the ordinary file path, including its complete pre-admission
 /// diagnostics, whenever another project-only form occurs in this file.
 pub fn lower_file_relations(
@@ -164,9 +151,6 @@ pub fn lower_file_relations(
                 && _tree_nodes(ast, id.raw())
                     .iter()
                     .any(|&n| ast.cast::<AnyExpr>(n).is_some())
-                || lets
-                    .iter()
-                    .any(|item| bounded_table_walk(ast, ast.get(*item).body))
         }
         _ => false,
     };
@@ -225,6 +209,12 @@ pub fn lower_file_relations(
         for local in &block.let_relations {
             let node = ast.get(*local).clone();
             let symbol = &scope[&node.name];
+            if node
+                .name
+                .starts_with(pietto_ast::syntax_admission::WALK_PREFIX)
+            {
+                result.walk_layers.insert(symbol.clone());
+            }
             let display = recursive_let_owner(ast, &block, &node.span)
                 .map_or(node.name, |owner| owner.name.clone());
             result.locals.insert(symbol.clone(), display);

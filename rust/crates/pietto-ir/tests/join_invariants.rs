@@ -246,13 +246,16 @@ fn explain_is_refused_at_each_join_relation_in_definition_order() {
         .unwrap();
     let script = Arc::new(dec_ScriptIR(get(&record, "explain")));
     assert_eq!(
-        diagnostics_text(&join_explain_diagnostics(&script)),
+        diagnostics_text(&join_explain_diagnostics(&script, &Default::default())),
         oracle_diagnostics_text(get(&record, "diagnostics"))
     );
     let mut join_free = (*script).clone();
     join_free.definitions.truncate(1);
     assert_eq!(
-        diagnostics_text(&join_explain_diagnostics(&Arc::new(join_free))),
+        diagnostics_text(&join_explain_diagnostics(
+            &Arc::new(join_free),
+            &Default::default()
+        )),
         oracle_diagnostics_text(get(&record, "join_free"))
     );
 }

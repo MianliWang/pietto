@@ -1,5 +1,6 @@
 //! Mirror of `pietto._metadata.model` (`src/pietto/_metadata/model.py`, 212 lines; Pietto 191f0eed).
 //! Private immutable models for Semantic Metadata Artifact v1 success data.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 /// py: `_metadata/model.py:9`
 pub const SEMANTIC_METADATA_ARTIFACT_NAME: &str = "Semantic Metadata Artifact v1";
@@ -169,6 +170,30 @@ pub struct SemanticMetadataRelation {
     pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
 }
 
+/// One authored recursive let, independent of the number of relations used to lower it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataWalk {
+    pub owner: std::sync::Arc<str>,
+    pub name: String,
+    pub limit: Option<i64>,
+    pub output: String,
+    pub vertex_width: i64,
+    pub anchor: Vec<String>,
+    pub step_from: Vec<String>,
+    pub step_to: Vec<String>,
+    pub location: std::sync::Arc<SemanticMetadataLocation>,
+}
+
+impl SemanticMetadataWalk {
+    pub fn quantifier(&self) -> &'static str {
+        if self.limit.is_some() {
+            "all"
+        } else {
+            "distinct"
+        }
+    }
+}
+
 /// py: `_metadata/model.py:192`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SemanticMetadataPayload {
@@ -177,6 +202,7 @@ pub struct SemanticMetadataPayload {
     pub sources: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataSource>>,
     pub relations: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataRelation>>,
     pub types: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataType>>,
+    pub walks: Vec<SemanticMetadataWalk>,
 }
 
 /// py: `_metadata/model.py:203`

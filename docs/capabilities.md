@@ -145,6 +145,9 @@ even for a VERIFIED result. The report does not connect to the database.
   N from 0 to 8. A source build adds `union distinct` in those projects
   and in PostgreSQL, MySQL and SQLite files. DISTINCT keeps one row per
   reachable vertex. MySQL can fail at its session recursion limit.
+  Those three file targets also support bounded ALL in a source build.
+  Plain [`explain`](language.md#checking-and-inspecting-a-walk) can
+  describe the walks when every relation let is recursive.
 - In a source build a vertex can have one to four components. Each
   position holds integers or text, optionally nullable. Text must match
   exactly. A NULL prevents an edge match. [`as paths`](language.md#paths-and-distances)

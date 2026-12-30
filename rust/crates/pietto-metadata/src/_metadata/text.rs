@@ -1,5 +1,6 @@
 //! Mirror of `pietto._metadata.text` (`src/pietto/_metadata/text.py`, 210 lines; Pietto 191f0eed).
 //! Private deterministic text renderer for Semantic Metadata Artifact v1.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 
@@ -67,6 +68,33 @@ pub fn render_semantic_metadata_text(artifact: &SemanticMetadataArtifact) -> pyv
                 .iter()
                 .map(|type_ref| format!("  - {}", _type_label(Some(type_ref)))),
         );
+    }
+    if !metadata.walks.is_empty() {
+        lines.push("walks:".to_owned());
+        for walk in &metadata.walks {
+            let limit = walk
+                .limit
+                .map_or_else(String::new, |n| format!(" limit {n}"));
+            lines.push(format!(
+                "  - {}.{}: union {}{} output={} vertex_width={}",
+                walk.owner,
+                walk.name,
+                walk.quantifier(),
+                limit,
+                walk.output,
+                walk.vertex_width
+            ));
+            if walk.anchor.is_empty() {
+                lines.push("    inputs: literals".to_owned());
+            } else {
+                lines.push(format!("    anchor: {}", walk.anchor.join(", ")));
+                lines.push(format!(
+                    "    step: {} -> {}",
+                    walk.step_from.join(", "),
+                    walk.step_to.join(", ")
+                ));
+            }
+        }
     }
     let path = artifact.path.clone().unwrap_or_else(|| "null".into());
     pyvalue::pycat!(

@@ -1273,6 +1273,7 @@ impl _Statement<'_> {
             return Err(_unsupported("Bytes DISTINCT"));
         }
         let (null_keys, early) = (null_keys(relation), early(relation));
+        let walk = self.scope.file.blocks.walk_layers.contains(&relation.name);
         let projection_sql = relation
             .projections
             .iter()
@@ -1287,7 +1288,7 @@ impl _Statement<'_> {
                 let sort = if plus { "+" } else { "" };
                 Ok(format!(
                     "    {sort}{}",
-                    self.projection(projection, &shown, keys, casts)?
+                    self.projection(projection, &shown, keys, casts, walk)?
                 ))
             })
             .collect::<SqlResultOf<Vec<_>>>()?;
@@ -1523,6 +1524,7 @@ impl _Statement<'_> {
         shown: &ExpressionIR,
         keys: Option<&[ExpressionIR]>,
         casts: &dyn Fn(&str) -> bool,
+        walk: bool,
     ) -> SqlResultOf<String> {
         let Some(name) = &projection.name else {
             return Err(sqlite_error(
@@ -1540,11 +1542,16 @@ impl _Statement<'_> {
             _ if is_untyped_null(shown) => "NULL".to_owned(),
             _ => self.render_value(shown, false, keys, keys.is_none())?,
         };
-        let sql = if casts(name) {
+        let mut sql = if casts(name) {
             cast(&sql, projection.expression.value_type())
         } else {
             sql
         };
+        // Both the next step's left-hand join key and the final GROUP BY
+        // inherit this collation, even for a source declared NOCASE.
+        if walk && shown.value_type().canonical_name == "Text" {
+            sql.push_str(" COLLATE BINARY");
+        }
         Ok(format!(
             "{sql} AS {}",
             quote_identifier(name, "output identifier")?

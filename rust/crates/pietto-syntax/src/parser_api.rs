@@ -213,12 +213,21 @@ pub fn _parse_contained(
 /// py: `parser_api.py:892` — read and parse a UTF-8 Pietto source file; the
 /// path is a `pathlib.Path` built from `path`.
 pub fn parse_file(path: &pyvalue::PyStr) -> Result<ParseResult, ReadError> {
+    parse_file_with_trees(path, None)
+}
+
+/// Keep the authored syntax, when requested, from the same bounded read and parse.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub fn parse_file_with_trees(
+    path: &pyvalue::PyStr,
+    trees: Option<&mut Vec<ParseTree>>,
+) -> Result<ParseResult, ReadError> {
     let Some(source) = read_bounded(path)? else {
         return Ok(size_failure_result(path));
     };
     let path = source_path(Some(StrOrPath::Path(path)));
     let mut left = MAX_CHAIN_EXPRESSIONS;
-    let mut parsed = contained(&source, path, Reading::MODERN, None, &mut left);
+    let mut parsed = contained(&source, path, Reading::MODERN, trees, &mut left);
     parsed.source = Some(source);
     Ok(parsed)
 }

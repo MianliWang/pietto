@@ -1,5 +1,6 @@
 //! Mirror of `pietto._metadata.serializer` (`src/pietto/_metadata/serializer.py`, 290 lines; Pietto 191f0eed).
 //! Private JSON-compatible serializers for Semantic Metadata Artifact v1.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 
@@ -97,7 +98,7 @@ pub fn build_semantic_metadata_error_envelope(
 
 /// py: `_metadata/serializer.py:92`
 pub fn _payload_to_json_dict(payload: &SemanticMetadataPayload) -> Value {
-    json_object([
+    let mut document = json_object([
         ("source", _source_identity_to_json_dict(&payload.source)),
         (
             "definitions",
@@ -121,7 +122,27 @@ pub fn _payload_to_json_dict(payload: &SemanticMetadataPayload) -> Value {
                 _type_to_json_dict(Some(type_ref))
             }),
         ),
-    ])
+    ]);
+    if !payload.walks.is_empty()
+        && let Value::Object(entries) = &mut document
+    {
+        let walks = array(&payload.walks, |walk| {
+            json_object([
+                ("owner", json_str(walk.owner.as_ref())),
+                ("name", json_str(&walk.name)),
+                ("quantifier", json_str(walk.quantifier())),
+                ("limit", json_opt_int(walk.limit)),
+                ("output", json_str(&walk.output)),
+                ("vertex_width", json_int(walk.vertex_width)),
+                ("anchor", array(&walk.anchor, |name| json_str(name))),
+                ("step_from", array(&walk.step_from, |name| json_str(name))),
+                ("step_to", array(&walk.step_to, |name| json_str(name))),
+                ("location", _location_to_json_dict(Some(&walk.location))),
+            ])
+        });
+        entries.push((pyvalue::json::Key::Str("walks".into()), walks));
+    }
+    document
 }
 
 /// py: `_metadata/serializer.py:106`

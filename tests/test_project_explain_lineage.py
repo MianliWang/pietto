@@ -1528,28 +1528,35 @@ source edges: Edge = postgres.table("edges")
 
 query reach:
     let walk:
-        recursive union all limit 2:
+        recursive union {mode}:
             anchor seeds.id
             step edges.src, edges.dst
     from walk
-    select:
-        vertex
-        depth
+    select vertex{suffix}
 """
 
 
-@pytest.mark.parametrize("distinct", (False, True))
+@pytest.mark.parametrize(
+    ("mode", "suffix"),
+    (
+        ("distinct", ""),
+        ("all limit 2", ", depth"),
+        ("all limit 2 as paths", ", depth, path_0, path_1, path_2"),
+        ("all limit 2 as distances", ", distance"),
+    ),
+)
 def test_a_recursive_table_walk_reaches_its_anchor_and_steps(
-    tmp_path: Path, distinct: bool
+    tmp_path: Path, mode: str, suffix: str
 ) -> None:
-    source = WALK
-    if distinct:
-        source = source.replace("all limit 2", "distinct").replace(
-            "        depth\n", ""
-        )
+    source = WALK.format(mode=mode, suffix=suffix)
     _project(tmp_path, {"main.pietto": source})
     code, document = _json("--project", str(tmp_path))
     assert code == 0
+    file_code, single = _json(str(tmp_path / "main.pietto"))
+    assert file_code == 0
+    assert _without_places(single["relations"]) == _without_places(
+        document["relations"]
+    )
     (reach,) = document["relations"]
     vertex, *rest = reach["outputs"]
     # One value per leaf, however many generated layers lead to it.
@@ -1561,18 +1568,29 @@ def test_a_recursive_table_walk_reaches_its_anchor_and_steps(
     assert {
         (hop["hop"], hop["name"]) for value in vertex["values"] for hop in value["hops"]
     } == {("relation_let", "walk")}
-    if distinct:
+    if mode == "distinct":
         assert not rest
-        file_code, single = _json(str(tmp_path / "main.pietto"))
-        assert file_code == 0
-        assert _without_places(single["relations"]) == _without_places(
-            document["relations"]
-        )
         branches = [row for row in reach["rows"] if row["role"] == "set_branch"]
         assert _leaves(branches) == ["seeds.id", "edges.dst", "edges.src"]
+    elif mode.endswith("distances"):
+        (distance,) = rest
+        assert [v["transform"] for v in distance["values"]] == ["aggregate"]
+        groups = [row for row in reach["rows"] if row["role"] == "group"]
+        assert _leaves(groups) == ["seeds.id", "edges.dst"]
     else:
-        (depth,) = rest
+        depth, *path = rest
         assert [v["transform"] for v in depth["values"]] == ["literal"]
+        if mode.endswith("paths"):
+            assert [_leaves(field["values"]) for field in path] == [
+                ["seeds.id"],
+                ["edges.dst"],
+                ["edges.dst"],
+            ]
+        else:
+            assert not path
+    if mode != "distinct":
+        joins = [row for row in reach["rows"] if row["role"] == "join"]
+        assert _leaves(joins) == ["seeds.id", "edges.src", "edges.dst"]
     assert "$" not in json.dumps(document)
 
 

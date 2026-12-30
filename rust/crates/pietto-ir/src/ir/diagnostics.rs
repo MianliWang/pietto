@@ -32,14 +32,18 @@ const SETS_EXPLAIN_MESSAGE: &str = "Semantic Metadata Artifact v1 does not say w
                                     a query with subtotals.";
 
 /// py: `ir/diagnostics.py:23`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn join_explain_diagnostics(
     script: &std::sync::Arc<crate::ir::model::ScriptIR>,
+    walk_layers: &std::collections::BTreeSet<String>,
 ) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
     let mut found: Vec<_> = script
         .definitions
         .iter()
         .filter_map(|definition| match definition {
-            crate::ir::model::DefinitionIR::RelationIR(relation) if !relation.joins.is_empty() => {
+            crate::ir::model::DefinitionIR::RelationIR(relation)
+                if !relation.joins.is_empty() && !walk_layers.contains(&relation.name) =>
+            {
                 Some(_diagnostic(
                     _JOIN_EXPLAIN_MESSAGE,
                     &crate::py::SpanOrSourceSpan::SourceSpan(relation.span.clone()),

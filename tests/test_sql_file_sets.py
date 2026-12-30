@@ -633,11 +633,21 @@ source edges: Edge = sqlite.table("edges")
 
 
 def test_recursive_let_keeps_private_columns_and_source_checks() -> None:
-    for column in ("edge_key", "depth"):
-        assert _found(_REACHABLE.replace("select vertex", f"select {column}")) == [
+    for mode, column in (
+        ("distinct", "edge_key"),
+        ("distinct", "depth"),
+        ("all limit 0 as paths", "path_1"),
+        ("all limit 2 as distances", "depth"),
+        ("all limit 2 as distances", "path_0"),
+    ):
+        walk = _REACHABLE.replace("distinct", mode)
+        assert _found(walk.replace("select vertex", f"select {column}")) == [
             ("PIE-S2102", 7, 12)
         ]
     assert _found(_REACHABLE.replace("sales.qty", "sales.region")) == [
+        ("PIE-P1000", 5, 32)
+    ]
+    assert _found(_REACHABLE.replace("sales.qty", "sales.rate")) == [
         ("PIE-P1000", 4, 20)
     ]
     assert _found(_REACHABLE.replace("select vertex", "select distinct vertex")) == [
@@ -645,13 +655,151 @@ def test_recursive_let_keeps_private_columns_and_source_checks() -> None:
     ]
 
 
-def test_a_bounded_walk_over_source_columns_stays_a_project_form() -> None:
-    body = (
-        "query q:\n    let walk:\n        recursive union all limit 2:\n"
-        "            anchor sales.id\n            step sales.id, sales.qty\n"
-        "    from walk\n    select vertex, depth\n"
-    )
-    assert _found(body) == [("PIE-S2345", 2, 5)]
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "sqlite"))
+def test_bounded_table_walk_keeps_visits_and_checks_even_the_zero_step(
+    tmp_path: Path, dialect: str
+) -> None:
+    def walk(limit: int, columns: str) -> str:
+        body = _REACHABLE.replace("distinct", f"all limit {limit}")
+        return _emitted(tmp_path, body.replace("select vertex", columns), dialect, "q")
+
+    statements = [walk(limit, "select vertex, depth") for limit in range(9)]
+    assert all("UNION ALL" in sql and "INNER JOIN" in sql for sql in statements)
+    if dialect != "sqlite":
+        return
+
+    # Two seeds at 1, a cycle 1 -> 2 -> 1, a branch to 3 and a NULL seed.
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(
+            "CREATE TABLE sales(id INTEGER PRIMARY KEY, region TEXT NOT NULL DEFAULT 'r', "
+            "nation TEXT, qty INTEGER, rate REAL);"
+            "INSERT INTO sales(id, qty) VALUES (1, 2), (2, 1), (3, 1), (4, NULL);"
+        )
+        rows = [(1, 0), (1, 0), (2, 0), (None, 0)]
+        for depth, sql in enumerate(statements):
+            if depth:
+                visits = [1, 2, 2, 3, 3] if depth % 2 else [1, 1, 2, 3]
+                rows.extend((vertex, depth) for vertex in visits)
+            assert Counter(db.execute(sql)) == Counter(rows)
+
+        # Access to the destination is required even if only depth is read.
+        db.set_authorizer(
+            lambda action, table, column, *_: (
+                sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_READ and column == "id"
+                else sqlite3.SQLITE_OK
+            )
+        )
+        for limit in (0, 1):
+            sql = walk(limit, "select depth")
+            with pytest.raises(sqlite3.DatabaseError, match="prohibited"):
+                db.execute(sql)
+
+
+def test_composite_walk_compares_every_component_and_keeps_path_copies(
+    tmp_path: Path,
+) -> None:
+    body = """shape Edge:
+    src: Text | None
+    src_id: Int
+    dst: Text | None
+    dst_id: Int
+source edges: Edge = sqlite.table("edges")
+query q:
+    let walk:
+        recursive union {mode}:
+            anchor (sales.nation, sales.qty)
+            step (edges.src, edges.src_id), (edges.dst, edges.dst_id)
+    from walk
+    select vertex_1, vertex_2{suffix}
+"""
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(
+            "CREATE TABLE sales(id INTEGER PRIMARY KEY, region TEXT NOT NULL DEFAULT 'r', "
+            "nation TEXT COLLATE NOCASE, qty INTEGER, rate REAL);"
+            "CREATE TABLE edges(src TEXT COLLATE NOCASE, src_id INTEGER NOT NULL, "
+            "dst TEXT COLLATE NOCASE, dst_id INTEGER NOT NULL);"
+            "INSERT INTO sales(nation, qty) VALUES ('a', 1), ('A', 1);"
+            "INSERT INTO edges VALUES ('a', 1, 'x|y', 2), ('a', 1, 'x|y', 2),"
+            "('x|y', 2, 'a', 1), ('A', 1, NULL, 1), (NULL, 1, 'lost', 3),"
+            "('a', 2, 'wrong', 4);"
+        )
+        paths = [
+            ("a", 1, 0, "a", 1, None, None, None, None),
+            ("A", 1, 0, "A", 1, None, None, None, None),
+            (None, 1, 1, "A", 1, None, 1, None, None),
+            *[("x|y", 2, 1, "a", 1, "x|y", 2, None, None)] * 2,
+            *[("a", 1, 2, "a", 1, "x|y", 2, "a", 1)] * 2,
+        ]
+        distances = [("a", 1, 0), ("A", 1, 0), ("x|y", 2, 1), (None, 1, 1)]
+        for mode, suffix, expected in (
+            ("distinct", "", [row[:2] for row in distances]),
+            ("all limit 2 as distances", ", distance", distances),
+            (
+                "all limit 2 as paths",
+                ", depth, path_0_1, path_0_2, path_1_1, path_1_2, path_2_1, path_2_2",
+                paths,
+            ),
+        ):
+            query = body.format(mode=mode, suffix=suffix)
+            sql = _emitted(tmp_path, query, "sqlite", "q")
+            assert Counter(db.execute(sql)) == Counter(expected), mode
+
+
+def test_literal_distances_start_from_every_seed_and_stop_at_the_bound(
+    tmp_path: Path,
+) -> None:
+    text = """query q:
+    let walk:
+        recursive union {mode} as distances:
+            anchor "a"
+            anchor "a"
+            anchor "A"
+            step "a", "a "
+            step "a ", "B"
+            step "A", "B"
+            step "B", "a"
+            step "B", None
+            step None, "lost"
+    from walk
+    select vertex, distance
+"""
+    roots = [("a", 0), ("A", 0)]
+    first = [*roots, ("a ", 1), ("B", 1)]
+    with closing(sqlite3.connect(":memory:")) as db:
+        for mode, rows in (
+            ("all limit 0", roots),
+            ("all limit 1", first),
+            ("distinct", [*first, (None, 2)]),
+        ):
+            sql = _emitted(tmp_path, text.format(mode=mode), "sqlite", "q")
+            assert Counter(db.execute(sql)) == Counter(rows), mode
+
+
+def test_literal_paths_keep_all_four_components_through_step_eight(
+    tmp_path: Path,
+) -> None:
+    text = """query q:
+    let walk:
+        recursive union all limit 8 as paths:
+            anchor ("a|b", 2, "c", -1)
+            step ("a|b", 2, "c", -1), ("a", 2, "b|c", -2)
+            step ("a", 2, "b|c", -2), ("a|b", 2, "c", -1)
+    from walk
+    select depth, vertex_1, vertex_2, vertex_3, vertex_4, path_0_1, path_7_3, path_8_4
+"""
+    sql = _emitted(tmp_path, text, "sqlite", "q")
+    with closing(sqlite3.connect(":memory:")) as db:
+        assert Counter(db.execute(sql)) == Counter(
+            (
+                depth,
+                *(("a", 2, "b|c", -2) if depth % 2 else ("a|b", 2, "c", -1)),
+                "a|b",
+                "b|c" if depth >= 7 else None,
+                -1 if depth == 8 else None,
+            )
+            for depth in range(9)
+        )
 
 
 def test_a_name_given_to_two_sets_is_one_error() -> None:

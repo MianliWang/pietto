@@ -556,7 +556,7 @@ def test_file_relation_lets_bound_the_longest_forward_path(tmp_path: Path) -> No
     assert _located(_diagnostics(tmp_path, chain(65))) == [("PIE-S2357", 194, 5)]
 
 
-def test_unsupported_walk_reports_only_the_authored_let(tmp_path: Path) -> None:
+def test_file_walk_explains_only_the_authored_let(tmp_path: Path) -> None:
     source = """shape Edge:
     src: Int
     dst: Int
@@ -569,14 +569,18 @@ query result:
     from walk
     select vertex, depth
 """
-    assert _located(_diagnostics(tmp_path, source)) == [("PIE-S2345", 6, 5)]
     distinct = source.replace("all limit 3", "distinct").replace(", depth", "")
-    assert not _diagnostics(tmp_path, distinct)
     empty = source.replace(" edges.src, edges.dst", "").replace(" edges.src", "")
-    for walk in (distinct, empty):
+    for walk in (source, distinct, empty):
+        assert not _diagnostics(tmp_path, walk)
         path = cli.source(tmp_path, walk)
         run = cli.run("explain", path.name, "--format", "json", cwd=tmp_path)
-        assert _located(run.json["diagnostics"]) == [("PIE-S2345", 6, 5)]
+        assert run.json["ok"] and not run.json["diagnostics"]
+        (item,) = run.json["metadata"]["walks"]
+        assert (item["owner"], item["name"]) == ("result", "walk")
+        assert (item["location"]["line"], item["location"]["column"]) == (6, 5)
+        assert item["limit"] == (None if walk == distinct else 3)
+        assert item["anchor"] == ([] if walk == empty else ["edges.src"])
 
 
 def test_recursive_layers_keep_the_depth_budget_and_name_the_authored_let(
@@ -610,8 +614,9 @@ query result:
         )
     ]
     # Nine source layers and one authored let leave space for six readers.
-    assert not _project_diagnostics(tmp_path, chain(source, 6))
-    assert _described(_project_diagnostics(tmp_path, chain(source, 7))) == expected
+    for check in (_diagnostics, _project_diagnostics):
+        assert not check(tmp_path, chain(source, 6))
+        assert _described(check(tmp_path, chain(source, 7))) == expected
     # The recursive UNION reads its two inputs side by side, then the let
     # reads its vertex. This costs three levels in files and projects.
     distinct = source.replace("all limit 8", "distinct")
@@ -648,3 +653,64 @@ query result:
         diagnostics = check(tmp_path, chain(excess, 0))
         assert _located(diagnostics) == [("PIE-S2357", 134, 5)] * 2
         assert "Expanding walk adds relation let 65." in diagnostics[0]["message"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "anchor", "step", "line", "column"),
+    [
+        ("distinct as paths", "1", "1, 2", 3, 37),
+        ("all limit 9 as paths", "1", "1, 2", 3, 40),
+        ("distinct as hops", "1", "1, 2", 3, 37),
+        ("distinct as distances", "edges.src", "edges.src, edges.dst", 3, 9),
+        ("all limit 9", "edges.src", "edges.src, edges.dst", 3, 9),
+        ("all limit 0", "edges.src", "edges.src, edges.missing", 5, 29),
+        ("distinct", "(1, 2, 3, 4, 5)", "1, 2", 4, 20),
+        ("distinct", '(1, "x")', '(1, "x"), 2', 5, 28),
+        ("distinct", '(1, "x")', '(2, "x"), (2, 1)', 5, 32),
+        ("distinct", "(1, edges.src)", "(1, edges.src), (1, edges.dst)", 4, 21),
+        (
+            "distinct",
+            "(edges.src, extra.dst)",
+            "(edges.src, edges.dst), (edges.dst, edges.src)",
+            4,
+            32,
+        ),
+    ],
+)
+def test_invalid_recursive_output_or_key_points_to_the_authored_value(
+    tmp_path: Path, mode: str, anchor: str, step: str, line: int, column: int
+) -> None:
+    source = f"""query q:
+    let walk:
+        recursive union {mode}:
+            anchor {anchor}
+            step {step}
+    from walk
+    select vertex
+shape Edge:
+    src: Int
+    dst: Int
+source edges: Edge = postgres.table("edges")
+source extra: Edge = postgres.table("extra")
+"""
+    assert _located(_diagnostics(tmp_path, source)) == [("PIE-P1000", line, column)]
+
+
+def test_literal_walk_counts_expanded_utf8_bytes(tmp_path: Path) -> None:
+    # The loop emits 256 copies of the vertex. Each é occupies two bytes.
+    for count in (8192, 8193):
+        vertex = "é" * count
+        source = f"""query q:
+    let walk:
+        recursive union all limit 255:
+            anchor "{vertex}"
+            step "{vertex}", "{vertex}"
+    from walk
+    select vertex, depth
+"""
+        found = _diagnostics(tmp_path, source)
+        if count == 8192:
+            assert not found
+        else:
+            assert _located(found) == [("PIE-P1000", 5, 8215)]
+            assert "4 MiB" in found[0]["message"]

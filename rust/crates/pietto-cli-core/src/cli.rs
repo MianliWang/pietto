@@ -17,6 +17,7 @@ mod import;
 mod migrate;
 mod needed;
 pub mod package;
+mod walks;
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -181,12 +182,20 @@ fn at(_point: &'static str, _name: &str) -> std::io::Result<()> {
 fn parse_file(
     path: &PyStr,
 ) -> Result<pietto_syntax::parser_api::ParseResult, pietto_syntax::parser_api::ReadError> {
+    parse_file_with_trees(path, None)
+}
+
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+fn parse_file_with_trees(
+    path: &PyStr,
+    trees: Option<&mut Vec<pietto_syntax::parser_api::ParseTree>>,
+) -> Result<pietto_syntax::parser_api::ParseResult, pietto_syntax::parser_api::ReadError> {
     reached("parse");
     #[cfg(test)]
     if let Some(stand_in) = seam::PARSE.take() {
         return stand_in;
     }
-    pietto_syntax::parser_api::parse_file(path)
+    pietto_syntax::parser_api::parse_file_with_trees(path, trees)
 }
 
 /// `sys.argv[1:]`.
@@ -1614,6 +1623,7 @@ fn file_ir(blocks: &FileRelations) -> FileRelationsIR {
     };
     FileRelationsIR {
         locals: blocks.locals.keys().cloned().collect(),
+        walk_layers: blocks.walk_layers.clone(),
         apart: Default::default(),
         values: blocks
             .values
@@ -1950,6 +1960,7 @@ fn _write_json(document: &pyvalue::json::Value) -> Out<()> {
 }
 
 /// py: `cli.py:1222`
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _run_explain(
     path: &PyStr,
     output_format: &str,
@@ -1958,7 +1969,8 @@ pub fn _run_explain(
 ) -> Out<i64> {
     use SemanticMetadataFailureStage::{Ir, Parse, Semantic};
     let json = output_format == _FORMAT_JSON;
-    let parse_result = match parse_file(path) {
+    let mut trees = Vec::new();
+    let parse_result = match parse_file_with_trees(path, Some(&mut trees)) {
         Ok(result) => result,
         Err(error) => {
             if json {
@@ -1996,7 +2008,10 @@ pub fn _run_explain(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
-    let analysed = analyse(nodes, script, check_mode, false);
+    let walks = trees
+        .pop()
+        .and_then(|tree| walks::read(&tree, &nodes, script));
+    let analysed = analyse(nodes, script, check_mode, walks.is_some());
     diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
     if _has_errors(&analysed.semantic.diagnostics) {
         return _render_explain_failure(path, json, Semantic, &diagnostics, None);
@@ -2015,7 +2030,26 @@ pub fn _run_explain(
             Some("IR builder produced no IR"),
         );
     };
-    let refusals = pietto_ir::ir::diagnostics::join_explain_diagnostics(ir);
+    let (recursive, layers) = match (walks, analysed.blocks) {
+        (None, None) => Default::default(),
+        (Some(walks), Some(file)) => (
+            pietto_metadata::_metadata::builder::RecursiveLets {
+                names: file.locals,
+                walks,
+            },
+            file.walk_layers,
+        ),
+        _ => {
+            return _render_explain_failure(
+                path,
+                json,
+                Ir,
+                &diagnostics,
+                Some("missing recursive relation bindings"),
+            );
+        }
+    };
+    let refusals = pietto_ir::ir::diagnostics::join_explain_diagnostics(ir, &layers);
     if !refusals.is_empty() {
         diagnostics.extend(refusals);
         return _render_explain_failure(path, json, Ir, &diagnostics, None);
@@ -2029,6 +2063,7 @@ pub fn _run_explain(
         &analysed.semantic,
         ir,
         &diagnostics,
+        recursive,
     )
     .unwrap_or_else(|e| uncaught(e));
     if json {

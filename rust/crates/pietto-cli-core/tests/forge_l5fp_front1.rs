@@ -176,6 +176,7 @@ pub fn public_documents(
         semantic,
         ir,
         &[],
+        Default::default(),
     )
     .expect("a metadata artifact");
     let metadata =
