@@ -71,13 +71,13 @@ pub struct Model {
 /// Never infer additivity or a dependency from the label of an expression.
 pub(super) struct RequestMetadata(Value);
 
-struct ReportQuery {
-    request: Request,
+pub(super) struct ReportQuery {
+    pub(super) request: Request,
     fixed: Option<(PyStr, Value)>,
 }
 
 impl RequestMetadata {
-    fn new(query: &ReportQuery, document: &Value, output: &[Value]) -> Self {
+    pub(super) fn new(query: &ReportQuery, document: &Value, output: &[Value]) -> Self {
         let request = &query.request;
         let grain = output
             .iter()
@@ -651,6 +651,14 @@ pub(super) fn model_lineage(
     owner: &ProjectDeclarationOccurrence,
     model: &Model,
 ) -> Option<ModelLineage> {
+    output_lineage(context, owner, model.columns.iter().map(|(name, _)| name))
+}
+
+pub(super) fn output_lineage<'a>(
+    context: &_EmissionContext,
+    owner: &ProjectDeclarationOccurrence,
+    labels: impl ExactSizeIterator<Item = &'a String>,
+) -> Option<ModelLineage> {
     let lineage = context
         .lineage
         .get_or_init(|| AuthoredLineage::new(&context.parsed, &context.completed).ok());
@@ -664,8 +672,13 @@ pub(super) fn model_lineage(
             &context.completed,
         )
         .ok()?;
-    let labels = model.columns.iter().map(|(label, _)| Some(label));
-    if !(relation.outputs.iter().map(|output| output.name.as_ref())).eq(labels) {
+    if relation.outputs.len() != labels.len()
+        || relation
+            .outputs
+            .iter()
+            .zip(labels)
+            .any(|(output, label)| output.name.as_ref() != Some(label))
+    {
         return None;
     }
     let columns = relation.outputs.iter().map(|output| {
@@ -793,15 +806,19 @@ impl Report {
 
 /// The existing text presentation of a non-VERIFIED outcome.
 pub(super) fn presentation(outcome: &Arc<EmissionOutcome>) -> String {
-    selected_failure(outcome, None)
+    selected_failure(outcome, None, "postgres")
 }
 
-fn selected_failure(outcome: &Arc<EmissionOutcome>, request: Option<&Request>) -> String {
+fn selected_failure(
+    outcome: &Arc<EmissionOutcome>,
+    request: Option<&Request>,
+    dialect: &str,
+) -> String {
     let mut document = _failure_document(outcome);
     if let Some(request) = request {
         request.describe(&mut document);
     }
-    _render_failure(&document, Some("postgres"))
+    _render_failure(&document, Some(dialect))
 }
 
 pub(super) fn control(point: u32) -> bool {
@@ -859,20 +876,20 @@ pub(super) fn unmatched(report: &mut Report, context: &_EmissionContext, module:
     ));
 }
 
-pub(super) fn select(
+pub(super) fn prepare(
     project: &PyStr,
     contract: &PyStr,
     settings: &[ConstantSetting],
     input: Option<&ReportInput>,
     selectors: (Option<&PyStr>, Option<&str>, Option<&PyStr>),
-    prefix: Option<&PyStr>,
+    dialect: &str,
     report: &mut Report,
-) -> Option<(Arc<_EmissionContext>, Vec<Selected>)> {
+) -> Option<(Arc<_EmissionContext>, Option<ReportQuery>)> {
     let (module, kind, name) = selectors;
     let open = |request| {
         selected_context(
             project,
-            "postgres",
+            dialect,
             contract,
             settings,
             1000 - 9,
@@ -892,7 +909,7 @@ pub(super) fn select(
                 return None;
             }
             let mut stdin = *stdin;
-            let request = opened_request(path, None, &mut stdin, prefix.is_some())
+            let request = opened_request(path, None, &mut stdin, report.exporter == "dbt")
                 .map_err(|failure| report.outcome(&failure))
                 .ok()?;
             (
@@ -943,10 +960,30 @@ pub(super) fn select(
     let context = match context {
         Ok(context) => context,
         Err(failure) => {
-            report.failed(&failure.status, &selected_failure(&failure, request));
+            report.failed(
+                &failure.status,
+                &selected_failure(&failure, request, dialect),
+            );
             return None;
         }
     };
+    Some((context, query))
+}
+
+pub(super) fn select(
+    project: &PyStr,
+    contract: &PyStr,
+    settings: &[ConstantSetting],
+    input: Option<&ReportInput>,
+    selectors: (Option<&PyStr>, Option<&str>, Option<&PyStr>),
+    prefix: Option<&PyStr>,
+    report: &mut Report,
+) -> Option<(Arc<_EmissionContext>, Vec<Selected>)> {
+    let (context, query) = prepare(
+        project, contract, settings, input, selectors, "postgres", report,
+    )?;
+    let (module, kind, name) = selectors;
+    let request = query.as_ref().map(|q| &q.request);
     let selected = match request {
         Some(r) => statements(
             &context,
@@ -1017,7 +1054,7 @@ fn statements(
                     } else {
                         Emitted::Failed {
                             status: emission.status.clone(),
-                            text: selected_failure(emission, request),
+                            text: selected_failure(emission, request, "postgres"),
                         }
                     }
                 });

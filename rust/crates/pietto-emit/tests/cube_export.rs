@@ -42,6 +42,7 @@ fn export_with(
     run_export_cube(
         &ExportRequest {
             report: None,
+            sqlite: false,
             time_dimensions,
             lineage,
             project: &PyStr::from(root.to_str().expect("UTF-8")),

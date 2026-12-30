@@ -556,6 +556,13 @@ def contract(target: str, module: str = "main.pietto") -> dict[str, Any]:
     }
 
 
+def cube_report_sql(yaml: str) -> str:
+    """Read one report's single-quoted SQL scalar, excluding its dimension SQL."""
+    [line] = [s for s in yaml.splitlines() if s.startswith("    sql: ")]
+    assert line.startswith("    sql: '") and line.endswith("'")
+    return line.removeprefix("    sql: '")[:-1].replace("''", "'")
+
+
 def write_project(
     root: Path, target: str, files: dict[str, str], module: str = "main.pietto"
 ) -> Path:

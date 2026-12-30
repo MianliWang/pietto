@@ -92,11 +92,14 @@ pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output
 
 ## Fixed reports
 
-For a single measure, path or named strict key, use
+For a single measure, declared dimension, path or named strict key, use
 [`--module MODULE --name MODEL --fixed-member MEMBER`](request-v1.md#generate-a-report-for-one-member).
 This generates a request from the model's keys and writes the same
 fixed report described below. Find the complete generated document in
-`config.meta.pietto.request.fixed_request`.
+`config.meta.pietto.request.fixed_request`. For a dimension such as
+`order_month`, the model contains the key and its typed value. Orders
+in the same month keep their separate keys. A nullable dimension still
+permits nulls with `--model-checks`.
 
 Use [`--request FILE`](request-v1.md) in place of all three selectors to
 export exactly one ordinary SQL model, `<prefix>_<model>_report`. A dash

@@ -64,9 +64,15 @@ pub(super) fn document(
             return Err("A fixed key needs at least one field and no nullable fields.");
         }
         key.fields.clone()
-    } else if let Some(measure) = item.filter(|m| m.measure) {
-        measures.push(ast.get(measure.item).name.clone());
-        grain(&keys).ok_or(NO_KEY)?.to_vec()
+    } else if let Some(item) = item {
+        let mut fields = grain(&keys).ok_or(NO_KEY)?.to_vec();
+        let name = ast.get(item.item).name.clone();
+        if item.measure {
+            measures.push(name);
+        } else {
+            fields.push(name);
+        }
+        fields
     } else if let Some(path) = path {
         let mut fields = grain(&keys).ok_or(NO_KEY)?.to_vec();
         let target = catalog_keys(ast, &path.rows, source(path.target.1));
@@ -88,7 +94,7 @@ pub(super) fn document(
         measures.push(format!("matched_rows = count({name}.{first})"));
         fields
     } else {
-        return Err("No measure, path or named key matches --fixed-member.");
+        return Err("No measure, dimension, path or named key matches --fixed-member.");
     };
     let list = |items: Vec<String>| {
         Value::Array(

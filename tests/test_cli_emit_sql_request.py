@@ -13,7 +13,14 @@ from typing import Any
 import pytest
 
 from _pietto_project_package import _TreePackage, _write_package_tree
-from _pietto_sql_measures import MODELS, TARGETS, contract, schema, write_project
+from _pietto_sql_measures import (
+    MODELS,
+    TARGETS,
+    contract,
+    cube_report_sql,
+    schema,
+    write_project,
+)
 import _pietto_sql_sqlite as sqlite
 from pietto.cli import main
 from pietto.compiler import ProjectSession, SqlEmission, compile_request, compile_sql
@@ -449,7 +456,7 @@ def test_a_fixed_report_keeps_the_request_sql_types_and_measure_branches(
     assert _report(cube) == expected
     assert f"  - name: '{model}_report'" in cube
     assert "    measures:" not in cube and "views:" not in cube
-    assert "    sql: '" + document["sql"].replace("'", "''") + "'\n" in cube
+    assert cube_report_sql(cube) == document["sql"]
     for column, kind in zip(document["columns"], numeric, strict=True):
         if kind != "text":
             sql = 'CAST({CUBE}."' + column["label"] + '" AS pg_catalog.text)'
@@ -491,9 +498,27 @@ LINE_ENDPOINTS = [
 LINE_MATCHES = ["matched_rows = count(lines.l_orderkey)"]
 
 
+def _fixed_input(
+    dimensions: list[str],
+    measures: list[str],
+    *,
+    model: str = "orders",
+    module: str = "main.pietto",
+) -> tuple[dict[str, Any], bytes]:
+    request = {
+        "format": "pietto.request.v1",
+        "module": module,
+        "model": model,
+        "dimensions": dimensions,
+        "measures": measures,
+    }
+    return request, json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+
+
 @pytest.mark.parametrize(
     ("model", "member", "dimensions", "measures"),
     [
+        ("orders", "order_month", ["o_orderkey", "order_month"], []),
         ("orders", "avg_order", ["o_orderkey"], ["avg_order"]),
         ("orders", "order_share", ["o_orderkey"], ["order_share"]),
         (
@@ -522,14 +547,9 @@ def test_fixed_members_export_the_exact_keyed_request(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = Path(__file__).resolve().parents[1] / "examples/models"
-    request = {
-        "format": "pietto.request.v1",
-        "module": "models.pietto",
-        "model": model,
-        "dimensions": dimensions,
-        "measures": measures,
-    }
-    data = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    request, data = _fixed_input(
+        dimensions, measures, model=model, module="models.pietto"
+    )
     document = _decoded(_request(root, data, rewrite_rules="off"))
     assert document["status"] == "VERIFIED"
     grain = [item.split(" = ")[0] for item in dimensions]
@@ -545,11 +565,16 @@ def test_fixed_members_export_the_exact_keyed_request(
     assert main(["export-cube", *args]) == 0
     cube = capsys.readouterr().out
     assert _report(cube) == expected
-    assert "    sql: '" + document["sql"].replace("'", "''") + "'\n" in cube
+    assert cube_report_sql(cube) == document["sql"]
     assert "    measures:" not in cube and "    joins:" not in cube
     assert "views:" not in cube and "primary_key:" not in cube
     for column in document["columns"]:
-        assert f'CAST({{CUBE}}."{column["label"]}" AS pg_catalog.text)' in cube
+        read = f'{{CUBE}}."{column["label"]}"'
+        if column["logical_type"]["name"] == "Date":
+            assert column["label"] == "order_month"
+        else:
+            read = f"CAST({read} AS pg_catalog.text)"
+        assert f"        sql: '{read}'\n        type: 'string'" in cube
     if sys.platform not in {"linux", "win32"}:
         return
     out = tmp_path / "pkg"
@@ -568,6 +593,7 @@ def test_fixed_members_export_the_exact_keyed_request(
     ("member", "original", "replacement", "reason"),
     [
         ("avg_order", "    order_key = unique(o_orderkey)\n", "", "on its model"),
+        ("order_month", "    order_key = unique(o_orderkey)\n", "", "on its model"),
         (
             "lines",
             "    line_key = unique(l_orderkey, l_linenumber)\n",
@@ -582,8 +608,8 @@ def test_fixed_members_export_the_exact_keyed_request(
         ),
         ("avg_order", "order_key = unique", "avg_order = unique", "ambiguous"),
         ("avg_order", EXPORTS, "export model lineitem\n", "exported model"),
-        ("order_month", "", "", "No measure, path or named key"),
-        ("lines.line_quantity", "", "", "No measure, path or named key"),
+        ("o_orderpriority", "", "", "No measure, dimension, path or named key"),
+        ("lines.line_quantity", "", "", "No measure, dimension, path or named key"),
     ],
 )
 def test_a_fixed_member_requires_one_visible_member_and_strict_keys(
@@ -606,6 +632,145 @@ def test_a_fixed_member_requires_one_visible_member_and_strict_keys(
             main(["export-dbt", *args, "--prefix", "shop", "--output", str(out)]) == 2
         )
         assert not out.exists() and capsys.readouterr() == result
+
+
+@pytest.mark.parametrize(
+    ("member", "dimensions", "measures"),
+    [
+        ("order_month", ["o_orderkey", "order_month"], []),
+        ("order_total", ["o_orderkey"], ["order_total"]),
+        ("urgent_total", ["o_orderkey"], ["urgent_total"]),
+        ("lines", LINE_ENDPOINTS, LINE_MATCHES),
+    ],
+)
+def test_sqlite_cube_quotes_only_verified_identifiers_and_compiles_one_report(
+    member: str,
+    dimensions: list[str],
+    measures: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = _project(tmp_path / "p", "sqlite")
+    # An apostrophe needs YAML quoting and a multibyte character distinguishes
+    # the renderer's byte positions from character offsets.
+    spec = contract("sqlite")
+    spec["sources"][2]["fields"][0]["column"] = "numéro d'ordre"
+    (root / "contract.json").write_text(json.dumps(spec), "utf-8")
+    request, data = _fixed_input(dimensions, measures)
+    document = _decoded(_request(root, data, "sqlite", rewrite_rules="off"))
+    assert document["status"] == "VERIFIED"
+    grain = [item.split(" = ")[0] for item in dimensions]
+    args = ["export-cube", *_report_options(root), "--dialect", "sqlite", "--lineage"]
+    assert main([*args, *_fixed(member)]) == 0
+    yaml = capsys.readouterr().out
+    assert _report(yaml) == _metadata("orders", grain, data, document) | {
+        "fixed_member": member,
+        "fixed_request": request,
+    }
+    assert "    measures:" not in yaml and "    joins:" not in yaml
+    assert "views:" not in yaml and "primary_key:" not in yaml
+    for column in document["columns"]:
+        sql = f'CAST({{CUBE}}."{column["label"]}" AS TEXT) COLLATE BINARY'
+        assert f"        sql: '{sql}'\n        type: 'string'" in yaml
+    # Every byte outside identifier spans stays in place, including literals.
+    emitted = document["sql"].encode()
+    sql = cube_report_sql(yaml).encode()
+    assert "[numéro d'ordre]".encode() in sql
+    assert len(emitted) == len(sql)
+    for token in document["ranges"]:
+        span = slice(token["start"], token["end"])
+        expected = emitted[span]
+        if token["kind"] == "identifier":
+            expected = expected.replace(b"`", b"[", 1).replace(b"`", b"]")
+        assert sql[span] == expected
+
+
+@pytest.mark.parametrize("target", ["postgres", "sqlite"])
+def test_a_fixed_dimension_keeps_nullability_collation_and_the_model_key(
+    target: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = schema(target) + MODELS.replace(
+        "model orders:\n",
+        "model orders:\n    tier = o_orderpriority if o_custkey > 0 else None\n",
+    )
+    root = _project(tmp_path / "p", target, main=text + EXPORTS)
+    grain = ["o_orderkey", "tier"]
+    request, data = _fixed_input(grain, [])
+    document = _decoded(_request(root, data, target, rewrite_rules="off"))
+    assert document["status"] == "VERIFIED"
+    _, dimension = document["columns"]
+    assert dimension["logical_type"]["name"] == "Text" and dimension["nullable"]
+    collation = "C" if target == "postgres" else "BINARY"
+    assert dimension["representation"]["domain"]["collation"] == collation
+    expected = _metadata("orders", grain, data, document)
+    common = [*_report_options(root), "--lineage"]
+    cube = ["export-cube", *common, "--dialect", target]
+    assert main([*cube, *_fixed("tier")]) == 0
+    yaml = capsys.readouterr().out
+    fixed = expected | {"fixed_member": "tier", "fixed_request": request}
+    assert _report(yaml) == fixed
+    path = tmp_path / "tier.json"
+    path.write_bytes(data)
+    assert main([*cube, "--request", str(path)]) == 0
+    explicit = capsys.readouterr().out
+    assert _report(explicit) == expected
+    assert cube_report_sql(yaml) == cube_report_sql(explicit)
+    if target == "postgres":
+        assert cube_report_sql(yaml) == document["sql"]
+        assert main(["export-cube", *common, *_fixed("tier")]) == 0
+        assert capsys.readouterr().out == yaml
+        if sys.platform in {"linux", "win32"}:
+            out = tmp_path / "pkg"
+            dbt = ["export-dbt", *common, "--prefix", "shop", "--output", str(out)]
+            assert main([*dbt, *_fixed("tier"), "--model-checks"]) == 0
+            models = out / "models"
+            assert _report((models / "_pietto_models.yml").read_text("utf-8")) == fixed
+            [sql] = models.rglob("*.sql")
+            assert sql.read_text("utf-8").endswith(document["sql"] + "\n")
+    else:
+        assert 'CAST({CUBE}."tier" AS TEXT) COLLATE BINARY' in yaml
+        assert "ELSE NULL END COLLATE BINARY AS [tier]" in cube_report_sql(yaml)
+
+
+def test_sqlite_cube_requires_a_qualified_report_and_keeps_template_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _project(tmp_path / "p", "sqlite")
+    args = ["export-cube", *_report_options(root), "--dialect", "sqlite"]
+
+    def refused(options: list[str], reason: str, code: int = 1) -> None:
+        assert main([*args, *options]) == code
+        result = capsys.readouterr()
+        assert not result.out and reason in result.err
+
+    fixed = _fixed("order_count")
+    refused([], "emission_selector", 2)
+    refused([*fixed, "--time-dimensions"], "emission_selector", 2)
+    refused([*fixed, "--dialect", "postgres"], "option given more than once", 2)
+    request, _ = _fixed_input(["o_orderkey"], ["order_count"])
+    path = tmp_path / "report.json"
+    for change, reason in [
+        ({"order_by": ["o_orderkey"]}, "ORDER BY or LIMIT"),
+        ({"dimensions": ["positive = o_orderkey > 0"]}, "SQLite Cube reports require"),
+        ({"where": ['o_orderpriority == "{"']}, "SQL contains U+007B"),
+        ({"where": ['o_orderpriority == "`"']}, "SQL contains U+0060"),
+    ]:
+        value = request | change
+        assert _request(root, value, "sqlite", rewrite_rules="off").status == "VERIFIED"
+        path.write_text(json.dumps(value), "utf-8")
+        refused(["--request", str(path)], reason)
+    path.write_text(json.dumps(request | {"limit": 2}), "utf-8")
+    refused(["--request", str(path)], "PIE-S2389")
+    for name in ("o_]key", "o_`key"):
+        value = contract("sqlite")
+        value["sources"][2]["fields"][0]["column"] = name
+        (root / "contract.json").write_text(json.dumps(value), "utf-8")
+        assert (
+            _request(root, request, "sqlite", rewrite_rules="off").status == "VERIFIED"
+        )
+        refused(fixed, "Cannot quote a SQLite identifier")
+    (root / "contract.json").write_text(json.dumps(contract("postgres")), "utf-8")
+    refused(fixed, "emission_contract_schema", 2)
 
 
 def test_a_fixed_member_checks_the_package_and_uses_the_same_constants(
@@ -644,13 +809,14 @@ def test_a_fixed_member_checks_the_package_and_uses_the_same_constants(
         asked["sql"]
         != _decoded(_request(tmp_path, request, rewrite_rules="off"))["sql"]
     )
-    assert "    sql: '" + asked["sql"].replace("'", "''") + "'\n" in cube
+    assert cube_report_sql(cube) == asked["sql"]
     (tmp_path / module).write_text(text, "utf-8")
     assert main(args) == 2
     refused = capsys.readouterr()
     assert not refused.out and "package" in refused.err
 
 
+@pytest.mark.parametrize("target", ["postgres", "sqlite"])
 @pytest.mark.parametrize(
     ("problem", "code", "reason"),
     [
@@ -661,14 +827,15 @@ def test_a_fixed_member_checks_the_package_and_uses_the_same_constants(
     ],
 )
 def test_fixed_path_and_explicit_request_refuse_the_same_inputs(
+    target: str,
     problem: str,
     code: int,
     reason: str,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    root = _project(tmp_path / "p")
-    binding = contract("postgres")
+    root = _project(tmp_path / "p", target)
+    binding = contract(target)
     if problem == "module":
         (root / "$request.pietto").write_text("a: Int = 1\n", encoding="utf-8")
     elif problem == "release":
@@ -680,23 +847,18 @@ def test_fixed_path_and_explicit_request_refuse_the_same_inputs(
         ]
         source["premises"] = [p for p in source["premises"] if p["key"] != problem]
     (root / "contract.json").write_text(json.dumps(binding), encoding="utf-8")
-    request = {
-        "format": "pietto.request.v1",
-        "module": "main.pietto",
-        "model": "orders",
-        "dimensions": LINE_ENDPOINTS,
-        "measures": LINE_MATCHES,
-    }
+    request, _ = _fixed_input(LINE_ENDPOINTS, LINE_MATCHES)
     path = tmp_path / "report.json"
     path.write_text(json.dumps(request), encoding="utf-8")
     common = _report_options(root)
     fixed = _fixed("lines")
-    assert main(["export-cube", *common, "--request", str(path)]) == code
+    cube = ["export-cube", *common, "--dialect", target]
+    assert main([*cube, "--request", str(path)]) == code
     expected = capsys.readouterr()
     assert not expected.out and reason in expected.err
-    assert main(["export-cube", *common, *fixed]) == code
+    assert main([*cube, *fixed]) == code
     assert capsys.readouterr() == expected
-    if sys.platform in {"linux", "win32"}:
+    if target == "postgres" and sys.platform in {"linux", "win32"}:
         out = tmp_path / "pkg"
         dbt = ["export-dbt", *common, "--prefix", "shop", "--output", str(out)]
         assert main([*dbt, *fixed]) == code

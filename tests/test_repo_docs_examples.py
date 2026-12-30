@@ -31,6 +31,7 @@ import pytest
 import _pietto_project_package_compilation as packages
 import _pietto_semantic_public as single_file
 from _pietto_repo_examples import PROJECTS, SOURCES, guide_commands
+from _pietto_sql_measures import cube_report_sql
 
 from pietto.cli import main
 from scripts import release_notes
@@ -646,6 +647,30 @@ def test_orders_and_lines_keep_their_grain_across_bindings(
         assert db.execute(statements["m09"]).fetchall() == [
             ("1995-01-01", "AUTO", "39.0000"),
             ("1995-02-01", "AUTO", "28.5000"),
+        ]
+        # The Cube report keeps both February orders beside their month.
+        command = [
+            "export-cube",
+            "--project",
+            str(tmp_path),
+            "--dialect",
+            "sqlite",
+            "--emission-contract",
+            "contract.json",
+            "--module",
+            "models.pietto",
+            "--name",
+            "orders",
+            "--fixed-member",
+            "order_month",
+            "--lineage",
+        ]
+        assert main(command) == 0, capsys.readouterr()
+        sql = cube_report_sql(capsys.readouterr().out)
+        assert sorted(db.execute(sql).fetchall()) == [
+            (1, "1995-01-01"),
+            (2, "1995-02-01"),
+            (3, "1995-02-01"),
         ]
 
 

@@ -542,6 +542,7 @@ fn _run_export_cube(namespace: &Namespace, parser: &ArgumentParser, columns: i64
     let result = run_export_cube(
         &ExportRequest {
             report: report_input(namespace),
+            sqlite: ns_str(namespace, "dialect").is_some_and(|dialect| dialect == "sqlite"),
             time_dimensions: ns_bool(namespace, "time_dimensions"),
             lineage: ns_bool(namespace, "lineage"),
             project: &project,
@@ -664,7 +665,9 @@ fn without_contract(mut exit: Exit, arguments: &[PyStr]) -> Exit {
             (arguments.windows(2)).any(|pair| pair[0] == "--dialect" && pair[1] == **dialect)
                 || arguments.contains(&format!("--dialect={dialect}").into())
         };
-        let dialect = if prog.starts_with("pietto export-") {
+        let dialect = if prog == "pietto export-cube" && typed(&"sqlite") {
+            Some("sqlite")
+        } else if prog.starts_with("pietto export-") {
             Some("postgres")
         } else {
             DIALECTS.iter().copied().find(typed)
@@ -908,7 +911,7 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
         ),
         (
             "export-cube",
-            "write Cube YAML for a PostgreSQL project's sources, verified tables and queries",
+            "write Cube YAML for a PostgreSQL project or a fixed SQLite report",
         ),
     ] {
         let cube = command == "export-cube";
@@ -924,10 +927,20 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             Arg::option(&["--emission-contract"])
                 .required()
                 .metavar("FILE")
-                .help("project-relative PostgreSQL emission contract file"),
+                .help(if cube {
+                    "project-relative emission contract file"
+                } else {
+                    "project-relative PostgreSQL emission contract file"
+                }),
         );
         _add_project_set_argument(export);
         if cube {
+            export.add_argument(
+                Arg::option(&["--dialect"])
+                    .custom(pietto_emit::_project::project_sql_emission_cli::_once)
+                    .choices(&["postgres", "sqlite"])
+                    .help("SQL dialect (default: postgres, sqlite for fixed reports only)"),
+            );
             export.add_argument(
                 Arg::option(&["--time-dimensions"])
                     .store_true()
@@ -971,7 +984,7 @@ pub fn _build_parser(columns: i64, version: &str) -> ArgumentParser {
             Arg::option(&["--fixed-member"])
                 .custom(pietto_emit::_project::project_sql_emission_cli::_once)
                 .metavar("MEMBER")
-                .help("export a measure, path or key as a fixed report for --module MODULE --name MODEL"),
+                .help("export a measure, dimension, path or key as a fixed report for --module MODULE --name MODEL"),
         );
         export.add_argument(
             Arg::option(&["--module"])

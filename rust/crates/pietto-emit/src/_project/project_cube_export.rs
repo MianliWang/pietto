@@ -1,5 +1,6 @@
-//! PostgreSQL project export to a Cube YAML document on stdout.
-//! Model expressions use the same PostgreSQL rendering as the project.
+//! PostgreSQL projects and fixed SQLite reports as Cube YAML on stdout.
+
+mod sqlite;
 
 use std::sync::Arc;
 
@@ -36,6 +37,7 @@ pub const STATEMENT: &str = "cube_statement";
 
 pub struct ExportRequest<'a> {
     pub report: Option<ReportInput>,
+    pub sqlite: bool,
     pub time_dimensions: bool,
     pub lineage: bool,
     pub project: &'a PyStr,
@@ -81,7 +83,7 @@ fn dimension_type(storage: &str) -> Option<&'static str> {
         "pg_bool" => Some("boolean"),
         "pg_text" | "pg_varchar" | "pg_char" | "pg_enum" | "pg_uuid" | "pg_date"
         | "pg_timestamp" | "pg_timestamptz" => Some("string"),
-        _ => None,
+        _ => sqlite::logical_type(storage).map(|_| "string"),
     }
 }
 
@@ -612,7 +614,14 @@ impl Cube {
                     .expect("unmapped storage refused"),
             };
             let mut sql = format!("{{CUBE}}.{}", quoted(&field.column));
-            if exact || matches!(field.storage.as_deref(), Some("pg_char" | "pg_enum")) {
+            if field
+                .storage
+                .as_deref()
+                .and_then(sqlite::logical_type)
+                .is_some()
+            {
+                sql = format!("CAST({sql} AS TEXT) COLLATE BINARY");
+            } else if exact || matches!(field.storage.as_deref(), Some("pg_char" | "pg_enum")) {
                 // The same read as in Pietto's own SQL: text without the padding of `char(n)`, and
                 // the label of an `enum`.
                 sql = format!("CAST({sql} AS pg_catalog.text)");
@@ -773,6 +782,12 @@ fn with_models(
 /// Validate the entire selection before creating any stdout bytes.
 pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<ProjectEmitResult> {
     let mut report = Report::new("cube");
+    if request.sqlite {
+        let Some((context, cube)) = sqlite::report(request, &mut report) else {
+            return report.result(Vec::new());
+        };
+        return render(&context, request, report, &[], &[Ok(cube)]);
+    }
     let Some((context, selected)) = select(
         request.project,
         request.contract,
@@ -798,12 +813,22 @@ pub fn run_export_cube(request: &ExportRequest<'_>, _python: Version) -> Arc<Pro
         .into_iter()
         .map(|selected| statement(&context, selected, request.lineage))
         .collect();
+    render(&context, request, report, &sources, &statements)
+}
+
+fn render(
+    context: &_EmissionContext,
+    request: &ExportRequest<'_>,
+    mut report: Report,
+    sources: &[Cube],
+    statements: &[Result<Cube, (String, String)>],
+) -> Arc<ProjectEmitResult> {
     let outcomes = sources
         .iter()
         .map(Ok)
         .chain(statements.iter().map(Result::as_ref));
     let cubes: Vec<_> = outcomes.clone().filter_map(Result::ok).collect();
-    let (models, views) = match with_models(&context, &cubes, request) {
+    let (models, views) = match with_models(context, &cubes, request) {
         Ok(models) => models,
         Err(message) => {
             report.refuse("batch_output_limit", &PyStr::from(message));

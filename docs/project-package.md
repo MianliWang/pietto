@@ -10,7 +10,7 @@ no authority to execute SQL.
 | Start a project | [Configuration](#project-invocation-and-configuration) · [Schema versions](#schema-compatibility) · [Modules](#modules) |
 | Share definitions | [Package layout](#laying-out-a-package-root-project) · [Compilation](#compiling-a-package-root-project) · [Fetching dependencies](#fetching-dependencies) |
 | Review a query | [List columns](#listing-relation-columns) · [Emit SQL](#project-sql-emission) · [Map physical fields](#emission-contract-values) |
-| Export PostgreSQL models | [dbt package](#exporting-a-dbt-package) · [Cube YAML](#exporting-a-cube-model) |
+| Export models and reports | [dbt package](#exporting-a-dbt-package) · [Cube YAML](#exporting-a-cube-model) · [SQLite Cube reports](spec/cube-export-v1.md#sqlite-reports) |
 | Review a change | [Change blocks](language.md#change-blocks) · [Select a module and change](spec/cli-json-v1.md#emit-change) |
 | Install a wheel | [Installation](#installing-a-release) · [Route dependencies](execution.md#install) |
 
@@ -1640,7 +1640,8 @@ each VERIFIED, as a new dbt package: one model per statement, whose SQL is its
 VERIFIED `sql`, with its source lineage and an enforced column contract,
 written all or nothing on Linux and Windows. It is alpha; the
 [dbt export page](spec/dbt-export-v1.md) gives its layout, mapping and
-refusals.
+refusals. Use `--request` or `--fixed-member` to write one
+[fixed report](spec/dbt-export-v1.md#fixed-reports).
 
 Use [`--model-checks`](spec/dbt-export-v1.md#model-checks) to include
 dependencies between selected models and dbt tests for required fields
@@ -1669,14 +1670,19 @@ and no YAML. Cube reserves `constructor` for cube names and `sql` and
 `sql_table` for dimension names. See [Cube export](spec/cube-export-v1.md)
 for selectors, SQL literal limits and an example.
 
+For one [fixed report](spec/cube-export-v1.md#fixed-reports), supply
+`--request` or `--module MODULE --name MODEL --fixed-member MEMBER`.
+PostgreSQL is the default. Pass `--dialect sqlite` for the
+[SQLite subset](spec/cube-export-v1.md#sqlite-reports).
+
 ### Emission contract values
 
 The contract `target` is `{"family": "postgres", "release": "18.7"}`,
 `{"family": "mysql", "release": "8.4.13"}`,
 `{"family": "duckdb", "release": "2.0.1"}` or
-`{"family": "sqlite", "release": "3.53.1"}`. Its family must equal `--dialect`,
-or, for an export command, be `postgres`: else the command fails with
-`emission_contract_schema` before it reads the rest, and names the
+`{"family": "sqlite", "release": "3.53.1"}`. Its family must equal `--dialect`.
+`export-dbt` always takes `postgres` and `export-cube` defaults to it.
+A mismatch gives `emission_contract_schema` before reading the rest and names the
 [commands that write one](#writing-a-contract-for-an-existing-database) for
 that target, as it does for a file that is not there and as each command that
 needs the option does without it. Another release is

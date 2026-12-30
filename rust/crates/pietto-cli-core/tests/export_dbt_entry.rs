@@ -67,8 +67,8 @@ options:
   --request FILE        export one fixed-grain model request
                         (pietto.request.v1; - reads standard input)
   --fixed-member MEMBER
-                        export a measure, path or key as a fixed report for
-                        --module MODULE --name MODEL
+                        export a measure, dimension, path or key as a fixed
+                        report for --module MODULE --name MODEL
   --module LOGICAL_MODULE
                         project-relative module path, e.g.
                         models/queries.pietto
@@ -192,17 +192,28 @@ fn cube_selectors_distinguish_sources_and_never_write_a_partial_document() {
     let (code, help, error) = bin(&["export-cube", "--help"]);
     assert_eq!((code, error.as_str()), (Some(0), ""));
     assert!(help.contains("--kind {source,table,query}"));
+    assert!(help.contains("--dialect {postgres,sqlite}"));
     assert!(help.contains("--time-dimensions"));
     assert!(help.contains("--lineage"));
     assert!(help.contains("--request FILE"));
     assert!(help.contains("--fixed-member MEMBER"));
     assert!(!help.contains("--prefix") && !help.contains("--output"));
-    let (code, body, error) = bin(&["export-cube"]);
-    assert_eq!((code, body.as_str()), (Some(2), ""));
-    assert!(
-        error.contains("required: --project, --emission-contract"),
-        "{error}"
-    );
+    for (dialect, options) in [("postgres", &[][..]), ("sqlite", &["--dialect=sqlite"][..])] {
+        let (code, stdout, error) = bin(&[&["export-cube"][..], options].concat());
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        if options.is_empty() {
+            assert!(
+                error.contains("required: --project, --emission-contract"),
+                "{error}"
+            );
+        }
+        assert!(
+            error.contains(&format!(
+                "contract draft --project ROOT --dialect {dialect}"
+            )),
+            "{error}"
+        );
+    }
     let project = project();
     let run = |kind: &str, name: &str| {
         bin(&[
@@ -306,7 +317,12 @@ fn export_request_errors_leave_no_document_or_package() {
         let (code, stdout, stderr) =
             bin(&[args.as_slice(), &request, &["--dialect", "mysql"]].concat());
         assert_eq!((code, stdout.as_str()), (Some(2), ""));
-        assert!(stderr.contains("unrecognized arguments"), "{stderr}");
+        let why = if command == "export-cube" {
+            "invalid choice"
+        } else {
+            "unrecognized arguments"
+        };
+        assert!(stderr.contains(why), "{stderr}");
         assert!(!out.exists());
     }
 }

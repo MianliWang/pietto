@@ -15,12 +15,14 @@ The report options require a [source build after 0.2.9](../development.md#instal
 
 ```text
 pietto export-cube --project ROOT --emission-contract FILE
-                   [--set NAME=VALUE] [--time-dimensions] [--lineage]
+                   [--set NAME=VALUE] [--dialect {postgres,sqlite}]
+                   [--time-dimensions] [--lineage]
                    [--request FILE | --module MODULE --name MODEL --fixed-member MEMBER
                     | [--module MODULE] [--kind {source,table,query}] [--name NAME]]
 ```
 
-The PostgreSQL 18.7 contract is read as for
+The default is `--dialect postgres`. Use `--dialect sqlite` only for
+[fixed reports](#sqlite-reports). The PostgreSQL 18.7 contract is read as for
 [project emission](project-cli-json-v2.md#project-invocation). For example,
 to export only a query named `recent_orders`, run
 
@@ -55,13 +57,15 @@ standard output empty. Check the exit code before replacing a working model.
 
 To export a measure such as `order_share` by model key, use
 [`--module MODULE --name MODEL --fixed-member MEMBER`](request-v1.md#generate-a-report-for-one-member).
-The exporter also generates requests for paths and named strict keys.
+The exporter also generates requests for declared dimensions, paths
+and named strict keys.
 Read `meta.pietto.request.fixed_request` for the exact document.
 
 Pass [`--request FILE`](request-v1.md) in place of all three selectors for
-one `<model>_report` cube. A dash reads standard input. Its `sql` holds
-the VERIFIED PostgreSQL request SQL with literals preserved and rewrite
-rules off. The same statement, member name, alias and YAML checks apply.
+one `<model>_report` cube. A dash reads standard input. Both selectors
+use the VERIFIED request SQL with literals preserved and rewrites off.
+PostgreSQL keeps the SQL bytes exactly. The same statement, member
+name, alias and YAML checks apply.
 The request selects no other cube or view. All outputs are dimensions,
 including the computations made by Pietto. The export adds no measures,
 joins or primary keys that a consumer could use to reaggregate the rows.
@@ -76,6 +80,34 @@ as text or convert them to a suitable decimal type in the consumer.
 values when a coarser time bucket would merge keys. The original types
 and branches are in [`meta.pietto.request`](request-v1.md#fixed-report-metadata).
 `--lineage` includes the underlying source fields on each dimension.
+
+### SQLite reports
+
+Pass `--dialect sqlite` with `--fixed-member` or `--request` and a
+[SQLite 3.53.1 contract](sqlite-project-v1.md). Use the same `main`
+database and source representations when running the resulting Cube
+query. The [order month example](../models.md#export-one-report-at-its-original-grain)
+keeps one row per order.
+
+Each dimension uses Cube type `string` and
+`CAST({CUBE}."column" AS TEXT) COLLATE BINARY`. The export accepts
+`Int` stored as `sqlite_integer`, `Decimal` as `sqlite_decimal_text`,
+`Date` as `sqlite_date_text` and `Text` as `sqlite_text`. Integers keep
+all their digits. Decimal and date values keep their emitted text, and
+nulls stay null. Sorting is lexical. Use the original types in
+`meta.pietto.request.columns` for conversions in the consumer.
+
+SQLite normally quotes identifiers with backticks in Pietto SQL. Cube
+reserves backticks, so the exporter uses SQLite brackets at verified
+identifier boundaries. All other bytes stay in place. An identifier
+containing a closing bracket or backtick is refused, as is a reserved
+template character in a literal. For example, some Decimal overflow
+checks contain `'{}'` and cannot be embedded.
+
+Ordinary source, table, query and model exports and `--time-dimensions`
+require PostgreSQL. An unsupported SQLite selector gives
+`emission_selector`. A verified report with `ORDER BY`, `LIMIT`,
+unsupported output types or unsafe template text gives `cube_statement`.
 
 ## Mapping
 
@@ -297,16 +329,18 @@ separate relation to reduce the list.
   `order by -id` omits the computed sort key and fails this check.
   Use `select opposite = -id` and `order by opposite` to expose it.
   A `collect` result needs
-  Pietto's reassembly. A storage outside the table above has no mapping.
+  Pietto's reassembly. A storage must have a mapping in the PostgreSQL
+  table above or in [SQLite reports](#sqlite-reports) for its own target.
 - Input strings, including SQL and module paths, cannot contain braces,
   a backslash, a dollar sign, a backtick, C0 or C1 controls, DEL, lone
-  surrogates, U+2028, U+2029, U+FEFF, U+FFFE or U+FFFF. A Text literal of
+  surrogates, U+2028, U+2029, U+FEFF, U+FFFE or U+FFFF. A PostgreSQL Text literal of
   ASCII letters, digits, spaces and `_-.,/+()&#=` stands in the SQL
   [as it is](project-cli-json-v2.md#text-literals); any other is written with
   octal escapes and fails this check. With
   `--lineage` the rule also covers the paths of the other modules whose
-  sources a member reads or whose rules are premises. Pietto
-  preserves SQL bytes. The fixed `{CUBE}` token in a dimension is supplied
+  sources a member reads or whose rules are premises. For SQLite,
+  this check follows [identifier quoting](#sqlite-reports).
+  The fixed `{CUBE}` token in a dimension is supplied
   by the exporter.
 - Cube and dimension names must match `^[a-z][a-z0-9]*(_[a-z0-9]+)*$`.
   Python hard keywords are reserved. Cube also reserves `constructor` as

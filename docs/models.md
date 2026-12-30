@@ -300,6 +300,7 @@ joins. The fixed report computes their rows in PostgreSQL.
 | --- | --- | --- |
 | `customer` | `nation` | A customer and its nation key, null if absent |
 | `orders` | `lines` | An order and both line key fields, with `matched_rows` zero when there is no line |
+| `orders` | `order_month` | An order key and the first day of its month |
 | `orders` | `avg_order` or `order_share` | The chosen calculation grouped by order key |
 | `lineitem` | `line_key` | One distinct pair of order key and line number |
 | `lineitem` | `line_quantity` or `revenue` | The chosen calculation at that same two-field grain |
@@ -308,6 +309,23 @@ Read [the generated request](spec/request-v1.md#generate-a-report-for-one-member
 in the report metadata. Each run selects one member. To compute the
 average for a larger group or change the share denominator, use the
 explicit report below. Adding order averages does not give a group average.
+
+For a [SQLite Cube report](spec/cube-export-v1.md#sqlite-reports), copy
+the SQLite binding and contract beside the same model declarations.
+
+```bash
+project=$(mktemp -d)
+cp examples/models/{pietto.toml,types.pietto,models.pietto} "$project/"
+cp examples/models/sqlite/{binding.pietto,contract.json} "$project/"
+pietto export-cube --project "$project" --dialect sqlite --emission-contract contract.json \
+    --module models.pietto --name orders --fixed-member order_month --lineage
+```
+
+Select both `orders_report.o_orderkey` and `orders_report.order_month`.
+In the [sample rows](#check-the-numbers), orders 2 and 3 both give
+`1995-02-01`. If you select only the month, Cube can combine them.
+The exporter uses strings for all SQLite report columns, retaining
+integer digits and the exact decimal and date text.
 
 When a semantic layer omits a member, compile the calculation in Pietto
 and publish its rows. These examples use the PostgreSQL binding from
