@@ -810,7 +810,7 @@ fn compiler_finding(
         ((start.line, start.column), (end.line, end.column))
     });
     let code = word(get(item, "code")).unwrap_or_default();
-    let construct = cited.map_or("query", |c| c.construct);
+    let construct = cited.as_ref().map_or("query", |c| c.construct);
     let mut suggestion = word(get(item, "suggestion")).unwrap_or_else(|| {
         // The compiler takes no `any` after the groups.
         let way = match (code.as_str(), construct) {
@@ -824,6 +824,14 @@ fn compiler_finding(
     if code == "PIE-S2390" {
         // Its message has the form of Pietto.
         FLAG_HINT.clone_into(&mut suggestion);
+    }
+    if code == "PIE-S2389"
+        && let Some(positions) = cited.and_then(|c| c.group_order)
+    {
+        let suffix: String = positions.iter().map(|i| format!(", {i} ASC")).collect();
+        suggestion.push_str(&format!(
+            ". To break ties by the remaining group keys, review `{suffix}` at the end of the SQL ORDER BY. These are SELECT positions. Choose each direction before converting again, as it can change which rows survive"
+        ));
     }
     if code == "PIE-S2389" || code == "PIE-S2333" && construct != SORTED {
         suggestion.push_str(keys_hint);
@@ -1023,9 +1031,21 @@ fn emitted(inputs: &CompileInputs) -> Result<Value, Failure> {
     artifact(&serialize_emission(&emit_inputs(inputs)))
 }
 
+/// Emission alone does not show whether rounding changes the result. Surface the
+/// existing premise in text mode too, including when it affects an intermediate value.
+fn quotient_review<'a>(certificates: impl IntoIterator<Item = &'a Certificate>) -> &'static str {
+    let mut premises = certificates.into_iter().flat_map(|c| &c.premises);
+    if premises.any(|p| p.key == "quotient_places") {
+        " Check quotient_places in review.json. Averages and division can round differently and change which rows qualify or how they sort. Compare exact results first."
+    } else {
+        ""
+    }
+}
+
 struct Done {
     query: String,
     output: String,
+    rounding: &'static str,
     /// The new module of the project, and each file that was written in the project.
     module: Option<(String, Vec<String>)>,
 }
@@ -1274,6 +1294,7 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
     Ok(Done {
         query,
         output,
+        rounding: quotient_review(&candidate.certificates),
         module,
     })
 }
@@ -1449,8 +1470,8 @@ fn run_convert(args: &Namespace) -> Out<i64> {
         None => format!("Pietto project {}", done.output),
     };
     let line = format!(
-        "Wrote {wrote}: query {}, VERIFIED. Review it before you use it: nothing has compared its rows with the original's.",
-        done.query
+        "Wrote {wrote}: query {}, VERIFIED. Review it before you use it: nothing has compared its rows with the original's.{}",
+        done.query, done.rounding
     );
     _write_stdout(format!("{}\n", super::_escape_cli_text(&line)).as_bytes())?;
     Ok(0)

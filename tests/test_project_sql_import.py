@@ -4,6 +4,7 @@ cannot convert."""
 import _thread
 from collections.abc import Callable
 import contextlib
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -204,6 +205,7 @@ def test_a_converted_report_is_a_project_that_checks_and_emits(
     text = space.run(sql)
     assert (text.code, text.err) == (0, b"")
     assert text.out.startswith(b"Wrote Pietto project converted: query report, VERI")
+    assert b"quotient_places" not in text.out
 
 
 @pytest.mark.parametrize(
@@ -2276,6 +2278,13 @@ limit 100;
 """,
 }
 
+# A deliberate policy for the sample reports. SQL does not specify these choices.
+TIE_KEYS = {
+    "q03": ("l_orderkey", 0, 10),
+    "q10": ("c_custkey", 0, 20),
+    "q18": ("o_orderkey", 2, 100),
+}
+
 
 def spelled(dialect: str, sql: str) -> str:
     """The report as its dialect writes it: SQLite has no DATE literal, no INTERVAL and no column
@@ -2316,6 +2325,32 @@ def test_seven_tpch_reports_convert_without_an_edit(
         assert 1 <= first <= last <= len(lines) and end > 1, c
 
 
+def test_postgres_report_exposes_the_scale_of_an_average(tmp_path: Path):
+    contract = json.loads(tpch_contract("postgres", ["lineitem"]))
+    space = Space(tmp_path, "postgres", contract)
+    run = space.run(TPCH["q01"].replace("@", "public."))
+    assert run.code == 0 and "quotient_places" in run.text
+    review = json.loads(space.bytes("review.json"))
+    assert review["equivalence"] == "unknown"
+    avg = review["columns"][7]
+    assert avg["label"] == "avg_price" and avg["type"]["parameters"]["scale"] == 12
+    assert ("quotient_places", "postgres") in premises(tmp_path)
+
+    # The original PostgreSQL AVG of 24716.00 over 240 lines keeps more digits.
+    result = example("postgres")
+    add_decimal(result, "avg_price", 38, 16)
+    (tmp_path / "result.json").write_text(json.dumps(result), "utf-8")
+    types = ("--emission-contract", "result.json", "--source", "lines")
+    for name, value in [("a", "102.9833333333333333"), ("b", "102.983333333333")]:
+        (tmp_path / f"{name}.csv").write_text(f"avg_price\n{value}\n", "utf-8")
+    pair = ("a.csv", "b.csv", *types, "--format", "json")
+    exact = results(tmp_path, *pair)
+    assert exact.code == 1 and exact.json["rounded"] == []
+    rounded = results(tmp_path, *pair, "--decimal-places", "avg_price=12")
+    assert rounded.code == 0
+    assert rounded.json["rounded"] == [{"column": "avg_price", "decimal_places": 12}]
+
+
 @pytest.mark.parametrize("dialect", SCHEMA)
 @pytest.mark.parametrize("report", TIED)
 def test_a_limit_over_ties_is_refused_at_its_order(
@@ -2327,6 +2362,146 @@ def test_a_limit_over_ties_is_refused_at_its_order(
     assert found["code"] == "PIE-S2389"
     assert found["construct"] in ("ORDER BY item", "LIMIT")
     assert not (tmp_path / "converted").exists()
+    # The suggested SQL positions follow GROUP BY, skipping keys already in ORDER BY.
+    positions = {"q03": (1, 4), "q10": (1, 2, 4, 7, 5, 6, 8), "q18": (1, 2, 3)}
+    suffix = "".join(f", {i} ASC" for i in positions[report])
+    assert f"`{suffix}`" in found["suggestion"]
+    chosen = TIED[report].replace("\nlimit", suffix + "\nlimit")
+    reviewed = convert_tpch(tmp_path, dialect, spelled(dialect, chosen))
+    assert reviewed.code == 0, reviewed.text
+
+
+def test_no_position_is_suggested_for_an_unselected_group_key(tmp_path: Path):
+    sql = """select o_orderdate, count(*) as n from @orders
+             group by o_orderdate, o_custkey order by n desc limit 5"""
+    run = convert_tpch(tmp_path, "postgres", sql)
+    assert run.codes == ["PIE-S2389"], run.text
+    assert "SELECT positions" not in run.json["diagnostics"][0]["suggestion"]
+    assert not (tmp_path / "converted").exists()
+
+
+SORTED_GROUPS = """select count(*) as n from @lineitem
+group by l_orderkey order by max(l_quantity) desc"""
+
+
+@pytest.mark.parametrize("dialect", SCHEMA)
+def test_a_report_orders_by_a_total_behind_its_outputs(tmp_path: Path, dialect: str):
+    sql = """select o_custkey from @orders group by o_custkey
+             order by sum(o_totalprice) desc, o_custkey limit 2"""
+    run = convert_tpch(tmp_path, dialect, sql)
+    assert run.code == 0, run.text
+    module = (tmp_path / "converted/main.pietto").read_text("utf-8")
+    assert "order_key = sum(o_totalprice)" in module
+    assert "    select:\n        o_custkey\n    order by order_key desc" in module
+
+
+def report_rows():
+    """120 equal revenues, a customer with no orders and some discounted lines."""
+    yield "nation", (1, "Norway", 1)
+    yield "part", (1, "blue", "Brand#12", "PROMO blue", 1, "SM BOX")
+    yield "part", (2, "red", "Brand#23", "BASIC red", 9, "MED BOX")
+    for i in range(121, 0, -1):
+        yield "customer", (i, "A", "Oak", 1, "07", 5, "BUILDING", "First")
+        if i == 121:
+            continue
+        day = "1993-11-01"
+        yield "orders", (i, i, "O", 200, day, "2-HIGH", "a", 0, "booked")
+        for j in (1, 2):
+            yield "lineitem", (
+                i, j, 1, j, 155, 100, 0, 0, "R", "O", "1995-09-15", "1995-09-16",
+                "1995-09-17", "PICK UP", "MAIL",
+            )  # fmt: skip
+    for i, mode in enumerate(("MAIL", "SHIP", "AIR", "AIR REG"), 130):
+        priority = "1-URGENT" if i % 2 else "4-LOW"
+        yield "orders", (
+            i, 1, "O", 100, "1993-07-01", priority, "a", 0, "special requests",
+        )  # fmt: skip
+        yield "lineitem", (
+            i, 1 + i % 2, 1, 1, 10, 100, 0.06, 0, "N", "F", "1994-04-01",
+            "1994-04-02", "1994-04-03", "DELIVER IN PERSON", mode,
+        )  # fmt: skip
+
+
+def report_database(database, dialect: str, tables: list[str]) -> None:
+    for statement in tpch_schema(dialect, tables).strip(";\n").split(";"):
+        database.execute(statement)
+    if dialect == "duckdb":
+        # The generated SQL reads the Arrow layout. Mirror the contract's ordinals
+        # in temporary views over the very tables that the original SQL reads.
+        start = 0
+        for index, table in enumerate(tables):
+            fields = TABLES[table].split()
+            names = ", ".join(
+                f"{field.partition(':')[0]} AS c{start + n}"
+                for n, field in enumerate(fields)
+            )
+            database.execute(
+                f"CREATE TEMP VIEW pietto_arrow_{index} AS SELECT {names} FROM {table}"
+            )
+            start += len(fields)
+
+
+@pytest.mark.parametrize("dialect", BARE)
+@pytest.mark.parametrize("report", [*TPCH, *TIED, "sorted_groups"])
+def test_original_and_converted_report_rows(tmp_path: Path, dialect: str, report: str):
+    """Execute both texts over synthetic rows, including duplicates, NULL and ties."""
+    sql = {**TPCH, **TIED, "sorted_groups": SORTED_GROUPS}[report]
+    tie = TIE_KEYS.get(report)
+    if tie is not None:
+        key = tie[0]
+        sql = sql.replace("\nlimit", f", {key} ASC\nlimit")
+    run = convert_tpch(tmp_path, dialect, spelled(dialect, sql))
+    assert run.code == 0, run.text
+    original = (tmp_path / "report.sql").read_text("utf-8")
+    converted = (tmp_path / "converted/generated.sql").read_text("utf-8")
+    tables = [table for table in TABLES if f"@{table}" in sql]
+    if dialect == "duckdb":
+        duckdb = pytest.importorskip("duckdb", reason="it runs both queries")
+        connection = duckdb.connect(config={"threads": 1})
+    else:
+        connection = sqlite3.connect(":memory:")
+    with contextlib.closing(connection) as db:
+        report_database(db, dialect, tables)
+        empty = [(None,)] if report in ("q06", "q14", "q19") else []
+        for text in (original, converted):
+            assert db.execute(text).fetchall() == empty
+        for table in tables:
+            rows = [row for name, row in report_rows() if name == table]
+            placeholders = ", ".join("?" for _ in rows[0])
+            db.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+        expected = db.execute(original).fetchall()
+        actual = db.execute(converted).fetchall()
+        assert expected
+        if tie is not None:
+            _, index, limit = tie
+            assert [row[index] for row in expected] == list(range(1, limit + 1))
+        if report == "sorted_groups":
+            assert expected == [(2,)] * 120 + [(1,)] * 4
+        for left, right in zip(expected, actual, strict=True):
+            for a, b in zip(left, right, strict=True):
+                # SQLite returns Pietto Decimal as text. DuckDB returns the original
+                # AVG as a double. The chosen values have short decimal expansions.
+                if isinstance(a, float):
+                    assert Decimal(str(a)) == Decimal(str(b))
+                else:
+                    assert a == b
+        if report == "q01":
+            # The price sum is now 24716. Its mean over 240 lines is recurring.
+            db.execute(
+                "UPDATE lineitem SET l_extendedprice = 100 + l_orderkey % 7 "
+                "WHERE l_returnflag = 'R'"
+            )
+            means = []
+            for text in (original, converted):
+                [price] = [
+                    row[7] for row in db.execute(text).fetchall() if row[0] == "R"
+                ]
+                means.append(Decimal(str(price)))
+            source_mean, target_mean = means
+            assert source_mean != target_mean
+            assert target_mean == Decimal("102.983333333333")
+            assert source_mean.quantize(Decimal("1e-12")) == target_mean
+            assert ("quotient_places", dialect) in premises(tmp_path)
 
 
 def test_a_total_over_a_join_names_both_ways_to_its_key(tmp_path: Path):

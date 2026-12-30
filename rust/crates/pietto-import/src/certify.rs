@@ -5106,7 +5106,7 @@ impl<'a> Checker<'a> {
         let labels: Vec<_> = items.iter().map(|i| self.name_in_sql(i)).collect();
         if let Some(over) = over {
             sure(
-                sets.several()
+                (sets.several() || reads == Reads::Groups && of.distinct.is_none())
                     && of.order.is_empty()
                     && of.limit.is_none()
                     && select.distinct.is_none(),
@@ -5691,7 +5691,7 @@ impl<'a> Checker<'a> {
                     let around = std::mem::replace(&mut self.windows, windows);
                     let v = self.typed(expr, output.expression, scope, Reads::Groups)?;
                     self.windows = around;
-                    sure(totals(expr) || v.varies).at(key, "ORDER BY item")?;
+                    sure(totals(expr) || scope.subtotals && v.varies).at(key, "ORDER BY item")?;
                     v
                 }
                 _ => return mismatch().at(key, "ORDER BY item"),

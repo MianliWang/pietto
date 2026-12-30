@@ -73,6 +73,9 @@ pub struct Certificate {
     /// Line and column of the start and of the exclusive end in the module, from 1.
     pub pietto: ((usize, usize), (usize, usize)),
     pub premises: Vec<Premise>,
+    /// For a refused LIMIT only. SELECT positions of the remaining group keys, for the
+    /// author to review. Neither a premise nor part of the conversion.
+    pub group_order: Option<Box<[usize]>>,
 }
 
 /// What the equality of a converted node with its original rests on.
@@ -1068,6 +1071,34 @@ struct Item {
     value: Term,
 }
 
+/// A short SQL ORDER BY suffix for review. Use positions, since SQL may give a projected
+/// key a different name from the one in the module. Reuse the bindings of both clauses.
+fn group_order(
+    scope: &Scope<'_>,
+    items: &[Item],
+    ordered: &BTreeSet<&str>,
+) -> Option<Box<[usize]>> {
+    if scope.subtotals || scope.unknown_key || scope.groups.len() > 8 {
+        return None;
+    }
+    let mut missing = Vec::new();
+    for (_, key, _) in &scope.groups {
+        let name = strip(&key.text);
+        let mut shown = items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| strip(&i.value.text) == name);
+        let (index, item) = shown.next()?;
+        if shown.next().is_some() {
+            return None;
+        }
+        if !ordered.contains(item.label.as_str()) && !missing.contains(&(index + 1)) {
+            missing.push(index + 1);
+        }
+    }
+    (!missing.is_empty()).then(|| missing.into_boxed_slice())
+}
+
 /// A SELECT item with its expression, the name that the module gives it and that of the server, as
 /// in [`Item`].
 type Listed<'i, 'e> = (
@@ -1647,6 +1678,7 @@ impl Mapper<'_> {
             sql,
             pietto: ((0, 0), (0, 0)),
             premises: Vec::new(),
+            group_order: None,
         });
         Ok(self.certificates.len() - 1)
     }
@@ -5202,8 +5234,9 @@ impl Mapper<'_> {
         let broken = items.len() < rows_wanted;
         let (mut tail, mut more) = (Vec::new(), Vec::new());
         let reads = Some((&over, place));
-        // With DISTINCT the SQL can read no other output either.
-        let hidden = (groups.several && select.distinct.is_none()).then_some(&mut more);
+        // With DISTINCT the SQL can read no other output either. A group represented by
+        // DISTINCT has no aggregate in its order.
+        let hidden = (grouped && !distinct_keys && select.distinct.is_none()).then_some(&mut more);
         self.tail(query, &items, reads, broken, (&mut tail, hidden));
         if !more.is_empty() {
             // `order by` over groups reads outputs alone. A query around them shows those of the
@@ -5575,23 +5608,35 @@ impl Mapper<'_> {
                 OrderByKind::Expressions(keys)
                     if order.interpolate.is_none() && !keys.is_empty() =>
                 {
+                    let first = self.certificates.len();
+                    let mut ordered = BTreeSet::new();
                     let mut texts = Vec::new();
                     for item in keys {
                         let (before, from) = (self.gaps, self.refusals.len());
                         let key = self.order_key(item, items, over, (broken, more.as_deref_mut()));
                         texts.push(match key.at(item, "ORDER BY item") {
-                            Ok(text) => text,
+                            Ok((text, label)) => {
+                                ordered.extend(label);
+                                text
+                            }
                             Err(refusal) => self.gap_term(refusal, before, from).text,
                         });
                     }
                     lines.push(format!("order by {}", texts.join(", ")));
                     let rows = query.body.as_select().is_some_and(|s| s.distinct.is_none());
-                    if let Some((scope, Place::Select)) = over
-                        && rows
-                        && (query.limit_clause.is_some() || query.fetch.is_some())
-                    {
-                        let fields = self.ordered_fields(keys, items, scope);
-                        self.limited.push((order.span(), fields));
+                    if rows && (query.limit_clause.is_some() || query.fetch.is_some()) {
+                        match over {
+                            Some((scope, Place::Select)) => {
+                                let fields = self.ordered_fields(keys, items, scope);
+                                self.limited.push((order.span(), fields));
+                            }
+                            Some((scope, Place::Group)) if !broken && before == self.gaps => {
+                                if let Some(c) = self.certificates.get_mut(first) {
+                                    c.group_order = group_order(scope, items, &ordered);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 _ => {
@@ -5642,13 +5687,13 @@ impl Mapper<'_> {
             .collect()
     }
 
-    fn order_key(
+    fn order_key<'i>(
         &mut self,
         item: &OrderByExpr,
-        items: &[Item],
+        items: &'i [Item],
         over: Option<(&Scope<'_>, Place)>,
         (broken, more): (bool, Option<&mut Vec<String>>),
-    ) -> Located<String> {
+    ) -> Located<(String, Option<&'i str>)> {
         let at = self.open("M21", "ORDER BY item", item.span())?;
         let expr = inner(&item.expr);
         let label = match expr {
@@ -5740,6 +5785,7 @@ impl Mapper<'_> {
             }
             (None, Some((scope, Place::Group)))
                 if whole(expr).is_none()
+                    && (scope.subtotals || aggregated(expr) == Some(true))
                     && let Some(more) = more =>
             {
                 if calls(expr, true) == Some(true) {
@@ -5782,7 +5828,7 @@ impl Mapper<'_> {
             );
         }
         let text = self.ordered(item, &self.typed(value), at)?;
-        Ok(self.mark(at, &text))
+        Ok((self.mark(at, &text), output.map(|i| i.label.as_str())))
     }
 
     /// A computation of the sort expression can assume the input column is still NOT NULL.

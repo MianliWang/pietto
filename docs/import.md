@@ -405,7 +405,7 @@ MySQL `sql_mode` such as `ANSI_QUOTES` gives a statement another meaning, which 
 | `EXISTS`, `NOT EXISTS` over one table, derived table or CTE | `any(... for row in table)` | The query in it has a `WHERE`, and no `JOIN`, group, `DISTINCT`, `LIMIT` or set operation of its own; the derived table can have them. No scalar subquery stands in that `WHERE`: read it as a column of the derived table. On MySQL a label in the projection can [rename an outer column](#keys-that-mysql-reads-as-outputs) passed through a merged query. Write `SELECT 1`. |
 | `x IN (SELECT ...)`, `NOT IN`, a scalar subquery of one total | a block, `in`, `scalar` | The subquery reads nothing of the query around it. |
 | A derived table, a CTE | a block | Every CTE is read. `RECURSIVE` and `MATERIALIZED` have no rule. A block is a `let` of the query. In a statement with an `EXISTS` it is a `table` above the query, since `any(...)` stands in no query with such a `let`; a block that reads a [parameter](#postgresql-parameters) cannot be one, and the `EXISTS` is refused. |
-| `ORDER BY`, `LIMIT`, `FETCH FIRST n ROWS ONLY` | `order by`, `limit` | `nulls first` stands where the server puts NULL first. A column whose label is also a field of a table stands there itself, as in `order by a.order_id`; any other output needs a label of its own, and a window in `ORDER BY` has to be an output. With subtotals and no `DISTINCT`, an expression that no output shows, as in `ORDER BY sum(x)`, becomes an output of a block below the query. With ordinary groups every order key has to be an output. A `LIMIT` needs an order that ends in a [key](#give-the-keys-of-the-tables). `OFFSET` has no rule. |
+| `ORDER BY`, `LIMIT`, `FETCH FIRST n ROWS ONLY` | `order by`, `limit` | `nulls first` stands where the server puts NULL first. A column whose label is also a field of a table stands there itself, as in `order by a.order_id`. Any other output needs a label of its own, and a window in `ORDER BY` has to be an output. With `GROUP BY` and no `DISTINCT`, an aggregate expression that no output shows, as in `ORDER BY sum(x)`, becomes an output of a block below the query. With subtotals that also works for an expression over the keys. A `LIMIT` needs an order that ends in a [key](#give-the-keys-of-the-tables). `OFFSET` has no rule. |
 | `row_number`, `rank`, `dense_rank`, a total, `OVER (...)` with frames | `window(...)` | Named windows, `lag` and `lead` have no rule, and on PostgreSQL and MySQL neither has an `avg` over a window but of a `Float`. MySQL can read a key as [an output](#keys-that-mysql-reads-as-outputs). |
 | `UNION`, `INTERSECT`, `EXCEPT`, with `ALL` | `union distinct a, b` | The columns have the same kinds and decimal places. On PostgreSQL and MySQL a date has no rule, and a timestamp has one in a `UNION` alone. Several in one statement are taken as the database takes them: `INTERSECT` first, on SQLite each from left to right. |
 | `lower`, `upper`, `trim` | the same | `trim` takes away spaces alone, and has no rule on DuckDB. |
@@ -419,9 +419,33 @@ Of ten TPC-H reports, written as each target spells a table and a day, seven con
 edit on PostgreSQL, MySQL and DuckDB, when the [keys](#give-the-keys-of-the-tables) of the tables are given:
 1, 4, 6, 12, 13, 14 and 19. On SQLite two of the seven need one more edit each. In report 6 write `0.05` and `0.07`
 for `0.06 - 0.01` and `0.06 + 0.01`, which [SQLite rounds](#duckdb-and-sqlite). In report 13 write the
-labels inside the derived table, since SQLite has no column list after an alias. Reports 3, 10 and 18 end in a `LIMIT` over an order with
-ties, where the server may keep other rows on each run. The refusal is
-the compiler's `PIE-S2389`, and with the keys it names the column that ends the order.
+labels inside the derived table, since SQLite has no column list after an alias.
+
+### Choose which rows survive a tie
+
+Reports 3, 10 and 18 end in a `LIMIT` over an order with ties. The server may keep different rows
+on each run. When `import convert` or `import dbt` reports `PIE-S2389`, check whether the report
+needs a fixed number of rows or everyone tied at the cutoff. For a fixed number, a business rule
+can finish the order. For example, these choices prefer the smallest order or customer number
+among ties and convert on all four targets with the table keys supplied.
+
+| Report | Original order | One possible order after review |
+|---|---|---|
+| 3 | `ORDER BY revenue DESC, o_orderdate` | `ORDER BY revenue DESC, o_orderdate, l_orderkey ASC` |
+| 10 | `ORDER BY revenue DESC` | `ORDER BY revenue DESC, c_custkey ASC` |
+| 18 | `ORDER BY o_totalprice DESC, o_orderdate` | `ORDER BY o_totalprice DESC, o_orderdate, o_orderkey ASC` |
+
+For an ordinary `GROUP BY` with at most eight keys, each shown once, the suggestion can also
+give the remaining group keys by their positions in the SQL `SELECT` list. In report 3,
+`, 1 ASC, 4 ASC` adds the order number and shipping priority. Review both the priority of
+the keys and each direction. The importer leaves the SQL unchanged. Edit the original query and
+convert again. For dbt, edit the model and rebuild its artifacts first.
+
+Compare the results of the revised SQL with the generated SQL. The [import tests](../tests/test_project_sql_import.py)
+run both on SQLite and DuckDB using synthetic data, including 120 tied orders and empty tables.
+The DuckDB tests expose the same tables as temporary views with the Arrow column layout.
+Run `python -m pytest tests/test_project_sql_import.py -k original_and_converted_report_rows`
+with a test wheel and the `engine-oracle` development dependency group installed.
 
 ### Keys that MySQL reads as outputs
 
@@ -827,11 +851,14 @@ reader parses the SQL and the module again and checks each certificate. A statem
 is refused with `PIE-M1009`; please report it.
 
 `premises` of a certificate names what the equality of the two parts rests on.
+The text summary of `import convert` and `import dbt` calls out `quotient_places` when a
+converted expression depends on rounding. In JSON, check the certificates in `review.json`,
+under each model for dbt. Conversion leaves `equivalence` at `unknown`.
 
 | `key` | The rows are the same when |
 | --- | --- |
 | `text_collation` | the collation that `about` names, a column's or for a text made of constants the connection's, tells no two texts of the data apart in another way than their characters. Under a collation that ignores case, as MySQL's default does, `status = 'open'` finds `OPEN` in the original and not in the converted query, and the texts sort in another order. The connection's also distinguishes constant texts in [keys and conditions that MySQL can take for one another](#keys-that-mysql-reads-as-outputs). `lower` and `upper` change the letters that the collation knows. `about` ends in `(not stated)` where no input says the collation. That is so for each text column of DuckDB and SQLite, whose contract names how Pietto's SQL compares and not how the table does, unless a schema dump that `--from` reads declares the column with a `COLLATE`, such as `NOCASE`; and for a source of a project or of a dbt project, where the file of `--from` does not say it. |
-| `quotient_places` | the decimal places of an average or a quotient do not matter: PostgreSQL chooses them by the value, MySQL gives four more than the dividend has, and DuckDB and SQLite give a binary64 number, where Pietto gives 12. On MySQL `about` names the default of `div_precision_increment`, which sets them. MySQL computes on with more digits, and rounds an average, a quotient or a value computed from one to the places of its type where the module has a `round`: in the outputs of the statement and of a CTE or a derived table with groups, a window function, `DISTINCT`, a `LIMIT`, a set operation, or an output that has a subquery and a column of its row, such as `x IN (SELECT ..)` or `x / (SELECT sum(x) ..)`; in a key of `GROUP BY`, `PARTITION BY` or `ORDER BY`; in `count(DISTINCT x)`; and in what a window function reads or gives or an expression has beside one, but for a part that reads no column, such as `(SELECT avg(x) ..)`. Elsewhere its plan can decide which digits count: for a total, or an expression of keys, that a query with a `GROUP BY` computes on with, an equality of a `JOIN` or of `x IN (SELECT ..)`, and a filter over one of those blocks, which it can move into the block. |
+| `quotient_places` | the decimal places of an average or a quotient do not matter. PostgreSQL chooses them by the value, MySQL gives four more than the dividend has, and DuckDB and SQLite give a binary64 number. For a decimal average or quotient without an enclosing `round`, Pietto uses the greatest operand scale or 12 decimal places, whichever is larger. On MySQL `about` names the default of `div_precision_increment`, which sets them. MySQL computes on with more digits, and rounds an average, a quotient or a value computed from one to the places of its type where the module has a `round`: in the outputs of the statement and of a CTE or a derived table with groups, a window function, `DISTINCT`, a `LIMIT`, a set operation, or an output that has a subquery and a column of its row, such as `x IN (SELECT ..)` or `x / (SELECT sum(x) ..)`; in a key of `GROUP BY`, `PARTITION BY` or `ORDER BY`; in `count(DISTINCT x)`; and in what a window function reads or gives or an expression has beside one, but for a part that reads no column, such as `(SELECT avg(x) ..)`. Elsewhere its plan can decide which digits count: for a total, or an expression of keys, that a query with a `GROUP BY` computes on with, an equality of a `JOIN` or of `x IN (SELECT ..)`, and a filter over one of those blocks, which it can move into the block. |
 | `binary64_arithmetic` | the last digits do not matter, nor what they decide: a row at the edge of a filter, a pair of a JOIN on such a number, or two rows that are one in a group or a `DISTINCT`. `x.price + 0.1 = y.price` misses the pair 0.20 and 0.30 there, since 0.2 + 0.1 is 0.30000000000000004. SQLite computed this in binary floating point, and Pietto computes it exactly. An amount that passes signed 64 bits, counted in units of its last decimal place, fails in Pietto's SQL, where SQLite gives a rounded one. |
 | `zero_divisor` | no divisor is zero: MySQL and SQLite give NULL and DuckDB an infinity or NULL, and Pietto's SQL fails. |
 | `like_case` | `PRAGMA case_sensitive_like` is off, as it is unless a connection sets it. |
@@ -1126,20 +1153,26 @@ column's type, `emission_contract_read` for the contract and `file_read` for a f
 message names the column and the row, never the value; a column of a CSV file that the
 source does not have is named by its place.
 
-An average or a quotient can differ in its last places, since a database chooses
-them by its own rule: PostgreSQL gives an average 16 digits or more, Pietto 12 decimal
-places. `--decimal-places NAME=N`, once for each such column, rounds the `Int` or
+An average or a quotient can differ in its last places. Compare the unrounded results first.
+In report 1, for example, PostgreSQL gives `102.9833333333333333` for the average price of
+240 lines worth `24716.00` in all. The converted `avg_price` is a `Decimal(25, 12)` and
+gives `102.983333333333`. The exact comparison fails. If the report needs all the original
+digits, keep that calculation in SQL. Check filters, joins, grouping and ordering too.
+Rounding a result column cannot recover rows lost to an earlier rounding difference.
+
+Only if the report allows a particular scale, use `--decimal-places NAME=N` once for
+each such column. It rounds the `Int` or
 `Decimal` column `NAME` of A, and the column in its place in B, to `N` decimal places
 before the rows are compared, a tie away from zero.
 
 ```sh
 pietto import compare-results original.csv converted.csv \
-    --emission-contract result.json --source report --decimal-places avg_qty=12
+    --emission-contract result.json --source report --decimal-places avg_price=12
 ```
 
 ```text
 equal after rounding: 4 rows
-column 7: avg_qty rounded to 12 decimal places in A and in B
+column 8: avg_price rounded to 12 decimal places in A and in B
 ```
 
 Take for `N` the places that the file with fewer of them has, as here. A value that its

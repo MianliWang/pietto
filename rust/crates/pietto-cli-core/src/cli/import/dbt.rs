@@ -56,6 +56,7 @@ pub(super) fn configure(parser: &mut ArgumentParser) {
 struct Done {
     output: String,
     converted: Vec<String>,
+    rounding: &'static str,
     findings: Vec<Finding>,
     /// The tests that became no key, type or check.
     left: Vec<String>,
@@ -356,6 +357,7 @@ fn imported(args: &Namespace) -> Result<Done, Stop> {
         converted: (work.models.iter())
             .map(|(c, _)| c.model.id.clone())
             .collect(),
+        rounding: quotient_review(work.models.iter().flat_map(|(c, _)| &c.certificates)),
         findings,
         left: work.left().map(str::to_owned).collect(),
     })
@@ -403,11 +405,12 @@ pub(super) fn run(args: &Namespace) -> Out<i64> {
         }
     }
     let line = format!(
-        "Wrote Pietto project {}: {} models converted, {} left to dbt, {} dbt tests left out (review.json says why). Review it before you use it: nothing has compared its rows with dbt's.",
+        "Wrote Pietto project {}: {} models converted, {} left to dbt, {} dbt tests left out (review.json says why). Review it before you use it: nothing has compared its rows with dbt's.{}",
         done.output,
         done.converted.len(),
         paths.len(),
-        done.left.len()
+        done.left.len(),
+        done.rounding
     );
     _write_stdout(format!("{}\n", super::super::_escape_cli_text(&line)).as_bytes())?;
     Ok(code)

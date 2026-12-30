@@ -215,6 +215,50 @@ def test_a_model_without_an_incremental_one_exits_with_0(tmp_path: Path):
     assert not (output / "sources/dbt_tables.pietto").exists()
 
 
+def test_a_model_needs_an_explicit_choice_between_tied_groups(tmp_path: Path):
+    report = """select customer_id as buyer, count(*) as n from "shop"."raw"."orders"
+group by customer_id order by n desc"""
+
+    def orders(suffix: str) -> Change:
+        return model(
+            "open_orders",
+            f"{report}{suffix} limit 3",
+            {"buyer": "bigint", "n": "bigint"},
+            "source.shop.raw.orders",
+        )
+
+    output, document = imported(tmp_path / "ties", orders(""))
+    [found] = [d for d in document["diagnostics"] if d["code"] == "PIE-S2389"]
+    assert found["path"].endswith("models/open_orders.sql")
+    assert found["line"] == 2 and "`, 1 ASC`" in found["suggestion"]
+    assert not (output / "generated/open_orders.sql").exists()
+    # The author may choose the other direction.
+    output, document = imported(tmp_path / "chosen", orders(", 1 DESC"))
+    assert "model.shop.open_orders" in document["converted"]
+    module = read(output, "models/open_orders.pietto")
+    assert "order by n desc, buyer desc nulls first" in module
+
+
+def test_dbt_warns_even_when_an_average_only_sorts_the_groups(tmp_path: Path):
+    view = ("manifest", '"materialized":"incremental"', '"materialized":"view"')
+    report = model(
+        "open_orders",
+        """select customer_id as buyer from "shop"."raw"."orders"
+           group by customer_id order by avg(amount) desc, customer_id limit 3""",
+        {"buyer": "bigint"},
+        "source.shop.raw.orders",
+    )
+    project, output = shop(tmp_path, view, report), tmp_path / "out"
+    run = cli.run("import", "dbt", project, "--dialect", "postgres", "--output", output)
+    assert run.code == 0 and "quotient_places" in run.text
+    module = read(output, "models/open_orders.pietto")
+    assert "order_key = avg(amount)" in module
+    assert (
+        "    select:\n        buyer\n    order by order_key desc nulls first, buyer"
+        in module
+    )
+
+
 def test_a_model_test_becomes_a_key_of_the_source_whose_rows_it_passes_on(
     tmp_path: Path,
 ):

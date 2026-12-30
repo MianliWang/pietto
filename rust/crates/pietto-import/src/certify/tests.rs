@@ -50,6 +50,19 @@ fn checked(sql: &str, module: &str, certificates: &[Certificate]) -> Located<()>
     check(&original(sql, &sources, None), module, certificates).map(drop)
 }
 
+#[test]
+fn a_group_sort_checks_the_aggregate_that_no_output_shows() {
+    let sql = "SELECT p FROM app.parts GROUP BY p ORDER BY max(p_price) DESC, p LIMIT 3";
+    let (module, certificates) = converted(sql);
+    assert_eq!(checked(sql, &module, &certificates), Ok(()), "{module}");
+    // The expression and all the certificates still occupy the same places.
+    let changed = module.replace("max(p_price)", "min(p_price)");
+    assert_eq!(
+        checked(sql, &changed, &certificates).unwrap_err().word,
+        MISMATCH
+    );
+}
+
 fn original<'a>(sql: &'a str, sources: &'a [Source], project: Option<&'a Project>) -> Original<'a> {
     Original {
         sql,

@@ -3640,7 +3640,7 @@ fn a_refusal_says_what_the_statement_has() {
         };
         let having = "select s, sum(a) as t from @t group by s having t > 10";
         assert_eq!(word(dialect, having), label);
-        let sorted = "select s, sum(a) as t from @t group by s order by max(id)";
+        let sorted = "select distinct s, sum(a) as t from @t group by s order by max(id)";
         assert_eq!(word(dialect, sorted), "sql_no_output");
         let nameless = "select id from (select id from @t)";
         assert_eq!(word(dialect, nameless), "sql_no_alias");
