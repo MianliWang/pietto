@@ -441,15 +441,47 @@ def test_text_and_openlineage_forms(
     assert len(joins) == 11
 
 
-def test_explain_of_a_join_points_to_lineage(
+def test_explain_of_a_join_reports_its_inputs_and_direct_reads(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = _write(tmp_path, T05)
-    assert cli.main(["explain", str(path)]) == 1
-    assert (
-        "use explain --lineage to see their column lineage or emit-sql to see their SQL"
-        in capsys.readouterr().err
+    assert cli.main(["explain", str(path), "--format", "json"]) == 0
+    out = capsys.readouterr()
+    assert out.err == "" and "ASIA" not in out.out and "1994-01-01" not in out.out
+    lines, totals = json.loads(out.out)["metadata"]["relations"]
+    assert "inputs" not in totals and "joins" not in totals
+    assert lines["input"] == {"kind": "source", "name": "lineitem"}
+    assert [(i["name"], i["binding"]) for i in lines["inputs"]] == [
+        ("lineitem", "lineitem"),
+        ("orders", "o"),
+        ("customer", "c"),
+        ("supplier", "s"),
+        ("nation", "n"),
+        ("region", "r"),
+    ]
+    joins = lines["joins"]
+    assert [j["target_input"] for j in joins] == [1, 2, 3, 4, 5]
+    at = [i for i, line in enumerate(T05.splitlines(), 1) if "inner join" in line]
+    assert [j["location"]["line"] for j in joins] == at
+    assert [
+        (f["input"], f["field"]) for f in joins[2]["condition"]["field_leaves"]
+    ] == [
+        (0, "l_suppkey"),
+        (3, "s_suppkey"),
+        (2, "c_nationkey"),
+        (3, "s_nationkey"),
+    ]
+    name, revenue = lines["lineage"]
+    (nation,) = name["field_leaves"]
+    assert (nation["relation"], nation["input"], nation["qualifier"]) == (
+        "nation",
+        4,
+        ["n"],
     )
+    assert [f["field"] for f in revenue["field_leaves"]] == [
+        "l_extendedprice",
+        "l_discount",
+    ]
 
 
 COMPOSED = """shape Order:

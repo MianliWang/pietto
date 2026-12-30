@@ -12,7 +12,7 @@
 )] // Python names kept (RS-6)
 
 /// py: `ir/diagnostics.py:9`
-pub const _JOIN_EXPLAIN_MESSAGE: &str = "Single-file explain does not describe JOIN relations yet: Semantic Metadata Artifact v1 has one input per relation; use explain --lineage to see their column lineage or emit-sql to see their SQL";
+pub const _JOIN_EXPLAIN_MESSAGE: &str = "Single-file explain does not describe implicit JOINs. Use explain --lineage to see their column lineage or emit-sql to see their SQL.";
 
 /// py: `ir/diagnostics.py:15`
 pub fn missing_semantic_fact_diagnostic(
@@ -36,13 +36,18 @@ const SETS_EXPLAIN_MESSAGE: &str = "Semantic Metadata Artifact v1 does not say w
 pub fn join_explain_diagnostics(
     script: &std::sync::Arc<crate::ir::model::ScriptIR>,
     walk_layers: &std::collections::BTreeSet<String>,
+    written: &std::collections::BTreeSet<(i64, i64)>,
 ) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
     let mut found: Vec<_> = script
         .definitions
         .iter()
         .filter_map(|definition| match definition {
             crate::ir::model::DefinitionIR::RelationIR(relation)
-                if !relation.joins.is_empty() && !walk_layers.contains(&relation.name) =>
+                if !walk_layers.contains(&relation.name)
+                    && relation
+                        .joins
+                        .iter()
+                        .any(|join| !written.contains(&(join.span.line, join.span.column))) =>
             {
                 Some(_diagnostic(
                     _JOIN_EXPLAIN_MESSAGE,

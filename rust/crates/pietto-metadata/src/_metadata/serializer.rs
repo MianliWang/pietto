@@ -9,7 +9,7 @@ use pietto_cli_text::cli_json::{
 };
 use pietto_diag::errors::{Diagnostic, StrOrPath, source_path};
 use pyvalue::PyStr;
-use pyvalue::json::Value;
+use pyvalue::json::{Key, Value};
 
 use crate::_metadata::model::{
     SEMANTIC_METADATA_ARTIFACT_NAME, SEMANTIC_METADATA_COMMAND, SEMANTIC_METADATA_SCHEMA_VERSION,
@@ -140,7 +140,15 @@ pub fn _payload_to_json_dict(payload: &SemanticMetadataPayload) -> Value {
                 ("location", _location_to_json_dict(Some(&walk.location))),
             ])
         });
-        entries.push((pyvalue::json::Key::Str("walks".into()), walks));
+        entries.push((Key::Str("walks".into()), walks));
+    }
+    if !payload.locals.is_empty()
+        && let Value::Object(entries) = &mut document
+    {
+        entries.push((
+            Key::Str("locals".into()),
+            array(&payload.locals, |local| _relation_to_json_dict(local)),
+        ));
     }
     document
 }
@@ -176,7 +184,7 @@ pub fn _source_to_json_dict(source: &SemanticMetadataSource) -> Value {
 
 /// py: `_metadata/serializer.py:130`
 pub fn _relation_to_json_dict(relation: &SemanticMetadataRelation) -> Value {
-    json_object([
+    let mut document = json_object([
         ("name", json_str(&relation.name)),
         ("kind", json_str(&relation.kind)),
         ("input", _relation_input_to_json_dict(&relation.input)),
@@ -206,7 +214,50 @@ pub fn _relation_to_json_dict(relation: &SemanticMetadataRelation) -> Value {
             "location",
             _location_to_json_dict(relation.location.as_deref()),
         ),
-    ])
+    ]);
+    if let Value::Object(entries) = &mut document {
+        if let Some(owner) = &relation.owner {
+            entries.push((Key::Str("owner".into()), json_str(owner)));
+        }
+        if !relation.joins.is_empty() {
+            let inputs = array(&relation.inputs, |item| {
+                json_object([
+                    ("ordinal", json_int(item.ordinal)),
+                    ("name", json_str(&item.name)),
+                    ("kind", json_str(&item.kind)),
+                    ("binding", json_str(&item.binding)),
+                    ("visible", Value::Bool(item.visible)),
+                    ("schema", _schema_to_json_dict(&item.schema)),
+                    ("location", _location_to_json_dict(item.location.as_deref())),
+                ])
+            });
+            let joins = array(&relation.joins, |join| {
+                json_object([
+                    ("kind", json_str(&join.kind)),
+                    ("source_input", json_int(join.source_input)),
+                    ("target_input", json_int(join.target_input)),
+                    ("source_inferred", Value::Bool(join.source_inferred)),
+                    ("null_extends", array(&join.null_extends, |n| json_int(*n))),
+                    (
+                        "condition",
+                        join.condition
+                            .as_deref()
+                            .map_or(Value::Null, _expression_summary_to_json_dict),
+                    ),
+                    (
+                        "latest",
+                        join.latest
+                            .as_deref()
+                            .map_or(Value::Null, _field_leaf_to_json_dict),
+                    ),
+                    ("location", _location_to_json_dict(join.location.as_deref())),
+                ])
+            });
+            entries.push((Key::Str("inputs".into()), inputs));
+            entries.push((Key::Str("joins".into()), joins));
+        }
+    }
+    document
 }
 
 /// py: `_metadata/serializer.py:149`
@@ -374,7 +425,7 @@ pub fn _lineage_to_json_dict(lineage: &SemanticMetadataLineage) -> Value {
 
 /// py: `_metadata/serializer.py:270`
 pub fn _field_leaf_to_json_dict(leaf: &SemanticMetadataFieldLeaf) -> Value {
-    json_object([
+    let mut document = json_object([
         ("relation", json_str(&leaf.relation)),
         ("field", json_str(&leaf.field)),
         (
@@ -382,7 +433,13 @@ pub fn _field_leaf_to_json_dict(leaf: &SemanticMetadataFieldLeaf) -> Value {
             Value::Array(leaf.qualifier.iter().map(json_str).collect()),
         ),
         ("location", _location_to_json_dict(leaf.location.as_deref())),
-    ])
+    ]);
+    if let Some(input) = leaf.input
+        && let Value::Object(entries) = &mut document
+    {
+        entries.push((Key::Str("input".into()), json_int(input)));
+    }
+    document
 }
 
 /// py: `_metadata/serializer.py:279`

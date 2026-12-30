@@ -13,11 +13,11 @@ mod change;
 mod checks;
 mod contract;
 mod describe;
+mod explain;
 mod import;
 mod migrate;
 mod needed;
 pub mod package;
-mod walks;
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -2008,9 +2008,10 @@ pub fn _run_explain(
             return Ok(_EXIT_USAGE_ERROR);
         }
     };
+    let mut joins = trees.last().map(explain::joins).unwrap_or_default();
     let walks = trees
         .pop()
-        .and_then(|tree| walks::read(&tree, &nodes, script));
+        .and_then(|tree| explain::relation_lets(&tree, &nodes, script));
     let analysed = analyse(nodes, script, check_mode, walks.is_some());
     diagnostics.extend(analysed.semantic.diagnostics.iter().cloned());
     if _has_errors(&analysed.semantic.diagnostics) {
@@ -2030,26 +2031,30 @@ pub fn _run_explain(
             Some("IR builder produced no IR"),
         );
     };
-    let (recursive, layers) = match (walks, analysed.blocks) {
+    let (mut locals, layers) = match (walks, analysed.blocks) {
         (None, None) => Default::default(),
-        (Some(walks), Some(file)) => (
-            pietto_metadata::_metadata::builder::RecursiveLets {
-                names: file.locals,
-                walks,
-            },
-            file.walk_layers,
-        ),
+        (Some(walks), Some(file)) => explain::bind(&analysed.nodes, file, walks),
         _ => {
             return _render_explain_failure(
                 path,
                 json,
                 Ir,
                 &diagnostics,
-                Some("missing recursive relation bindings"),
+                Some("missing local relation bindings"),
             );
         }
     };
-    let refusals = pietto_ir::ir::diagnostics::join_explain_diagnostics(ir, &layers);
+    // A WHERE before a later JOIN has its own hidden SEMI/ANTI input for each
+    // authored existence test. Its binder may be reused by another such test.
+    let uses = &analysed.semantic.model.existence_generators;
+    joins.extend(uses.iter().map(|used| {
+        let span = &analysed.nodes.get(used.clause).span;
+        (i64::from(span.line), i64::from(span.column))
+    }));
+    locals.names.extend(
+        pietto_semantic::semantic::existence_generators::any_binders(&analysed.nodes, uses),
+    );
+    let refusals = pietto_ir::ir::diagnostics::join_explain_diagnostics(ir, &layers, &joins);
     if !refusals.is_empty() {
         diagnostics.extend(refusals);
         return _render_explain_failure(path, json, Ir, &diagnostics, None);
@@ -2063,7 +2068,7 @@ pub fn _run_explain(
         &analysed.semantic,
         ir,
         &diagnostics,
-        recursive,
+        locals,
     )
     .unwrap_or_else(|e| uncaught(e));
     if json {

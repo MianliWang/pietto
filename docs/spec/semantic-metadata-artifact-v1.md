@@ -136,6 +136,7 @@ The success payload is:
 | `$.metadata.relations` | array | yes | table/query definition order | IR-derived summary. |
 | `$.metadata.types` | array | yes | first referenced order | Semantic/IR-derived summary. |
 | `$.metadata.walks` | array | only for recursive lets | declaration order | Written recursive lets in checked tables and queries. |
+| `$.metadata.locals` | array | only for SELECT relation lets | declaration order | Local tables, each with its owner. |
 
 ### Source Identity Object
 
@@ -192,6 +193,9 @@ execution behavior, or database connection behavior.
 | `aggregates` | array | yes | Aggregate calls in projection order. |
 | `lineage` | array | yes | Basic direct-field lineage only. |
 | `location` | object or null | yes | Relation definition location. |
+| `inputs` | array | only with JOINs | FROM and each JOIN target in order. |
+| `joins` | array | only with JOINs | Written JOINs and the existence tests ahead of them. |
+| `owner` | string | only in `metadata.locals` | Table or query that declares the local table. |
 
 `input.kind` is one of `source`, `table`, `query`, or `unknown`. Artifact v1 is
 single-file only and does not define multi-file relation ordering.
@@ -202,14 +206,76 @@ kind `table`, also in `$.metadata.definitions`, and reads the last one. A stage 
 `$rows$N`, `$groups$N` or `$windows$N`, where `N` is the name of the table or query, or its
 place in the file. Which queries have stages can change between releases.
 
+### Joined relations
+
+In a joined relation, `input` and `input_schema` describe the FROM target.
+Each `inputs` entry has a zero-based `ordinal`, resolved relation `name`,
+`kind`, row `binding`, `visible` flag, declared `schema` and `location`.
+The first location covers the FROM clause. The others cover the JOIN
+clause or existence test that introduced the input. Two bindings for the
+same table keep different ordinals.
+
+Each `joins` entry describes the step at its `location`.
+
+| Field | Meaning |
+|---|---|
+| `kind` | `inner`, `left`, `right`, `full`, `cross`, `semi` or `anti`. |
+| `source_input`, `target_input` | Earlier input and new input ordinals. The condition can also read other earlier inputs. |
+| `source_inferred` | Whether Pietto inferred the source input. |
+| `null_extends` | Input ordinals whose fields this step can fill with NULL on an unmatched row. |
+| `condition` | Expression summary with the direct field reads and their locations, or `null` for CROSS. |
+| `latest` | The time field leaf of an ASOF target, otherwise `null`. |
+
+A [WHERE existence test before a later JOIN](../language.md#boolean-existence-with-any)
+appears at that point as `semi` for `any` or `anti` for `not any`. Its
+target has the binder written in the test and `visible: false`. The test
+also counts toward `query.where.present`. These two kinds describe the
+test in metadata. Authors write the WHERE forms.
+
+For example, these two reads of `events.id` have the same relation and
+field but different input ordinals and qualifiers.
+
+```pietto
+shape Event:
+    id: Int
+    parent_id: Int
+
+source events: Event = postgres.table("events")
+
+query pairs:
+    from events
+    let parent = events
+    left join parent on events.parent_id == parent.id
+    select child_id = events.id, parent_id = parent.id
+```
+
+The output `child_id` reads input 0. The output `parent_id` reads input 1
+and is nullable because `null_extends` is `[1]`. The ON summary lists
+`events.parent_id` then `parent.id` and omits literal values. If a
+relationship call supplies the predicate, its field reads name the
+actual inputs and point to the call site.
+
+### Local relations
+
+Each [closed SELECT relation let](../language.md#typed-values-and-local-relations-in-a-single-file)
+appears once in `metadata.locals` as a relation of kind `table`. Its
+`location` covers the whole declaration. Identify a local by the pair
+of `owner` and `name`. Look up local inputs of a table or query in that
+table or query's scope, including reads from a sibling let declared later.
+The public definitions and top-level relations omit the local tables.
+Expression lets introduce no relation entry.
+
+JOINs, ordinary lets and recursive lets may appear together. An explicit
+set operation or VALUES body in the file keeps the previous refusal.
+Implicit model JOINs and grouping sets still give PIE-I1000 at the IR
+stage. Failures have no partial metadata.
+
 ### Recursive walks
 
 For [recursive relation lets](../language.md#recursive-relation-lets), ordinary
 `explain` lists each written walk once, even at depth zero or when its
 result is empty. `metadata.walks` is absent in files without a recursive
-let. An ordinary relation let, a written VALUES body or a set operation in
-the same file keeps the previous refusal. A user-written JOIN or grouping
-sets still cause an IR failure. The joins inside a walk are private.
+let. The joins inside a walk are private.
 
 | Field | Meaning |
 |---|---|
@@ -241,12 +307,18 @@ query reached:
             anchor 1
             step 1, 2
             step 2, 3
-    from walk
+    let nearby:
+        from walk
+        where distance > 0
+        select vertex, distance
+    from nearby
     select vertex, distance
 ```
 
-With the query saved as `walk.pietto`, `pietto explain walk.pietto --format json`
-includes this `metadata.walks` array.
+The filter in `nearby` drops the starting vertex. With the query saved as
+`walk.pietto`, `pietto explain walk.pietto --format json` lists `nearby` in
+`metadata.locals` with owner `reached` and input `walk`. It also includes
+this `metadata.walks` array.
 
 ```json
 [
@@ -389,6 +461,7 @@ Field leaves contain:
 | `field` | string | yes |
 | `qualifier` | array of strings | yes |
 | `location` | object or null | yes |
+| `input` | integer | only for a field resolved to a JOIN input |
 
 Basic lineage is limited to direct source relation and field provenance for
 direct field projections, normalized direct field leaves used by currently
@@ -396,7 +469,7 @@ supported bounded expressions, and normalized direct field leaves used by
 currently supported aggregate arguments.
 
 Artifact v1 excludes raw `SymbolId`, raw `FieldId`, AST identity, raw IR nodes,
-relationship traversal, JOIN lineage, multi-file lineage, graph lineage,
+relationship traversal, transitive JOIN lineage, multi-file lineage, graph lineage,
 physical database lineage, runtime lineage, connector secrets, and raw
 connector structures.
 
@@ -410,6 +483,8 @@ Artifact v1 is single-file only.
 | `definitions` | Single-file source/IR definition order. |
 | `sources` | Source definition order. |
 | `relations` | Table/query definition order. |
+| `locals` | Owner order, then written relation let order within the owner. |
+| `inputs`, `joins` | FROM first for inputs, then JOINs and existence tests in evaluation order. |
 | `walks` | Written relation let order, then vertex component order in each field list. |
 | `schema.fields` | Existing row-field order. |
 | `projections` | Projection order. |
@@ -436,8 +511,7 @@ the path is unavailable. Location objects must not fabricate `0:0` coordinates.
 Artifact v1 excludes:
 
 - relationship metadata;
-- relationship traversal, grain, fanout, optionality, cardinality, or JOIN
-  facts;
+- relationship traversal, grain, fanout, optionality and cardinality proofs;
 - SQL dialect or backend fields;
 - a global per-program `deferred` field;
 - connector secrets, connector arguments, connector configuration values, and
@@ -459,8 +533,9 @@ fail-closed metadata absence, or exposing excluded fields is breaking and
 requires a future Artifact schema version.
 
 Under the [pre-stable policy](compatibility-policy-v1.md#before-the-first-stable-release),
-`metadata.walks` is a specific addition for previously refused files with
-recursive lets. Other new top-level or nested fields require a parallel new
+`metadata.walks`, `metadata.locals`, local `owner`, relation `inputs` and
+`joins`, and the field leaf's `input` describe previously refused files
+with relation lets or JOINs. Other new top-level or nested fields require a parallel new
 Artifact schema version that a caller chooses under the
 [compatibility policy](compatibility-policy-v1.md#compatible-changes).
 

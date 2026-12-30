@@ -81,6 +81,8 @@ pub struct SemanticMetadataRelationInput {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SemanticMetadataFieldLeaf {
     pub relation: String,
+    /// The input occurrence, so two bindings of the same table remain distinct.
+    pub input: Option<i64>,
     pub field: String,
     pub qualifier: Vec<String>,
     pub location: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLocation>>,
@@ -155,11 +157,37 @@ pub struct SemanticMetadataQuery {
     pub limit: Option<std::sync::Arc<crate::_metadata::model::SemanticMetadataLimit>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataInput {
+    pub ordinal: i64,
+    pub name: String,
+    pub kind: String,
+    pub binding: String,
+    pub visible: bool,
+    pub schema: std::sync::Arc<SemanticMetadataSchema>,
+    pub location: Option<std::sync::Arc<SemanticMetadataLocation>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SemanticMetadataJoin {
+    pub kind: String,
+    pub source_input: i64,
+    pub target_input: i64,
+    pub source_inferred: bool,
+    pub null_extends: Vec<i64>,
+    pub condition: Option<std::sync::Arc<SemanticMetadataExpressionSummary>>,
+    pub latest: Option<std::sync::Arc<SemanticMetadataFieldLeaf>>,
+    pub location: Option<std::sync::Arc<SemanticMetadataLocation>>,
+}
+
 /// py: `_metadata/model.py:176`
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SemanticMetadataRelation {
+    pub owner: Option<String>,
     pub name: String,
     pub kind: String,
+    pub inputs: Vec<SemanticMetadataInput>,
+    pub joins: Vec<SemanticMetadataJoin>,
     pub input: std::sync::Arc<crate::_metadata::model::SemanticMetadataRelationInput>,
     pub input_schema: std::sync::Arc<crate::_metadata::model::SemanticMetadataSchema>,
     pub output_schema: std::sync::Arc<crate::_metadata::model::SemanticMetadataSchema>,
@@ -201,6 +229,7 @@ pub struct SemanticMetadataPayload {
     pub definitions: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataDefinition>>,
     pub sources: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataSource>>,
     pub relations: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataRelation>>,
+    pub locals: Vec<std::sync::Arc<SemanticMetadataRelation>>,
     pub types: Vec<std::sync::Arc<crate::_metadata::model::SemanticMetadataType>>,
     pub walks: Vec<SemanticMetadataWalk>,
 }

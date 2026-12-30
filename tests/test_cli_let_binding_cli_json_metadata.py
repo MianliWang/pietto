@@ -547,15 +547,332 @@ def test_walk_explain_maps_group_aggregate_and_order_reads(
     assert argument["field_leaves"][0]["relation"] == "walk"
 
 
+def test_table_distances_and_local_reads_hide_every_walk_layer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = _WALK.replace("all limit 2 as paths", "distinct as distances")
+    path = _write_source(
+        tmp_path,
+        "distance.pietto",
+        body
+        + """    let local:
+        from orders
+        select id
+    from local
+    left join walk on local.id == walk.vertex_2
+    select local.id, walk.distance
+""",
+    )
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    result = capsys.readouterr()
+    metadata = json.loads(result.out)["metadata"]
+    (walk,) = metadata["walks"]
+    assert (walk["quantifier"], walk["limit"], walk["output"]) == (
+        "distinct",
+        None,
+        "distances",
+    )
+    (relation,) = metadata["relations"]
+    assert [i["name"] for i in relation["inputs"]] == ["local", "walk"]
+    fields = relation["inputs"][1]["schema"]["fields"]
+    assert [f["name"] for f in fields] == ["vertex_1", "vertex_2", "distance"]
+    (local,) = metadata["locals"]
+    assert local["name"] == "local" and local["owner"] == "visits"
+    assert cli.main(["explain", str(path)]) == 0
+    text = capsys.readouterr().out
+    assert "visits.local (table)" in text
+    assert "visits.walk: union distinct output=distances" in text
+    for hidden in ("$let", "$walk", "bucket"):
+        assert hidden not in text and hidden not in result.out
+
+
+def test_local_joins_trace_walk_and_source_reads_without_exposing_the_expansion(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write_source(
+        tmp_path,
+        "combined.pietto",
+        _WALK
+        + """    let chosen:
+        from walk
+        inner join orders on walk.vertex_2 == orders.id
+        select walk.vertex_1, orders.amount
+    from chosen
+    select vertex_1, amount
+
+table repeated:
+    let chosen:
+        from later
+        select id
+    let later:
+        from orders
+        select id
+    from chosen
+    select id
+""",
+    )
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    out = capsys.readouterr()
+    assert out.err == "" and "$let" not in out.out and "$walk" not in out.out
+    metadata = json.loads(out.out)["metadata"]
+    assert tuple(metadata) == (*METADATA_KEYS, "walks", "locals")
+    assert [r["name"] for r in metadata["relations"]] == ["visits", "repeated"]
+    assert [(r["owner"], r["name"]) for r in metadata["locals"]] == [
+        ("visits", "chosen"),
+        ("repeated", "chosen"),
+        ("repeated", "later"),
+    ]
+    assert [r["input"]["name"] for r in metadata["locals"]] == [
+        "walk",
+        "later",
+        "orders",
+    ]
+    chosen = metadata["locals"][0]
+    assert chosen["location"]["line"] == 12
+    assert [(i["kind"], i["name"]) for i in chosen["inputs"]] == [
+        ("table", "walk"),
+        ("source", "orders"),
+    ]
+    join = chosen["joins"][0]
+    assert (join["kind"], join["location"]["line"], join["location"]["column"]) == (
+        "inner",
+        14,
+        9,
+    )
+    assert [r["input"] for r in metadata["relations"]] == [
+        {"name": "chosen", "kind": "table"},
+        {"name": "chosen", "kind": "table"},
+    ]
+    assert cli.main(["explain", "--lineage", str(path), "--format=json"]) == 0
+    traced = json.loads(capsys.readouterr().out)["relations"]
+    vertex, amount = traced[0]["outputs"]
+    (value,) = vertex["values"]
+    assert (value["leaf"]["source"], value["leaf"]["field"]) == ("orders", "status")
+    assert [(h["name"], h["location"]["line"]) for h in value["hops"]] == [
+        ("chosen", 17),
+        ("walk", 15),
+    ]
+    assert amount["values"][0]["leaf"]["field"] == "amount"
+    assert traced[1]["outputs"][0]["values"][0]["leaf"]["field"] == "id"
+
+
+def test_plain_select_let_has_its_own_body_and_source_location(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = """query report:
+    let prepared:
+        from orders
+        select total = amount + tax
+    from prepared
+    select total
+"""
+    path = _write_source(tmp_path, "prepared.pietto", source)
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    metadata = json.loads(capsys.readouterr().out)["metadata"]
+    assert tuple(metadata) == (*METADATA_KEYS, "locals")
+    (relation,) = metadata["relations"]
+    (local,) = metadata["locals"]
+    assert (local["owner"], local["name"], local["kind"]) == (
+        "report",
+        "prepared",
+        "table",
+    )
+    assert (local["location"]["line"], local["location"]["end_line"]) == (8, 10)
+    assert relation["input_schema"] == local["output_schema"]
+    assert "inputs" not in local and "joins" not in local
+    assert [read["field"] for read in local["lineage"][0]["field_leaves"]] == [
+        "amount",
+        "tax",
+    ]
+    (leaf,) = relation["lineage"][0]["field_leaves"]
+    assert (leaf["relation"], leaf["field"]) == ("prepared", "total")
+    assert "input" not in leaf
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "at"),
+    [
+        (
+            "    let orders:\n        from orders\n        select id\n"
+            "    from orders\n    select id\n",
+            "PIE-S2001",
+            (8, 5),
+        ),
+        (
+            "    let prepared:\n        from later\n        select id\n"
+            "    let later:\n        from prepared\n        select id\n"
+            "    from prepared\n    select id\n",
+            "PIE-S2302",
+            (12, 9),
+        ),
+        (
+            "    let chosen:\n        from orders\n        select id\n"
+            "    from chosen\n    inner join orders on chosen.bad == orders.id\n"
+            "    select chosen.id\n",
+            "PIE-S2335",
+            (12, 26),
+        ),
+        (
+            "    let chosen:\n        from orders\n        select id\n"
+            "    from chosen\n    where any(x.id == chosen.id for x in orders)\n"
+            "    select id\n",
+            "PIE-S2334",
+            (12, 11),
+        ),
+    ],
+)
+def test_let_explain_locates_invalid_uses_before_describing_locals(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    body: str,
+    code: str,
+    at: tuple[int, int],
+) -> None:
+    path = _write_source(tmp_path, "invalid.pietto", "query report:\n" + body)
+    assert cli.main(["explain", str(path), "--format=json"]) == 1
+    result = capsys.readouterr()
+    assert "$let" not in result.out and result.err == ""
+    failure = json.loads(result.out)
+    assert "metadata" not in failure and failure["error"]["stage"] == "semantic"
+    (diagnostic,) = failure["diagnostics"]
+    assert diagnostic["code"] == code
+    place = diagnostic["location"]
+    assert (place["line"], place["column"]) == at
+
+
+def test_join_filters_keep_each_existence_binder_at_its_test(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = """query report:
+    from orders
+    let old = orders
+    where any(x.id == orders.id for x in orders) and not any(x.tax == orders.id for x in orders)
+    inner join old on old.amount == orders.amount
+    select orders.id
+"""
+    path = _write_source(tmp_path, "filters.pietto", source)
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    result = capsys.readouterr()
+    assert "_pietto_any_" not in result.out
+    (relation,) = json.loads(result.out)["metadata"]["relations"]
+    assert relation["query"]["where"]["present"]
+    assert [(i["binding"], i["visible"]) for i in relation["inputs"]] == [
+        ("orders", True),
+        ("x", False),
+        ("x", False),
+        ("old", True),
+    ]
+    semi, anti, final = relation["joins"]
+    assert [j["kind"] for j in (semi, anti, final)] == ["semi", "anti", "inner"]
+    for join, ordinal in ((semi, 1), (anti, 2)):
+        leaf = join["condition"]["field_leaves"][0]
+        assert (leaf["input"], leaf["qualifier"]) == (ordinal, ["x"])
+        assert join["location"]["line"] == 10
+    assert semi["location"]["column"] < anti["location"]["column"]
+    assert cli.main(["explain", str(path)]) == 0
+    text = capsys.readouterr().out
+    assert "_pietto_any_" not in text
+    assert "semi join 0 -> 1 at 10:11: reads=x:orders.id" in text
+    assert "anti join 0 -> 2 at 10:54: reads=x:orders.tax" in text
+
+
+@pytest.mark.parametrize(
+    ("kind", "extends"),
+    [("inner", []), ("left", [1]), ("right", [0]), ("full", [0, 1]), ("cross", [])],
+)
+def test_join_metadata_distinguishes_bindings_and_null_extended_inputs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    extends: list[int],
+) -> None:
+    on = (
+        ""
+        if kind == "cross"
+        else ' on orders.id == peer.id and peer.status != "hidden"'
+    )
+    path = _write_source(
+        tmp_path,
+        "self.pietto",
+        "query peers:\n    from orders\n    let peer = orders\n"
+        f"    {kind} join peer{on}\n    select lhs = orders.id, rhs = peer.id\n",
+        SOURCE_PREFIX.replace('"orders"', '"private_table"'),
+    )
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    result = capsys.readouterr()
+    assert result.err == ""
+    metadata = json.loads(result.out)["metadata"]
+    assert tuple(metadata) == METADATA_KEYS
+    (relation,) = metadata["relations"]
+    assert [(i["ordinal"], i["binding"], i["visible"]) for i in relation["inputs"]] == [
+        (0, "orders", True),
+        (1, "peer", True),
+    ]
+    for item in relation["inputs"]:
+        assert item["name"] == "orders" and item["schema"] == relation["input_schema"]
+    (join,) = relation["joins"]
+    assert (join["kind"], join["source_input"], join["target_input"]) == (kind, 0, 1)
+    origin, target = relation["inputs"]
+    assert (origin["location"]["line"], origin["location"]["column"]) == (8, 5)
+    assert target["location"] == join["location"]
+    assert join["null_extends"] == extends and join["latest"] is None
+    if kind == "cross":
+        assert join["condition"] is None
+    else:
+        reads = join["condition"]["field_leaves"]
+        assert [(r["input"], r["field"]) for r in reads] == [
+            (0, "id"),
+            (1, "id"),
+            (1, "status"),
+        ]
+        assert all(r["location"]["line"] == 10 for r in reads)
+    for i, output in enumerate(relation["lineage"]):
+        (leaf,) = output["field_leaves"]
+        assert (leaf["relation"], leaf["input"], leaf["field"]) == ("orders", i, "id")
+        assert leaf["location"]["line"] == 11
+        assert leaf["qualifier"] == [relation["inputs"][i]["binding"]]
+        nullable = "nullable" if i in extends else "non_null"
+        assert relation["output_schema"]["fields"][i]["nullability"] == nullable
+    assert cli.main(["explain", str(path)]) == 0
+    text = capsys.readouterr().out
+    assert "input 1: orders (source) as peer" in text
+    assert f"{kind} join 0 -> 1 at 10:5" in text
+    for private in ("hidden", "private_table"):
+        assert private not in result.out and private not in text
+
+
+def test_asof_explain_locates_the_latest_matching_column(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = """shape Rate:
+    day: Date
+    shop: Int
+    price: Int
+    rate_key = unique(shop, day)
+source rates: Rate = postgres.table("rates")
+query latest:
+    from rates
+    let earlier = rates
+    asof left join earlier on rates.shop == earlier.shop and rates.day >= earlier.day
+    select rates.day, earlier.price
+"""
+    path = _write_text(tmp_path, "latest.pietto", source)
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    (relation,) = json.loads(capsys.readouterr().out)["metadata"]["relations"]
+    (join,) = relation["joins"]
+    latest = join["latest"]
+    assert (join["kind"], latest["input"], latest["field"]) == ("left", 1, "day")
+    assert latest["qualifier"] == ["earlier"]
+    at = latest["location"]
+    assert at["line"] == 10
+    assert (
+        source.splitlines()[9][at["column"] - 1 : at["end_column"] - 1] == "earlier.day"
+    )
+
+
 @pytest.mark.parametrize(
     ("body", "stage", "expected"),
     [
-        (
-            "    from walk\n    inner join orders on walk.vertex_2 == orders.id\n"
-            "    select walk.vertex_1\n",
-            "ir",
-            [("PIE-I1000", 7, 1)],
-        ),
         (
             "    from walk\n    group by rollup(vertex_1)\n"
             "    select vertex_1, n = count()\n",
@@ -564,9 +881,9 @@ def test_walk_explain_maps_group_aggregate_and_order_reads(
         ),
         (
             "    let other:\n        from walk\n        select vertex_1\n"
-            "    from other\n    select vertex_1\n",
+            "    from walk\n    select vertex_1\n",
             "semantic",
-            [("PIE-S2345", 8, 5), ("PIE-S2345", 12, 5)],
+            [("PIE-S2359", 12, 5)],
         ),
         (
             "    from walk\n    select vertex_1\n"

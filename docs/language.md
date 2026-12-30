@@ -448,10 +448,11 @@ JOIN availability still depends on its actual inputs, condition and target;
 parsing a form is not a promise that every combination emits. Single-file
 `check` and both PostgreSQL and MySQL `emit-sql` support these JOINs within the
 [single-file JOIN limits](#single-file-joins). Single-file
-`explain` refuses each JOIN relation with PIE-I1000 at stage `ir`: Semantic
-Metadata Artifact v1 describes one input per relation. It refuses a query with
-[subtotals](#subtotals-and-totals) in the same way. Its JSON envelope stays
-unchanged. Single-file `check` and PostgreSQL emission also accept
+`explain` describes [the inputs of each written JOIN](spec/semantic-metadata-artifact-v1.md#joined-relations),
+including two bindings of the same table, the condition's field reads and
+which inputs may gain NULLs. A JOIN introduced by a model path or a query with
+[subtotals](#subtotals-and-totals) still gives PIE-I1000 at stage `ir`.
+Single-file `check` and PostgreSQL emission also accept
 [typed VALUES and local relations](#typed-values-and-local-relations-in-a-single-file).
 
 Single-file SQL emits each table and query as its own statement. A statement
@@ -7551,9 +7552,9 @@ diagnostic at the same let.
 
 For a single file, use `check` and `emit-sql` as usual. Plain `explain`
 describes the [authored walks](spec/semantic-metadata-artifact-v1.md#recursive-walks)
-in `metadata.walks` when every relation let is recursive and the file
-otherwise fits that command. Separate JOIN, set operation, VALUES and
-grouping sets restrictions still apply. To trace which columns supply
+in `metadata.walks`, even beside ordinary SELECT lets and JOINs.
+The set operation, VALUES and grouping sets restrictions still apply.
+To trace which columns supply
 the vertices and control the walk, use [`explain --lineage`](spec/lineage-v1.md).
 
 Literal graphs work on the same file and project targets as table walks.
@@ -7627,10 +7628,12 @@ including its local bodies, gives PIE-S2334. This holds for both `lines` and
 `orders.lines`. A separate declaration without local relations can still use these tests. Mixing
 these blocks with `capture`, query parameters or other
 project-only syntax keeps the original refusals for the whole file.
-Single-file `explain` and schema-version-1 projects keep PIE-S2345 for
-an ordinary local relation and PIE-S2347 for a VALUES body. See
-[recursive lets](#checking-and-inspecting-a-walk) for the single-file
-`explain` exception.
+Single-file `explain` lists [SELECT lets](spec/semantic-metadata-artifact-v1.md#local-relations)
+in `metadata.locals` with the name of the containing table or query, and
+[recursive lets](#checking-and-inspecting-a-walk) in `metadata.walks`.
+An explicit VALUES body or set operation in the file still prevents this
+form of `explain`. Schema-version-1 projects keep PIE-S2345 for a local
+relation and PIE-S2347 for a VALUES body.
 
 ### Relation blocks in projects
 

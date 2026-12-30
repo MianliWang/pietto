@@ -17,7 +17,7 @@ FAMILIES = {
         "Relation let declarations are available only in "
         "EXPLICIT_MODULES projects (schema version 2).",
         "query q:\n    let l:\n        from rows\n        select:\n"
-        "            id\n    from l\n    select:\n        id\n",
+        "            id\n    union all l, l\n",
         (2, 5, 5, 15),
     ),
     "query_parameter": (
@@ -159,7 +159,7 @@ def test_each_family_reports_its_own_code_at_its_authored_span(
     tmp_path: Path, code: str, message: str, source: str, span: tuple[int, ...]
 ) -> None:
     if code in ("PIE-S2345", "PIE-S2347"):
-        # The metadata artifact has no representation of these bodies.
+        # A written set or VALUES body still keeps its pre-admission diagnosis.
         path = cli.source(tmp_path, source)
         run = cli.run("explain", path.name, "--format", "json", cwd=tmp_path)
         (diagnostic,) = run.json["diagnostics"]

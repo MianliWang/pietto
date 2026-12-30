@@ -29,8 +29,9 @@ are kept alpha ([alpha surfaces](compatibility-policy-v1.md#alpha-surfaces)):
 a `0.2.x` release may add members, roles, transforms, hop kinds, `unknown`
 reasons and proofs, and each change is listed in the release notes. The
 [Semantic Metadata Artifact v1](semantic-metadata-artifact-v1.md) of
-`explain` without `--lineage` stays frozen; single-file `explain` still
-refuses JOIN relations there (`PIE-I1000`) and points here.
+`explain` without `--lineage` describes the inputs and direct field reads
+of written JOINs and local tables. Use `--lineage` to follow value and row
+dependencies through them to their sources.
 
 ## Scope and exit codes
 

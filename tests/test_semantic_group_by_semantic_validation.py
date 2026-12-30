@@ -541,7 +541,7 @@ def _read_json(capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
 
 @pytest.mark.parametrize("use_let", [False, True])
 def test_join_group_keys_keep_self_join_occurrences_distinct(
-    tmp_path: Path, use_let: bool
+    tmp_path: Path, use_let: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
     source = (
         SOURCE_PREFIX + "query grouped_orders:\n"
@@ -562,8 +562,14 @@ def test_join_group_keys_keep_self_join_occurrences_distinct(
     result = check(source)
 
     assert result.diagnostics == ()
-    # Single-file explain does not describe JOIN relations (PIE-I1000): the
-    # two occurrences of `status` stay two keys in the emitted SQL.
+    path = _write(tmp_path, "peers.pietto", source)
+    assert cli.main(["explain", str(path), "--format", "json"]) == 0
+    (relation,) = json.loads(capsys.readouterr().out)["metadata"]["relations"]
+    keys = relation["query"]["group_keys"]
+    assert [(k["input"], k["relation"], k["field"]) for k in keys] == [
+        (0, "orders", "status"),
+        (1, "orders", "status"),
+    ]
     emitted = emit_sql(tmp_path, source, "postgres")
     assert emitted.code == 0, emitted
     assert (

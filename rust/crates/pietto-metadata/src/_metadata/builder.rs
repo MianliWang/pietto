@@ -9,8 +9,8 @@ use indexmap::IndexSet;
 use pietto_ast::ast_nodes::{Ast, Definition, Id, Script};
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath, source_path};
 use pietto_ir::ir::model::{
-    DefinitionIR, ExpressionIR, FieldId, FieldRefIR, OrderItemIR, ProjectionIR, RelationIR,
-    RelationKindIR, RowSchemaIR, ScriptIR, SourceIR, TypeKindIR, TypeRefIR,
+    DefinitionIR, ExpressionIR, FieldId, FieldRefIR, JoinKindIR, OrderItemIR, ProjectionIR,
+    RelationIR, RelationKindIR, RowSchemaIR, ScriptIR, SourceIR, TypeKindIR, TypeRefIR,
 };
 use pietto_semantic::semantic::model::SemanticResult;
 use pietto_semantic::semantic::source_connectors::{FILE_SET, FILE_VALUES};
@@ -20,11 +20,12 @@ use crate::_metadata::model::{
     SEMANTIC_METADATA_ARTIFACT_NAME, SEMANTIC_METADATA_COMMAND, SEMANTIC_METADATA_SCHEMA_VERSION,
     SemanticMetadataAggregate, SemanticMetadataArtifact, SemanticMetadataClausePresence,
     SemanticMetadataDefinition, SemanticMetadataExpressionSummary, SemanticMetadataField,
-    SemanticMetadataFieldLeaf, SemanticMetadataLimit, SemanticMetadataLineage,
-    SemanticMetadataLocation, SemanticMetadataOrderBy, SemanticMetadataPayload,
-    SemanticMetadataProjection, SemanticMetadataQuery, SemanticMetadataRelation,
-    SemanticMetadataRelationInput, SemanticMetadataSchema, SemanticMetadataSource,
-    SemanticMetadataSourceIdentity, SemanticMetadataType, SemanticMetadataWalk,
+    SemanticMetadataFieldLeaf, SemanticMetadataInput, SemanticMetadataJoin, SemanticMetadataLimit,
+    SemanticMetadataLineage, SemanticMetadataLocation, SemanticMetadataOrderBy,
+    SemanticMetadataPayload, SemanticMetadataProjection, SemanticMetadataQuery,
+    SemanticMetadataRelation, SemanticMetadataRelationInput, SemanticMetadataSchema,
+    SemanticMetadataSource, SemanticMetadataSourceIdentity, SemanticMetadataType,
+    SemanticMetadataWalk,
 };
 use crate::py::SpanOrSourceSpan;
 
@@ -49,10 +50,12 @@ fn value_error(message: String) -> PyError {
     }
 }
 
-/// Names keyed by the resolved private symbol. Two declarations may use the same local name.
+/// Written names of resolved private relations and existence-test bindings.
 #[derive(Default)]
-pub struct RecursiveLets {
+pub struct LocalRelations {
     pub names: BTreeMap<String, String>,
+    /// Only authored SELECT lets have a public relation body. Walks have their own summary.
+    pub owners: BTreeMap<String, String>,
     pub walks: Vec<SemanticMetadataWalk>,
 }
 
@@ -68,14 +71,14 @@ pub fn build_semantic_metadata_artifact(
     semantic_result: &SemanticResult,
     ir: &ScriptIR,
     diagnostics: &[Arc<Diagnostic>],
-    recursive: RecursiveLets,
+    local: LocalRelations,
 ) -> Result<Arc<SemanticMetadataArtifact>, PyError> {
     let all_diagnostics = diagnostics.to_vec();
     _require_success(&all_diagnostics)?;
     _require_success(&semantic_result.diagnostics)?;
 
     let source_path = source_path(path);
-    let mut private: BTreeSet<_> = recursive.names.keys().collect();
+    let mut private: BTreeSet<_> = local.names.keys().collect();
     let sources: Vec<_> = ir
         .definitions
         .iter()
@@ -94,9 +97,12 @@ pub fn build_semantic_metadata_artifact(
         .definitions
         .iter()
         .filter_map(|definition| match definition {
-            DefinitionIR::RelationIR(relation) if !private.contains(&relation.name) => Some(
-                _relation_metadata(relation, &ir.definitions, &recursive.names),
-            ),
+            DefinitionIR::RelationIR(relation)
+                if !private.contains(&relation.name)
+                    || local.owners.contains_key(&relation.name) =>
+            {
+                Some(_relation_metadata(relation, &ir.definitions, &local))
+            }
             _ => None,
         })
         .collect();
@@ -108,6 +114,7 @@ pub fn build_semantic_metadata_artifact(
         .collect::<Result<Vec<_>, _>>()?;
     definitions.retain(|definition| !private.contains(&definition.name));
     let types = _collect_types(&sources, &relations);
+    let (locals, relations) = relations.into_iter().partition(|item| item.owner.is_some());
     let payload = SemanticMetadataPayload {
         source: Arc::new(SemanticMetadataSourceIdentity {
             path: source_path.clone(),
@@ -115,8 +122,9 @@ pub fn build_semantic_metadata_artifact(
         definitions,
         sources,
         relations,
+        locals,
         types,
-        walks: recursive.walks,
+        walks: local.walks,
     };
     Ok(Arc::new(SemanticMetadataArtifact {
         artifact: SEMANTIC_METADATA_ARTIFACT_NAME.to_owned(),
@@ -205,18 +213,54 @@ pub fn _source_metadata(source: &SourceIR) -> Arc<SemanticMetadataSource> {
 pub fn _relation_metadata(
     relation: &RelationIR,
     definitions: &[DefinitionIR],
-    names: &BTreeMap<String, String>,
+    local: &LocalRelations,
 ) -> Arc<SemanticMetadataRelation> {
+    let names = &local.names;
+    let owner = local.owners.get(&relation.name).cloned();
+    let display = |name: &String| names.get(name).unwrap_or(name).clone();
     let target = &relation.source.target.name;
-    let local = names.get(target);
-    let source_definition = _find_definition(
-        definitions,
-        if local.is_some() {
-            target
-        } else {
-            &relation.source.name
-        },
-    );
+    let source = if owner.is_some() || !relation.joins.is_empty() || names.contains_key(target) {
+        target
+    } else {
+        &relation.source.name
+    };
+    let source_definition = _find_definition(definitions, source);
+    let inputs = relation
+        .inputs
+        .iter()
+        .map(|item| {
+            let definition = _find_definition(definitions, &item.target.name);
+            SemanticMetadataInput {
+                ordinal: item.ordinal,
+                name: display(&item.target.name),
+                kind: _input_kind(definition).to_owned(),
+                binding: display(&item.binding),
+                visible: item.visible,
+                schema: _input_schema(definition),
+                location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&item.span))),
+            }
+        })
+        .collect();
+    let joins = relation
+        .joins
+        .iter()
+        .map(|join| SemanticMetadataJoin {
+            kind: join.kind.value().to_owned(),
+            source_input: join.source_input,
+            target_input: join.target_input,
+            source_inferred: join.source_inferred,
+            null_extends: join.null_extends.clone(),
+            condition: join
+                .condition
+                .as_ref()
+                .map(|value| _expression_summary(value, names)),
+            latest: join
+                .latest
+                .as_ref()
+                .and_then(|field| _field_leaf(field, None, names)),
+            location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&join.span))),
+        })
+        .collect();
     let projections: Vec<_> = relation
         .projections
         .iter()
@@ -232,10 +276,13 @@ pub fn _relation_metadata(
         })
         .collect();
     Arc::new(SemanticMetadataRelation {
-        name: relation.name.clone(),
+        owner,
+        name: display(&relation.name),
         kind: relation.kind.value().to_owned(),
+        inputs,
+        joins,
         input: Arc::new(SemanticMetadataRelationInput {
-            name: local.unwrap_or(&relation.source.name).clone(),
+            name: display(source),
             kind: _input_kind(source_definition).to_owned(),
         }),
         input_schema: _input_schema(source_definition),
@@ -360,7 +407,11 @@ pub fn _query_metadata(
 ) -> Arc<SemanticMetadataQuery> {
     Arc::new(SemanticMetadataQuery {
         r#where: Arc::new(SemanticMetadataClausePresence {
-            present: relation.filter.is_some(),
+            present: relation.filter.is_some()
+                || relation
+                    .joins
+                    .iter()
+                    .any(|join| matches!(join.kind, JoinKindIR::Semi | JoinKindIR::Anti)),
         }),
         group_keys: relation
             .group_keys
@@ -514,12 +565,17 @@ pub fn _field_leaf(
         },
     };
     Some(Arc::new(SemanticMetadataFieldLeaf {
+        input: expression.field.as_ref().and_then(|field| field.input),
         relation: names
             .get(relation)
             .map_or(relation, String::as_str)
             .to_owned(),
         field: field.clone(),
-        qualifier: expression.qualifier.clone(),
+        qualifier: expression
+            .qualifier
+            .iter()
+            .map(|q| names.get(q).unwrap_or(q).clone())
+            .collect(),
         location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&expression.span))),
     }))
 }
@@ -621,6 +677,16 @@ pub fn _iter_types(
     }
     for relation in relations {
         out.extend(_schema_types(&relation.input_schema));
+        for input in relation.inputs.iter().skip(1) {
+            out.extend(_schema_types(&input.schema));
+        }
+        for condition in relation
+            .joins
+            .iter()
+            .filter_map(|join| join.condition.as_ref())
+        {
+            out.extend(condition.r#type.clone());
+        }
         out.extend(_schema_types(&relation.output_schema));
         for projection in &relation.projections {
             out.extend(projection.r#type.clone());

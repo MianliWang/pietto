@@ -237,27 +237,38 @@ fn invariant_reporting_keeps_join_free_relations_and_other_errors() {
     ));
 }
 
-/// py: `test_explain_is_refused_at_each_join_relation_in_definition_order`.
 #[test]
-fn explain_is_refused_at_each_join_relation_in_definition_order() {
+fn explain_needs_a_written_clause_for_every_join() {
     let record = records()
         .into_iter()
         .find(|record| lookup(record, "explain").is_some())
         .unwrap();
     let script = Arc::new(dec_ScriptIR(get(&record, "explain")));
+    let mut written = std::collections::BTreeSet::new();
+    let mut locations = Vec::new();
+    for definition in &script.definitions {
+        if let pietto_ir::ir::model::DefinitionIR::RelationIR(relation) = definition
+            && !relation.joins.is_empty()
+        {
+            locations.push((relation.span.line, relation.span.column));
+            written.extend(
+                relation
+                    .joins
+                    .iter()
+                    .map(|join| (join.span.line, join.span.column)),
+            );
+        }
+    }
+    assert!(!written.is_empty());
+    let rejected = join_explain_diagnostics(&script, &Default::default(), &Default::default());
     assert_eq!(
-        diagnostics_text(&join_explain_diagnostics(&script, &Default::default())),
-        oracle_diagnostics_text(get(&record, "diagnostics"))
+        rejected
+            .iter()
+            .map(|d| (d.location.line, d.location.column))
+            .collect::<Vec<_>>(),
+        locations
     );
-    let mut join_free = (*script).clone();
-    join_free.definitions.truncate(1);
-    assert_eq!(
-        diagnostics_text(&join_explain_diagnostics(
-            &Arc::new(join_free),
-            &Default::default()
-        )),
-        oracle_diagnostics_text(get(&record, "join_free"))
-    );
+    assert!(join_explain_diagnostics(&script, &Default::default(), &written).is_empty());
 }
 
 /// py: `test_facts_that_do_not_describe_the_join_clauses_fail_at_the_first_join`, over the

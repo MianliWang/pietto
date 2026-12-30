@@ -259,7 +259,11 @@ SHOWS: dict[str, str] = {
     "RG-TOOLS-2": r"--kind \{check\}",
     "RG-TOOLS-2-PROJECT": r"choose from table, query, check",
     "RG-TOOLS-3": r"openlineage",
-    "RG-TOOLS-4": r"use explain --lineage to see their column lineage",
+    "RG-TOOLS-4": (
+        r'\Aexit 0\n.*(?:"inputs": \[\{"ordinal": 0, .*"joins": \[\{"kind": "[a-z]+", '
+        r'"source_input": 0, "target_input": 1, '
+        r"|    input 0: .*    [a-z]+ join 0 -> 1 at \d+:\d+: )"
+    ),
     "RG-TOOLS-7": r"\Aexit 0\n.*reads: ",
     "RG-TOOLS-8": r"PIE-P1000",
     "RG-TOOLS-9": r"PIE-S2006",

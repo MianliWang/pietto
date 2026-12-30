@@ -96,6 +96,12 @@ pub fn render_semantic_metadata_text(artifact: &SemanticMetadataArtifact) -> pyv
             }
         }
     }
+    if !metadata.locals.is_empty() {
+        lines.push("locals:".to_owned());
+        for local in &metadata.locals {
+            lines.extend(_relation_lines(local));
+        }
+    }
     let path = artifact.path.clone().unwrap_or_else(|| "null".into());
     pyvalue::pycat!(
         lines[..3].join("\n"),
@@ -127,14 +133,52 @@ pub fn _source_lines(source: &SemanticMetadataSource) -> Vec<String> {
 
 /// py: `_metadata/text.py:77`
 pub fn _relation_lines(relation: &SemanticMetadataRelation) -> Vec<String> {
+    let name = relation.owner.as_ref().map_or_else(
+        || relation.name.clone(),
+        |owner| format!("{owner}.{}", relation.name),
+    );
     let mut lines = vec![
-        format!("  - {} ({})", relation.name, relation.kind),
+        format!("  - {name} ({})", relation.kind),
         format!(
             "    input: {} ({})",
             relation.input.name, relation.input.kind
         ),
-        "    output fields:".to_owned(),
     ];
+    for input in &relation.inputs {
+        lines.push(format!(
+            "    input {}: {} ({}) as {} visible={}",
+            input.ordinal,
+            input.name,
+            input.kind,
+            input.binding,
+            _present(input.visible)
+        ));
+    }
+    for join in &relation.joins {
+        let condition = join
+            .condition
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), |item| _leaf_list(&item.field_leaves));
+        let latest = join
+            .latest
+            .as_ref()
+            .map_or_else(String::new, |item| format!(" latest={}", _leaf_label(item)));
+        let location = join
+            .location
+            .as_ref()
+            .map_or_else(String::new, |at| format!(" at {}:{}", at.line, at.column));
+        lines.push(format!(
+            "    {} join {} -> {}{}: reads={}{} null_extends={:?}",
+            join.kind,
+            join.source_input,
+            join.target_input,
+            location,
+            condition,
+            latest,
+            join.null_extends,
+        ));
+    }
+    lines.push("    output fields:".to_owned());
     field_lines(&relation.output_schema.fields, &mut lines);
 
     let query = &relation.query;

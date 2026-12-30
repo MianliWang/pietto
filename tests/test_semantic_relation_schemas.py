@@ -384,11 +384,24 @@ def test_join_target_projection_types_propagate_through_forward_dependencies(
     )
 
     assert analysis(source).diagnostics == ()
-    # Single-file explain describes no JOIN relation; the project column view does.
+    path = tmp_path / "main.pietto"
+    path.write_text(source, encoding="utf-8")
+    assert cli.main(["explain", str(path), "--format", "json"]) == 0
+    metadata = json.loads(capsys.readouterr().out)["metadata"]
+    by_name = {relation["name"]: relation for relation in metadata["relations"]}
+    matched = by_name["matched_users"]
+    peer = matched["inputs"][1]
+    assert (peer["name"], peer["binding"], peer["kind"]) == (
+        "named_users",
+        "peer",
+        "table",
+    )
+    assert peer["schema"] == by_name["named_users"]["output_schema"]
+    (address,) = matched["output_schema"]["fields"]
+    assert (address["type"]["name"], address["nullability"]) == ("Text", "nullable")
     (tmp_path / "pietto.toml").write_text(
         'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
     )
-    (tmp_path / "main.pietto").write_text(source, encoding="utf-8")
     assert cli.main(["explain", "--project", str(tmp_path), "--format", "json"]) == 0
     columns = {
         relation["name"]: {

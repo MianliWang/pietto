@@ -35,10 +35,15 @@ use super::project_total_order::written_keys;
 use super::project_values::{_diagnostic, ProjectValuesRelation};
 use crate::py::TableDefOrQueryDefOrSetRelationDefOrValuesRelationDef as View;
 
+pub struct FileLocal {
+    pub owner: Id<BlockRelationDef>,
+    pub name: String,
+}
+
 pub struct FileRelations {
     pub script: Id<Script>,
-    /// Private relation symbol to the author's block-local name.
-    pub locals: BTreeMap<String, String>,
+    /// Private relation symbol to the declaration that owns the local name.
+    pub locals: BTreeMap<String, FileLocal>,
     /// Private symbols assigned to the parser's intermediate walk relations.
     pub walk_layers: BTreeSet<String>,
     pub values: BTreeMap<String, Arc<ProjectValuesRelation>>,
@@ -86,7 +91,7 @@ impl FileRelations {
                     s = s.replace(&format!("{}set${name}", self.prefix), name);
                 }
                 for (name, local) in self.locals.iter().rev() {
-                    s = s.replace(name, local);
+                    s = s.replace(name, &local.name);
                 }
                 *text = s.into();
             }
@@ -217,7 +222,13 @@ pub fn lower_file_relations(
             }
             let display = recursive_let_owner(ast, &block, &node.span)
                 .map_or(node.name, |owner| owner.name.clone());
-            result.locals.insert(symbol.clone(), display);
+            result.locals.insert(
+                symbol.clone(),
+                FileLocal {
+                    owner: id,
+                    name: display,
+                },
+            );
             let body = bind_locals(ast, node.body, &scope, &block);
             let view = _relation_block_view(
                 ast,

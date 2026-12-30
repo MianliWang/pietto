@@ -6,7 +6,6 @@ and in an explicit-module project through ``compile_sql``,
 ``explain --project``, ``compile_query`` and ``export_bundle`` for PostgreSQL,
 and also for MySQL in the narrow, decimal and time profiles, and for DuckDB in
 the last two and SQLite in the last, whose check here exports no bundle. Every route must accept the case,
-except that single-file ``explain`` describes no JOIN relation (PIE-I1000),
 and each route that reports result columns must report the oracle's names,
 types and nullability. A failure names the seed, the profile and the module,
 which reproduce it on every supported Python.
@@ -94,16 +93,7 @@ def observe(case: forms.Case, root: Path) -> list[str]:
             for r in report.get("metadata", {}).get("relations", ())
             if r["name"] == "q"
         ]
-        # Single-file explain describes no JOIN relation (PIE-I1000).
-        if case.form == "join":
-            errors = [
-                d["code"] for d in report["diagnostics"] if d["severity"] == "error"
-            ]
-            if code != 1 or errors != ["PIE-I1000"]:
-                problems.append(
-                    f"explain {target}: exit {code}, {report['diagnostics']}"
-                )
-        elif code != 0 or len(relations) != 1:
+        if code != 0 or len(relations) != 1:
             problems.append(f"explain {target}: exit {code}, {report['diagnostics']}")
         else:
             fields = relations[0]["output_schema"]["fields"]

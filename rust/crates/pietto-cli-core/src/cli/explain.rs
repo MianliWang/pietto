@@ -1,18 +1,34 @@
-//! The written walk survives in the parser tree, even when its IR is just VALUES.
+//! Written JOINs and relation lets, before models and walks introduce their own.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Definition, Id, RelationBody, Script};
-use pietto_metadata::_metadata::builder::_location_from_span;
+use pietto_metadata::_metadata::builder::{_location_from_span, LocalRelations};
 use pietto_metadata::_metadata::model::SemanticMetadataWalk;
 use pietto_metadata::py::SpanOrSourceSpan;
+use pietto_project_core::_project::file_relations::FileRelations;
 use pietto_syntax::cst::Cst;
 use pietto_syntax::parser_api::ParseTree;
 use pietto_syntax::tokens::*;
 
-/// A mixed file keeps the ordinary admission diagnostics for relation lets, VALUES and sets.
-pub(super) fn read(
+/// A single file has exactly one authored clause at each of these positions.
+pub(super) fn joins(tree: &ParseTree) -> BTreeSet<(i64, i64)> {
+    let c = tree.cst();
+    c.nodes
+        .iter()
+        .filter(|n| n.rule == RULE_joinClause)
+        .map(|n| {
+            let at = c.tk(n.start);
+            (i64::from(at.line), i64::from(at.col) + 1)
+        })
+        .collect()
+}
+
+/// Keep the admission diagnostics for authored VALUES and sets. A written walk
+/// survives in the parser tree even when its lowered body is just VALUES.
+pub(super) fn relation_lets(
     tree: &ParseTree,
     ast: &Ast,
     script: Id<Script>,
@@ -24,6 +40,7 @@ pub(super) fn read(
         .enumerate()
         .filter(|(_, n)| n.rule == RULE_letRelationDefinition);
     let mut walks = Vec::new();
+    let mut has_lets = false;
     for definition in &ast.get(script).definitions {
         let block = match definition {
             Definition::SetRelationDef(_) => return None,
@@ -45,7 +62,13 @@ pub(super) fn read(
             if (at.line, at.col + 1) != (item.span.line, item.span.column) {
                 return None;
             }
-            let body = c.rule(id as u32, RULE_recursiveBody)?;
+            has_lets = true;
+            let Some(body) = c.rule(id as u32, RULE_recursiveBody) else {
+                if !matches!(item.body, RelationBody::SelectBody(_)) {
+                    return None;
+                }
+                continue;
+            };
             let vertex = |rule| Some(c.rules(c.rule(body, rule)?, RULE_recursiveVertex));
             let anchors = vertex(RULE_recursiveAnchor)?;
             let steps = vertex(RULE_recursiveStep)?;
@@ -72,7 +95,41 @@ pub(super) fn read(
             });
         }
     }
-    (!walks.is_empty() && written.next().is_none()).then_some(walks)
+    (has_lets && written.next().is_none()).then_some(walks)
+}
+
+/// A checked block has a unique name, and each local has a unique name within it.
+pub(super) fn bind(
+    ast: &Ast,
+    file: FileRelations,
+    walks: Vec<SemanticMetadataWalk>,
+) -> (LocalRelations, BTreeSet<String>) {
+    let recursive: BTreeSet<_> = walks
+        .iter()
+        .map(|walk| (walk.owner.as_ref(), walk.name.as_str()))
+        .collect();
+    let mut owners = std::collections::BTreeMap::new();
+    let names = file
+        .locals
+        .into_iter()
+        .map(|(symbol, local)| {
+            let owner = ast.get(local.owner).name.as_str();
+            if !file.walk_layers.contains(&symbol)
+                && !recursive.contains(&(owner, local.name.as_str()))
+            {
+                owners.insert(symbol.clone(), owner.to_owned());
+            }
+            (symbol, local.name)
+        })
+        .collect();
+    (
+        LocalRelations {
+            names,
+            owners,
+            walks,
+        },
+        file.walk_layers,
+    )
 }
 
 /// Only names are public. The parser requires all three endpoints to be columns or all literals.

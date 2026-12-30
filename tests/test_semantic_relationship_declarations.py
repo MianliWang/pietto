@@ -106,8 +106,7 @@ def _checked(source: str) -> SimpleNamespace:
 
 
 def _project_nullability(source: str, relation: str) -> list[tuple[str, str]]:
-    """`explain --project`'s columns of one relation (single-file `explain`
-    describes no JOIN relation)."""
+    """The columns of one relation from `explain --project`."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "pietto.toml").write_text(
@@ -125,7 +124,9 @@ def _project_nullability(source: str, relation: str) -> list[tuple[str, str]]:
     return [(column["name"], column["nullability"]) for column in found["columns"]]
 
 
-def test_modern_predicate_normalization_keeps_actual_join_occurrences_and_sql() -> None:
+def test_modern_predicate_normalization_keeps_actual_join_occurrences_and_sql(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     text = (
         _MODERN_PREDICATE_INPUTS
         + """query result:
@@ -142,6 +143,28 @@ def test_modern_predicate_normalization_keeps_actual_join_occurrences_and_sql() 
     result = _checked(text)
     assert result.diagnostics == ()
     assert dict(_project_nullability(text, "result"))["owner_id"] == "nullable"
+    path = tmp_path / "joined.pietto"
+    path.write_text(text, encoding="utf-8")
+    assert cli.main(["explain", str(path), "--format=json"]) == 0
+    output = capsys.readouterr().out
+    assert "shop.items" not in output and "shop.owners" not in output
+    assert '"active"' not in output
+    (relation,) = json.loads(output)["metadata"]["relations"]
+    assert relation["input"] == {"name": "items", "kind": "source"}
+    (join,) = relation["joins"]
+    reads = join["condition"]["field_leaves"]
+    assert [(read["input"], read["field"]) for read in reads] == [
+        (0, "owner_id"),
+        (1, "id"),
+        (1, "status"),
+    ]
+    for read in reads:
+        at = read["location"]
+        assert at["line"] == join["location"]["line"]
+        line = text.splitlines()[at["line"] - 1]
+        assert (
+            line[at["column"] - 1 : at["end_column"] - 1] == "ActiveOwner(base, buyer)"
+        )
     emitted = [
         emitted_sql(source)
         for source in (
