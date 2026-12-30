@@ -80,7 +80,10 @@ top-level holds and the per-input issues. Indices start at zero.
 The reference check recognizes a single SELECT over two-part lowercase
 table names, ordinary aliases, explicit JOIN ON, direct columns, literals,
 binary expressions and NULL tests. It checks ON conditions, the filter
-and projections, preserving repeated references. Unsupported forms such
+and projections, preserving repeated references. For SQLite it can
+also bind qualified grouping keys, aliased integer aggregates and
+projected sort keys as described in the
+[synthetic report limits](FEDERATION.md#execution-limits). Unsupported forms such
 as subqueries, CTEs, wildcard projections, locks and set operations
 remain on hold. In SQLite a bare `TRUE` or `FALSE` can read a column of
 that name. In MySQL an unqualified `UTC_DATE`, `UTC_TIME` or

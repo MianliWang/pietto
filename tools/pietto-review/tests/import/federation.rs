@@ -1,5 +1,5 @@
 //! Drive the separate, opt-in local command. Only the test oracle executes
-//! the synthetic report SQL, with both source tables in a single database.
+//! the synthetic report SQL, with every source table in a single database.
 use super::{REPORT, Value, Workspace, fs, json};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -28,12 +28,34 @@ const PLAN: &[&str] = &[
 const LEDGER: &str = "(1),(1),(2),(3),(NULL),(-9223372036854775808),(9223372036854775807)";
 const LINES: &str = "(10,1),(10,1),(11,1),(12,2),(99,NULL),(-11,-9223372036854775808),(9223372036854775807,9223372036854775807)";
 
+const RATES: &str = "(1,10),(2,10),(3,12),(4,NULL),(8,-11)";
+const PROVIDERS: [(&str, &str); 3] = [
+    ("east", "east-78"),
+    ("west", "west-923"),
+    ("north", "north-012"),
+];
+
+fn site(provider: &str) -> &str {
+    PROVIDERS
+        .iter()
+        .find(|(name, _)| *name == provider)
+        .unwrap()
+        .1
+}
+
 fn questionnaire(w: &Workspace, sql: &str) -> Value {
     w.write(REPORT, sql);
     let mut review = w.ok(&["review-plan", REPORT, "sqlite"]);
     review["executor"] = json!("west");
     review["common_snapshot"] = json!("cut42");
-    for (index, table, columns) in [(0, "ledger", vec!["id"]), (1, "lines", vec!["units", "id"])] {
+    for input in review["inputs"].as_array_mut().unwrap() {
+        let table = input["occurrence"]["name"][1]["name"].as_str().unwrap();
+        let (provider, columns) = match table {
+            "ledger" => ("west", vec!["id"]),
+            "lines" => ("east", vec!["units", "id"]),
+            "rates" => ("north", vec!["rate", "id"]),
+            _ => panic!("unexpected relation"),
+        };
         let mut facts = json!({
             "provider":"west", "catalog":"shop", "binding":table,
             "epoch":"42", "snapshot":"cut42", "role":"reader", "tenant":"test",
@@ -43,10 +65,9 @@ fn questionnaire(w: &Workspace, sql: &str) -> Value {
             "columns":columns.into_iter().map(|name|json!({"name":name,"type":"bigint",
                 "nullable":name=="id","grant":"allow","mask":"none"})).collect::<Vec<_>>()
         });
-        let input = &mut review["inputs"][index];
         input["proposed"] = facts.clone();
-        if index == 1 {
-            facts["provider"] = json!("east");
+        if provider != "west" {
+            facts["provider"] = json!(provider);
             input["transfer"] = json!("allow");
         }
         input["source"] = facts;
@@ -55,15 +76,27 @@ fn questionnaire(w: &Workspace, sql: &str) -> Value {
 }
 
 fn save(w: &Workspace, review: &Value) -> Value {
-    let inputs = &review["inputs"];
+    let mut providers = Vec::new();
+    for (provider, id) in PROVIDERS {
+        let mut relations = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for input in review["inputs"].as_array().unwrap() {
+            let facts = if provider == "west" {
+                &input["proposed"]
+            } else {
+                &input["source"]
+            };
+            let table = input["occurrence"]["name"][1]["name"].as_str().unwrap();
+            if facts["provider"] == provider && seen.insert(table) {
+                relations.push(json!({"name":["app",table],"observation":facts}));
+            }
+        }
+        if !relations.is_empty() {
+            providers.push(json!({"provider":provider, "dialect":"sqlite","snapshot_id":id,"relations":relations}));
+        }
+    }
     let cut = json!({"format":"pietto-federation-cut-v1","common_snapshot":"cut42","epoch":"42",
-    "providers":[
-        {"provider":"east","dialect":"sqlite","snapshot_id":"east-78","relations":[
-            {"name":["app","lines"],"observation":inputs[1]["source"]}]},
-        {"provider":"west","dialect":"sqlite","snapshot_id":"west-923","relations":[
-            {"name":["app","ledger"],"observation":inputs[0]["source"]},
-            {"name":["app","lines"],"observation":inputs[1]["proposed"]}]}
-    ]});
+        "providers":providers});
     w.write("review.json", &review.to_string());
     w.write("cut.json", &cut.to_string());
     let plan = w.ok(PLAN);
@@ -79,12 +112,15 @@ fn approve(w: &Workspace) -> Value {
         }
         result
     };
+    let plan: Value = serde_json::from_str(&w.read("saved.json")).unwrap();
+    let snapshots = plan["inputs"].as_array().unwrap().iter().map(|input| {
+        let table = input["occurrence"]["name"][1]["name"].as_str().unwrap();
+        let provider = input["source"].as_str().unwrap();
+        json!({"provider":provider, "snapshot_id":site(provider), "sha256":hash(&format!("{table}.db"))})
+    }).collect::<Vec<_>>();
     let approval = json!({
         "format":"pietto-federation-synthetic-v1","plan_sha256":hash("saved.json"),
-        "snapshots":[
-            {"provider":"west","snapshot_id":"west-923","sha256":hash("ledger.db")},
-            {"provider":"east","snapshot_id":"east-78","sha256":hash("lines.db")}
-        ]
+        "snapshots":snapshots
     });
     w.write("approval.json", &approval.to_string());
     approval
@@ -93,23 +129,26 @@ fn approve(w: &Workspace) -> Value {
 fn fixture(w: &Workspace, sql: &str) -> Value {
     let review = questionnaire(w, sql);
     let plan = save(w, &review);
-    for (i, table, provider, snapshot_id, columns, rows) in [
-        (0, "ledger", "west", "west-923", "c0 INTEGER", LEDGER),
-        (
-            1,
-            "lines",
-            "east",
-            "east-78",
-            "c0 INTEGER NOT NULL, c1 INTEGER",
-            LINES,
-        ),
-    ] {
-        let db = Connection::open(w.0.join(format!("{table}.db"))).unwrap();
+    for input in plan["inputs"].as_array().unwrap() {
+        let table = input["occurrence"]["name"][1]["name"].as_str().unwrap();
+        let provider = input["source"].as_str().unwrap();
+        let snapshot_id = site(provider);
+        let (columns, rows) = match table {
+            "ledger" => ("c0 INTEGER", LEDGER),
+            "lines" => ("c0 INTEGER NOT NULL, c1 INTEGER", LINES),
+            "rates" => ("c0 INTEGER NOT NULL, c1 INTEGER", RATES),
+            _ => panic!("unexpected relation"),
+        };
+        let path = w.0.join(format!("{table}.db"));
+        if path.exists() {
+            continue;
+        }
+        let db = Connection::open(path).unwrap();
         let document = json!({
             "format":"pietto-synthetic-snapshot-v1","provider":provider,
             "snapshot_id":snapshot_id,"epoch":"42","common_snapshot":"cut42",
             "name":["app",table],
-            "source_observation_sha256":plan["inputs"][i]["source_observation_sha256"]
+            "source_observation_sha256":input["source_observation_sha256"]
         });
         db.execute_batch(&format!(
             "CREATE TABLE evidence(document TEXT NOT NULL) STRICT;
@@ -124,8 +163,7 @@ fn fixture(w: &Workspace, sql: &str) -> Value {
     review
 }
 
-#[test]
-fn both_join_kinds_match_sqlite_for_nulls_duplicates_extremes_and_projection_order() {
+fn oracle() -> Connection {
     let oracle = Connection::open_in_memory().unwrap();
     oracle
         .execute_batch(&format!(
@@ -133,9 +171,40 @@ fn both_join_kinds_match_sqlite_for_nulls_duplicates_extremes_and_projection_ord
          CREATE TABLE app.ledger(id INTEGER) STRICT;
          CREATE TABLE app.lines(units INTEGER NOT NULL, id INTEGER) STRICT;
          INSERT INTO app.ledger VALUES {LEDGER};
-         INSERT INTO app.lines VALUES {LINES};"
+         INSERT INTO app.lines VALUES {LINES};
+         CREATE TABLE app.rates(rate INTEGER NOT NULL, id INTEGER) STRICT;
+         INSERT INTO app.rates VALUES {RATES};"
         ))
         .unwrap();
+    oracle
+}
+
+fn compare(oracle: &Connection, sql: &str, result: &Value, ordered: bool) {
+    let mut stmt = oracle.prepare(sql).unwrap();
+    let columns = result["columns"].as_array().unwrap();
+    assert_eq!(
+        stmt.column_names(),
+        columns
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    );
+    let mut expected: Vec<Vec<Option<i64>>> = stmt
+        .query_map([], |row| (0..columns.len()).map(|i| row.get(i)).collect())
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut actual: Vec<Vec<Option<i64>>> = serde_json::from_value(result["rows"].clone()).unwrap();
+    if !ordered {
+        expected.sort();
+        actual.sort();
+    }
+    assert_eq!(actual, expected, "{sql}");
+}
+
+#[test]
+fn both_join_kinds_match_sqlite_for_nulls_duplicates_extremes_and_projection_order() {
+    let oracle = oracle();
     for sql in [
         REPORT_SQL,
         "SELECT b.units AS amount, a.id, b.units FROM app.ledger a INNER JOIN app.lines b ON (b.id=a.id)",
@@ -150,24 +219,13 @@ fn both_join_kinds_match_sqlite_for_nulls_duplicates_extremes_and_projection_ord
         assert_eq!(result["execution"], "local_synthetic");
         assert_eq!(result["snapshot_evidence"], "caller_attested");
         assert_eq!(result["plan_sha256"], before["plan_sha256"]);
-        let mut statement = oracle.prepare(sql).unwrap();
-        let width = statement.column_count();
-        assert_eq!(width, result["columns"].as_array().unwrap().len());
-        for (i, label) in statement.column_names().iter().enumerate() {
-            let column = &result["columns"][i];
-            assert_eq!(column["name"], *label);
-            assert_eq!(column["nullable"], *label == "id" || sql.contains("LEFT"));
+        for column in result["columns"].as_array().unwrap() {
+            assert_eq!(
+                column["nullable"],
+                column["name"] == "id" || sql.contains("LEFT")
+            );
         }
-        let mut expected: Vec<Vec<Option<i64>>> = statement
-            .query_map([], |row| (0..width).map(|i| row.get(i)).collect())
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let mut actual: Vec<Vec<Option<i64>>> =
-            serde_json::from_value(result["rows"].clone()).unwrap();
-        expected.sort();
-        actual.sort();
-        assert_eq!(actual, expected);
+        compare(&oracle, sql, &result, false);
     }
 }
 
@@ -190,9 +248,7 @@ fn the_first_input_can_be_the_transferred_side() {
     }
     w.write("review.json", &review.to_string());
     w.write("saved.json", &w.ok(PLAN).to_string());
-    let mut grant = approve(&w);
-    grant["snapshots"].as_array_mut().unwrap().reverse();
-    w.write("approval.json", &grant.to_string());
+    approve(&w);
     let mut args = RUN.to_vec();
     args.swap(8, 9);
     let result = w.ok(&args);
@@ -320,7 +376,19 @@ fn policy_is_checked_before_access_to_either_image() {
 fn a_supported_review_is_not_a_catch_all_execution_route() {
     for (sql, code) in [
         (
-            format!("{REPORT_SQL} WHERE a.id > 0"),
+            format!("{REPORT_SQL} WHERE a.id > 0.5"),
+            "federation_operation",
+        ),
+        (
+            format!("{REPORT_SQL} WHERE {}", ["a.id > 0"; 17].join(" OR ")),
+            "federation_operation",
+        ),
+        (
+            format!("{REPORT_SQL} WHERE b.units = 9223372036854775808"),
+            "federation_operation",
+        ),
+        (
+            format!("{REPORT_SQL} WHERE a.id=0AND b.id=1"),
             "federation_operation",
         ),
         (
@@ -489,4 +557,189 @@ fn budgets_refuse_the_entire_result_even_if_a_prefix_or_empty_side_would_fit() {
     );
     replace(&wide, 64, 64);
     wide.refuses(RUN, "federation_size");
+}
+
+const CHAIN: &str =
+    "FROM app.ledger a LEFT JOIN app.lines b ON b.id=a.id LEFT JOIN app.rates c ON b.units=c.id";
+const REPEATED: &str = "SELECT a.id,b.units,c.rate,d.units FROM app.ledger a LEFT JOIN app.lines b ON a.id=b.id LEFT JOIN app.rates c ON c.id=b.units INNER JOIN app.lines d ON d.id=a.id ORDER BY 1,2,3,4";
+
+#[test]
+fn filtered_chains_groups_and_order_match_a_single_sqlite_snapshot() {
+    let oracle = oracle();
+    let three = [RUN, &["rates.db"]].concat();
+    let four = [RUN, &["rates.db", "lines.db"]].concat();
+    let totals = "COUNT(*) AS n, COUNT(c.rate) AS nr, SUM(c.rate) AS total, MIN(b.units) AS low, MAX(b.units) AS high";
+    for (sql, args) in [
+        (
+            format!(
+                "{REPORT_SQL} WHERE a.id >= -9223372036854775808 AND (a.id < 2 OR b.units IS NULL) ORDER BY a.id DESC, b.units"
+            ),
+            RUN,
+        ),
+        (
+            format!(
+                "SELECT a.id, b.units, c.rate {CHAIN} WHERE c.rate IS NOT NULL OR a.id IS NULL ORDER BY 1 DESC NULLS FIRST, 2, 3 DESC"
+            ),
+            &three,
+        ),
+        (
+            format!(
+                "SELECT a.id AS k, {totals} {CHAIN} GROUP BY a.id ORDER BY total DESC NULLS LAST, k"
+            ),
+            &three,
+        ),
+        (
+            format!("SELECT {totals} {CHAIN} WHERE b.units <> b.units"),
+            &three,
+        ),
+        (
+            format!("SELECT a.id, {totals} {CHAIN} WHERE 1 = 0 GROUP BY a.id"),
+            &three,
+        ),
+        (
+            format!(
+                "SELECT b.units,c.rate {CHAIN} GROUP BY b.units,c.rate ORDER BY 1 NULLS LAST,2"
+            ),
+            &three,
+        ),
+        (REPEATED.to_string(), &four),
+    ] {
+        let w = Workspace::new("federation-chains");
+        fixture(&w, &sql);
+        let result = w.ok(args);
+        compare(&oracle, &sql, &result, true);
+        let columns = result["columns"].as_array().unwrap();
+        if sql.contains("COUNT(*)") {
+            let count = columns.iter().find(|c| c["name"] == "n").unwrap();
+            assert_eq!(
+                *count,
+                json!({"name":"n","input":null,"position":null,"type":"bigint","nullable":false})
+            );
+            let sum = columns.iter().find(|c| c["name"] == "total").unwrap();
+            assert_eq!(
+                *sum,
+                json!({"name":"total","input":2,"position":0,"type":"bigint","nullable":true})
+            );
+        }
+    }
+}
+
+#[test]
+fn every_occurrence_needs_approval_and_repeated_reads_need_identical_bytes() {
+    let w = Workspace::new("federation-repeated");
+    let review = fixture(&w, REPEATED);
+    let mut args = [RUN, &["rates.db", "lines.db"]].concat();
+    w.refuses(&args[..11], "federation_approval");
+    w.refuses(&[&args[..], &["lines.db"]].concat(), "usage");
+    args[8] = "absent.db";
+    let mut approval = approve(&w);
+    approval["snapshots"][3]["sha256"] = json!("a".repeat(64));
+    w.write("approval.json", &approval.to_string());
+    w.refuses(&args, "federation_approval");
+    approve(&w);
+    for (field, value) in [
+        ("/inputs/2/transfer", json!("deny")),
+        ("/inputs/2/source/columns/0/grant", Value::Null),
+        ("/inputs/2/proposed/columns/0/nullable", Value::Null),
+        ("/inputs/3/source/epoch", json!("43")),
+    ] {
+        let mut changed = review.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        w.write("review.json", &changed.to_string());
+        w.refuses(&args, "federation_hold");
+    }
+    w.write("review.json", &review.to_string());
+    args[8] = "ledger.db";
+    let db = Connection::open(w.0.join("rates.db")).unwrap();
+    db.execute_batch("UPDATE evidence SET document=replace(document,'north-012','north-013')")
+        .unwrap();
+    approve(&w);
+    w.refuses(&args, "federation_evidence");
+    db.execute_batch("ALTER TABLE records DROP COLUMN c1")
+        .unwrap();
+    approve(&w);
+    w.refuses(&args, "federation_schema");
+    drop(db);
+    // A stale digest on a later image wins before decoding the first.
+    w.write("ledger.db", "invalid image");
+    approve(&w);
+    w.write("rates.db", "changed after approval");
+    w.refuses(&args, "federation_digest");
+}
+
+#[test]
+fn reject_ambiguous_order_unsupported_aggregates_and_overflow() {
+    let from = "FROM app.ledger a LEFT JOIN app.lines b ON a.id=b.id";
+    for sql in [
+        format!("{REPORT_SQL} ORDER BY id"),
+        format!("{REPORT_SQL} ORDER BY 3"),
+        format!("SELECT a.id AS k,b.units AS k {from} ORDER BY k"),
+        format!("SELECT COUNT(DISTINCT b.units) AS n {from}"),
+        format!("SELECT COUNT(*) OVER () AS n, b.units {from}"),
+        format!("SELECT SUM(b.units + 1) AS n {from}"),
+        format!("SELECT MIN(b.units) AS n {from} GROUP BY 1"),
+    ] {
+        let w = Workspace::new("federation-ambiguous");
+        let review = questionnaire(&w, &sql);
+        w.write("review.json", &review.to_string());
+        w.write("cut.json", "{}");
+        w.refuses(PLAN, "federation_hold");
+    }
+    for (sql, code) in [
+        (
+            format!("SELECT a.id, SUM(b.units) AS n {from}"),
+            "federation_operation",
+        ),
+        (
+            format!("SELECT a.id, SUM(b.units) AS n {from} GROUP BY b.units"),
+            "federation_operation",
+        ),
+        (
+            format!("SELECT SUM(b.units) AS n {from}"),
+            "federation_overflow",
+        ),
+    ] {
+        let w = Workspace::new("federation-group-refusal");
+        fixture(&w, &sql);
+        w.refuses(RUN, code);
+    }
+}
+
+#[test]
+fn intermediate_explosion_is_bounded_before_grouping_or_filtering() {
+    let w = Workspace::new("federation-intermediate");
+    fixture(
+        &w,
+        &format!("SELECT COUNT(*) AS n, MIN(c.rate) AS low {CHAIN} WHERE 1 = 0"),
+    );
+    let args = [RUN, &["rates.db"]].concat();
+    replace(&w, 64, 64);
+    assert_eq!(w.ok(&args)["rows"], json!([[0, null]]));
+    replace(&w, 64, 65);
+    w.refuses(&args, "federation_rows");
+}
+
+#[test]
+fn grouping_and_order_preserve_reads_without_charging_aliases_as_source_fields() {
+    let w = Workspace::new("federation-reads");
+    let sql = "SELECT a.id,COUNT(*) AS n,COUNT(b.units) AS matched,SUM(b.units) AS total
+               FROM app.ledger a LEFT JOIN app.lines b ON a.id=b.id
+               WHERE a.id IS NOT NULL GROUP BY a.id ORDER BY total DESC NULLS LAST,a.id";
+    fixture(&w, sql);
+    let plan = w.ok(PLAN);
+    assert_eq!(plan["inputs"][0]["references"], json!([0, 0, 0, 0, 0]));
+    assert_eq!(plan["inputs"][1]["references"], json!([1, 0, 0]));
+    compare(&oracle(), sql, &w.ok(RUN), true);
+    let inner = sql.replace("LEFT JOIN", "JOIN");
+    let review = questionnaire(&w, &inner);
+    save(&w, &review);
+    approve(&w);
+    let result = w.ok(RUN);
+    compare(&oracle(), &inner, &result, true);
+    assert_eq!(result["columns"][3]["nullable"], false);
+    // This extension only applies to the reviewed SQLite dialect.
+    w.write(REPORT, "SELECT SUM(b.units) AS total FROM app.ledger a JOIN app.lines b ON a.id=b.id GROUP BY a.id ORDER BY 1");
+    for dialect in ["postgres", "mysql", "duckdb"] {
+        assert!(w.ok(&["review-plan", REPORT, dialect])["inputs"][0]["references"].is_null());
+    }
 }

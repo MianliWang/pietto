@@ -110,7 +110,8 @@ The plan preserves SQL occurrence order. Each `read` identifies a
 provider and input. A `transfer` depends on its read, and the final
 `evaluate` depends on the local reads and transfer results in input
 order. Step and column positions start at zero. Repeated references
-remain in join, filter and projection traversal order. `columns` lists
+remain in join, filter, grouping, projection and ordering traversal
+order. Ordering by an output slot adds no source read. `columns` lists
 each referenced physical field once in storage order. Preserve row
 multiplicity, even if a relation contributes no projected fields.
 Source filters and masks still apply. The plan contains no remote SQL.
@@ -150,21 +151,21 @@ and policy observations on other evidence errors. Treat a
 ## Run a synthetic join
 
 Use this Linux experiment only with disposable synthetic fixtures.
-It tests a single integer join over two coordinated SQLite images.
+It evaluates integer joins across two to four local SQLite images.
 The result contains the projected values. Keep the files and standard
 output private. Supply a separate approval from a trusted source for
 the exact saved plan and image bytes, in SQL input order.
 
 ```text
-pietto-import run-federation FILE sqlite REVIEW CUT PLAN --allow-synthetic APPROVAL LEFT.db RIGHT.db
+pietto-import run-federation FILE sqlite REVIEW CUT PLAN --allow-synthetic APPROVAL FIRST.db SECOND.db [THIRD.db [FOURTH.db]]
 ```
 
 The command first rebuilds and compares the entire plan. It checks
-the approval and policy before reading either image, then checks both
-SHA-256 digests before decoding the approved bytes. Only paths given
-on the command line are opened. Both images are copied into read-only
-in-memory SQLite databases. The tool uses fixed queries to check the
-schema and read the evidence and records. It evaluates the join in Rust.
+all approvals and policies before reading any image, then checks every
+SHA-256 digest before decoding the approved bytes. Only paths given
+on the command line are opened. Each image is copied into a read-only
+in-memory SQLite database. The tool uses fixed queries to check the
+schema and read the evidence and records. It evaluates the report in Rust.
 It never submits the report SQL, opens the original databases through
 SQLite, contacts a server or acquires credentials.
 
@@ -250,21 +251,62 @@ The result binds the plan and approval bytes by digest and reports
 The tool cannot authenticate the approver, establish the origin of the
 data or prove that a coordinator took a consistent snapshot.
 
+### Filter, group and sort
+
+Replace the SQL in the example above with this query and rerun the
+whole example to rebuild the review, plan, images and approval.
+
+```sql
+SELECT a.id, COUNT(*) AS n, COUNT(b.units) AS matched, SUM(b.units) AS total
+FROM app.ledger a LEFT JOIN app.lines b ON a.id=b.id
+WHERE a.id IS NOT NULL
+GROUP BY a.id
+ORDER BY total DESC NULLS LAST, a.id
+```
+
+Expect `[1,2,2,10]` and `[2,1,0,null]` in that order. The second
+ledger row survives the left join even without a line. Its padded null
+counts toward `COUNT(*)` but contributes no units. Aggregate columns
+record the argument's input and position, both null for `COUNT(*)`.
+Counts are never nullable. Other aggregates can return null.
+
+To test a third input, for example `JOIN app.rates c ON c.id=b.units`,
+include the new relation in the source provider's cut and at the executor,
+and add the new provider if needed. Append its approval entry and image
+path in the same order as the report. For a second occurrence of the same
+relation, repeat the approval entry and path. The cut still lists the
+relation once per provider and both reads must have identical bytes.
+
 ### Execution limits
 
-- Use two distinct SQLite providers. One must be the executor.
-  All table and column grants must allow access. Give the other
-  provider's input explicit transfer permission. Leave the local
-  input's transfer null. Use the exact comparison settings shown,
+- Use at least two SQLite providers, including the executor, each
+  supplying at least one input. All table and column grants must allow
+  access. Give every remote input explicit transfer permission. Leave
+  each local input's transfer null. Use the exact comparison settings shown,
   base tables, no filters or masks, and matching reader and policy
   evidence. Every physical column must be referenced.
-- Use one inner or left join with a single equality between qualified
-  columns on opposite sides. Project up to 16 qualified columns.
+- Use one to three inner or left joins. Each `ON` must equate a qualified
+  column from an earlier input to one from the new input. Project up to
+  16 qualified columns or aggregates.
   Use simple, unquoted, lowercase identifiers and aliases. Choose names
   that work in every position, avoiding SQLite reserved words, join
   modifiers and operators such as `isnull`. Repeated projections are
-  allowed. There are no predicates beyond the join, aggregates or ordering.
-- Supply two closed, self-contained, single-link regular files with
+  allowed.
+- In `WHERE`, compare qualified columns and signed decimal 64-bit
+  integers with `=`, `<>`, `<`, `<=`, `>` or `>=`, or test a qualified column
+  with `IS NULL` or `IS NOT NULL`. Combine up to 16 tests with `AND`, `OR`
+  and parentheses. Filtering follows all joins.
+- Group by up to 16 qualified columns. Give each `COUNT(*)`, `COUNT`,
+  `MIN`, `MAX` or `SUM` an alias. Except for `COUNT(*)`, each takes one
+  qualified column. A nonaggregate output must be a group key in a
+  grouped or aggregate query. Without keys an aggregate returns one
+  row even on empty input. `federation_overflow` means a group’s positive
+  or negative subtotal could overflow a signed 64-bit sum in some order.
+- Sort on up to 16 projected qualified columns, unique explicit output
+  aliases or one-based output positions. Use `ASC` or `DESC` with optional
+  `NULLS FIRST` or `NULLS LAST`. By default nulls sort low. Order among
+  ties is unspecified. There is no `LIMIT`, `DISTINCT`, `HAVING` or window.
+- Supply one closed, self-contained, single-link regular file per occurrence with
   no WAL or pending changes. The tool refuses adjacent `-wal`, `-shm`
   and `-journal` entries. Each image may contain only the two
   `STRICT` tables shown. Use the exact schema spelling in the example,
@@ -274,7 +316,8 @@ data or prove that a coordinator took a consistent snapshot.
   hexadecimal. Even a whitespace edit to the plan requires fresh approval.
 - Each image and JSON file is limited to 1 MiB and each encoded SQLite
   row to 16 KiB, including the evidence row. The command refuses
-  more than 256 rows per input, 4,096 output rows or 1 MiB of JSON
+  more than 256 rows per input, 4,096 rows after any join (even before
+  filtering or grouping), or 1 MiB of JSON
   output including the newline. An error exits 2 with no rows.
   Check `federation_approval` and `federation_digest` against trusted
   bytes. Recheck the attestation for `federation_evidence`, the image

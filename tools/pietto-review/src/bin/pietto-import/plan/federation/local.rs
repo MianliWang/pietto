@@ -1,4 +1,4 @@
-//! An explicit, caller-approved experiment with two synthetic SQLite images.
+//! An explicit, caller-approved experiment with synthetic SQLite images.
 //! The reviewed SQL describes the operation. It never reaches SQLite.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -13,6 +13,7 @@ use std::path::Path;
 
 const POLICY: &str = "federation_policy";
 const APPROVAL: &str = "federation_approval";
+const MAX_INPUTS: usize = 4;
 type Row = Vec<Option<i64>>;
 
 struct Source<'a> {
@@ -109,8 +110,11 @@ pub(crate) fn run(
     cut: &str,
     saved: &str,
     approval: &str,
-    paths: [&str; 2],
+    paths: &[&str],
 ) -> R<Value> {
+    if !(2..=MAX_INPUTS).contains(&paths.len()) {
+        return Err("usage");
+    }
     let proposal = prepare(file, "sqlite", review, cut)?;
     let plan = &proposal.plan;
     let plan_sha256 = verified_digest(plan, saved)?;
@@ -119,30 +123,43 @@ pub(crate) fn run(
     shape(&approval, &["format", "plan_sha256", "snapshots"])?;
     if approval["format"] != "pietto-federation-synthetic-v1"
         || approval["plan_sha256"] != plan_sha256
-        || approval["snapshots"].as_array().map(Vec::len) != Some(2)
+        || approval["snapshots"].as_array().map(Vec::len) != Some(paths.len())
     {
         return Err(APPROVAL);
     }
-    // Exactly one input is local. With two distinct source providers and
-    // two providers including the executor this follows in either SQL order.
-    if plan["inputs"].as_array().map(Vec::len) != Some(2)
-        || plan["providers"].as_array().map(Vec::len) != Some(2)
-        || plan["inputs"][0]["source"] == plan["inputs"][1]["source"]
+    let inputs = plan["inputs"].as_array().ok_or(POLICY)?;
+    if inputs.len() != paths.len()
+        || !inputs.iter().any(|row| row["source"] == plan["executor"])
+        || !inputs.iter().any(|row| row["source"] != plan["executor"])
     {
         return Err(POLICY);
     }
-    let sources = [
-        source(&proposal, &approval, 0)?,
-        source(&proposal, &approval, 1)?,
-    ];
+    let mut sources: Vec<Source<'_>> = Vec::new();
+    for i in 0..inputs.len() {
+        let next = source(&proposal, &approval, i)?;
+        // Repeated reads of one relation at the same cut need identical bytes.
+        if sources
+            .iter()
+            .any(|s| s.evidence == next.evidence && s.sha256 != next.sha256)
+        {
+            return Err(APPROVAL);
+        }
+        sources.push(next);
+    }
     let operation = join::compile(&proposal.sql, &sources)?;
-    // Pin both byte strings before opening either in memory. No path goes
+    // Pin every byte string before opening any in memory. No path goes
     // to SQLite. A grant cannot redirect a read or supply its own SQL.
-    let first = approved_bytes(paths[0], &sources[0])?;
-    let second = approved_bytes(paths[1], &sources[1])?;
-    let left = image::read(&first, &sources[0])?;
-    let right = image::read(&second, &sources[1])?;
-    let rows = operation.evaluate(&left, &right)?;
+    let images = paths
+        .iter()
+        .zip(&sources)
+        .map(|(path, source)| approved_bytes(path, source))
+        .collect::<R<Vec<_>>>()?;
+    let tables = images
+        .iter()
+        .zip(&sources)
+        .map(|(bytes, source)| image::read(bytes, source))
+        .collect::<R<Vec<_>>>()?;
+    let rows = operation.evaluate(&tables)?;
     let result = json!({
         "operation":"run_federation", "execution":"local_synthetic",
         "snapshot_evidence":"caller_attested", "plan_sha256":plan_sha256,
