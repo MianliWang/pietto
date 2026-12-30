@@ -2,8 +2,9 @@
 
 Use the standalone Linux `pietto-import` tool to propose an evaluation
 at one provider using rows from one or more providers. It reads local
-evidence and writes JSON to standard output. It never connects to a
-database, transports rows, issues a grant or runs the query.
+evidence and writes JSON to standard output. The following two commands
+never open a database, transport rows, issue a grant or run the query.
+There is a separate [synthetic join experiment](#run-a-synthetic-join).
 
 ```text
 pietto-import plan-federation FILE DIALECT REVIEW CUT
@@ -145,3 +146,137 @@ Exit 2 writes a JSON error on stderr and leaves stdout empty. For
 holds and issues. Recheck provider membership, scope, field bindings
 and policy observations on other evidence errors. Treat a
 `federation_mismatch` as a stale or altered plan.
+
+## Run a synthetic join
+
+Use this Linux experiment only with disposable synthetic fixtures.
+It tests a single integer join over two coordinated SQLite images.
+The result contains the projected values. Keep the files and standard
+output private. Supply a separate approval from a trusted source for
+the exact saved plan and image bytes, in SQL input order.
+
+```text
+pietto-import run-federation FILE sqlite REVIEW CUT PLAN --allow-synthetic APPROVAL LEFT.db RIGHT.db
+```
+
+The command first rebuilds and compares the entire plan. It checks
+the approval and policy before reading either image, then checks both
+SHA-256 digests before decoding the approved bytes. Only paths given
+on the command line are opened. Both images are copied into read-only
+in-memory SQLite databases. The tool uses fixed queries to check the
+schema and read the evidence and records. It evaluates the join in Rust.
+It never submits the report SQL, opens the original databases through
+SQLite, contacts a server or acquires credentials.
+
+### Try the synthetic example
+
+Run from the checkout root after building the tool. Python needs a
+SQLite build with `STRICT` tables. This example creates and approves
+its own test data. Never use it to approve files from another source.
+
+```sh
+tool=tools/pietto-review/target/debug/pietto-import
+work=$(mktemp -d)
+printf '%s\n' 'SELECT a.id,b.units FROM app.ledger a LEFT JOIN app.lines b ON a.id=b.id' > "$work/report.sql"
+"$tool" review-plan "$work/report.sql" sqlite > "$work/review.json"
+python3 - "$work" "$tool" <<'PY'
+import hashlib, json, pathlib, sqlite3, subprocess, sys
+
+root, tool = pathlib.Path(sys.argv[1]), sys.argv[2]
+sql, review, cut, plan = (root / name for name in
+                         ("report.sql", "review.json", "cut.json", "plan.json"))
+doc = json.loads(review.read_bytes())
+doc.update(common_snapshot="cut42", executor="west")
+west, east = [
+    dict(provider=p, dialect="sqlite", snapshot_id=s, relations=[])
+    for p, s in [("west", "west-923"), ("east", "east-78")]
+]
+for item, site, table, fields in zip(doc["inputs"], [west, east],
+                                     ["ledger", "lines"], [["id"], ["units", "id"]]):
+    facts = dict(provider=site["provider"], catalog="shop", binding=table,
+                 epoch="42", snapshot="cut42", role="reader", tenant="test",
+                 view_authority="base", policy_version="v1", row_filter="none",
+                 grant="allow", equality="binary", order="binary", precision="exact",
+                 time_zone="UTC", columns=[
+                     dict(name=f, type="bigint", nullable=f == "id", grant="allow", mask="none")
+                     for f in fields])
+    item.update(source=facts, proposed=dict(facts, provider="west"))
+    name = ["app", table]
+    site["relations"].append(dict(name=name, observation=facts))
+    if site is east:
+        item["transfer"] = "allow"
+        west["relations"].append(dict(name=name, observation=item["proposed"]))
+review.write_text(json.dumps(doc))
+cut.write_text(json.dumps(dict(format="pietto-federation-cut-v1", common_snapshot="cut42",
+                              epoch="42", providers=[east, west])))
+plan.write_bytes(subprocess.check_output([tool, "plan-federation", sql, "sqlite", review, cut]))
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+snapshots = []
+for item, site, columns, rows in zip(json.loads(plan.read_bytes())["inputs"], [west, east],
+        ["c0 INTEGER", "c0 INTEGER NOT NULL, c1 INTEGER"],
+        ["(1),(2),(NULL)", "(5,1),(5,1),(7,NULL)"]):
+    name = site["relations"][0]["name"]
+    path = root / (name[1] + ".db")
+    identity = dict(provider=site["provider"], snapshot_id=site["snapshot_id"])
+    evidence = dict(identity, format="pietto-synthetic-snapshot-v1", name=name,
+                    epoch="42", common_snapshot="cut42",
+                    source_observation_sha256=item["source_observation_sha256"])
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE evidence(document TEXT NOT NULL) STRICT")
+    db.execute(f"CREATE TABLE records({columns}) STRICT")
+    db.execute("INSERT INTO evidence VALUES (?)", [json.dumps(evidence)])
+    db.execute(f"INSERT INTO records VALUES {rows}")
+    db.commit()
+    db.close()
+    snapshots.append(dict(identity, sha256=digest(path)))
+approval = dict(format="pietto-federation-synthetic-v1", plan_sha256=digest(plan),
+                snapshots=snapshots)
+(root / "approval.json").write_text(json.dumps(approval))
+PY
+"$tool" run-federation "$work/report.sql" sqlite "$work/review.json" "$work/cut.json" \
+  "$work/plan.json" --allow-synthetic "$work/approval.json" "$work/ledger.db" "$work/lines.db"
+```
+
+The result contains `[1,5]` twice, `[2,null]` and `[null,null]` in
+`rows`. Two null keys do not match. Compare rows with multiplicity,
+without assuming order. Each entry in `columns` records the output name,
+zero-based plan input and physical position, type and nullability. A
+right column of a left join is nullable even if its source disallows nulls.
+The result binds the plan and approval bytes by digest and reports
+`execution: "local_synthetic"` and `snapshot_evidence: "caller_attested"`.
+The tool cannot authenticate the approver, establish the origin of the
+data or prove that a coordinator took a consistent snapshot.
+
+### Execution limits
+
+- Use two distinct SQLite providers. One must be the executor.
+  All table and column grants must allow access. Give the other
+  provider's input explicit transfer permission. Leave the local
+  input's transfer null. Use the exact comparison settings shown,
+  base tables, no filters or masks, and matching reader and policy
+  evidence. Every physical column must be referenced.
+- Use one inner or left join with a single equality between qualified
+  columns on opposite sides. Project up to 16 qualified columns.
+  Use simple, unquoted, lowercase identifiers and aliases. Choose names
+  that work in every position, avoiding SQLite reserved words, join
+  modifiers and operators such as `isnull`. Repeated projections are
+  allowed. There are no predicates beyond the join, aggregates or ordering.
+- Supply two closed, self-contained, single-link regular files with
+  no WAL or pending changes. The tool refuses adjacent `-wal`, `-shm`
+  and `-journal` entries. Each image may contain only the two
+  `STRICT` tables shown. Use the exact schema spelling in the example,
+  one JSON evidence row and 1–8 `INTEGER` columns named `c0`, `c1`
+  and so on in physical order. Use `NOT NULL` exactly where the
+  corresponding `bigint` observation requires it. Digests use lowercase
+  hexadecimal. Even a whitespace edit to the plan requires fresh approval.
+- Each image and JSON file is limited to 1 MiB and each encoded SQLite
+  row to 16 KiB, including the evidence row. The command refuses
+  more than 256 rows per input, 4,096 output rows or 1 MiB of JSON
+  output including the newline. An error exits 2 with no rows.
+  Check `federation_approval` and `federation_digest` against trusted
+  bytes. Recheck the attestation for `federation_evidence`, the image
+  and schema for `federation_image` or `federation_schema`, and the
+  subset above for `federation_policy` or `federation_operation`.

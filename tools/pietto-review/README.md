@@ -12,7 +12,7 @@ and do not ship in the Python wheel or extend the installed `pietto` CLI.
 | Inspect the locked dependencies and Apache notice | [Dependency inventory](DEPENDENCIES.md) |
 | Locate data changes, schema changes, locks and transaction boundaries | [Script review](EFFECTS.md) |
 | Compare providers, transfer evidence and reader policies | [Review plans](PLAN.md) |
-| Build and recheck an offline cross-database plan against supplied snapshots | [Federation review](FEDERATION.md) |
+| Build and recheck an offline cross-database plan, or test a join on two approved synthetic SQLite images | [Federation review](FEDERATION.md) |
 | Replay reachability or path counts over a finite graph | [Graph replay](GRAPH.md) |
 | Review late events, retries and retractions in a finite trace | [Event replay](STREAM.md) |
 | Inspect a proposal and approve one new candidate directory locally | [Human approval](ACTIONS.md) |
@@ -22,7 +22,9 @@ and do not ship in the Python wheel or extend the installed `pietto` CLI.
 Start with [the example projects](../../examples/projects) and the
 [review checklist](../../docs/references/legacy-query-review.md).
 The [review skill](../../skills/pietto-review/SKILL.md) can also be used
-on its own. None of the tools connects to a database or runs SQL.
+on its own. The tools never contact a database server or execute the
+submitted SQL. Only [`run-federation`](FEDERATION.md#run-a-synthetic-join)
+reads SQLite images. It uses fixed queries on read-only copies in memory.
 
 ## Build and test
 

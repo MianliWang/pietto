@@ -32,6 +32,7 @@ to inspect the actual license and notice files for a particular build.
 | `serde`, `serde_json` | Read and write structured evidence. |
 | `sha2`, `hmac`, `getrandom` | Content digests, message authentication and randomness. |
 | `rustix` | Filesystem and process operations on Linux. |
+| `rusqlite` | Read approved synthetic snapshots in memory for `run-federation`. The lock selects the same bundled SQLite 3.53.1 as the compiler workspace. The `serialize`, `hooks` and `limits` features allow read-only deserialization and bounded work. |
 
 The wheel's [native inventory](../../LICENSES/Rust-crates.txt) follows a
 different build graph. When changing the review lock, compare the metadata

@@ -6,6 +6,9 @@ use pietto_review::run;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, process::Command};
 
+#[path = "import/federation.rs"]
+mod synthetic_federation;
+
 const CONTRACT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../examples/projects/postgres/contract.json"

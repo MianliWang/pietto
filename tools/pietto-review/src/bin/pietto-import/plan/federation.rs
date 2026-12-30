@@ -1,5 +1,6 @@
 //! Derive a review graph from the same checked SQL occurrences as review-plan.
 //! The separately supplied cut identifies observations, never a database handle.
+pub(in super::super) mod local;
 use super::super::{CONTRACT, digest, input, read_text};
 use super::{R, effects, known, reconcile, shape, template};
 use serde_json::{Value, json};
@@ -189,15 +190,15 @@ fn graph(review: &Value, cut: &Value, checked: &Value) -> R<Value> {
     }))
 }
 
-/// Rebuild all steps from the opened bytes. No path inside an evidence file
-/// is ever followed. Verification compares the entire graph, not just hashes.
-pub(in super::super) fn run(
-    file: &str,
-    dialect: &str,
-    review: &str,
-    cut: &str,
-    saved: Option<&str>,
-) -> R<Value> {
+struct Proposal {
+    sql: String,
+    review: Value,
+    plan: Value,
+}
+
+/// Keep the original bytes and facts for the optional synthetic run.
+/// No path inside an evidence file is ever followed.
+fn prepare(file: &str, dialect: &str, review: &str, cut: &str) -> R<Proposal> {
     let sql = effects::read_sql(Path::new(file), dialect)?;
     let expected = template(&sql, dialect)?;
     let review_bytes = read_text(review)?;
@@ -211,15 +212,32 @@ pub(in super::super) fn run(
     if plan.to_string().len() >= CONTRACT {
         return Err("federation_size");
     }
+    Ok(Proposal { sql, review, plan })
+}
+
+/// Compare the entire graph before accepting the digest of the saved bytes.
+fn verified_digest(plan: &Value, path: &str) -> R<String> {
+    let bytes = read_text(path)?;
+    if input::parse(bytes.as_bytes())? != *plan {
+        return Err("federation_mismatch");
+    }
+    Ok(digest(&bytes))
+}
+
+pub(in super::super) fn run(
+    file: &str,
+    dialect: &str,
+    review: &str,
+    cut: &str,
+    saved: Option<&str>,
+) -> R<Value> {
+    let plan = prepare(file, dialect, review, cut)?.plan;
     let Some(path) = saved else {
         return Ok(plan);
     };
-    let bytes = read_text(path)?;
-    if input::parse(bytes.as_bytes())? != plan {
-        return Err("federation_mismatch");
-    }
+    let plan_sha256 = verified_digest(&plan, path)?;
     Ok(json!({
-        "operation":"verify_federation", "matches":true, "plan_sha256":digest(&bytes),
+        "operation":"verify_federation", "matches":true, "plan_sha256":plan_sha256,
         "sql_sha256":plan["sql_sha256"], "review_sha256":plan["review_sha256"],
         "cut_sha256":plan["cut_sha256"], "status":"manual_review",
         "authorization":"unknown", "execution":"not_run", "transport":"not_run",

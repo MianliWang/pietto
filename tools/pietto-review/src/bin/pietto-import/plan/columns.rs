@@ -13,7 +13,7 @@ struct Scope<'a> {
     columns: Vec<Vec<String>>,
 }
 
-fn simple(id: &Ident) -> Option<String> {
+pub(super) fn simple(id: &Ident) -> Option<String> {
     // Avoid applying one engine's identifier-folding rule to another.
     let s = &id.value;
     (id.quote_style.is_none()

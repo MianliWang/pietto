@@ -9618,3 +9618,34 @@ before a fast-forward publication. A wrong answer, an unbound input, or a
 failure of an existing guard blocks its change. Preserve failed heads for
 diagnosis. The next release, external review, vendor accounts, live cloud
 tests and changing the qualified server versions need separate decisions.
+
+## Graph outputs, model reports and local evaluation, 2026-12-29
+
+The owner authorized the following extensions on `64712e642e`. The
+published wheels stay at 0.2.9.
+
+* [Walks](language.md#recursive-relation-lets) compare one to four
+  components exactly. A bounded walk preserves every visit. `as paths`
+  adds the visited vertices. `as distances` takes the least depth in
+  the traversal. Only a complete literal traversal with DISTINCT can
+  claim shortest distances across the graph. Plain single-file
+  `explain` describes the authored walks and their inputs.
+* The [model reviewer](../tools/pietto-review/MCP.md) reports types and
+  nullability within the grant and scope per contribution. Keep repeated
+  contributions and the default SQL redaction. A dbt or Cube
+  [fixed report](models.md#export-one-report-at-its-original-grain)
+  preserves the member's grain and request evidence.
+* Keep [analysis reuse](spec/python-compile-api-v1.md#incremental-parsing)
+  in explicit sessions. Recheck the current project and require a proof
+  that a private edit leaves the selected computation unchanged. SQLite
+  paging and MySQL lookup choices must preserve errors, reads, ties,
+  multiplicity and ordering. Keep the existing server version checks.
+* Check [warehouse SQL](spec/warehouse-sql-v1.md) offline. Limit arithmetic
+  and ranking to forms with sufficient range and ordering evidence.
+  Only the standalone [federation tool](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join)
+  may evaluate the approved two-image join on synthetic SQLite data.
+  Bind the plan and both snapshots separately. No submitted SQL, live
+  provider or distributed snapshot protocol participates.
+* Share the Linux DuckDB dependencies across its test binaries. Retain
+  the test selections and independent collection. Compress test inputs
+  only with identical decoded bytes and retain each distinct invocation.

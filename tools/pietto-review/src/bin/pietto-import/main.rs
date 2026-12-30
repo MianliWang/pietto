@@ -257,6 +257,18 @@ fn execute(args: &[String]) -> R<Value> {
         ["verify-federation", file, dialect, review, cut, saved] => {
             plan::federation::run(file, dialect, review, cut, Some(saved))
         }
+        [
+            "run-federation",
+            file,
+            "sqlite",
+            review,
+            cut,
+            saved,
+            "--allow-synthetic",
+            approval,
+            first,
+            second,
+        ] => plan::federation::local::run(file, review, cut, saved, approval, [first, second]),
         ["replay-graph", path] => graph::replay(&read_json(path)?),
         ["replay-events", path] => stream::replay(&read_json(path)?),
         ["review-effects", file, dialect] => effects::review(Path::new(file), dialect),

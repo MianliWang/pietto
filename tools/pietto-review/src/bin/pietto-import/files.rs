@@ -62,6 +62,11 @@ pub(super) fn read(dir: &File, path: &str, limit: usize) -> R<String> {
 }
 
 pub(super) fn read_pinned(dir: &File, path: &str, limit: usize) -> R<(File, String)> {
+    let (file, data) = read_bytes(dir, path, limit)?;
+    Ok((file, String::from_utf8(data).map_err(|_| "encoding")?))
+}
+
+pub(super) fn read_bytes(dir: &File, path: &str, limit: usize) -> R<(File, Vec<u8>)> {
     let mut file = dir.try_clone().map_err(|_| "unreadable")?;
     let mut parts = path.split('/').peekable();
     while let Some(name) = parts.next() {
@@ -75,7 +80,7 @@ pub(super) fn read_pinned(dir: &File, path: &str, limit: usize) -> R<(File, Stri
     if data.len() > limit {
         return Err("size_limit");
     }
-    Ok((file, String::from_utf8(data).map_err(|_| "encoding")?))
+    Ok((file, data))
 }
 
 pub(super) fn split(path: &Path) -> R<(File, &str)> {
