@@ -890,19 +890,19 @@ changeLiteral
 // Explicit recursive graph steps are local to a relation let. The empty
 // anchor or step marker must stand alone. Only ALL accepts a depth limit.
 recursiveBody
-    : RECURSIVE UNION setQuantifier (LIMIT NUMBER)? COLON NEWLINE NEWLINE* INDENT recursiveAnchor (NEWLINE* recursiveAnchor)* NEWLINE* recursiveStep (NEWLINE* recursiveStep)* NEWLINE* DEDENT
+    : RECURSIVE UNION setQuantifier (LIMIT NUMBER)? (AS identifier)? COLON NEWLINE NEWLINE* INDENT recursiveAnchor (NEWLINE* recursiveAnchor)* NEWLINE* recursiveStep (NEWLINE* recursiveStep)* NEWLINE* DEDENT
     ;
 
 recursiveAnchor
-    : ANCHOR recursiveValue? NEWLINE
+    : ANCHOR recursiveVertex? NEWLINE
     ;
 
 recursiveStep
-    : STEP (recursiveValue COMMA recursiveValue)? NEWLINE
+    : STEP (recursiveVertex COMMA recursiveVertex)? NEWLINE
     ;
 
 recursiveValue
-    : MINUS? NUMBER | NONE | identifier DOT fieldName
+    : MINUS? NUMBER | STRING | NONE | identifier DOT fieldName
     ;
 
 // A data rule: a query body whose every row must make the `ensure` condition
@@ -946,6 +946,12 @@ groupingSets
 groupingSet
     : LPAREN (dottedName (COMMA dottedName)* COMMA?)? RPAREN
     | dottedName
+    ;
+
+// A tuple is a single graph key. Components are scalar and never nest.
+recursiveVertex
+    : recursiveValue
+    | LPAREN recursiveValue COMMA recursiveValue (COMMA recursiveValue)* RPAREN
     ;
 
 TYPE: 'type';

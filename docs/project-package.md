@@ -1770,6 +1770,13 @@ it refuses a `concat`, `replace`, `lower` or `upper` whose result can pass
 column holds: `{"kind": "my_text", "length": 65535}` with a `max_characters` of
 2000 takes them all.
 
+A MySQL `recursive union distinct` can combine `my_text` with `my_varchar` or
+`my_char`. Each `Text` component of the vertex gets a working column wide
+enough for both the anchor and the step destination. If either can exceed
+16383 characters, emission refuses the component with `PIE-B1002`
+(`set_column_storage_mismatch`). The join compares the incoming edge key
+without storing it in the vertex.
+
 A result column names the type of the target's text values, not of the column
 it reads: `pg_text`, `my_varchar` or `my_utf8mb4_text`.
 
@@ -1988,6 +1995,12 @@ follows from it:
 |---|---|
 | binary: `C`, `POSIX`, `ucs_basic` or `pg_c_utf8` on PostgreSQL, `utf8mb4_0900_bin` on MySQL | uses the column as it is, and so its indexes |
 | another: any other deterministic collation of the schema `pg_catalog`, such as `en_US.utf8`, or any other `utf8mb4_` collation, such as MySQL 8.4's default `utf8mb4_0900_ai_ci` | writes `COLLATE "C"` or `COLLATE utf8mb4_0900_bin` after the field, on MySQL in every equality, a JOIN's `on` and `x in r` too, and on both in an `order by`, `<`, `between` and `like`, in a `matches`, in a `group by`, `distinct`, `partition by` and `count_distinct`, and in a set operation that compares rows, and on PostgreSQL after a field that `x if test else y`, `coalesce` or `nullif` can give [beside a literal](language.md#text-collation). [`lower` and `upper`](language.md#text-collation) name the declared one again where the SQL has changed it on PostgreSQL, and the binary one on MySQL |
+
+In a PostgreSQL `union all`, a `None` operand takes its type from the other
+operands and leaves their collation in place. For example, in a
+[recursive walk](language.md#recursive-relation-lets) the seed has no
+`path_1` yet. Calling `lower(path_1)` uses the destination column's
+collation on every step that supplies a value.
 
 A MySQL contract that declares `utf8mb4_0900_bin` for a column with
 `utf8mb4_0900_ai_ci` can give SQL that takes `'a'` and `'A'` for one text.

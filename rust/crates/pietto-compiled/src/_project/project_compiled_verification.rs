@@ -3060,7 +3060,9 @@ fn verify_set_record(refs: &Refs<'_>, record: &Record) -> R<()> {
     let mut ok = uses.len() >= 2
         && !outputs.is_empty()
         && (!is(get("kind")?, "recursive_union")
-            || (is(get("quantifier")?, "distinct") && uses.len() == 2 && outputs.len() == 2));
+            || (is(get("quantifier")?, "distinct")
+                && uses.len() == 2
+                && pietto_ast::syntax_admission::recursive_width(outputs.len()).is_some()));
     for (i, u) in uses.iter().enumerate() {
         ok = ok
             && points(u.get("consumer")?, &record.address)

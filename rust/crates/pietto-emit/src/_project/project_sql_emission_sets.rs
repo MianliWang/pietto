@@ -30,7 +30,8 @@ use pietto_semantic::semantic::decimal_types::{self, DecimalType};
 use pyvalue::json::Value;
 
 use crate::_project::project_sql_emission_ast::{
-    OrCompiled, Producer, SQLSymbol, Unit, canonical_is, problem, terminal_ref, unit_column,
+    OrCompiled, Producer, SQLSymbol, Unit, canonical_is, hinted_problem, problem, terminal_ref,
+    unit_column,
 };
 use crate::_project::project_sql_emission_contract::{Blocker, BoundSource};
 use crate::_project::project_sql_emission_enums as enums;
@@ -265,7 +266,7 @@ pub fn bodies_admitted(plan: &ProjectSQLPlan) -> bool {
             && (body.kind != SetOperationKind::RecursiveUnion
                 || body.quantifier == SetOperationQuantifier::Distinct
                     && body.operands.len() == 2
-                    && body.columns.len() == 2)
+                    && pietto_ast::syntax_admission::recursive_width(body.columns.len()).is_some())
             && body.operands.len() >= 2
             && !body.columns.is_empty()
             && body.operands.iter().all(|r| operands.contains_key(r))
@@ -376,6 +377,20 @@ fn mysql_text(inputs: &[&Realization]) -> Option<rows::Dict> {
     widest.map(|(_, storage)| storage.clone())
 }
 
+/// MySQL sizes the working row from the anchor alone. Each vertex
+/// component needs a single CHAR(n) cast that can hold either input.
+fn too_wide_for_walk(input: &Realization) -> bool {
+    input
+        .storage
+        .get("kind")
+        .is_some_and(|k| rows::str_is(k, "my_utf8mb4_text"))
+        && input
+            .domain
+            .get("max_characters")
+            .and_then(rows::int_wide)
+            .is_none_or(|n| !(0..=rows::MYSQL_VARCHAR_CHARACTERS).contains(&n))
+}
+
 fn operand_digits(family: &str, item: &Realization) -> Option<DecimalType> {
     if item.tag == "Int" {
         return Some(decimal_types::INT);
@@ -443,6 +458,9 @@ pub fn untyped_null(family: &str, column: &Realization, shown: bool) -> Option<S
         "pg_json" => " AS pg_catalog.json)".to_owned(),
         "pg_jsonb" => " AS pg_catalog.jsonb)".to_owned(),
         "pg_numeric" => rows::decimal_cast(family, operand_digits(family, column)?),
+        // An explicit C on a missing path segment can conflict with
+        // the implicit collation of the segments that supply text.
+        "pg_text" if rows::text_collation(column)? != "C" => " AS pg_catalog.text)".to_owned(),
         kind => anchor_suffix(kind, None).ok()?,
     };
     Some(format!("CAST(NULL{close}"))
@@ -655,6 +673,14 @@ pub fn resolved_column_realization(
             } else {
                 Value::Int(widths().map(py_int).max().expect("operands"))
             };
+            // Only the vertex columns enter the working row. The incoming
+            // edge key has a NULL seed and is consumed by the join alone.
+            if kind == SetOperationKind::RecursiveUnion
+                && !left.is_empty()
+                && inputs.iter().any(|item| too_wide_for_walk(item))
+            {
+                return Err(("PIE-B1002", "set_column_storage_mismatch"));
+            }
             domain.insert("max_characters".to_owned(), widest);
         } else if inputs.iter().any(|item| item.domain != first.domain) {
             return Err(("PIE-B1002", "set_column_storage_mismatch"));
@@ -687,7 +713,11 @@ pub fn resolved_column_realization(
     };
     // INTERSECT and EXCEPT take Text origins from the first operand, but
     // the Int proof above can vary with a binding in any operand.
-    let given = if kind == SetOperationKind::Union || tag == "Int" {
+    let given = if matches!(
+        kind,
+        SetOperationKind::Union | SetOperationKind::RecursiveUnion
+    ) || tag == "Int"
+    {
         inputs
     } else {
         left.as_slice()
@@ -932,11 +962,26 @@ pub fn build_set_unit(
             match column_realization(body.kind, body.quantifier, column, &positional, &evidence) {
                 Ok(realization) => realization,
                 Err((code, detail)) => {
-                    return Err(problem(
+                    let wide = body.kind == SetOperationKind::RecursiveUnion
+                        && detail == "set_column_storage_mismatch"
+                        && ordinal < columns.len() / 2
+                        && positional
+                            .iter()
+                            .any(|item| too_wide_for_walk(item.realization()));
+                    let suggestion = wide.then(|| {
+                        format!(
+                            "The anchor and step destination each allow at most {} \
+                             characters in this Text component. Set max_characters \
+                             to each column's verified limit.",
+                            rows::MYSQL_VARCHAR_CHARACTERS
+                        )
+                    });
+                    return Err(hinted_problem(
                         code,
                         detail,
                         &column.r#ref,
                         set_body_span(ast, body),
+                        suggestion,
                     ));
                 }
             };

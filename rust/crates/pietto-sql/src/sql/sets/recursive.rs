@@ -25,8 +25,7 @@ pub(super) fn render(
     marker: &str,
 ) -> SqlResultOf<String> {
     let invalid = || {
-        let message =
-            "A recursive set requires a private anchor and edge projection over Int fields";
+        let message = "A recursive set requires a private anchor and edge projection over matching Int or Text fields";
         match target {
             Target::Postgres => value_error(message),
             Target::MySql => mysql_error(message),
@@ -36,35 +35,14 @@ pub(super) fn render(
     let ([seeds, edges], [anchor, step]) = (selects, set.operands.as_slice()) else {
         return Err(invalid());
     };
-    let [vertex, key] = relation.row_schema.fields.as_slice() else {
-        return Err(invalid());
-    };
-    let integer = |field: &RowFieldIR, name: &str| {
-        field.name == name
-            && field.type_ref.canonical_name == "Int"
-            && field.type_ref.canonical_kind == TypeKindIR::Builtin
-            && field.nullability != NullabilityIR::Unknown
-    };
-    // MySQL has already materialized each operand's typed projection.
-    // Other targets keep the anchor's untyped NULL as a missing field.
-    let ([Some(start), empty], [Some(end), Some(source)]) =
-        (anchor.columns.as_slice(), step.columns.as_slice())
-    else {
-        return Err(invalid());
-    };
+    let fields = &relation.row_schema.fields;
+    let width = pietto_ast::syntax_admission::recursive_width(fields.len()).ok_or_else(invalid)?;
     if relation.row_schema.is_unknown
         || !relation.name.starts_with('$')
         || set.kind != SetKindIR::RecursiveUnion
         || !set.distinct
-        || !integer(start, "vertex")
-        || !integer(end, "vertex")
-        || !integer(source, "edge_key")
-        || empty
-            .as_ref()
-            .is_some_and(|field| !integer(field, "edge_key"))
-        || !integer(vertex, "vertex")
-        || !integer(key, "edge_key")
-        || key.nullability != NullabilityIR::Nullable
+        || anchor.columns.len() != fields.len()
+        || step.columns.len() != fields.len()
     {
         return Err(invalid());
     }
@@ -73,28 +51,97 @@ pub(super) fn render(
         Target::MySql => quote(name, "recursive identifier"),
         Target::Sqlite => sqlite_render::quote_identifier(name, "recursive identifier"),
     };
-    // The private prefix was reserved against all file literals before
-    // lowering. Keep the new WITH local so other file CTEs retain their scope.
     let walk = quoted(&format!("{}$walk", relation.name))?;
-    let vertex = quoted(&vertex.name)?;
-    let key = quoted(&key.name)?;
     let seed = quoted("s")?;
     let edge = quoted("e")?;
-    let cast = |value: &str| match target {
-        Target::Postgres => format!("CAST({value} AS pg_catalog.int8)"),
-        Target::MySql => format!("CAST({value} AS SIGNED)"),
-        Target::Sqlite => value.to_owned(),
-    };
+    let mut initial = Vec::new();
+    let mut next = Vec::new();
+    let mut equalities = Vec::new();
+    let mut output = Vec::new();
+    let mut nulls = Vec::new();
+    let mut widen = false;
+    let (vertices, keys) = fields.split_at(width);
+    for (i, (vertex, key)) in vertices.iter().zip(keys).enumerate() {
+        let kind = vertex.type_ref.canonical_name.as_str();
+        let check = |field: &RowFieldIR, name: &str| {
+            field.name == name
+                && field.type_ref.canonical_name == kind
+                && field.type_ref.canonical_kind == TypeKindIR::Builtin
+                && field.nullability != NullabilityIR::Unknown
+        };
+        let suffix = if width == 1 {
+            String::new()
+        } else {
+            format!("_{}", i + 1)
+        };
+        let v = format!("vertex{suffix}");
+        let k = format!("edge_key{suffix}");
+        if !matches!(kind, "Int" | "Text")
+            || !check(vertex, &v)
+            || !check(key, &k)
+            || key.nullability != NullabilityIR::Nullable
+            || !anchor.columns[i].as_ref().is_some_and(|f| check(f, &v))
+            || !step.columns[i].as_ref().is_some_and(|f| check(f, &v))
+            || !step.columns[i + width]
+                .as_ref()
+                .is_some_and(|f| check(f, &k))
+            || anchor.columns[i + width]
+                .as_ref()
+                .is_some_and(|f| !check(f, &k))
+        {
+            return Err(invalid());
+        }
+        let v = quoted(&v)?;
+        let k = quoted(&k)?;
+        let text = kind == "Text";
+        widen |= text && matches!(target, Target::MySql);
+        let cast = |value: &str| match (target, text) {
+            (Target::Postgres, false) => format!("CAST({value} AS pg_catalog.int8)"),
+            (Target::MySql, false) => format!("CAST({value} AS SIGNED)"),
+            (Target::Sqlite, false) => value.to_owned(),
+            (Target::Postgres, true) => format!("CAST({value} AS pg_catalog.text) COLLATE \"C\""),
+            (Target::MySql, true) => {
+                format!("{value}{}", crate::sql::mysql_expressions::BINARY_COLLATE)
+            }
+            (Target::Sqlite, true) => format!("{value} COLLATE BINARY"),
+        };
+        initial.push(format!("{} AS {v}", cast(&format!("{seed}.{v}"))));
+        next.push(format!("{} AS {v}", cast(&format!("{edge}.{v}"))));
+        let read = format!("{walk}.{v}");
+        let read = if text { cast(&read) } else { read };
+        equalities.push(format!("{read} = {edge}.{k}"));
+        output.push(v);
+        let none = if text && matches!(target, Target::MySql) {
+            "CAST(NULL AS CHAR CHARACTER SET utf8mb4)".to_owned()
+        } else {
+            cast("NULL")
+        };
+        nulls.push(format!("{none} AS {k}"));
+    }
     let union = super::keyword(set);
-    let anchor = cast(&format!("{seed}.{vertex}"));
-    let step = cast(&format!("{edge}.{vertex}"));
-    let none = cast("NULL");
+    let initial = initial.join(", ");
+    let next = next.join(", ");
+    let on = equalities.join(" AND ");
+    output.extend(nulls);
+    let output = output.join(", ");
+    // MySQL infers widths from the nonrecursive terms alone. Include the
+    // already-bound destination type without adding even one spurious seed.
+    let (prefix, extra, source) = if widen {
+        let name = quoted(&format!("{}$edges", relation.name))?;
+        (
+            format!("{name} AS (\n{edges}\n),\n"),
+            format!("{union}\nSELECT {next}\nFROM {name} AS {edge}\nWHERE FALSE\n"),
+            name,
+        )
+    } else {
+        (String::new(), String::new(), format!("(\n{edges}\n)"))
+    };
     Ok(format!(
-        "WITH RECURSIVE {walk} AS (\n\
-         SELECT {anchor} AS {vertex}\nFROM (\n{seeds}\n) AS {seed}\n\
-         {union}\n\
-         SELECT {step} AS {vertex}\nFROM (\n{edges}\n) AS {edge}\n\
-         INNER JOIN {walk} ON {walk}.{vertex} = {edge}.{key}\n)\n\
-         SELECT {vertex}, {none} AS {key}{marker}\nFROM {walk}"
+        "WITH RECURSIVE {prefix}{walk} AS (\n\
+         SELECT {initial}\nFROM (\n{seeds}\n) AS {seed}\n\
+         {extra}{union}\n\
+         SELECT {next}\nFROM {source} AS {edge}\n\
+         INNER JOIN {walk} ON {on}\n)\n\
+         SELECT {output}{marker}\nFROM {walk}"
     ))
 }

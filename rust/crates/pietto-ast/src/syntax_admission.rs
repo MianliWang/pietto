@@ -166,6 +166,23 @@ pub const BODY_ONLY: [NodeKind; 3] = [
 /// many relation lets.
 pub const MAX_RELATION_LETS: usize = 64;
 
+/// Only the parser can introduce a local in this namespace. Record its
+/// identity before lowering replaces local names with resolved symbols.
+pub const WALK_PREFIX: &str = "$walk$";
+
+/// A graph key is one scalar or a flat tuple. A recursive working row
+/// contains a vertex followed by exactly one edge key of the same width.
+pub const MAX_VERTEX_COMPONENTS: usize = 4;
+
+#[must_use]
+pub const fn recursive_width(columns: usize) -> Option<usize> {
+    if columns >= 2 && columns <= 2 * MAX_VERTEX_COMPONENTS && columns.is_multiple_of(2) {
+        Some(columns / 2)
+    } else {
+        None
+    }
+}
+
 /// A generated layer has the span of a recursive clause inside exactly one
 /// written let of the same block. This is for display only, never resolution.
 #[must_use]

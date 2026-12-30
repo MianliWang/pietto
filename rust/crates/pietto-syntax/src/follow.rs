@@ -2060,11 +2060,12 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
         (RULE_changeAssignment, RULE_changeLiteral) => TS::of(&[NEWLINE]),
         (RULE_changePredicate, RULE_fieldName) => TS::of(&[IS, EQ]),
         (RULE_changePredicate, RULE_changeLiteral) => TS::of(&[NEWLINE]),
-        (RULE_recursiveBody, RULE_setQuantifier) => TS::of(&[LIMIT, COLON]),
+        (RULE_recursiveBody, RULE_setQuantifier) => TS::of(&[LIMIT, AS, COLON]),
+        (RULE_recursiveBody, RULE_identifier) => TS::of(&[COLON]),
         (RULE_recursiveBody, RULE_recursiveAnchor) => TS::of(&[NEWLINE, ANCHOR, STEP]),
         (RULE_recursiveBody, RULE_recursiveStep) => TS::of(&[NEWLINE, DEDENT, STEP]),
-        (RULE_recursiveAnchor, RULE_recursiveValue) => TS::of(&[NEWLINE]),
-        (RULE_recursiveStep, RULE_recursiveValue) => TS::of(&[COMMA, NEWLINE]),
+        (RULE_recursiveAnchor, RULE_recursiveVertex) => TS::of(&[NEWLINE]),
+        (RULE_recursiveStep, RULE_recursiveVertex) => TS::of(&[COMMA, NEWLINE]),
         (RULE_recursiveValue, RULE_fieldName) => TS::of(&[]),
         (RULE_recursiveValue, RULE_identifier) => TS::of(&[DOT]),
         (RULE_checkRuleDefinition, RULE_identifier) => TS::of(&[COLON]),
@@ -2181,6 +2182,7 @@ pub fn call_follow(parent: u16, child: u16) -> TS {
         (RULE_groupingSets, RULE_dottedName) => TS::of(&[RPAREN, COMMA]),
         (RULE_groupingSets, RULE_groupingSet) => TS::of(&[RPAREN, COMMA]),
         (RULE_groupingSet, RULE_dottedName) => TS::of(&[RPAREN, COMMA]),
+        (RULE_recursiveVertex, RULE_recursiveValue) => TS::of(&[RPAREN, COMMA]),
         _ => TS::EMPTY,
     }
 }

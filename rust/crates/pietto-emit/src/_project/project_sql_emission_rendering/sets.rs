@@ -35,7 +35,7 @@ pub fn _set_operand_select(
             w.syntax(", ", "separator", &subject)?;
         }
         let none = (column.realization.as_deref()).is_some_and(rows::_typed_null);
-        if none || recursive && position == 1 {
+        if none || recursive && position >= unit.columns.len() / 2 {
             let null = setting::untyped_null(w.family(), &output.realization, unit.r#final)
                 .ok_or_else(|| unrenderable("set operand type"))?;
             w.syntax(&null, "set_null", &subject)?;
@@ -47,7 +47,23 @@ pub fn _set_operand_select(
             }
             set_operand_value(w, unit, (operand, position), (column, output), &subject)?;
             if recursive {
+                let varchar;
+                let is_text = output.realization.tag == "Text";
                 let close = match w.family() {
+                    "postgres" if is_text => " AS pg_catalog.text)",
+                    "mysql" if is_text => {
+                        // The first arm alone fixes MySQL's working width.
+                        // Use the maximum over both validated representations.
+                        let width = output
+                            .realization
+                            .domain
+                            .get("max_characters")
+                            .and_then(rows::int_wide)
+                            .filter(|n| (0..=rows::MYSQL_VARCHAR_CHARACTERS).contains(n))
+                            .ok_or_else(|| unrenderable("recursive text width"))?;
+                        varchar = format!(" AS CHAR({}) CHARACTER SET utf8mb4)", width.max(1));
+                        &varchar
+                    }
                     "mysql" => " AS SIGNED)",
                     "postgres" => {
                         match output
@@ -67,6 +83,7 @@ pub fn _set_operand_select(
                     _ => return Err(unrenderable("recursive target")),
                 };
                 w.syntax(close, "set_cast_close", &subject)?;
+                w.collate(is_text, &subject)?;
             }
         }
         // PostgreSQL shows the row of one operand. A grouped set adds the zero to its groups.
@@ -127,29 +144,33 @@ pub fn _set_operand_select(
             .symbol
             .as_ref()
             .ok_or_else(|| unrenderable("recursive name"))?;
-        let vertex = unit
-            .columns
-            .first()
-            .ok_or_else(|| unrenderable("recursive vertex"))?;
-        let key = operand
-            .columns
-            .get(1)
-            .ok_or_else(|| unrenderable("edge key"))?;
+        let width = unit.columns.len() / 2;
         let relation = Subject::from(&unit.body.r#ref());
         w.syntax(" INNER JOIN ", "walk_join", &reference)?;
         w.identifier(&symbol.name, "walk_input", &relation)?;
         w.syntax(" ON ", "walk_on", &reference)?;
-        w.identifier(&symbol.name, "walk_scope", &relation)?;
-        w.syntax(".", "qualifier", &reference)?;
-        w.identifier(
-            &vertex.label,
-            "walk_vertex",
-            &Subject::from(&vertex.export.r#ref()),
-        )?;
-        w.syntax(" = ", "walk_equal", &reference)?;
-        w.identifier(alias, "set_input_scope", &reference)?;
-        w.syntax(".", "set_input_qualifier", &reference)?;
-        w.identifier(&key.name, "set_input_column", &Subject::from(&key.terminal))?;
+        for (index, (vertex, key)) in unit
+            .columns
+            .iter()
+            .zip(operand.columns.iter().skip(width))
+            .enumerate()
+        {
+            if index > 0 {
+                w.syntax(" AND ", "walk_and", &reference)?;
+            }
+            w.identifier(&symbol.name, "walk_scope", &relation)?;
+            w.syntax(".", "qualifier", &reference)?;
+            w.identifier(
+                &vertex.label,
+                "walk_vertex",
+                &Subject::from(&vertex.export.r#ref()),
+            )?;
+            w.collate(vertex.realization.tag == "Text", &reference)?;
+            w.syntax(" = ", "walk_equal", &reference)?;
+            w.identifier(alias, "set_input_scope", &reference)?;
+            w.syntax(".", "set_input_qualifier", &reference)?;
+            w.identifier(&key.name, "set_input_column", &Subject::from(&key.terminal))?;
+        }
     }
     Ok(())
 }
@@ -448,11 +469,15 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
         && (unit.r#final
             || unit.quantifier != SetOperationQuantifier::Distinct
             || unit.operands.len() != 2
-            || unit.columns.len() != 2
+            || pietto_ast::syntax_admission::recursive_width(unit.columns.len()).is_none()
             || unit
                 .columns
                 .iter()
-                .any(|column| column.realization.tag != "Int"))
+                .zip(unit.columns.iter().skip(unit.columns.len() / 2))
+                .any(|(v, k)| {
+                    !matches!(v.realization.tag.as_str(), "Int" | "Text")
+                        || v.realization.tag != k.realization.tag
+                }))
     {
         return Err(unrenderable("recursive set shape"));
     }

@@ -257,7 +257,11 @@ impl Builder<'_, '_> {
         let subject = self.number(&body.r#ref);
         let all = body.quantifier == SetOperationQuantifier::All;
         let recursive = body.kind == SetOperationKind::RecursiveUnion;
-        if recursive && (all || exports.len() != 2 || body.operands.len() != 2) {
+        if recursive
+            && (all
+                || pietto_ast::syntax_admission::recursive_width(exports.len()).is_none()
+                || body.operands.len() != 2)
+        {
             return Err(Missing);
         }
         let compares = body.kind != SetOperationKind::Union || !all;
@@ -274,7 +278,7 @@ impl Builder<'_, '_> {
                 .exports
                 .get(*position)
                 .and_then(|export| _type_name(export));
-            if recursive && tag.as_deref() != Some("Int") {
+            if recursive && !matches!(tag.as_deref(), Some("Int" | "Text")) {
                 return Err(Missing);
             }
             columns.push(SQLiteSetColumn {

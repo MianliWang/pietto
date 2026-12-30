@@ -193,6 +193,88 @@ def test_recursive_let_preserves_rows_and_source_checks(
         assert compile_report(hidden, physical=True)["status"] != "VERIFIED"
 
 
+@pytest.mark.parametrize("dialect", checked.TARGETS)
+def test_composite_walk_preserves_the_key_and_types_the_padded_path(
+    tmp_path: Path, dialect: str
+) -> None:
+    connector = checked.CONNECTORS[dialect]
+    seeds = checked.source(
+        dialect, "main.pietto", "seeds", {"name": "Text?", "id": "Int"}
+    )
+    edges = checked.source(
+        dialect,
+        "main.pietto",
+        "edges",
+        {"src": "Text?", "src_id": "Int", "dst": "Text?", "dst_id": "Int"},
+    )
+    contract = checked.contract(dialect, seeds, edges)
+    options = single(dialect, kind="query")
+
+    def report(mode: str, suffix: str = "") -> dict[str, Any]:
+        text = f"""shape Seed:
+    name: Text | None
+    id: Int
+shape Edge:
+    src: Text | None
+    src_id: Int
+    dst: Text | None
+    dst_id: Int
+source seeds: Seed = {connector.format("seeds")}
+source edges: Edge = {connector.format("edges")}
+query result:
+    let walk:
+        recursive union {mode}:
+            anchor (seeds.name, seeds.id)
+            step (edges.src, edges.src_id), (edges.dst, edges.dst_id)
+    from walk
+    select vertex_1, vertex_2{suffix}
+"""
+        checked.write(tmp_path, {"main.pietto": text}, contract)
+        return same(
+            compile_sql(tmp_path, **options),
+            space_argv(tmp_path, options, batch=False),
+        )
+
+    vertex = [("vertex_1", "Text", True), ("vertex_2", "Int", False)]
+    path = [
+        ("depth", "Int", False),
+        ("path_0_1", "Text", True),
+        ("path_0_2", "Int", False),
+        ("path_1_1", "Text", True),
+        ("path_1_2", "Int", True),
+        ("path_2_1", "Text", True),
+        ("path_2_2", "Int", True),
+    ]
+    for mode, extra in (
+        ("distinct", []),
+        ("all limit 2 as paths", path),
+        ("all limit 0 as distances", [("distance", "Int", True)]),
+    ):
+        doc = report(mode, "".join(f", {name}" for name, _, _ in extra))
+        assert doc["status"] == "VERIFIED", doc
+        assert [
+            (c["label"], c["logical_type"]["name"], c["nullable"])
+            for c in doc["columns"]
+        ] == vertex + extra
+        if mode == "distinct" and dialect in TARGETS:
+            sql = doc["sql"].encode()
+            assert [
+                sql[r["start"] : r["end"]]
+                for r in doc["ranges"]
+                if r["role"] in ("walk_equal", "walk_and")
+            ] == [b" = ", b" AND ", b" = "]
+
+    contract["sources"].pop()
+    missing = report("all limit 0 as distances", ", distance")
+    assert missing["status"] == "BLOCKED" and "sql" not in missing
+    assert missing["blockers"][0]["subject"]["detail"] == "source_mapping_missing"
+    contract["sources"].append(edges)
+    contract["target"]["release"] = "0.0.0"
+    mismatch = report("distinct")
+    assert mismatch["status"] == "BLOCKED" and "sql" not in mismatch
+    assert mismatch["blockers"][0]["subject"]["detail"] == "target_release_mismatch"
+
+
 @pytest.mark.parametrize("dialect", ("duckdb", "sqlite"))
 def test_table_closure_visits_vertices_once_across_cycles(
     tmp_path: Path, dialect: str

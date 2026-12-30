@@ -667,7 +667,8 @@
       "modelBody",
       "modelItem",
       "groupingSets",
-      "groupingSet"
+      "groupingSet",
+      "recursiveVertex"
     ]
   },
   "builtins": {

@@ -834,5 +834,10 @@ class PiettoVisitor(ParseTreeVisitor):
         return self.visitChildren(ctx)
 
 
+    # Visit a parse tree produced by PiettoParser#recursiveVertex.
+    def visitRecursiveVertex(self, ctx:PiettoParser.RecursiveVertexContext):
+        return self.visitChildren(ctx)
+
+
 
 del PiettoParser

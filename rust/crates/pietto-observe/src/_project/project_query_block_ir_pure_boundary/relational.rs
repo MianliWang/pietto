@@ -909,7 +909,7 @@ pub(super) fn validate_sets<'a>(document: &'a ProjectQueryBlockIRPureDocument, d
             return reject(S::InvalidProperty);
         }
         let fields = rs(result[0], "fields")?;
-        if kind_is("recursive_union")? && fields.len() != 2 {
+        if kind_is("recursive_union")? && !matches!(fields.len(), 2 | 4 | 6 | 8) {
             return reject(S::InvalidProperty);
         }
         let mut local = Vec::new();

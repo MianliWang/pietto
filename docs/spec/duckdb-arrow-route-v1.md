@@ -259,8 +259,11 @@ test after the value, in its `where` or as a column `"held<n>"`
 before that. A `let` that is a [collected list](#collected-lists) keeps its place, and so does a
 condition that reads a later one. Each other stage selects only the columns that a later
 stage or its own `order by` reads, in their order, or one constant column, `TRUE AS "row"`,
-when nothing reads one. A stage with `select distinct`, a set operation other than `union
-all` and a VALUES source keep all their columns. An `order by` key that
+when nothing reads one. The first step of a
+[bounded table walk](../language.md#recursive-relation-lets) also selects
+every component of its destination, even at limit zero.
+A stage with `select distinct`, a set operation other than `union all` and
+a VALUES source keep all their columns. An `order by` key that
 names an output which its own `select` computes, such as `k = len(note)` or
 `k = count() + 1`, is that column's position, and the stage keeps the column. A
 repeated reference gets its own binding. The same
@@ -1315,12 +1318,14 @@ name or a count; the failure's
 [fields](../execution.md#errors) `relation`, `field`, `count`, `found_type` and
 `expected_type` name the place, the count of nulls and the types, never a value.
 
-The capture holds and checks only the fields that the query **reads**: a
-field whose values can change the result, as a value of it or through which
-rows there are, how many and in which order. A field in a filter, a JOIN test, a
-group key, a DISTINCT or a sort key is read even when no output shows it. A
-field that a table selects and that nothing after it uses is not read, and
-neither is a declared field that the query never names. When only such an
+The capture holds and checks only the fields that the query **reads**.
+These include fields that affect result values, which rows appear, how
+often each appears and in what order. A field in a filter, a JOIN test, a group key, a DISTINCT
+or a sort key is read even when no output shows it. A
+[table walk](../language.md#recursive-relation-lets) also reads every field
+in its `anchor` and `step`, even when the query only counts the seeds at
+limit zero. A field that a table selects and that nothing after it uses
+is not read, and neither is a declared field that the query never names. When only such an
 unused field names a query (`m = scalar top.a`, `m = id in top`), what that
 query filters, groups or sorts by is not read either, and the SQL leaves the
 query out. No check looks at a field that is not read: its column can be

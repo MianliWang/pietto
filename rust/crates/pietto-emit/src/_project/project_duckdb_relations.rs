@@ -5030,7 +5030,7 @@ impl<'a> Builder<'a> {
             && (last
                 || body.quantifier != Q::Distinct
                 || body.operands.len() != 2
-                || def.exports.len() != 2)
+                || pietto_ast::syntax_admission::recursive_width(def.exports.len()).is_none())
         {
             return None;
         }
@@ -5067,7 +5067,7 @@ impl<'a> Builder<'a> {
             }
             self.syntax(key, "SELECT ");
             let mut written = 0;
-            let mut edge = None;
+            let mut edges = Vec::new();
             for (n, (input, out)) in op.fields.iter().zip(&def.exports).enumerate() {
                 if !self.writes(&out.r#ref) {
                     continue;
@@ -5084,16 +5084,22 @@ impl<'a> Builder<'a> {
                 let column = column.map(|own| (own.precision, own.scale));
                 // An operand that is only None there gives a NULL, which DuckDB types as the
                 // column of the others.
-                let mut shape = if recursive && n == 1 {
+                let mut shape = if recursive && n >= def.exports.len() / 2 {
                     if (i == 0) != untyped_none(&f.evidence) {
                         return None;
                     }
                     if i == 1 {
-                        edge = Some((&f.binding.r#ref, input));
+                        edges.push((&f.binding.r#ref, input));
                     }
                     // The join consumes the edge key. Only vertices distinguish visited rows.
-                    self.part(input, "literal", "literal", "CAST(NULL AS BIGINT)");
-                    Shape::new("Int", true)
+                    let kind = out.field.evidence.resolved_type.name.as_str();
+                    let typed = match kind {
+                        "Int" => "CAST(NULL AS BIGINT)",
+                        "Text" => "CAST(NULL AS VARCHAR)",
+                        _ => return None,
+                    };
+                    self.part(input, "literal", "literal", typed);
+                    Shape::new(kind, true)
                 } else if untyped_none(&f.evidence) {
                     self.part(input, "literal", "literal", "NULL");
                     let mut none = Shape::new(&out.field.evidence.resolved_type.name, true);
@@ -5107,7 +5113,7 @@ impl<'a> Builder<'a> {
                 }
                 let compares = (body.kind, body.quantifier) != (K::Union, Q::All);
                 if shape.tag != out.field.evidence.resolved_type.name
-                    || recursive && shape.tag != "Int"
+                    || recursive && !matches!(shape.tag.as_str(), "Int" | "Text")
                     || shape.tag == COLLECTION
                     || compares && unordered(&shape.tag)
                 {
@@ -5159,22 +5165,28 @@ impl<'a> Builder<'a> {
             self.rows_only(key, written, false);
             self.syntax(key, " FROM ");
             self.relation(&op.producer)?;
-            if recursive && written != 2 {
+            if recursive && written != def.exports.len() {
                 return None;
             }
-            if let Some((binding, input)) = edge {
+            if !edges.is_empty() {
                 self.syntax(id, " INNER JOIN ");
                 self.part(id, "identifier", "relation", table.clone());
                 self.syntax(id, " ON ");
-                self.part(
-                    id,
-                    "identifier",
-                    "column",
-                    format!("{}.\"e{}\"", table, def.exports.first()?.r#ref.position),
-                );
-                self.syntax(id, " = ");
-                if self.read(binding, input)?.tag != "Int" {
-                    return None;
+                for (n, (binding, input)) in edges.into_iter().enumerate() {
+                    let vertex = def.exports.get(n)?;
+                    if n != 0 {
+                        self.syntax(id, " AND ");
+                    }
+                    self.part(
+                        id,
+                        "identifier",
+                        "column",
+                        format!("{}.\"e{}\"", table, vertex.r#ref.position),
+                    );
+                    self.syntax(id, " = ");
+                    if self.read(binding, input)?.tag != vertex.field.evidence.resolved_type.name {
+                        return None;
+                    }
                 }
             }
             if i > 0 && i + 1 < body.operands.len() {

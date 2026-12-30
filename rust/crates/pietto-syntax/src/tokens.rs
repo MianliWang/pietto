@@ -408,7 +408,7 @@ pub const LITERAL: [&str; 113] = [
     "'{'",
     "'}'",
 ];
-pub const RULES: [&str; 165] = [
+pub const RULES: [&str; 166] = [
     "script",
     "definition",
     "constantDefinition",
@@ -574,6 +574,7 @@ pub const RULES: [&str; 165] = [
     "modelItem",
     "groupingSets",
     "groupingSet",
+    "recursiveVertex",
 ];
 pub fn keyword(s: &str) -> Option<u16> {
     match s {
@@ -837,3 +838,4 @@ pub const RULE_modelBody: u16 = 161;
 pub const RULE_modelItem: u16 = 162;
 pub const RULE_groupingSets: u16 = 163;
 pub const RULE_groupingSet: u16 = 164;
+pub const RULE_recursiveVertex: u16 = 165;

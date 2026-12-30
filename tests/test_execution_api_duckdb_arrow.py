@@ -3978,6 +3978,14 @@ def test_a_field_the_query_does_not_read_is_neither_checked_nor_captured(
     assert run(pa, staged, read)[0] == [{"n": len(ROWS)}]
     access = execution.DuckDBArrowInput("orders", table)
     assert _refusal(staged, access=access) == null
+    # Counting the seeds of a zero-step walk still reads its destination.
+    walk = compiled(
+        tmp_path / "walk",
+        "query result:\n    let walk:\n        recursive union all limit 0:\n"
+        "            anchor orders.id\n            step orders.id, orders.amount\n"
+        "    from walk\n    select n = count()\n",
+    )
+    assert _refusal(walk, access=access) == ("PIE-R1002", "source_column_missing")
 
 
 @pytest.mark.parametrize("value", ["scalar top.a", "id in top", "exists top"])

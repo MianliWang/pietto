@@ -163,6 +163,10 @@ impl P<'_> {
                 p.tok();
                 p.expect(NUMBER)?;
             }
+            if p.is(AS) {
+                p.tok();
+                p.identifier()?;
+            }
             p.expect(COLON)?;
             p.block_open()?;
             for (word, rule) in [(ANCHOR, RULE_recursiveAnchor), (STEP, RULE_recursiveStep)] {
@@ -170,10 +174,10 @@ impl P<'_> {
                     p.enter(rule);
                     p.expect(word)?;
                     if !p.is(NEWLINE) {
-                        p.recursive_value()?;
+                        p.recursive_vertex()?;
                         if word == STEP {
                             p.expect(COMMA)?;
-                            p.recursive_value()?;
+                            p.recursive_vertex()?;
                         }
                     }
                     p.expect(NEWLINE)?;
@@ -190,13 +194,32 @@ impl P<'_> {
         })
     }
 
+    fn recursive_vertex(&mut self) -> R {
+        self.enter(RULE_recursiveVertex);
+        if self.is(LPAREN) {
+            self.tok();
+            self.recursive_value()?;
+            self.expect(COMMA)?;
+            self.recursive_value()?;
+            while self.is(COMMA) {
+                self.tok();
+                self.recursive_value()?;
+            }
+            self.expect(RPAREN)?;
+        } else {
+            self.recursive_value()?;
+        }
+        self.exit()?;
+        Ok(())
+    }
+
     fn recursive_value(&mut self) -> R {
         self.enter(RULE_recursiveValue);
         if self.is_in(IDENT) {
             self.identifier()?;
             self.expect(DOT)?;
             self.field_name()?;
-        } else if self.is(NONE) {
+        } else if self.is(NONE) || self.is(STRING) {
             self.tok();
         } else {
             if self.is(MINUS) {

@@ -345,7 +345,7 @@ pub fn _set_structure(ast: &Ast, plan: &ProjectSQLPlan) -> Result<bool, Raised> 
             || kind != ast_body.kind
             || kind == SetOperationKind::RecursiveUnion
                 && (quantifier != SetOperationQuantifier::Distinct
-                    || body.operands.len() != 2 || body.columns.len() != 2)
+                    || body.operands.len() != 2 || pietto_ast::syntax_admission::recursive_width(body.columns.len()).is_none())
             || Some(quantifier) != ast_body.quantifier
             || body.multiplicity != operation.multiplicity
             || body.multiplicity.value() != format!("{}_{}", kind.value(), quantifier.value())

@@ -135,19 +135,22 @@ even for a VERIFIED result. The report does not connect to the database.
   `recursive union all limit N` preserves repeated paths and their depth.
   Use a PostgreSQL, MySQL or SQLite single file or an explicit-module
   project on any of the four targets. A source build also supports
-  [literal graphs in all four offline dialects](spec/warehouse-sql-v1.md#literal-graphs)
+  [integer literal graphs in all four offline dialects](spec/warehouse-sql-v1.md#literal-graphs)
   in either mode.
   The compiler expands a literal graph into typed VALUES. The maximum
   depth for ALL is 256, with at most 1,000 expanded rows per graph.
-- For [source-backed walks](language.md#recursive-relation-lets), use one
-  anchor column and two edge columns of type `Int` or `Int | None`.
-  In a source build after 0.2.9, `union distinct` returns each reachable vertex once
-  in a PostgreSQL, MySQL or SQLite file or an explicit-module project on
-  any of the four targets. MySQL can fail at its session recursion limit.
-  In projects only, a table walk with `union all limit N` uses joins and
-  UNION ALL to preserve every path to inclusive depth N from 0 to 8.
-  The number of matching rows depends on the data. General recursive
-  functions are outside the language.
+- For [table walks](language.md#vertices-from-tables), 0.2.9 supports
+  one integer component in an explicit-module project on any of the
+  four targets. `union all limit N` keeps every visit through depth
+  N from 0 to 8. A source build adds `union distinct` in those projects
+  and in PostgreSQL, MySQL and SQLite files. DISTINCT keeps one row per
+  reachable vertex. MySQL can fail at its session recursion limit.
+- In a source build a vertex can have one to four components. Each
+  position holds integers or text, optionally nullable. Text must match
+  exactly. A NULL prevents an edge match. [`as paths`](language.md#paths-and-distances)
+  keeps the sequence of vertices for ALL through depth 8. `as distances`
+  reports the minimum depth within the bound for ALL. With DISTINCT it
+  gives shortest distances over a complete literal graph.
 
 ### Packages, rewrites and exports
 

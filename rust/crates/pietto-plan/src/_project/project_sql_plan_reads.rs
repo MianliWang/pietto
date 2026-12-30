@@ -1,5 +1,6 @@
 //! What a statement reads: the values that can reach its result, as a result value, or through
-//! which rows there are, how many and in which order. A dialect's SQL may name a column that no
+//! which rows there are, how many and in which order. A walk must also bind every endpoint
+//! the author named, including at limit zero. A dialect's SQL may name a column that no
 //! later stage uses; this fact, read off the plan alone, is one for every target.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
@@ -7,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, NameOrDotted, SetOperationKind, SetOperationQuantifier};
+use pietto_ast::syntax_admission::WALK_PREFIX;
 use pietto_project_core::_project::window_semantics::WindowDependencyRole;
 use pietto_semantic::semantic::model::{TypeKind, ValueType};
 
@@ -167,9 +169,33 @@ pub fn edges<'p>(plan: &'p ProjectSQLPlan, lists: Option<&ListReads>) -> Edges<'
         };
         edges.rows(block, &f.predicate);
     }
+    let mut steps = HashMap::new();
     for j in &plan.joins {
         edges.rows(&j.definition, &j.r#ref);
         j.on.iter().for_each(|on| edges.rows(&j.r#ref, on));
+        if let Some(&definition) = definitions.get(&j.definition) {
+            let owner = definition.entry.owner();
+            if owner.let_position.is_some() && owner.identity.declared_name.starts_with(WALK_PREFIX)
+            {
+                steps.insert(&j.definition, definition);
+            }
+        }
+    }
+    // The first join binds all destination columns, even at limit zero or when only depth is
+    // selected. Later steps read another step and contain only copies of those references.
+    for (&step, &definition) in &steps {
+        if edges
+            .rows
+            .get(step)
+            .is_some_and(|inputs| inputs.iter().any(|i| steps.contains_key(i)))
+        {
+            continue;
+        }
+        for port in &definition.exports {
+            if port.field.evidence.name.starts_with("vertex") {
+                edges.rows(step, &port.r#ref);
+            }
+        }
     }
     for m in &plan.relationship_matches {
         edges.rows(&m.join, &m.left);

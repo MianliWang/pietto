@@ -5796,7 +5796,7 @@ impl Renderer<'_> {
             if at > 0 {
                 self.emit(", ", "syntax", "separator", operand.subject);
             }
-            if set.recursive_relation().is_some() && at == 1 {
+            if set.recursive_relation().is_some() && at >= set.columns.len() / 2 {
                 // Consume the edge key below. Its value must never distinguish visited rows.
                 self.emit("NULL", "literal", "literal", value.subject());
             } else {
@@ -5818,15 +5818,20 @@ impl Renderer<'_> {
         }
         if let Some(name) = set.recursive_relation()
             && alias == 2
-            && let Some(E::SQLiteColumn(key)) = operand.values.get(1)
-            && let Some(vertex) = set.columns.first()
         {
             self.emit(" INNER JOIN ", "syntax", "clause", operand.subject);
             self.emit(&quoted(name), "identifier", "relation", operand.subject);
             self.emit(" ON ", "syntax", "clause", operand.subject);
-            self.derived(name, &positional(vertex.position), operand.subject);
-            self.emit(" = ", "syntax", "operator", operand.subject);
-            self.column(key);
+            let keys = operand.values.iter().skip(set.columns.len() / 2);
+            for (i, (vertex, key)) in set.columns.iter().zip(keys).enumerate() {
+                if i > 0 {
+                    self.emit(" AND ", "syntax", "operator", operand.subject);
+                }
+                self.derived(name, &positional(vertex.position), operand.subject);
+                self.collated(vertex.collate, operand.subject);
+                self.emit(" = ", "syntax", "operator", operand.subject);
+                self.compared(key, false, operand.subject);
+            }
         }
     }
 

@@ -130,17 +130,23 @@ fn set_holds(
         let [seed, edges] = set.operands.as_slice() else {
             return false;
         };
+        let Some(width) = pietto_ast::syntax_admission::recursive_width(set.columns.len()) else {
+            return false;
+        };
+        let is_column = |value: &SQLiteExpression| matches!(value, E::SQLiteColumn(_));
         if set.all
-            || set.columns.len() != 2
-            || set
+            || set.columns.iter().any(|c| c.zero)
+            || seed.values.len() != set.columns.len()
+            || edges.values.len() != set.columns.len()
+            || !seed.values.iter().take(width).all(is_column)
+            || !seed.values.iter().skip(width).all(is_null)
+            || !edges.values.iter().all(is_column)
+            || !set
                 .columns
                 .iter()
-                .any(|column| column.collate || column.zero)
-            || !matches!(seed.values.as_slice(), [E::SQLiteColumn(_), key] if is_null(key))
-            || !matches!(
-                edges.values.as_slice(),
-                [E::SQLiteColumn(_), E::SQLiteColumn(_)]
-            )
+                .take(width)
+                .zip(set.columns.iter().skip(width))
+                .all(|(v, k)| v.collate == k.collate)
         {
             return false;
         }

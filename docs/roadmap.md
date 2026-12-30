@@ -820,7 +820,7 @@ depends on recursion, multiple providers, policies or side effects.
 | Tentative phase | Owner |
 | ---: | --- |
 | 91 | Extend [session reuse](spec/python-compile-api-v1.md#incremental-parsing) to changes within the selected import tree only with evidence for every dependent declaration and the complete package. |
-| 92 | Extend [recursive lets](language.md#recursive-relation-lets) beyond direct integer source fields only with target-specific evidence for recursive SQL verification, types, equality and termination. |
+| 92 | Require evidence for types, equality, termination and target verification before extending [recursive lets](language.md#recursive-relation-lets) beyond direct integer and text fields or reporting shortest distances on unbounded table inputs. |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Validate [provider evidence](phases/phase-94/completion-audit.md) against coordinated snapshots before proposing physical transport. |
 | 95 | Extend [change blocks](phases/phase-95/completion-audit.md) with checked target bindings, transaction premises and recovery evidence before considering any execution. |

@@ -413,7 +413,7 @@ pub const SYMBOLIC_NAMES: [&str; 146] = [
     "GROUPING",
     "SETS",
 ];
-pub const RULE_NAMES: [&str; 165] = [
+pub const RULE_NAMES: [&str; 166] = [
     "script",
     "definition",
     "constantDefinition",
@@ -579,6 +579,7 @@ pub const RULE_NAMES: [&str; 165] = [
     "modelItem",
     "groupingSets",
     "groupingSet",
+    "recursiveVertex",
 ];
 pub const RULE_script: usize = 0;
 pub const RULE_definition: usize = 1;
@@ -745,8 +746,9 @@ pub const RULE_modelBody: usize = 161;
 pub const RULE_modelItem: usize = 162;
 pub const RULE_groupingSets: usize = 163;
 pub const RULE_groupingSet: usize = 164;
+pub const RULE_recursiveVertex: usize = 165;
 /// Each rule's FIRST set: `atn.nextTokens(atn.ruleToStartState[rule])`, sorted.
-pub const RULE_FIRST: [&[i32]; 165] = [
+pub const RULE_FIRST: [&[i32]; 166] = [
     &[
         -1, 1, 2, 3, 4, 5, 6, 11, 12, 13, 18, 27, 29, 30, 87, 117, 123, 124, 141,
     ],
@@ -1254,7 +1256,7 @@ pub const RULE_FIRST: [&[i32]; 165] = [
     &[
         14, 16, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
         41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
-        65, 73, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 100, 113, 116,
+        65, 73, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 100, 113, 114, 116,
     ],
     &[6],
     &[13, 14],
@@ -1277,5 +1279,10 @@ pub const RULE_FIRST: [&[i32]; 165] = [
         26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49,
         50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 76, 77, 78, 79, 80,
         81, 82, 83, 84, 85, 86, 87, 88, 106, 116,
+    ],
+    &[
+        14, 16, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+        41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+        65, 73, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 100, 106, 113, 114, 116,
     ],
 ];

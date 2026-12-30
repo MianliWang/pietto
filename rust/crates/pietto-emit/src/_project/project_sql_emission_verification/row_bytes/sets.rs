@@ -49,7 +49,9 @@ impl RowBytes<'_> {
                 self.syn("separator", &subject, ", ")?;
             }
             let output = unit.columns.get(position).ok_or("IndexError")?;
-            if column.realization.as_deref().is_some_and(is_none) || recursive && position == 1 {
+            if column.realization.as_deref().is_some_and(is_none)
+                || recursive && position >= unit.columns.len() / 2
+            {
                 let null = self.set_null(&output.realization, unit.r#final)?;
                 self.syn("set_null", &subject, &null)?;
             } else {
@@ -58,7 +60,24 @@ impl RowBytes<'_> {
                 }
                 self.set_value(unit, position, operand, (column, output), &subject)?;
                 if recursive {
-                    let close = if self.pg() {
+                    let text = output.realization.tag == "Text";
+                    let close = if text && self.pg() {
+                        " AS pg_catalog.text)".to_owned()
+                    } else if text {
+                        let bound = output
+                            .realization
+                            .domain
+                            .get("max_characters")
+                            .and_then(rows::int_wide)
+                            .ok_or("recursive text bound")?;
+                        if !(0..=rows::MYSQL_VARCHAR_CHARACTERS).contains(&bound) {
+                            return Err("recursive text width");
+                        }
+                        format!(
+                            " AS CHAR({}) CHARACTER SET utf8mb4)",
+                            std::cmp::max(1, bound)
+                        )
+                    } else if self.pg() {
                         let carrier = output
                             .realization
                             .storage
@@ -73,6 +92,7 @@ impl RowBytes<'_> {
                         " AS SIGNED)".to_owned()
                     };
                     self.syn("set_cast_close", &subject, &close)?;
+                    self.collate(text, &subject)?;
                 }
             }
             // MySQL's groups have the zero instead of its operands.
@@ -131,19 +151,26 @@ impl RowBytes<'_> {
         }
         if operand.position == 1 {
             let name = &unit.symbol.as_ref().ok_or("recursive name")?.name;
-            let vertex = unit.columns.first().ok_or("recursive vertex")?;
-            let key = operand.columns.get(1).ok_or("edge key")?;
+            let width = unit.columns.len() / 2;
             let body = sub(&unit.body.r#ref());
             self.syn("walk_join", &reference, " INNER JOIN ")?;
             self.ident("walk_input", &body, name)?;
             self.syn("walk_on", &reference, " ON ")?;
-            self.ident("walk_scope", &body, name)?;
-            self.syn("qualifier", &reference, ".")?;
-            self.ident("walk_vertex", &sub(&vertex.export.r#ref()), &vertex.label)?;
-            self.syn("walk_equal", &reference, " = ")?;
-            self.ident("set_input_scope", &reference, alias)?;
-            self.syn("set_input_qualifier", &reference, ".")?;
-            self.ident("set_input_column", &sub(&key.terminal), &key.name)?;
+            for i in 0..width {
+                let vertex = unit.columns.get(i).ok_or("recursive vertex")?;
+                let key = operand.columns.get(width + i).ok_or("edge key")?;
+                if i != 0 {
+                    self.syn("walk_and", &reference, " AND ")?;
+                }
+                self.ident("walk_scope", &body, name)?;
+                self.syn("qualifier", &reference, ".")?;
+                self.ident("walk_vertex", &sub(&vertex.export.r#ref()), &vertex.label)?;
+                self.collate(vertex.realization.tag == "Text", &reference)?;
+                self.syn("walk_equal", &reference, " = ")?;
+                self.ident("set_input_scope", &reference, alias)?;
+                self.syn("set_input_qualifier", &reference, ".")?;
+                self.ident("set_input_column", &sub(&key.terminal), &key.name)?;
+            }
         }
         Ok(())
     }
@@ -264,7 +291,9 @@ impl RowBytes<'_> {
             }
             _ => return Err("set null"),
         };
-        let collate = if column.tag == "Text" {
+        let collate = if column.tag == "Text"
+            && Self::collation_of(Some(column)).ok_or("set text collation")? == "C"
+        {
             " COLLATE \"C\""
         } else {
             ""
@@ -440,17 +469,32 @@ impl RowBytes<'_> {
                 || unit.r#final
                 || seed.position != 0
                 || edge.position != 1
-                || unit.columns.len() != 2
-                || seed.columns.len() != 2
-                || edge.columns.len() != 2
-                || !unit.columns.iter().all(|c| c.realization.tag == "Int")
-                || !seed.columns[1].realization.as_deref().is_some_and(is_none)
-                || !edge.columns[1]
-                    .realization
-                    .as_deref()
-                    .is_some_and(|r| r.tag == "Int")
+                || seed.columns.len() != unit.columns.len()
+                || edge.columns.len() != unit.columns.len()
             {
                 return Err("recursive shape");
+            }
+            let width = pietto_ast::syntax_admission::recursive_width(unit.columns.len())
+                .ok_or("recursive width")?;
+            for (i, (vertex, key)) in unit
+                .columns
+                .iter()
+                .zip(unit.columns.iter().skip(width))
+                .enumerate()
+            {
+                let tag = &vertex.realization.tag;
+                if !matches!(tag.as_str(), "Int" | "Text")
+                    || key.realization.tag != *tag
+                    || !seed.columns[i + width]
+                        .realization
+                        .as_deref()
+                        .is_some_and(is_none)
+                    || ![&seed.columns[i], &edge.columns[i], &edge.columns[i + width]]
+                        .iter()
+                        .all(|c| c.realization.as_deref().is_some_and(|r| r.tag == *tag))
+                {
+                    return Err("recursive field types");
+                }
             }
         }
         let reference = sub(&unit.body.r#ref());

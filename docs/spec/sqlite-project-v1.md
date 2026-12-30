@@ -2489,6 +2489,10 @@ argument, a source's name or, for `index_xinfo`, the name of an index that
 `index_list` listed for a source, until the statement runs;
 and the transaction's `BEGIN`, `COMMIT` and `ROLLBACK`.
 
+A [table walk](../language.md#recursive-relation-lets) reads every field
+named in its `anchor` and `step`. Even at limit zero, selecting only
+`depth` still requires access to each component of the edge destination.
+
 The authorizer allows the compiler's recursive step only for a verified
 statement that uses [`recursive union distinct` over source columns](../language.md#recursive-relation-lets).
 It makes this decision separately for the query in step 5 and for each

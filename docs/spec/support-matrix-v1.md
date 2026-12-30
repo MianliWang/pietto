@@ -191,6 +191,7 @@ They are absent from the published 0.2.9 wheels.
 | Surface | Scope | Evidence and limits |
 | --- | --- | --- |
 | Project sessions | Alpha. Explicit CLI and Python sessions can reuse parsed modules, analysis, IR and verified plans for schema 2 and 4 projects. A selected schema 2 query can retain its plan across certain private edits in other modules. Every request checks current inputs and package pins. The language server reuses local module parses in schema 2. | [Session rules](python-compile-api-v1.md#incremental-parsing), [CLI tests](../../tests/test_cli_project_emit_sql.py), [compiler tests](../../tests/test_sql_compile_api.py), [query tests](../../tests/test_execution_api_queries.py) and [check tests](../../tests/test_execution_data_checks.py). |
+| Graph keys and outputs | One to four integer or text components. ALL can return paths or bounded distances. DISTINCT can return shortest distances over literal graphs. | [Graph examples and bounds](../language.md#paths-and-distances). Text must match exactly. A NULL prevents an edge match. |
 | Distinct table walks | Project SQL on all four engines. File SQL on PostgreSQL, MySQL and SQLite. | [Traversal semantics](../language.md#recursive-relation-lets) and [file checks](../../tests/test_sql_file_sets.py). A database may refuse a traversal at its resource limit. |
 | Model report export | A fixed PostgreSQL request or a single `--fixed-member` report for dbt and Cube. | [Examples and grain](../models.md#export-one-report-at-its-original-grain). Keep totals separate from overlapping groups. |
 
@@ -201,7 +202,7 @@ compile-only targets in a source build. The CLI accepts a file or a
 schema 2 project. Python accepts a project, batch or model request.
 Files and projects can use [integer totals](warehouse-sql-v1.md#integer-totals),
 [ranking windows](warehouse-sql-v1.md#ranking-windows) and
-[literal graph walks](warehouse-sql-v1.md#literal-graphs).
+[integer literal graph walks](warehouse-sql-v1.md#literal-graphs).
 The [offline checks](warehouse-sql-v1.md#evidence) qualify no service
 version or execution route. There is no driver, data check, change or
 result reader for these targets. The table below covers the four
@@ -249,6 +250,7 @@ Over sources it uses a recursive CTE. MySQL can reject a long traversal
 at `cte_max_recursion_depth`. No platform receipt covers this form yet.
 `union all limit N` keeps paths through the inclusive depth. Over sources
 it expands to joins and UNION ALL. Depth does not bound the number of rows.
+The new key and output forms have no platform receipt yet.
 
 ## Execution routes
 

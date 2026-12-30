@@ -211,8 +211,19 @@ once.
 | `import` | a table or query of another module of the same package |
 | `package` | a table or query of another package |
 
-A recursive `let` is entered as the `let` written: the layers the check
-generates for it add no hop. `location` is where the path leaves the current
+A [recursive `let`](../language.md#recursive-relation-lets) adds one
+`relation_let` hop for the written name. Its generated layers add no
+hop. For a table walk, each vertex component takes values from the
+corresponding seed and destination fields. In `as paths` the first
+vertex of the path comes from the seed, subsequent vertices from the
+destination. The source fields of an edge affect which rows are
+reached. A bounded table walk uses `join` for these comparisons and
+a distinct table walk records them among the `set_branch` inputs.
+In `as distances` over tables, the vertex components are `group` keys
+and `distance` is an `aggregate` of the generated depths. The compiler
+expands literal graphs to literal values.
+
+`location` is where the path leaves the current
 text: the read it passes
 (`read` is that read's id in the relation whose text holds it), or, for a
 row role that an input carries in, the FROM, JOIN, set operand or test that

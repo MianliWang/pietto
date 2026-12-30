@@ -983,16 +983,51 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
     src = tmp_path / "sales.pietto"
     dest = tmp_path / "file"
     dest.mkdir()
+    anchor = "anchor -9223372036854775808"
+    edges = """step -9223372036854775808, 1
+            step -9223372036854775808, 1
+            step 1, -9223372036854775808
+            step 1, None
+            step None, 2"""
     cases = [
         (
             "distinct",
-            "anchor -9223372036854775808",
+            anchor,
+            edges,
+            "vertex",
             [(-(2**63),), (1,), (None,)],
         ),
-        ("distinct", "anchor", []),
+        ("distinct", "anchor", edges, "vertex", []),
+        (
+            "distinct as distances",
+            anchor,
+            edges,
+            "vertex, distance",
+            [(-(2**63), 0), (1, 1), (None, 2)],
+        ),
+        (
+            "all limit 1 as distances",
+            anchor,
+            edges,
+            "vertex, distance",
+            [(-(2**63), 0), (1, 1)],
+        ),
+        (
+            "all limit 1 as paths",
+            "anchor (1, 2)",
+            "step (1, 2), (3, None)\n            step (1, 2), (3, None)",
+            "vertex_1, vertex_2, depth, path_0_1, path_0_2, path_1_1, path_1_2",
+            [
+                (1, 2, 0, 1, 2, None, None),
+                (3, None, 1, 1, 2, 3, None),
+                (3, None, 1, 1, 2, 3, None),
+            ],
+        ),
         (
             "all limit 2",
-            "anchor -9223372036854775808",
+            anchor,
+            edges,
+            "vertex, depth",
             [
                 (-(2**63), 0),
                 (1, 1),
@@ -1004,19 +1039,14 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
             ],
         ),
     ]
-    for mode, start, expected in cases:
-        depth = ", depth" if mode.startswith("all") else ""
+    for mode, start, steps, columns, expected in cases:
         text = f"""query walk:
     let path:
         recursive union {mode}:
             {start}
-            step -9223372036854775808, 1
-            step -9223372036854775808, 1
-            step 1, -9223372036854775808
-            step 1, None
-            step None, 2
+            {steps}
     from path
-    select vertex{depth}
+    select {columns}
 """
         src.write_text(text, encoding="utf-8")
         single = emit_sql(dest, text, target, "--format", "json")
@@ -1028,9 +1058,7 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
         sql = emitted["sql"]
         assert sql == statement["sql"] and "RECURSIVE" not in sql
         assert STORAGE[target][0] in sql
-        assert [column["label"] for column in emitted["columns"]] == (
-            ["vertex", "depth"] if depth else ["vertex"]
-        )
+        assert [column["label"] for column in emitted["columns"]] == columns.split(", ")
         with closing(sqlite3.connect(":memory:")) as db:
             assert Counter(db.execute(sql)) == Counter(expected)
 
@@ -1047,8 +1075,13 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
     select vertex
 """
     )
-    src.write_text(query, encoding="utf-8")
-    checked = compiler.compile_sql(tmp_path, **selection(target, "walk"))
-    assert checked.status == "BLOCKED" and "sql" not in json.loads(checked.document)
-    single = emit_sql(dest, query, target, "--format", "json")
-    assert single.code and not single.json["artifacts"]
+    for unsupported in (
+        query,
+        query.replace("union distinct", "union all limit 1"),
+        query.replace("sales.id", '"a"').replace("sales.amount", '"A"'),
+    ):
+        src.write_text(unsupported, encoding="utf-8")
+        checked = compiler.compile_sql(tmp_path, **selection(target, "walk"))
+        assert checked.status == "BLOCKED" and "sql" not in json.loads(checked.document)
+        single = emit_sql(dest, unsupported, target, "--format", "json")
+        assert single.code and not single.json["artifacts"]

@@ -259,6 +259,16 @@ pub fn resolved_set_column_realization(
                 "max_characters".to_owned(),
                 (widest.filter(|_| !unbounded)).map_or(Value::Null, Value::Int),
             );
+            if kind == SetOperationKind::RecursiveUnion
+                && operand_one
+                && rows::declared_text("mysql", &domain)
+                && domain
+                    .get("max_characters")
+                    .and_then(rows::int_wide)
+                    .is_none_or(|n| !(0..=rows::MYSQL_VARCHAR_CHARACTERS).contains(&n))
+            {
+                return Err("recursive text width");
+            }
         } else if reads.iter().any(|r| !dict_eq(&r.domain, &first.domain)) {
             return Err("set domain");
         }

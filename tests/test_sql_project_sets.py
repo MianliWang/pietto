@@ -472,6 +472,24 @@ def test_a_None_column_takes_the_type_of_the_other_operands(tmp_path, target, op
     assert (none if target == "postgres" else "NULL AS `v` FROM") in answer["sql"]
 
 
+def test_a_postgres_union_all_takes_the_collation_from_the_non_null_operand(tmp_path):
+    column = probe.text_column("pg_text")
+    column["domain"]["collation"] = "pg_c_utf8"
+    _, data = probe.temporal_case(
+        tmp_path,
+        "postgres",
+        "    union all missing, present\n\n"
+        "table missing:\n    from rows\n    select v = None\n\n"
+        "table present:\n    from rows\n    select v = item\n",
+        fields=[("item", "Text", False)],
+        representations={"item": column},
+    )
+    answer = json.loads(data)
+    assert answer["status"] == "VERIFIED", answer.get("blockers")
+    assert answer["columns"][0]["representation"]["domain"]["collation"] == "pg_c_utf8"
+    assert 'CAST(NULL AS pg_catalog.text) AS "v"' in answer["sql"]
+
+
 @pytest.mark.parametrize(
     ("operands", "written"),
     [
@@ -611,6 +629,95 @@ def test_a_mysql_text_column_has_the_longest_storage(tmp_path, operation, operan
     column = answer["columns"][0]["representation"]
     assert column["storage"] == {"kind": "my_varchar", "length": 12}
     assert column["domain"]["max_characters"] == 12
+
+
+def text_walk(tmp_path, target, columns, output, mode="distinct"):
+    _, data = probe.temporal_case(
+        tmp_path,
+        target,
+        "    let walk:\n"
+        f"        recursive union {mode}:\n"
+        "            anchor rows.seed\n"
+        "            step rows.src, rows.dst\n"
+        "    from walk\n"
+        f"    select {output}\n",
+        fields=[(name, "Text", False) for name in columns],
+        representations=columns,
+    )
+    return json.loads(data)
+
+
+@pytest.mark.parametrize("other", ["src", "dst"])
+def test_postgres_case_conversion_only_uses_collations_that_supply_vertices(
+    tmp_path, other
+):
+    columns = {name: probe.text_column("pg_text") for name in ("seed", "src", "dst")}
+    for name, column in columns.items():
+        if name != other:
+            column["domain"]["collation"] = "en_US.utf8"
+    answer = text_walk(tmp_path, "postgres", columns, "v = lower(vertex)")
+    if other == "src":
+        assert answer["status"] == "VERIFIED", answer.get("blockers")
+        assert 'COLLATE pg_catalog."en_US.utf8"' in answer["sql"]
+    else:
+        (problem,) = answer["blockers"]
+        assert problem["code"] == "PIE-B1005"
+        assert problem["subject"]["detail"] == "text_case_collation_conflict"
+
+
+def test_a_postgres_missing_path_segment_preserves_the_destination_collation(tmp_path):
+    columns = {name: probe.text_column("pg_text") for name in ("seed", "src", "dst")}
+    columns["dst"]["domain"]["collation"] = "pg_c_utf8"
+    answer = text_walk(
+        tmp_path,
+        "postgres",
+        columns,
+        "first_step = lower(path_1), second_step = upper(path_2)",
+        "all limit 2 as paths",
+    )
+    assert answer["status"] == "VERIFIED", answer.get("blockers")
+    for column in answer["columns"]:
+        assert column["representation"]["domain"]["collation"] == "pg_c_utf8"
+    # The first two operands have only NULL in path_2. An explicit C
+    # would conflict with the destination column's collation in the UNION.
+    assert "CAST(NULL AS pg_catalog.text)" in answer["sql"]
+    assert 'CAST(NULL AS pg_catalog.text) COLLATE "C"' not in answer["sql"]
+
+
+@pytest.mark.parametrize(
+    ("anchor", "destination"),
+    [(0, 0), (8, 64), (64, 8), (8, 16383), (16383, 8), (16384, 8), (8, 16384)],
+)
+def test_a_mysql_walk_sizes_the_vertex_independently_of_the_edge_key(
+    tmp_path, anchor, destination
+):
+    columns = {
+        name: probe.text_column("my_text", length=65535, most=width)
+        if width > 255
+        else probe.text_column(
+            "my_char" if name == "dst" else "my_varchar",
+            length=max(1, width),
+            most=width,
+        )
+        for name, width in (("seed", anchor), ("src", 65535), ("dst", destination))
+    }
+    columns["src"]["domain"]["collation"] = "utf8mb4_0900_ai_ci"
+    columns["dst"]["domain"]["collation"] = "utf8mb4_0900_ai_ci"
+    answer = text_walk(tmp_path, "mysql", columns, "vertex")
+    width = max(anchor, destination)
+    if width > 16383:
+        (problem,) = answer["blockers"]
+        assert problem["code"] == "PIE-B1002"
+        assert problem["subject"]["detail"] == "set_column_storage_mismatch"
+        assert "16383" in problem["suggestion"]
+        assert "max_characters" in problem["suggestion"]
+        return
+    assert answer["status"] == "VERIFIED", answer.get("blockers")
+    domain = answer["columns"][0]["representation"]["domain"]
+    assert domain["max_characters"] == width
+    assert domain["collation"] == "utf8mb4_0900_bin"
+    assert f"AS CHAR({max(1, width)}) CHARACTER SET utf8mb4)" in answer["sql"]
+    assert "COLLATE utf8mb4_0900_bin = " in answer["sql"]
 
 
 def test_a_None_of_an_earlier_query_and_a_Decimal_without_digits_have_no_type(tmp_path):

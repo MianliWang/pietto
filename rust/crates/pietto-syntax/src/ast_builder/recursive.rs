@@ -2,27 +2,64 @@
 //! including every edge, and lower to typed VALUES or ordered local
 //! relations. Only a table's fixed point needs a recursive set operator.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use pietto_ast::syntax_admission::{MAX_VERTEX_COMPONENTS, WALK_PREFIX};
 
 #[derive(Default)]
 pub(super) struct Budget {
     rows: usize,
     layers: usize,
+    text_bytes: usize,
 }
 
-type Vertex = Option<i64>;
+mod literals;
 
-#[derive(Clone, Copy)]
-struct Row {
-    vertex: Vertex,
-    depth: usize,
-    at: u32,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Visits,
+    Paths,
+    Distances,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Component {
+    Int,
+    Text,
+}
+
+impl Component {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Int => "Int",
+            Self::Text => "Text",
+        }
+    }
+}
+
+fn column(base: &str, width: usize, pos: usize) -> String {
+    if width == 1 {
+        base.to_owned()
+    } else {
+        format!("{base}_{}", pos + 1)
+    }
+}
+
+enum Projection {
+    Rows,
+    Distinct,
+    Group(Vec<J>),
 }
 
 struct Field {
     at: u32,
     source: String,
     name: String,
+    kind: Component,
+}
+
+struct Endpoint {
+    at: u32,
+    source: String,
+    fields: Vec<Field>,
 }
 
 impl B<'_, '_> {
@@ -55,17 +92,42 @@ impl B<'_, '_> {
                 )
             }
         };
+        let output = match self.r(body, RULE_identifier) {
+            None => Output::Visits,
+            Some(n) => match self.text(n).as_str() {
+                "paths" if depth.is_some_and(|limit| limit <= 8) => Output::Paths,
+                "paths" => {
+                    return Err(
+                        self.graph_error(n, "Paths need UNION ALL with a limit from 0 to 8.")
+                    );
+                }
+                "distances" => Output::Distances,
+                _ => return Err(self.graph_error(n, "Use `as paths` or `as distances`.")),
+            },
+        };
         let anchors = self.graph_inputs(body, RULE_recursiveAnchor)?;
         let steps = self.graph_inputs(body, RULE_recursiveStep)?;
-        let result = if anchors
-            .iter()
-            .chain(&steps)
-            .any(|&v| self.r(v, RULE_identifier).is_some())
-        {
+        let mut width = None;
+        let mut physical = false;
+        for &endpoint in anchors.iter().chain(&steps) {
+            let fields = self.rs(endpoint, RULE_recursiveValue);
+            if fields.is_empty()
+                || fields.len() > MAX_VERTEX_COMPONENTS
+                || width.is_some_and(|w| w != fields.len())
+            {
+                return Err(self.graph_error(
+                    endpoint,
+                    "Use one to four components and the same width for every vertex.",
+                ));
+            }
+            width = Some(fields.len());
+            physical |= fields.iter().any(|&v| self.r(v, RULE_identifier).is_some());
+        }
+        let result = if physical {
             let ([a], [src, dst]) = (&anchors[..], &steps[..]) else {
                 return Err(self.graph_error(
                     body,
-                    "Use one anchor column and one step with two columns of the same source.",
+                    "Use one anchor and one step with both endpoints from the same source.",
                 ));
             };
             if depth.is_some_and(|n| n > 8) {
@@ -73,21 +135,44 @@ impl B<'_, '_> {
                     self.graph_error(body, "A recursive source walk supports at most 8 steps.")
                 );
             }
-            let anchor = self.graph_field(*a)?;
-            let from = self.graph_field(*src)?;
-            let to = self.graph_field(*dst)?;
+            let anchor = self.graph_endpoint(*a)?;
+            let from = self.graph_endpoint(*src)?;
+            let to = self.graph_endpoint(*dst)?;
             if from.source != to.source {
                 return Err(
-                    self.graph_error(*dst, "Both step columns must belong to the same source.")
+                    self.graph_error(*dst, "Both step endpoints must belong to the same source.")
                 );
             }
-            match depth {
-                Some(limit) => self.physical_walk(body, limit, [anchor, from, to], out)?,
-                None => self.reachable(body, [anchor, from, to], out)?,
+            for field in [&from, &to] {
+                for (start, other) in anchor.fields.iter().zip(&field.fields) {
+                    if start.kind != other.kind {
+                        return Err(self.graph_error(
+                            other.at,
+                            "Use matching Int or Text types in each vertex position.",
+                        ));
+                    }
+                }
+            }
+            let endpoints = [anchor, from, to];
+            match (depth, output) {
+                (Some(limit), _) => self.physical_walk(body, limit, endpoints, output, out)?,
+                (None, Output::Visits) => self.reachable(body, endpoints, out)?,
+                _ => {
+                    return Err(self.graph_error(
+                        body,
+                        "For tables, distances need UNION ALL with an explicit depth limit.",
+                    ));
+                }
             }
         } else {
-            let rows = self.walk(&anchors, &steps, depth)?;
-            self.literal_walk(body, rows, depth.is_some(), out)?
+            self.literal_graph(
+                body,
+                (&anchors, &steps),
+                width.unwrap_or(1),
+                depth,
+                output,
+                out,
+            )?
         };
         out.push(Self::graph_let(self.span(intro), name, result));
         Ok(())
@@ -107,101 +192,13 @@ impl B<'_, '_> {
         }
         let mut values = Vec::new();
         for &clause in &clauses {
-            let inputs = self.rs(clause, RULE_recursiveValue);
+            let inputs = self.rs(clause, RULE_recursiveVertex);
             if inputs.is_empty() && clauses.len() != 1 {
                 return Err(self.graph_error(clause, "An empty anchor or step must stand alone."));
             }
             values.extend(inputs);
         }
         Ok(values)
-    }
-
-    fn vertex(&self, at: u32) -> BR<Vertex> {
-        if self.t(at, NONE).is_some() {
-            return Ok(None);
-        }
-        let err = || {
-            self.graph_error(
-                at,
-                "A graph vertex must be a signed 64-bit integer or None.",
-            )
-        };
-        let k = self.t(at, NUMBER).ok_or_else(err)?;
-        let J::Int(number) = self.decode_number(k)? else {
-            return Err(err());
-        };
-        let mut digits = number.decimal_unlimited();
-        if self.t(at, MINUS).is_some() {
-            digits.insert(0, '-');
-        }
-        digits.parse().map(Some).map_err(|_| err())
-    }
-
-    fn walk(&mut self, anchors: &[u32], steps: &[u32], limit: Option<usize>) -> BR<Vec<Row>> {
-        let mut edges: BTreeMap<i64, Vec<(Vertex, u32)>> = BTreeMap::new();
-        let (pairs, tail) = steps.as_chunks::<2>();
-        if let Some(&at) = tail.first() {
-            return Err(self.graph_error(at, "A step must supply both endpoints."));
-        }
-        for &[start, end] in pairs {
-            // Validate even unreachable edges. NULL can be a destination
-            // but equality with a NULL source never matches.
-            let (src, dst) = (self.vertex(start)?, self.vertex(end)?);
-            if let Some(src) = src {
-                edges.entry(src).or_default().push((dst, end));
-            }
-        }
-        let mut seen = BTreeSet::new();
-        let mut rows = Vec::new();
-        let mut add = |b: &mut Self, rows: &mut Vec<Row>, row: Row| -> BR<()> {
-            if limit.is_none() && !seen.insert(row.vertex) {
-                return Ok(());
-            }
-            if rows.len() >= 1000 || b.recursive_budget.rows >= 4096 {
-                return Err(b.graph_error(
-                    row.at,
-                    "Recursive expansion exceeds 1000 rows per graph or 4096 rows per file.",
-                ));
-            }
-            b.recursive_budget.rows += 1;
-            rows.push(row);
-            Ok(())
-        };
-        for &at in anchors {
-            let vertex = self.vertex(at)?;
-            add(
-                self,
-                &mut rows,
-                Row {
-                    vertex,
-                    depth: 0,
-                    at,
-                },
-            )?;
-        }
-        // Each occurrence of a UNION ALL row expands independently. With
-        // DISTINCT, first discovery enqueues a vertex at most once.
-        let mut cursor = 0;
-        while let Some(&Row { vertex, depth, .. }) = rows.get(cursor) {
-            cursor += 1;
-            if Some(depth) == limit {
-                break;
-            }
-            if let Some(next) = vertex.and_then(|v| edges.get(&v)) {
-                for &(vertex, at) in next {
-                    add(
-                        self,
-                        &mut rows,
-                        Row {
-                            vertex,
-                            depth: depth + 1,
-                            at,
-                        },
-                    )?;
-                }
-            }
-        }
-        Ok(rows)
     }
 
     // A row can appear more than once at the same source location. Use the
@@ -237,7 +234,7 @@ impl B<'_, '_> {
         self.recursive_budget.layers += 1;
         // '$' cannot occur in an authored name. A distinct local symbol for
         // each layer prevents capture by another declaration or import.
-        let name = format!("$walk${}", self.recursive_budget.layers);
+        let name = format!("{WALK_PREFIX}{}", self.recursive_budget.layers);
         out.push(Self::graph_let(self.graph_span(at), name.clone(), relation));
         Ok(name)
     }
@@ -249,96 +246,34 @@ impl B<'_, '_> {
         )
     }
 
-    fn literal_walk(
-        &mut self,
-        body: u32,
-        mut rows: Vec<Row>,
-        depth: bool,
-        out: &mut Vec<J>,
-    ) -> BR<J> {
-        let names = if depth {
-            &["vertex", "depth"][..]
-        } else {
-            &["vertex"][..]
-        };
-        let columns = names
-            .iter()
-            .map(|&name| {
-                let nullability = if name == "vertex" {
-                    J::s("nullable")
-                } else {
-                    self.nullability(None)
-                };
-                let ty = obj(
-                    "TypeExpr",
-                    vec![
-                        ("span", self.graph_span(body)),
-                        ("name", J::s("Int")),
-                        ("arguments", J::Arr(vec![])),
-                        ("nullability", nullability),
-                    ],
-                );
-                obj(
-                    "ValuesColumn",
-                    vec![
-                        ("span", self.graph_span(body)),
-                        ("name", J::s(name)),
-                        ("type", ty),
-                    ],
-                )
-            })
-            .collect();
-        let empty = rows.is_empty();
-        if empty {
-            // The staged SQLite and DuckDB paths require a nonempty VALUES
-            // input. The explicit false filter below discards the placeholder.
-            rows.push(Row {
-                vertex: None,
-                depth: 0,
-                at: body,
-            });
-        }
-        let rows = rows
+    fn graph_endpoint(&self, at: u32) -> BR<Endpoint> {
+        let fields = self
+            .rs(at, RULE_recursiveValue)
             .into_iter()
-            .map(|r| {
-                let mut cells = vec![self.graph_literal(r.at, r.vertex.map_or(J::Null, J::int))];
-                if depth {
-                    cells.push(self.graph_literal(r.at, J::int(r.depth)));
-                }
-                obj(
-                    "ValuesRow",
-                    vec![("span", self.graph_span(r.at)), ("values", J::Arr(cells))],
-                )
-            })
-            .collect();
-        let values = obj(
-            "ValuesBody",
-            vec![
-                ("span", self.graph_span(body)),
-                ("columns", J::Arr(columns)),
-                ("rows", J::Arr(rows)),
-            ],
-        );
-        if !empty {
-            return Ok(values);
+            .map(|n| self.graph_field(n))
+            .collect::<BR<Vec<_>>>()?;
+        let first = fields.first().ok_or_else(|| self.incomplete(at))?;
+        if let Some(field) = fields.iter().find(|field| field.source != first.source) {
+            return Err(self.graph_error(
+                field.at,
+                "All components of a vertex must read the same source.",
+            ));
         }
-        let name = self.graph_layer(body, body, values, out)?;
-        let items = names
-            .iter()
-            .map(|&field| {
-                let read = self.graph_read(body, &name, field);
-                self.graph_item(body, field, read)
-            })
-            .collect();
-        Ok(self.graph_select(body, &name, items, vec![], true, false))
+        Ok(Endpoint {
+            at,
+            source: first.source.clone(),
+            fields,
+        })
     }
 
-    // Only direct Int fields of an explicitly shaped source are eligible.
     // This check is deliberately syntactic. The normal binder and target
     // contract still have to resolve and validate every generated read.
     fn graph_field(&self, at: u32) -> BR<Field> {
         let error = || {
-            self.graph_error(at, "Use a direct Int or Int | None column of a source and shape declared in this file.")
+            self.graph_error(
+                at,
+                "Use a direct Int or Text column of a source and shape declared in this file.",
+            )
         };
         let source = self.text(self.r(at, RULE_identifier).ok_or_else(error)?);
         let name = self.text(self.r(at, RULE_fieldName).ok_or_else(error)?);
@@ -372,13 +307,20 @@ impl B<'_, '_> {
             .r(field, RULE_typeExpression)
             .and_then(|n| self.r(n, RULE_typeReference))
             .ok_or_else(error)?;
-        if fields.next().is_some()
-            || self.r(field, RULE_fieldDeriveClause).is_some()
-            || self.text(ty) != "Int"
-        {
+        if fields.next().is_some() || self.r(field, RULE_fieldDeriveClause).is_some() {
             return Err(error());
         }
-        Ok(Field { at, source, name })
+        let kind = match self.text(ty).as_str() {
+            "Int" => Component::Int,
+            "Text" => Component::Text,
+            _ => return Err(error()),
+        };
+        Ok(Field {
+            at,
+            source,
+            name,
+            kind,
+        })
     }
 
     fn graph_read(&mut self, at: u32, table: &str, name: &str) -> J {
@@ -419,7 +361,7 @@ impl B<'_, '_> {
         items: Vec<J>,
         joins: Vec<J>,
         empty: bool,
-        distinct: bool,
+        projection: Projection,
     ) -> J {
         let from = obj(
             "FromClause",
@@ -440,7 +382,7 @@ impl B<'_, '_> {
         } else {
             J::Null
         };
-        let distinct = if distinct {
+        let distinct = if matches!(projection, Projection::Distinct) {
             obj("DistinctClause", vec![("span", self.graph_span(at))])
         } else {
             J::Null
@@ -451,7 +393,16 @@ impl B<'_, '_> {
                 ("span", self.graph_span(at)),
                 ("from_clause", from),
                 ("where_clause", filter),
-                ("group_by_clause", J::Null),
+                (
+                    "group_by_clause",
+                    match projection {
+                        Projection::Group(keys) => obj(
+                            "GroupByClause",
+                            vec![("span", self.graph_span(at)), ("items", J::Arr(keys))],
+                        ),
+                        _ => J::Null,
+                    },
+                ),
                 ("select_items", J::Arr(items)),
                 ("order_by_clause", J::Null),
                 ("limit_clause", J::Null),
@@ -467,22 +418,42 @@ impl B<'_, '_> {
         )
     }
 
-    fn graph_join(&mut self, previous: &str, from: &Field, first: bool) -> J {
+    fn graph_join(&mut self, previous: &str, from: &Endpoint, first: bool) -> BR<J> {
+        let width = from.fields.len();
         let at = from.at;
-        let test = obj(
-            "ComparisonExpr",
-            vec![
-                ("span", self.graph_span(at)),
-                ("left", self.graph_read(at, previous, "vertex")),
-                ("operator", J::s("==")),
-                ("right", self.field_read(from, first)),
-            ],
-        );
+        let mut test = None;
+        for (i, field) in from.fields.iter().enumerate() {
+            let eq = obj(
+                "ComparisonExpr",
+                vec![
+                    ("span", self.graph_span(field.at)),
+                    (
+                        "left",
+                        self.graph_read(field.at, previous, &column("vertex", width, i)),
+                    ),
+                    ("operator", J::s("==")),
+                    ("right", self.field_read(field, first)),
+                ],
+            );
+            test = Some(match test {
+                None => eq,
+                Some(left) => obj(
+                    "BinaryExpr",
+                    vec![
+                        ("span", self.graph_span(field.at)),
+                        ("left", left),
+                        ("operator", J::s("and")),
+                        ("right", eq),
+                    ],
+                ),
+            });
+        }
+        let test = test.ok_or_else(|| self.incomplete(at))?;
         let on = obj(
             "JoinOnClause",
             vec![("span", self.graph_span(at)), ("expression", test)],
         );
-        obj(
+        Ok(obj(
             "JoinClause",
             vec![
                 ("span", self.graph_span(at)),
@@ -496,79 +467,176 @@ impl B<'_, '_> {
                 ("uses_named_input", J::Bool(true)),
                 ("asof", J::Bool(false)),
             ],
-        )
+        ))
     }
 
-    // The second column is an input key only. Each iteration consumes the
-    // edge key in an equality and resets it to NULL, so UNION compares just
-    // the vertex. No path or depth can keep a cycle alive. The last projection
-    // also keeps downstream readers away from the recursive working table.
-    fn reachable(&mut self, body: u32, [anchor, from, to]: [Field; 3], out: &mut Vec<J>) -> BR<J> {
+    // Each iteration resets every edge key to NULL. Only the vertex
+    // participates in the fixed point, never the incoming edge or depth.
+    fn reachable(
+        &mut self,
+        body: u32,
+        [anchor, from, to]: [Endpoint; 3],
+        out: &mut Vec<J>,
+    ) -> BR<J> {
         let mut operands = Vec::new();
-        for (field, edge) in [(&anchor, None), (&to, Some(&from))] {
-            let vertex = self.field_read(field, true);
-            let (at, key) = match edge {
-                Some(key) => (key.at, self.field_read(key, true)),
-                None => (field.at, self.graph_literal(field.at, J::Null)),
-            };
-            let items = vec![
-                self.graph_item(field.at, "vertex", vertex),
-                self.graph_item(at, "edge_key", key),
-            ];
-            let input = self.graph_select(field.at, &field.source, items, vec![], false, false);
-            let name = self.graph_layer(body, field.at, input, out)?;
-            operands.push(obj(
-                "SetOperand",
-                vec![
-                    ("span", self.graph_span(field.at)),
-                    ("relation_name", J::s(&name)),
-                ],
-            ));
+        let width = anchor.fields.len();
+        for (endpoint, edge) in [(&anchor, false), (&to, true)] {
+            let at = endpoint.at;
+            let mut items = Vec::new();
+            for (i, field) in endpoint.fields.iter().enumerate() {
+                let value = self.field_read(field, true);
+                items.push(self.graph_item(field.at, &column("vertex", width, i), value));
+            }
+            for (i, field) in from.fields.iter().enumerate() {
+                let (span, key) = if edge {
+                    (field.at, self.field_read(field, true))
+                } else {
+                    (at, self.graph_literal(at, J::Null))
+                };
+                items.push(self.graph_item(span, &column("edge_key", width, i), key));
+            }
+            let input =
+                self.graph_select(at, &endpoint.source, items, vec![], false, Projection::Rows);
+            let name = self.graph_layer(body, at, input, out)?;
+            operands.push(self.graph_operand(at, &name));
         }
         let union = self.graph_union(body, operands, "recursive_union", "distinct")?;
         let name = self.graph_layer(body, body, union, out)?;
-        let read = self.graph_read(body, &name, "vertex");
-        let vertex = self.graph_item(body, "vertex", read);
-        Ok(self.graph_select(body, &name, vec![vertex], vec![], false, true))
+        let mut items = Vec::new();
+        for i in 0..width {
+            let label = column("vertex", width, i);
+            let read = self.graph_read(body, &name, &label);
+            items.push(self.graph_item(body, &label, read));
+        }
+        Ok(self.graph_select(body, &name, items, vec![], false, Projection::Distinct))
     }
 
-    // One layer references its predecessor exactly once. A final UNION ALL
-    // retains repeated paths and uses only nonrecursive, checked relations.
+    fn graph_operand(&mut self, at: u32, name: &str) -> J {
+        obj(
+            "SetOperand",
+            vec![("span", self.graph_span(at)), ("relation_name", J::s(name))],
+        )
+    }
+
+    // Each layer reads its predecessor once. Paths have fixed typed
+    // columns so neither NULL nor a delimiter in a text key is ambiguous.
     fn physical_walk(
         &mut self,
         body: u32,
         limit: usize,
-        [anchor, from, to]: [Field; 3],
+        [anchor, from, to]: [Endpoint; 3],
+        output: Output,
         out: &mut Vec<J>,
     ) -> BR<J> {
+        let width = anchor.fields.len();
         let mut operands = Vec::new();
         let mut previous = anchor.source.clone();
+        let depth_column = if output == Output::Distances {
+            "distance"
+        } else {
+            "depth"
+        };
         for depth in 0..=limit.max(1) {
-            let field = if depth == 0 { &anchor } else { &to };
-            let at = field.at;
-            let read = self.field_read(field, depth <= 1);
+            let endpoint = if depth == 0 { &anchor } else { &to };
+            let at = endpoint.at;
+            let mut items = Vec::new();
+            for (i, field) in endpoint.fields.iter().enumerate() {
+                let read = self.field_read(field, depth <= 1);
+                items.push(self.graph_item(field.at, &column("vertex", width, i), read));
+            }
             let number = self.graph_literal(at, J::int(depth));
-            let items = vec![
-                self.graph_item(at, "vertex", read),
-                self.graph_item(at, "depth", number),
-            ];
+            items.push(self.graph_item(at, depth_column, number));
+            if output == Output::Paths {
+                for step in 0..depth {
+                    for i in 0..width {
+                        let path = column(&format!("path_{step}"), width, i);
+                        let label = if step + 1 == depth {
+                            column("vertex", width, i)
+                        } else {
+                            path.clone()
+                        };
+                        let read = self.graph_read(at, &previous, &label);
+                        items.push(self.graph_item(at, &path, read));
+                    }
+                }
+            }
             let joins = if depth == 0 {
                 vec![]
             } else {
-                vec![self.graph_join(&previous, &from, depth == 1)]
+                vec![self.graph_join(&previous, &from, depth == 1)?]
             };
             // Even a zero-step request must bind the declared edge source.
-            let relation = self.graph_select(at, &previous, items, joins, depth > limit, false);
+            let relation =
+                self.graph_select(at, &previous, items, joins, depth > limit, Projection::Rows);
             previous = self.graph_layer(body, at, relation, out)?;
-            operands.push(obj(
-                "SetOperand",
+            // Only the final UNION can type a still-missing path segment.
+            // No later join may consume such an untyped NULL.
+            let operand = if output == Output::Paths {
+                let mut items = Vec::new();
+                for label in (0..width)
+                    .map(|i| column("vertex", width, i))
+                    .chain(["depth".to_owned()])
+                {
+                    let read = self.graph_read(at, &previous, &label);
+                    items.push(self.graph_item(at, &label, read));
+                }
+                for step in 0..=limit {
+                    for i in 0..width {
+                        let label = column(&format!("path_{step}"), width, i);
+                        let read = match step.cmp(&depth) {
+                            std::cmp::Ordering::Less => self.graph_read(at, &previous, &label),
+                            std::cmp::Ordering::Equal => {
+                                self.graph_read(at, &previous, &column("vertex", width, i))
+                            }
+                            std::cmp::Ordering::Greater => self.graph_literal(at, J::Null),
+                        };
+                        items.push(self.graph_item(at, &label, read));
+                    }
+                }
+                let row = self.graph_select(at, &previous, items, vec![], false, Projection::Rows);
+                self.graph_layer(body, at, row, out)?
+            } else {
+                previous.clone()
+            };
+            operands.push(self.graph_operand(at, &operand));
+        }
+        let union = self.graph_union(body, operands, "union", "all")?;
+        if output != Output::Distances {
+            return Ok(union);
+        }
+        let name = self.graph_layer(body, body, union, out)?;
+        let mut keys = Vec::new();
+        let mut items = Vec::new();
+        for i in 0..width {
+            let label = column("vertex", width, i);
+            let read = self.graph_read(body, &name, &label);
+            items.push(self.graph_item(body, &label, read));
+            keys.push(obj(
+                "GroupByItem",
                 vec![
-                    ("span", self.graph_span(at)),
-                    ("relation_name", J::s(&previous)),
+                    ("span", self.graph_span(body)),
+                    ("key", self.graph_read(body, &name, &label)),
                 ],
             ));
         }
-        self.graph_union(body, operands, "union", "all")
+        let callee = obj(
+            "NameExpr",
+            vec![("span", self.graph_span(body)), ("name", J::s("min"))],
+        );
+        let min = obj(
+            "CallExpr",
+            vec![
+                ("span", self.graph_span(body)),
+                ("callee", callee),
+                (
+                    "arguments",
+                    J::Arr(vec![self.graph_read(body, &name, depth_column)]),
+                ),
+                ("aggregate_order_by", J::Arr(vec![])),
+            ],
+        );
+        items.push(self.graph_item(body, "distance", min));
+        Ok(self.graph_select(body, &name, items, vec![], false, Projection::Group(keys)))
     }
 
     fn graph_union(&self, body: u32, operands: Vec<J>, kind: &str, mode: &str) -> BR<J> {

@@ -1062,7 +1062,15 @@ pub fn _declared_names(ast: &Ast, script: Id<Script>) -> BTreeSet<String> {
             Node::RelationshipMetadata(node) => Some(&node.name),
             Node::RelationshipParameter(node) => Some(&node.name),
             Node::RelationshipTemplate(node) => Some(&node.name),
-            Node::SelectItem(node) => node.alias.as_ref(),
+            // A fixed point carries the incoming key only in its generated
+            // projections. It does not declare those names in the file.
+            Node::SelectItem(node) => node.alias.as_ref().filter(|alias| {
+                node.span.occurrence == 0
+                    || !matches!(
+                        alias.as_str(),
+                        "edge_key" | "edge_key_1" | "edge_key_2" | "edge_key_3" | "edge_key_4"
+                    )
+            }),
             Node::SetRelationDef(node) => Some(&node.name),
             Node::ShapeDef(node) => Some(&node.name),
             Node::SourceDef(node) => Some(&node.name),

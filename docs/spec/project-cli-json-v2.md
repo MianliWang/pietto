@@ -568,11 +568,15 @@ the PostgreSQL and MySQL documents identify the recursive CTE with
 `recursive_with_bytes` (R23). The generated R22 set operation and
 row-equivalence evidence use `kind: "recursive_union"`,
 `quantifier: "distinct"` and two operands in seed, step order. The
-ranges `walk_join`, `walk_input`, `walk_on`, `walk_scope`, `walk_vertex`
-and `walk_equal` locate the recursive join and the comparison with
-the previous vertex. The edge source column keeps its input reference.
-DuckDB and SQLite use their own SQL documents. In all four targets
-the walk exposes only the `vertex` column to the enclosing query.
+ranges `walk_join`, `walk_input` and `walk_on` locate the recursive join.
+Each component has its own `walk_scope`, `walk_vertex` and `walk_equal`
+ranges for comparison with the previous vertex. A `walk_and` range joins
+each adjacent pair of comparisons. Each edge source column keeps its
+input reference. DuckDB and SQLite use their own SQL documents. In all
+four targets a distinct table walk exposes only `vertex` for a scalar
+key or `vertex_1` through `vertex_N` for a key of N components. Bounded
+walks use ordinary joins and `UNION ALL`. Their path columns have the
+corresponding component type and can hold NULL after the end of a path.
 
 The `diagnostics` of an emission document, of any of its formats, hold every
 error, a warning inside a table or query only where the statement holds the SQL

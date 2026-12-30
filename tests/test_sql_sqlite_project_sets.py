@@ -6,6 +6,7 @@ import json
 import sqlite3
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import closing
 from decimal import Decimal
 from itertools import count
 from pathlib import Path
@@ -386,6 +387,46 @@ def test_a_recursive_let_walks_a_table(tmp_path: Path) -> None:
         layer = Counter(r[1] for v in layer.elements() for r in ROWS if r[0] == v)
         want.update((vertex, depth) for vertex in layer.elements())
     assert Counter(_run(_sql(tmp_path, body))) == want
+
+
+@pytest.mark.parametrize(
+    ("limit", "column"),
+    (
+        ("0", "depth"),
+        ("1", "vertex_1"),
+        ("1 as paths", "path_0_1"),
+        ("8 as distances", "distance"),
+    ),
+)
+def test_a_step_requires_each_destination_column_even_in_a_partial_read(
+    tmp_path: Path, limit: str, column: str
+) -> None:
+    contract = sqlite.contract(
+        sqlite.wanted_source("orders"), sqlite.wanted_source("stock")
+    )
+    body = (
+        f"query result:\n    let walk:\n        recursive union all limit {limit}:\n"
+        "            anchor (orders.id, orders.amount)\n"
+        "            step (stock.id, stock.amount), (stock.shop, stock.wanted)\n"
+        f"    from walk\n    select {column}\n"
+    )
+    status, document = _emit(tmp_path, body, contract, sqlite.WANTED_HEADER)
+    assert status == "VERIFIED", document["blockers"]
+    with closing(sqlite3.connect(":memory:")) as database:
+        for table in ("orders", "stock"):
+            database.execute(f"CREATE TABLE {table}(id, amount, wanted, shop)")
+        for denied in ("shop", "wanted"):
+            database.set_authorizer(
+                lambda action, table, field, *_, denied=denied: (
+                    sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_READ
+                    and table == "stock"
+                    and field == denied
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            with pytest.raises(sqlite3.DatabaseError, match="prohibited"):
+                database.execute(document["sql"])
 
 
 def test_an_outer_JOIN_finds_the_rows_of_a_set_by_an_index(tmp_path: Path) -> None:

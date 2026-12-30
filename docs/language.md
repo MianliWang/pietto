@@ -2563,9 +2563,10 @@ names the binary collation, `COLLATE utf8mb4_0900_bin` on MySQL and
   as the first value of `nullif`, beside a literal, a parameter or a text of
   another collation: where PostgreSQL knows the test while it plans, it sorts by
   the column's collation instead of the literal's;
-- a **PostgreSQL single file** names none: it orders `Text` under the column's
-  collation, and compares `==` under it, which gives the same answer unless that
-  collation is a nondeterministic one.
+- a **PostgreSQL single file** uses `"C"` for the text components of
+  [recursive graph keys](#recursive-relation-lets). Ordinary column comparisons
+  and ordering use the column's collation. For `==` this gives the same answer
+  unless that collation is a nondeterministic one.
 
 A `Text` that is only shown is never changed: a MySQL GROUP BY shows
 `ANY_VALUE(x)`, where all values of a group have the same bytes, in a project with
@@ -7323,12 +7324,11 @@ does not open the database or apply the SQL.
 
 ## Recursive relation lets
 
-Use a recursive `let` for a graph walk inside a relation. Choose what
-constitutes one output row. In [reachable](../examples/queries/reachable.pietto),
-two paths reach vertex 4 and an edge returns to the start. With
-`recursive union distinct:`, each reached vertex appears once. The
-result is the single column `vertex`. Expansion stops when no new
-vertex appears. A depth limit would change this question and is refused.
+Use a recursive `let` to follow directed edges from one or more starting
+vertices. In [reachable](../examples/queries/reachable.pietto), two paths
+reach vertex 4 and an edge returns to the start. With
+`recursive union distinct:`, each reached vertex appears once. Expansion
+stops when no new vertex appears. This form refuses a depth limit.
 
 ```pietto
 query paths:
@@ -7349,25 +7349,78 @@ requires an inclusive maximum depth. Every matching edge for every incoming
 row contributes a row. Duplicate anchors and parallel edges count. Cycles
 can grow the result quickly. Write `order by` to request a result order.
 
-Write all `anchor` lines before the `step` lines. A step lists the source
-and destination in that order. Literal vertices are signed 64-bit integers
-or `None`. An empty `anchor` or `step` line alone denotes no anchors or
-no edges, respectively. An anchor of `None` produces one NULL. NULLs
-deduplicate together, but a NULL never matches an edge by equality.
-The literal result has `vertex: Int | None` and, for `all`, `depth: Int`.
-The compiler builds typed VALUES. It accepts up to 4,096 anchors and 4,096
-edges per graph, depth 0 through 256, and at most 1,000 expanded rows per
-graph and 4,096 per file. Exceeding a limit fails the whole check.
+The source build after `0.2.9` adds text and tuple keys, paths and distances.
 
-Reading a graph from tables with `union distinct` requires a source
-build after 0.2.9. Use a PostgreSQL,
-MySQL or SQLite file, or an explicit-module PostgreSQL, MySQL, DuckDB
-or SQLite project. Use one anchor column and one pair of step columns.
-Both endpoints must belong to the same source. The anchor may use
-that source or another one.
-Declare the sources and shapes in this file and use direct `Int` or
-`Int | None` fields. This SQLite query reads seeds and edges from two
-tables.
+Write all `anchor` lines before the `step` lines. A step lists the source
+and destination in that order. A scalar vertex gives one column, `vertex`.
+A flat tuple of two to four components gives `vertex_1`, `vertex_2` and so
+on. Every vertex, including both ends of every edge, must have the same
+width. Each position has one type throughout the graph, `Int` or `Text`,
+and may also hold `None`.
+Text must match exactly, including case, accents and trailing spaces.
+The walk compares all components. A vertex containing a NULL can be a
+seed or a destination but can never match the source of an edge. Two
+NULLs in the same position count as equal when deduplicating vertices.
+
+### Paths and distances
+
+Use `as paths` after `all limit N` to keep the sequence of vertices in
+each visit. For a scalar vertex, `path_0` is the seed and `path_1` through
+`path_N` hold successive destinations. For a tuple, the second number
+selects the component. This form accepts N from 0 through 8.
+
+```pietto
+query trips:
+    let walk:
+        recursive union all limit 2 as paths:
+            anchor ("east", 1)
+            step ("east", 1), ("west", 2)
+            step ("west", 2), ("east", 1)
+    from walk
+    select vertex_1, vertex_2, depth, path_0_1, path_0_2, path_1_1, path_1_2, path_2_1, path_2_2
+```
+
+The two visits to `("east", 1)` have depths 0 and 2. On the first visit,
+both components of steps 1 and 2 are NULL. On the second visit, step 1
+is `("west", 2)` and step 2 is `("east", 1)`. Use `depth` to distinguish
+the NULLs after the last visit from a NULL in a vertex.
+
+Use `as distances` for one row per reached vertex. Its `distance` is the
+number of edges from the nearest seed. Select the vertex columns and
+`distance` in place of `depth` and the path columns. Literal walks give
+`distance: Int`. For a table walk the checker assigns the usual nullable
+type of `min(depth)`, although every returned group contains a depth.
+
+| Form | What the result covers |
+| --- | --- |
+| `recursive union all limit N as distances:` | The minimum depth among visits through N edges. Vertices beyond N are absent. Works with literals and tables. |
+| `recursive union distinct as distances:` | The shortest distance to every reachable vertex. The compiler can traverse the whole literal graph. This form refuses tables. |
+
+For the first example, a limit of 1 gives distances 0, 1 and 1 for
+vertices 1, 2 and 3. The unrestricted literal form also returns vertex 4
+once at distance 2. A cycle never increases the distance of a seed above 0.
+
+### Literal vertices
+
+Write signed 64-bit integers, double-quoted text or `None`. An empty
+`anchor` or `step` line alone denotes no anchors or no edges, respectively.
+An anchor of `None` produces one NULL. Every literal vertex component is
+nullable. Where only `None` occurs in a position, its type is `Int | None`.
+The compiler builds typed VALUES and checks unreachable edges too. It
+accepts up to 4,096 anchors and 4,096 edges per graph, depth 0 through
+256 for `all` without `as paths`, and at most 1,000 expanded rows per graph
+and 4,096 per file. Expanded text, including copies in path columns,
+can total up to 4 MiB of UTF-8 per file. Exceeding a limit fails the
+whole check. Each target's statement size limits still apply at emission.
+
+### Vertices from tables
+
+Use a PostgreSQL, MySQL or SQLite file, or an explicit-module PostgreSQL,
+MySQL, DuckDB or SQLite project. Declare the sources and shapes in this
+file. Use one anchor and one step, each vertex made of direct `Int` or
+`Text` fields, optionally nullable, from a single source. The two step
+endpoints share a source. The anchor may use that source or another one.
+This SQLite query reads seeds and edges from two tables.
 
 ```pietto
 shape Seed:
@@ -7401,27 +7454,30 @@ Pietto sets no depth bound for this form. Database resource limits
 still apply. In particular MySQL can fail the statement with error
 3636 at `cte_max_recursion_depth`. Pietto leaves this setting unchanged.
 
-For a single file, use `check` and `emit-sql` as usual. To see which
-columns supply the vertices and control the walk, use `explain --lineage`.
-Plain `explain` does not cover single-file relation lets.
+For a table walk with `union all limit N`, use N from 0 through 8 in a
+project. The compiler generates one layer per depth
+using joins and `UNION ALL`. At limit 0 only anchors contribute rows.
+The query still requires access to every seed, edge source and destination
+field, even when it selects only `depth`. The row count depends on the data.
 
-For a table walk with `union all limit N`, use an explicit-module
-project and N from 0 through 8.
-The compiler generates one layer per depth using joins and `UNION ALL`,
-including a checked, empty step at depth zero. The number of matching
-rows depends on the data. A file allows up to 64 generated auxiliary
-relations. A distinct table walk uses three, a bounded table walk uses
-the larger of two or N + 1, and an empty literal result uses one. These
-count towards the existing 64 local relations per declaration and
-16 nested reads. Diagnostics refer back to the written let. The anchor
-and step of a distinct table walk are parallel inputs. If both exceed
-the nesting limit, each has its own diagnostic at the same let.
+Single-file walks use the exact [text comparison](#text-collation),
+including `COLLATE "C"` on PostgreSQL and `COLLATE BINARY` on SQLite.
+In a MySQL project each text component of a distinct table walk needs a
+declared bound of at most 16,383 characters across seeds and destinations.
 
-Both forms over literals work in PostgreSQL, MySQL and SQLite single
-files and in explicit-module PostgreSQL, MySQL, DuckDB and SQLite
-projects. A build after 0.2.9 also compiles both literal forms to
-[offline warehouse SQL](spec/warehouse-sql-v1.md#literal-graphs) in both
-modes. A project query may group or aggregate directly over the walk.
+A file allows up to 64 generated auxiliary relations. A distinct table
+walk uses three. For a bounded table walk, count the larger of two or
+N + 1, double it for `as paths` or add one for `as distances`. An empty
+literal result uses one. The usual limits of 64 local relations per
+declaration and 16 nested reads also apply. Diagnostics refer back to
+the written let. The anchor and step of a distinct table walk are
+parallel inputs. If both exceed the nesting limit, each has its own
+diagnostic at the same let.
+
+Literal graphs work on the same file and project targets as table walks.
+[Offline warehouse SQL](spec/warehouse-sql-v1.md#literal-graphs)
+accepts only integer literal graphs in both modes. A project query may
+group or aggregate directly over the walk.
 A query may also aggregate the rows of a JOIN with it. Each row of
 the walk is [a row of its own](#each-stored-row-once).
 Ordinary cyclic bindings, arbitrary recursive functions and

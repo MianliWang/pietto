@@ -167,15 +167,21 @@ For a schema 2 project without stored tables, give the contract an empty
 `sources` list.
 
 In files and projects the compiler expands `recursive union distinct`
-or `recursive union all limit N` before emitting SQL. The same targets
-can use typed `values` over `Int` and `Int | None`. Each input holds
+or `recursive union all limit N` before emitting SQL. Use one to four
+integer components, each optionally nullable. With `as distances`,
+DISTINCT gives shortest distances over the whole literal graph. ALL
+reports only the vertices reached within the bound. With `all limit N
+as paths` for N up to eight, shorter paths have NULLs in unused columns.
+The same targets can use typed `values` over `Int` and `Int | None`.
+Each input holds
 up to 1,000 rows within the statement size limit. The SQL casts every
 cell, including NULL, and retains repeated paths with `UNION ALL`
 ([Snowflake](https://docs.snowflake.com/en/sql-reference/operators-query),
 [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/query-syntax#set_operators),
 [Trino](https://trino.io/docs/current/sql/select.html#set-operations),
 [Redshift](https://docs.aws.amazon.com/redshift/latest/dg/r_UNION.html)).
-The four offline targets refuse table-backed recursion.
+The four offline targets refuse table-backed recursion and literal
+walks with a Text component.
 
 ## Integer totals
 
