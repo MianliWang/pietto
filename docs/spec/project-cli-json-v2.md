@@ -572,11 +572,21 @@ ranges `walk_join`, `walk_input` and `walk_on` locate the recursive join.
 Each component has its own `walk_scope`, `walk_vertex` and `walk_equal`
 ranges for comparison with the previous vertex. A `walk_and` range joins
 each adjacent pair of comparisons. Each edge source column keeps its
-input reference. DuckDB and SQLite use their own SQL documents. In all
-four targets a distinct table walk exposes only `vertex` for a scalar
-key or `vertex_1` through `vertex_N` for a key of N components. Bounded
-walks use ordinary joins and `UNION ALL`. Their path columns have the
-corresponding component type and can hold NULL after the end of a path.
+input reference.
+
+With [`distinct as distances`](../language.md#paths-and-distances) the
+seed starts at zero. Two `walk_distance` ranges identify the preceding
+distance. The first precedes `walk_increment` (` + 1`), and the second
+precedes `walk_bound` (` < `) and the edge count in the join condition.
+The recursive step and the count use the same distinct pairs of
+endpoints. The query groups by the vertex and takes the minimum distance.
+
+DuckDB and SQLite use their own SQL documents. On all four targets a
+distinct table walk exposes `vertex` for a scalar key or `vertex_1`
+through `vertex_N` for a key of N components, plus `distance` when
+requested. Bounded walks use ordinary joins and `UNION ALL`. Their path
+columns have the corresponding component type and can hold NULL after
+the end of a path.
 
 The `diagnostics` of an emission document, of any of its formats, hold every
 error, a warning inside a table or query only where the statement holds the SQL

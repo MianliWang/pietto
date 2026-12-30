@@ -4648,9 +4648,10 @@ fn selected_identity(selected: &Selected) -> &Arc<ProjectModuleRowFieldIdentity>
 /// py: `_project/project_query_block_ir_inspection.py:3680`
 pub fn _capability_data(capability: &ProjectRowEquivalenceField, ast: &Ast) -> R<json::Value> {
     use json::Value::{Array, Null};
-    let resolved = &selected_field(&capability.selected).resolved_type;
+    let selected = selected_field(&capability.selected);
+    let resolved = &selected.resolved_type;
     let resolution = capability.resolution.as_deref();
-    Ok(object(vec![
+    let mut properties = vec![
         (
             "selected",
             _identity_data(&**selected_identity(&capability.selected))?,
@@ -4710,7 +4711,12 @@ pub fn _capability_data(capability: &ProjectRowEquivalenceField, ast: &Ast) -> R
             "declaration_role",
             resolution.map_or(Null, |r| jstr(r.reference.role.value())),
         ),
-    ]))
+    ];
+    // An unknown type alone cannot prove that a seed has a NULL edge key.
+    if selected.is_untyped_none() {
+        properties.push(("untyped_none", json::Value::Bool(true)));
+    }
+    Ok(object(properties))
 }
 
 /// The capability list `_distinct_records` and `_set_records` fill (`_capability_records`

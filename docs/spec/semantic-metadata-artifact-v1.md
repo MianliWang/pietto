@@ -229,8 +229,10 @@ literal values are omitted. For column-level value and row dependencies
 use [`explain --lineage`](lineage-v1.md).
 
 For example, this query asks for minimum distances within two steps.
-A smaller bound can leave out a reachable vertex. Only a `distinct`
-walk over literals can report complete distances.
+A smaller bound can leave out a reachable vertex. On literal graphs
+and tables, `distinct as distances` requests the shortest distance to
+every reachable vertex. Its `limit` is `null`, including when the SQL
+uses the edge count to terminate the recursion.
 
 ```pietto
 query reached:

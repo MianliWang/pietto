@@ -29,6 +29,79 @@ pub(super) fn in_groups(unit: &SetBody) -> bool {
 }
 
 impl RowBytes<'_> {
+    /// A count over fewer than all edges can truncate the shortest path.
+    fn distance_inputs(
+        seed: &SetOperandBody,
+        edge: &SetOperandBody,
+        distance: &SetColumn,
+    ) -> Check<()> {
+        use pietto_plan::py::SQLLiteralOrSQLParameter::SQLLiteral;
+        let start = seed.columns.last().ok_or("recursive seed")?;
+        let limit = edge.columns.last().ok_or("recursive bound")?;
+        // A slot whose initial value is zero would let a later binding change the traversal.
+        let zero = |column: &StageColumn| {
+            if let Some(origin) = &column.literal
+                && let Chain::SQLAnchor(anchor) = &origin.value
+                && let SQLLiteral(leaf) = &anchor.operand
+                && let PyValue::Int(n) = &leaf.value
+            {
+                *n == PyInt::from(0)
+            } else {
+                false
+            }
+        };
+        let required_int = |r: &Realization| r.tag == "Int" && r.nullable == BoolOrStr::Bool(false);
+        if !required_int(&distance.realization)
+            || !start.realization.as_deref().is_some_and(required_int)
+            || !limit.realization.as_deref().is_some_and(required_int)
+            || !zero(start)
+        {
+            return Err("recursive distance");
+        }
+        let Producer::Unit(Unit::Row(projection)) = &edge.producer else {
+            return Err("recursive edge projection");
+        };
+        let Scan::Stage(stage) = &projection.scan else {
+            return Err("recursive edge window");
+        };
+        let stage = stage.body.window.as_ref().ok_or("recursive edge count")?;
+        let [count] = stage.columns.as_slice() else {
+            return Err("recursive edge count");
+        };
+        let spec = &count.specification;
+        if count.function != "count"
+            || !count.arguments.is_empty()
+            || !matches!((&limit.window, &count.column.window), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+            || !matches!(spec.partitions.as_slice(), [(_, bucket)] if zero(bucket))
+            || !spec.orders.is_empty()
+            || spec.frame.as_ref().is_some_and(|frame| {
+                frame.unit != "range"
+                    || frame.start.0 != "unbounded_preceding"
+                    || frame.end.0 != "current_row"
+                    || frame
+                        .exclusion
+                        .and_then(windowing::EXCLUSION_SPELLING)
+                        .is_some()
+            })
+        {
+            return Err("recursive edge count");
+        }
+        Ok(())
+    }
+
+    fn walk_column(
+        &mut self,
+        unit: &SetBody,
+        column: &SetColumn,
+        reference: &RenderSubject,
+        role: &str,
+    ) -> Check<()> {
+        let name = &unit.symbol.as_ref().ok_or("recursive name")?.name;
+        self.ident("walk_scope", &sub(&unit.body.r#ref()), name)?;
+        self.syn("qualifier", reference, ".")?;
+        self.ident(role, &sub(&column.export.r#ref()), &column.label)
+    }
+
     fn set_operand_select(
         &mut self,
         unit: &Arc<SetBody>,
@@ -39,6 +112,7 @@ impl RowBytes<'_> {
         let reference = sub(&operand.operand.r#ref());
         let alias = operand.symbol.name.as_str();
         let recursive = unit.kind == SetOperationKind::RecursiveUnion;
+        let width = unit.columns.len() / 2;
         if !recursive {
             self.syn("set_operand_open", &reference, "(")?;
         }
@@ -49,8 +123,11 @@ impl RowBytes<'_> {
                 self.syn("separator", &subject, ", ")?;
             }
             let output = unit.columns.get(position).ok_or("IndexError")?;
-            if column.realization.as_deref().is_some_and(is_none)
-                || recursive && position >= unit.columns.len() / 2
+            if recursive && operand.position == 1 && position == 2 * width {
+                self.walk_column(unit, output, &reference, "walk_distance")?;
+                self.syn("walk_increment", &subject, " + 1")?;
+            } else if column.realization.as_deref().is_some_and(is_none)
+                || recursive && (width..2 * width).contains(&position)
             {
                 let null = self.set_null(&output.realization, unit.r#final)?;
                 self.syn("set_null", &subject, &null)?;
@@ -151,22 +228,25 @@ impl RowBytes<'_> {
         }
         if operand.position == 1 {
             let name = &unit.symbol.as_ref().ok_or("recursive name")?.name;
-            let width = unit.columns.len() / 2;
             let body = sub(&unit.body.r#ref());
             self.syn("walk_join", &reference, " INNER JOIN ")?;
             self.ident("walk_input", &body, name)?;
             self.syn("walk_on", &reference, " ON ")?;
-            for i in 0..width {
-                let vertex = unit.columns.get(i).ok_or("recursive vertex")?;
-                let key = operand.columns.get(width + i).ok_or("edge key")?;
+            for (i, key) in operand.columns.iter().skip(width).enumerate() {
                 if i != 0 {
                     self.syn("walk_and", &reference, " AND ")?;
                 }
-                self.ident("walk_scope", &body, name)?;
-                self.syn("qualifier", &reference, ".")?;
-                self.ident("walk_vertex", &sub(&vertex.export.r#ref()), &vertex.label)?;
-                self.collate(vertex.realization.tag == "Text", &reference)?;
-                self.syn("walk_equal", &reference, " = ")?;
+                if i == width {
+                    // Only the final distance column is bounded by the edge count.
+                    let distance = unit.columns.last().ok_or("recursive distance")?;
+                    self.walk_column(unit, distance, &reference, "walk_distance")?;
+                    self.syn("walk_bound", &reference, " < ")?;
+                } else {
+                    let vertex = unit.columns.get(i).ok_or("recursive vertex")?;
+                    self.walk_column(unit, vertex, &reference, "walk_vertex")?;
+                    self.collate(vertex.realization.tag == "Text", &reference)?;
+                    self.syn("walk_equal", &reference, " = ")?;
+                }
                 self.ident("set_input_scope", &reference, alias)?;
                 self.syn("set_input_qualifier", &reference, ".")?;
                 self.ident("set_input_column", &sub(&key.terminal), &key.name)?;
@@ -476,10 +556,14 @@ impl RowBytes<'_> {
             }
             let width = pietto_ast::syntax_admission::recursive_width(unit.columns.len())
                 .ok_or("recursive width")?;
+            if let Some(distance) = unit.columns.get(2 * width) {
+                Self::distance_inputs(seed, edge, distance)?;
+            }
             for (i, (vertex, key)) in unit
                 .columns
                 .iter()
                 .zip(unit.columns.iter().skip(width))
+                .take(width)
                 .enumerate()
             {
                 let tag = &vertex.realization.tag;

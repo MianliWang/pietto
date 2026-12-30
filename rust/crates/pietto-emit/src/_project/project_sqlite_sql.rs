@@ -5784,6 +5784,7 @@ impl Renderer<'_> {
 
     #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
     fn operand(&mut self, set: &SQLiteSet, operand: &SQLiteOperand, alias: usize, numbered: bool) {
+        let width = set.columns.len() / 2;
         // SQLite sorts the rows of an operand to compare them.
         let apart = if set.compares() {
             let keys: Vec<_> = operand.values.iter().map(lifted).collect();
@@ -5796,7 +5797,14 @@ impl Renderer<'_> {
             if at > 0 {
                 self.emit(", ", "syntax", "separator", operand.subject);
             }
-            if set.recursive_relation().is_some() && at >= set.columns.len() / 2 {
+            if let Some(name) = set.recursive_relation()
+                && alias == 2
+                && at == 2 * width
+            {
+                self.derived(name, &positional(column.position), operand.subject);
+                self.emit(" + ", "syntax", "operator", operand.subject);
+                self.emit("1", "literal", "literal", operand.subject);
+            } else if set.recursive_relation().is_some() && (width..2 * width).contains(&at) {
                 // Consume the edge key below. Its value must never distinguish visited rows.
                 self.emit("NULL", "literal", "literal", value.subject());
             } else {
@@ -5822,8 +5830,8 @@ impl Renderer<'_> {
             self.emit(" INNER JOIN ", "syntax", "clause", operand.subject);
             self.emit(&quoted(name), "identifier", "relation", operand.subject);
             self.emit(" ON ", "syntax", "clause", operand.subject);
-            let keys = operand.values.iter().skip(set.columns.len() / 2);
-            for (i, (vertex, key)) in set.columns.iter().zip(keys).enumerate() {
+            let keys = operand.values.iter().skip(width);
+            for (i, (vertex, key)) in set.columns.iter().take(width).zip(keys).enumerate() {
                 if i > 0 {
                     self.emit(" AND ", "syntax", "operator", operand.subject);
                 }
@@ -5831,6 +5839,16 @@ impl Renderer<'_> {
                 self.collated(vertex.collate, operand.subject);
                 self.emit(" = ", "syntax", "operator", operand.subject);
                 self.compared(key, false, operand.subject);
+            }
+            if let Some((depth, bound)) = set
+                .columns
+                .get(2 * width)
+                .zip(operand.values.get(2 * width))
+            {
+                self.emit(" AND ", "syntax", "operator", operand.subject);
+                self.derived(name, &positional(depth.position), operand.subject);
+                self.emit(" < ", "syntax", "operator", operand.subject);
+                self.compared(bound, false, operand.subject);
             }
         }
     }

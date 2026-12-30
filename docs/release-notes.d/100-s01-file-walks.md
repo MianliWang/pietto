@@ -2,7 +2,7 @@
 
 PostgreSQL, MySQL and SQLite files can now read table columns in
 [`recursive union all limit N`](../language.md#recursive-relation-lets)
-for N from 0 through 8. The result keeps every visit and its `depth`.
+for N from 0 through 12. The result keeps every visit and its `depth`.
 At zero, the query returns only the seeds and still requires access to
 the edge fields.
 

@@ -780,7 +780,7 @@ F	span	186
 L	134	bound,preserved_with_reason
 S	204	enum	1	134	-	-
 F	disposition	204
-L	135	preserve_policy,specialized_or_structural_context,call_argument_subtree,unknown_extraction_context,untyped_null,literal_type_unavailable,not_an_admitted_builtin,original_scalar_representation_unavailable,nonfinite_float,declared_constant_type,counted_decimal_digits,repeated_operand
+L	135	preserve_policy,specialized_or_structural_context,call_argument_subtree,unknown_extraction_context,untyped_null,contextual_typed_null,literal_type_unavailable,not_an_admitted_builtin,original_scalar_representation_unavailable,nonfinite_float,declared_constant_type,counted_decimal_digits,repeated_operand
 S	205	enum,absent	1	135	-	-
 F	reason	205
 K	project_sql_literal_slot	project_sql_literal_slot

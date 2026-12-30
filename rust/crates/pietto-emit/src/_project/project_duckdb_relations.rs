@@ -5026,6 +5026,8 @@ impl<'a> Builder<'a> {
             return None;
         }
         let recursive = body.kind == K::RecursiveUnion;
+        let width = def.exports.len() / 2;
+        let distances = recursive && def.exports.len() > 2 * width;
         if recursive
             && (last
                 || body.quantifier != Q::Distinct
@@ -5084,14 +5086,28 @@ impl<'a> Builder<'a> {
                 let column = column.map(|own| (own.precision, own.scale));
                 // An operand that is only None there gives a NULL, which DuckDB types as the
                 // column of the others.
-                let mut shape = if recursive && n >= def.exports.len() / 2 {
+                let mut shape = if distances && n == 2 * width && i == 1 {
+                    let bound = self.slot(&f.binding.r#ref)?.1.shape;
+                    if bound.tag != "Int" || bound.nullable {
+                        return None;
+                    }
+                    edges.push((&f.binding.r#ref, input));
+                    self.part(
+                        input,
+                        "identifier",
+                        "column",
+                        format!("{}.\"e{}\"", table, out.r#ref.position),
+                    );
+                    self.syntax(input, " + 1");
+                    bound
+                } else if recursive && (width..2 * width).contains(&n) {
                     if (i == 0) != untyped_none(&f.evidence) {
                         return None;
                     }
                     if i == 1 {
                         edges.push((&f.binding.r#ref, input));
                     }
-                    // The join consumes the edge key. Only vertices distinguish visited rows.
+                    // The join consumes the edge key, which never distinguishes visited rows.
                     let kind = out.field.evidence.resolved_type.name.as_str();
                     let typed = match kind {
                         "Int" => "CAST(NULL AS BIGINT)",
@@ -5114,6 +5130,7 @@ impl<'a> Builder<'a> {
                 let compares = (body.kind, body.quantifier) != (K::Union, Q::All);
                 if shape.tag != out.field.evidence.resolved_type.name
                     || recursive && !matches!(shape.tag.as_str(), "Int" | "Text")
+                    || distances && n == 2 * width && (shape.tag != "Int" || shape.nullable)
                     || shape.tag == COLLECTION
                     || compares && unordered(&shape.tag)
                 {
@@ -5173,7 +5190,8 @@ impl<'a> Builder<'a> {
                 self.part(id, "identifier", "relation", table.clone());
                 self.syntax(id, " ON ");
                 for (n, (binding, input)) in edges.into_iter().enumerate() {
-                    let vertex = def.exports.get(n)?;
+                    let depth = n == width;
+                    let vertex = def.exports.get(if depth { 2 * width } else { n })?;
                     if n != 0 {
                         self.syntax(id, " AND ");
                     }
@@ -5183,7 +5201,7 @@ impl<'a> Builder<'a> {
                         "column",
                         format!("{}.\"e{}\"", table, vertex.r#ref.position),
                     );
-                    self.syntax(id, " = ");
+                    self.syntax(id, if depth { " < " } else { " = " });
                     if self.read(binding, input)?.tag != vertex.field.evidence.resolved_type.name {
                         return None;
                     }
@@ -5193,11 +5211,20 @@ impl<'a> Builder<'a> {
                 self.syntax(id, ")");
             }
         }
-        // No set operation keeps more rows than all of its operands hold.
+        // A vertex can occur at each positive depth through the edge count.
+        // Each such layer has at most one visit per edge destination.
         let mut rows = Some(0_i128);
         for op in p.set_operands.iter().filter(|o| o.body == *id) {
             let operand = self.rows.get(&op.producer);
-            rows = rows.and_then(|rows| rows.checked_add(*operand?));
+            rows = rows.and_then(|rows| {
+                let count = *operand?;
+                let visits = if distances && body.operands.get(1) == Some(&op.r#ref) {
+                    count.checked_mul(count)?
+                } else {
+                    count
+                };
+                rows.checked_add(visits)
+            });
         }
         self.rows.extend(rows.map(|rows| (def.r#ref.clone(), rows)));
         let mut selected = Vec::new();

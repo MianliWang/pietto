@@ -715,6 +715,39 @@ fn type_capability_key(record: &Record, declared: &Declared<'_>, requires: bool,
     capability_key(&syntax(record, "capability")?, requires, &parents)
 }
 
+// A missing type is insufficient. Only the recursive seed's hidden keys
+// consume this proof. Every other use goes through type_capability_key.
+fn untyped_none(record: &Record, data: &Json, declared: &Declared<'_>) -> Py<bool> {
+    if !matches!(get(data, "untyped_none")?, Json::Bool(true)) {
+        return Ok(false);
+    }
+    let keys = [
+        "selected",
+        "kind",
+        "name",
+        "nominal",
+        "declared",
+        "aliases",
+        "decimal",
+        "reason",
+        "declaration_owner",
+        "declaration_role",
+        "untyped_none",
+    ];
+    Ok(has_keys(data, &keys)
+        && field_identity_valid(item(data, "selected")?)?
+        && pyobj::get_is(data, "kind", "unknown")?
+        && pyobj::get_is(data, "name", "<unknown>")?
+        && pyobj::get_is(data, "reason", "unknown_type")?
+        && matches!(item(data, "aliases")?, Json::Array(aliases) if aliases.is_empty())
+        && ["nominal", "declared", "decimal", "declaration_owner", "declaration_role"]
+            .iter()
+            .all(|key| matches!(item(data, key), Ok(Json::Null)))
+        && rs(record, "parents")?.is_empty()
+        && r(record, "parameter_source")?.is_none()
+        && en_is(declared.get(r(record, "field")?)?, "nullability", "nullable")?)
+}
+
 /// `_source_site_valid`.
 fn source_site_valid(value: &Json) -> Py<bool> {
     if !has_keys(value, &["path", "line", "column", "end_line", "end_column"]) || !path_ok(item(value, "path")?, false)
@@ -757,7 +790,9 @@ fn validate_type_evidence<'a>(
             return reject(S::InvalidRef);
         }
         let data = syntax(record, "capability")?;
-        type_capability_key(record, declared, false, 0)?;
+        if !untyped_none(record, &data, declared)? {
+            type_capability_key(record, declared, false, 0)?;
+        }
         if !capability_field_matches(&data, rq(record, "field")?, declared, &lets)? {
             return reject(S::InvalidRef);
         }
@@ -909,7 +944,8 @@ pub(super) fn validate_sets<'a>(document: &'a ProjectQueryBlockIRPureDocument, d
             return reject(S::InvalidProperty);
         }
         let fields = rs(result[0], "fields")?;
-        if kind_is("recursive_union")? && !matches!(fields.len(), 2 | 4 | 6 | 8) {
+        let recursive = kind_is("recursive_union")?;
+        if recursive && !(2..=9).contains(&fields.len()) {
             return reject(S::InvalidProperty);
         }
         let mut local = Vec::new();
@@ -969,7 +1005,7 @@ pub(super) fn validate_sets<'a>(document: &'a ProjectQueryBlockIRPureDocument, d
             if !linked {
                 return reject(S::InvalidEntry);
             }
-            let mut keys = Vec::new();
+            let mut keys: Vec<Json> = Vec::new();
             for (field_ref, cap) in input_fields.iter().zip(input_types) {
                 let evidence = declared.at(*cap)?;
                 if evidence.kind != K::TypeEquivalence || r(evidence, "field")? != Some(*field_ref) {
@@ -979,11 +1015,33 @@ pub(super) fn validate_sets<'a>(document: &'a ProjectQueryBlockIRPureDocument, d
                 if !capability_field_matches(&data, *field_ref, declared, &lets)? {
                     return reject(S::InvalidRef);
                 }
-                keys.push(type_capability_key(evidence, declared, requires, 0)?);
+                let width = fields.len() / 2;
+                let position = keys.len();
+                if recursive && ordinal == 0 && (width..2 * width).contains(&position) {
+                    // A seed has no incoming edge. Its typed vertex fixes
+                    // the key type that the opposite input must provide.
+                    if !untyped_none(evidence, &data, declared)? {
+                        return reject(S::InvalidValue);
+                    }
+                    keys.push(keys.get(position - width).ok_or(Raise)?.clone());
+                } else {
+                    keys.push(type_capability_key(evidence, declared, requires, 0)?);
+                }
             }
             type_keys.push(keys);
         }
         let first = type_keys.first().ok_or(Raise)?;
+        if recursive && !fields.len().is_multiple_of(2) {
+            let distance = declared.at(*fields.last().ok_or(Raise)?)?;
+            let Some(Json::Array(kind)) = first.last() else { return reject(S::InvalidValue) };
+            if !text(distance, "name")?.is_some_and(|name| is(name, "distance"))
+                || !en_is(distance, "nullability", "non_null")?
+                || !kind.first().is_some_and(|tag| is_text(tag, "builtin"))
+                || !kind.get(1).is_some_and(|name| is_text(name, "Int"))
+            {
+                return reject(S::InvalidValue);
+            }
+        }
         if type_keys
             .iter()
             .any(|keys| keys.len() != first.len() || keys.iter().zip(first).any(|(a, b)| !eq_nested(a, b)))

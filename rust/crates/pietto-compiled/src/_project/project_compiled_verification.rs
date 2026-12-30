@@ -3073,6 +3073,13 @@ fn verify_set_record(refs: &Refs<'_>, record: &Record) -> R<()> {
     for (index, port) in outputs.iter().enumerate() {
         let column_value = refs.one(port.get("source")?, &["set_value"])?;
         let reads = refs.all(column_value.get("inputs")?, &["read"])?;
+        if is(get("kind")?, "recursive_union") && index == 2 * (outputs.len() / 2) {
+            need(
+                port.get("logical")?.is_pair("Int", "non_null")
+                    && is(port.get("label")?, &format!("c{index}")),
+                "SET_POSITIONAL_INPUTS",
+            )?;
+        }
         let mut ok = points(port.get("owner")?, &record.address)
             && *port.get("ordinal")? == Value::Int(index as i64)
             && points(column_value.get("owner")?, &record.address)

@@ -171,7 +171,7 @@ or `recursive union all limit N` before emitting SQL. Use one to four
 integer components, each optionally nullable. With `as distances`,
 DISTINCT gives shortest distances over the whole literal graph. ALL
 reports only the vertices reached within the bound. With `all limit N
-as paths` for N up to eight, shorter paths have NULLs in unused columns.
+as paths` for N up to twelve, shorter paths have NULLs in unused columns.
 The same targets can use typed `values` over `Int` and `Int | None`.
 Each input holds
 up to 1,000 rows within the statement size limit. The SQL casts every

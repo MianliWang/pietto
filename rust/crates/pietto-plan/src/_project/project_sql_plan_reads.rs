@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, NameOrDotted, SetOperationKind, SetOperationQuantifier};
-use pietto_ast::syntax_admission::WALK_PREFIX;
 use pietto_project_core::_project::window_semantics::WindowDependencyRole;
 use pietto_semantic::semantic::model::{TypeKind, ValueType};
 
@@ -173,12 +172,10 @@ pub fn edges<'p>(plan: &'p ProjectSQLPlan, lists: Option<&ListReads>) -> Edges<'
     for j in &plan.joins {
         edges.rows(&j.definition, &j.r#ref);
         j.on.iter().for_each(|on| edges.rows(&j.r#ref, on));
-        if let Some(&definition) = definitions.get(&j.definition) {
-            let owner = definition.entry.owner();
-            if owner.let_position.is_some() && owner.identity.declared_name.starts_with(WALK_PREFIX)
-            {
-                steps.insert(&j.definition, definition);
-            }
+        if let Some(&definition) = definitions.get(&j.definition)
+            && definition.entry.owner().is_walk_layer()
+        {
+            steps.insert(&j.definition, definition);
         }
     }
     // The first join binds all destination columns, even at limit zero or when only depth is

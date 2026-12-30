@@ -1147,6 +1147,11 @@ def test_an_order_written_like_a_selected_column_loads(tmp_path, target, order):
         ),
         ("all limit 2", "anchor\n            step", "vertex, depth"),
         ("distinct", "anchor rows.id\n            step rows.id, rows.id", "vertex"),
+        (
+            "distinct as distances",
+            "anchor rows.id\n            step rows.id, rows.id",
+            "vertex, distance",
+        ),
     ),
 )
 def test_a_walk_bundle_loads(tmp_path, target, policy, mode, walk, columns):
@@ -1160,7 +1165,8 @@ def test_a_walk_bundle_loads(tmp_path, target, policy, mode, walk, columns):
     item = probe.parameterized_fixture(target, body)
     probe.write_case(tmp_path, item["source"])
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
-    _assert_replays(tmp_path, "query", "result", policy, target)
+    query, _ = _assert_replays(tmp_path, "query", "result", policy, target)
+    assert query.slots == ()
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))

@@ -1540,6 +1540,7 @@ query reach:
     ("mode", "suffix"),
     (
         ("distinct", ""),
+        ("distinct as distances", ", distance"),
         ("all limit 2", ", depth"),
         ("all limit 2 as paths", ", depth, path_0, path_1, path_2"),
         ("all limit 2 as distances", ", distance"),
@@ -1570,8 +1571,6 @@ def test_a_recursive_table_walk_reaches_its_anchor_and_steps(
     } == {("relation_let", "walk")}
     if mode == "distinct":
         assert not rest
-        branches = [row for row in reach["rows"] if row["role"] == "set_branch"]
-        assert _leaves(branches) == ["seeds.id", "edges.dst", "edges.src"]
     elif mode.endswith("distances"):
         (distance,) = rest
         assert [v["transform"] for v in distance["values"]] == ["aggregate"]
@@ -1588,7 +1587,13 @@ def test_a_recursive_table_walk_reaches_its_anchor_and_steps(
             ]
         else:
             assert not path
-    if mode != "distinct":
+    if mode.startswith("distinct"):
+        branches = [row for row in reach["rows"] if row["role"] == "set_branch"]
+        assert _leaves(branches) == ["seeds.id", "edges.dst", "edges.src"]
+        if mode.endswith("distances"):
+            pairs = [row for row in reach["rows"] if row["role"] == "distinct"]
+            assert _leaves(pairs) == ["edges.dst", "edges.src"]
+    else:
         joins = [row for row in reach["rows"] if row["role"] == "join"]
         assert _leaves(joins) == ["seeds.id", "edges.src", "edges.dst"]
     assert "$" not in json.dumps(document)

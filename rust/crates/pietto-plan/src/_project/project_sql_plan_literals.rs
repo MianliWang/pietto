@@ -272,6 +272,28 @@ pub struct ProjectSQLLiteralPosition {
     pub expression: Option<std::sync::Arc<crate::_project::project_sql_plan::ProjectSQLPlanRef>>,
 }
 impl ProjectSQLLiteralPosition {
+    /// Only the compiler can name a private walk layer. An empty literal
+    /// graph filters out its VALUES placeholder in the final, named let.
+    #[must_use]
+    pub fn generated_by_walk(&self, ast: &Ast) -> bool {
+        use pietto_ast::ast_nodes::{RelationBody, SelectFrom};
+        use pietto_project_core::py::BlockRelationDefOrLetRelationDef::LetRelationDef;
+        if self.owner.is_walk_layer() {
+            return true;
+        }
+        if self.role == ProjectSQLLiteralRole::Where
+            && let Some(LetRelationDef(id)) = self.owner.authored_block
+            && let RelationBody::SelectBody(body) = ast.get(id).body
+            && let SelectFrom::FromClause(from) = ast.get(body).from_clause
+        {
+            return ast
+                .get(from)
+                .source_name
+                .starts_with(pietto_ast::syntax_admission::WALK_PREFIX);
+        }
+        false
+    }
+
     /// The literal's value, of the type that it has in its expression.
     #[must_use]
     pub fn value(&self, ast: &Ast) -> LiteralValue {
@@ -1273,8 +1295,10 @@ pub fn classify(
     // the digit token. An existing slot rebound to the same number has
     // an ordinary source literal and must keep its position.
     // SQL holds the number itself where its value also stands in another number.
-    if (matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
-        && ast.replaced_literal(position.literal.raw()).is_none())
+    // A walk's depth, seed, partition and zero-step filter define the traversal.
+    if position.generated_by_walk(ast)
+        || (matches!(value, LiteralValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
+            && ast.replaced_literal(position.literal.raw()).is_none())
         || ast
             .literal_origin(position.literal.raw())
             .is_some_and(LiteralOrigin::is_fixed)

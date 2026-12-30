@@ -254,6 +254,7 @@ pub fn _verify_value(
                         || (reason == Some("specialized_or_structural_context")
                             && policy == "bind_safe_literals"
                             && (!["select", "let", "where", "on", "unknown"].contains(&role)
+                                || site.position.generated_by_walk(ast)
                                 || ast.literal_origin(literal.expression.raw()).is_some_and(pietto_ast::ast_nodes::LiteralOrigin::is_fixed)
                                 || (matches!(&authored, PyValue::Int(n) if n.digit_count() == 19 && *n == i64::MIN.into())
                                     && ast.replaced_literal(literal.expression.raw()).is_none())
@@ -284,7 +285,8 @@ pub fn _verify_value(
             let parameters::Fixed::Project(fixed) = &leaf.fixed else {
                 return Ok(false);
             };
-            Ok(is_original(&leaf.r#use.original, &original)
+            Ok(!site.position.generated_by_walk(ast)
+                && is_original(&leaf.r#use.original, &original)
                 && matches!(&leaf.r#use.slot, Some(parameters::Slot::Project(s)) if Arc::ptr_eq(s, slot))
                 && Arc::ptr_eq(&slot.site, site)
                 && Some(leaf.r#use.physical_type.as_str()) == physical

@@ -221,7 +221,9 @@ reached. A bounded table walk uses `join` for these comparisons and
 a distinct table walk records them among the `set_branch` inputs.
 In `as distances` over tables, the vertex components are `group` keys
 and `distance` is an `aggregate` of the generated depths. The compiler
-expands literal graphs to literal values.
+records both ends of each table edge as `distinct` inputs when
+`recursive union distinct as distances` removes parallel edges before
+counting them. The compiler expands literal graphs to literal values.
 
 `location` is where the path leaves the current
 text: the read it passes

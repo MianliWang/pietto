@@ -3,6 +3,29 @@
 use super::*;
 use pietto_semantic::semantic::decimal_types::DecimalType;
 
+fn previous_distance(
+    w: &mut _Writer<'_>,
+    unit: &SetBody,
+    reference: &Subject,
+    distance: &SetColumn,
+) -> Raises<()> {
+    let symbol = unit
+        .symbol
+        .as_ref()
+        .ok_or_else(|| unrenderable("recursive name"))?;
+    w.identifier(
+        &symbol.name,
+        "walk_scope",
+        &Subject::from(&unit.body.r#ref()),
+    )?;
+    w.syntax(".", "qualifier", reference)?;
+    w.identifier(
+        &distance.label,
+        "walk_distance",
+        &Subject::from(&distance.export.r#ref()),
+    )
+}
+
 /// py: `_project/project_sql_emission_rendering.py:1869`: one operand, a wrapper SELECT over
 /// its producer's complete terminal, labelled with the SET-owned output labels.
 pub fn _set_operand_select(
@@ -15,6 +38,7 @@ pub fn _set_operand_select(
     let reference = Subject::from(&operand.operand.r#ref());
     let alias = operand.symbol.name.as_str();
     let recursive = unit.kind == SetOperationKind::RecursiveUnion;
+    let width = unit.columns.len() / 2;
     if !recursive {
         w.syntax("(", "set_operand_open", &reference)?;
     }
@@ -35,7 +59,10 @@ pub fn _set_operand_select(
             w.syntax(", ", "separator", &subject)?;
         }
         let none = (column.realization.as_deref()).is_some_and(rows::_typed_null);
-        if none || recursive && position >= unit.columns.len() / 2 {
+        if recursive && position == 2 * width && operand.position == 1 {
+            previous_distance(w, unit, &reference, output)?;
+            w.syntax(" + 1", "walk_increment", &subject)?;
+        } else if none || recursive && (width..2 * width).contains(&position) {
             let null = setting::untyped_null(w.family(), &output.realization, unit.r#final)
                 .ok_or_else(|| unrenderable("set operand type"))?;
             w.syntax(&null, "set_null", &subject)?;
@@ -144,29 +171,33 @@ pub fn _set_operand_select(
             .symbol
             .as_ref()
             .ok_or_else(|| unrenderable("recursive name"))?;
-        let width = unit.columns.len() / 2;
         let relation = Subject::from(&unit.body.r#ref());
         w.syntax(" INNER JOIN ", "walk_join", &reference)?;
         w.identifier(&symbol.name, "walk_input", &relation)?;
         w.syntax(" ON ", "walk_on", &reference)?;
-        for (index, (vertex, key)) in unit
-            .columns
-            .iter()
-            .zip(operand.columns.iter().skip(width))
-            .enumerate()
-        {
+        for (index, key) in operand.columns.iter().skip(width).enumerate() {
             if index > 0 {
                 w.syntax(" AND ", "walk_and", &reference)?;
             }
-            w.identifier(&symbol.name, "walk_scope", &relation)?;
-            w.syntax(".", "qualifier", &reference)?;
-            w.identifier(
-                &vertex.label,
-                "walk_vertex",
-                &Subject::from(&vertex.export.r#ref()),
-            )?;
-            w.collate(vertex.realization.tag == "Text", &reference)?;
-            w.syntax(" = ", "walk_equal", &reference)?;
+            if index == width {
+                let depth = unit
+                    .columns
+                    .get(2 * width)
+                    .ok_or_else(|| unrenderable("recursive depth"))?;
+                previous_distance(w, unit, &reference, depth)?;
+                w.syntax(" < ", "walk_bound", &reference)?;
+            } else {
+                let vertex = &unit.columns[index];
+                w.identifier(&symbol.name, "walk_scope", &relation)?;
+                w.syntax(".", "qualifier", &reference)?;
+                w.identifier(
+                    &vertex.label,
+                    "walk_vertex",
+                    &Subject::from(&vertex.export.r#ref()),
+                )?;
+                w.collate(vertex.realization.tag == "Text", &reference)?;
+                w.syntax(" = ", "walk_equal", &reference)?;
+            }
             w.identifier(alias, "set_input_scope", &reference)?;
             w.syntax(".", "set_input_qualifier", &reference)?;
             w.identifier(&key.name, "set_input_column", &Subject::from(&key.terminal))?;
@@ -473,11 +504,16 @@ pub fn _set_select(w: &mut _Writer<'_>, unit: &Arc<SetBody>) -> Raises<()> {
             || unit
                 .columns
                 .iter()
+                .take(unit.columns.len() / 2)
                 .zip(unit.columns.iter().skip(unit.columns.len() / 2))
                 .any(|(v, k)| {
                     !matches!(v.realization.tag.as_str(), "Int" | "Text")
                         || v.realization.tag != k.realization.tag
-                }))
+                })
+            || unit
+                .columns
+                .get(2 * (unit.columns.len() / 2))
+                .is_some_and(|depth| depth.realization.tag != "Int"))
     {
         return Err(unrenderable("recursive set shape"));
     }

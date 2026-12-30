@@ -133,6 +133,57 @@ fn a_mysql_set_cte_copies_its_set_and_nullable_operands() {
     }
 }
 
+#[test]
+fn recursive_distances_require_the_increment_and_strict_edge_count_bound() {
+    let inputs = cases(
+        FIXTURE,
+        STEM,
+        "test_a_right_operand_substitution_is_rejected",
+    );
+    for target in ["[postgres]", "[mysql]"] {
+        let mut record = inputs
+            .iter()
+            .find(|(id, _)| id == target)
+            .expect("target contract")
+            .1[0]
+            .clone();
+        let source = record.files.get_mut("main.pietto").expect("main module");
+        source.truncate(source.find("table a:").expect("end of sources"));
+        source.push_str(
+            "query result:
+    let walk:
+        recursive union distinct as distances:
+            anchor (sa.key, sa.value)
+            step (sb.key, sb.value), (sb.value, sb.key)
+    from walk
+    select vertex_1, vertex_2, distance
+",
+        );
+        let case = build_case(&record);
+        let rendered = &case.artifact().rendered;
+        let sql = std::str::from_utf8(&rendered.sql).expect("UTF-8");
+        for (original, change) in [("CAST(0 AS ", "CAST(1 AS "), ("COUNT(*)", "SUM(0)  ")] {
+            let corrupted = sql.replacen(original, change, 1);
+            assert_bytes_refused(&case, &corrupted, original);
+        }
+        for (role, change) in [
+            ("walk_increment", " + 2"),
+            ("walk_bound", " > "),
+            ("walk_equal", " < "),
+            ("walk_and", " OR  "),
+        ] {
+            let event = rendered
+                .events
+                .iter()
+                .find(|e| e.role == role)
+                .expect("walk role");
+            let mut corrupted = sql.to_owned();
+            corrupted.replace_range(event.start as usize..event.end as usize, change);
+            assert_bytes_refused(&case, &corrupted, role);
+        }
+    }
+}
+
 /// tests/test_sql_set_forms.py::test_a_right_operand_substitution_is_rejected
 #[test]
 fn test_a_right_operand_substitution_is_rejected() {

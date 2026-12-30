@@ -1582,8 +1582,10 @@ The values:
   types; only the arguments differ.
 - A slot is one literal at one place of the query, and no other read of the literal stays
   in the text. In `where id > -1` the slot holds `1` and the minus
-  stays part of the query, so `values=(5,)` means `id > -5`. `LIMIT` counts and
-  window frames are part of the query, never slots. Where a top-level constant has slots,
+  stays part of the query, so `values=(5,)` means `id > -5`. `LIMIT` counts,
+  window frames and the depths and filters generated for a
+  [recursive walk](language.md#recursive-relation-lets) are part of the
+  query, never slots. Where a top-level constant has slots,
   each read of it is a slot of its own, as each call of a `def` has its own slots for the
   literals of the body: to change such a literal, give each of its slots the same value.
   Two window functions with the same input, such as `amount * 2`, read one column and so

@@ -711,6 +711,15 @@ impl ProjectDeclarationOccurrence {
     pub fn block_local(&self) -> bool {
         self.let_position.is_some() || self.table_function.is_some() || self.unnest.is_some()
     }
+    /// A compiler-generated layer inside a table walk. The written let itself has
+    /// an ordinary name and cannot use the private prefix.
+    pub fn is_walk_layer(&self) -> bool {
+        self.let_position.is_some()
+            && self
+                .identity
+                .declared_name
+                .starts_with(pietto_ast::syntax_admission::WALK_PREFIX)
+    }
     /// py: line 414: the exact source node this occurrence was built from.
     pub fn authored(&self) -> NodeId {
         if let Some(clause) = self.table_function {

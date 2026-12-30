@@ -4065,8 +4065,20 @@ impl<'r, 'a> Ranges<'r, 'a> {
                 SetOperationKind::Union | SetOperationKind::RecursiveUnion => body.operands.len(),
                 _ => 1,
             };
+            let distances = body.kind == SetOperationKind::RecursiveUnion
+                && !body.columns.len().is_multiple_of(2);
             (view.inputs.iter().skip(1).take(taken))
-                .map(|input| most_rows(input, below))
+                .enumerate()
+                .map(|(index, input)| {
+                    let rows = most_rows(input, below);
+                    if distances && index == 1 {
+                        // At most one visit per destination in each of at
+                        // most as many positive-depth layers as edges.
+                        rows.saturating_mul(rows)
+                    } else {
+                        rows
+                    }
+                })
                 .fold(0i128, i128::saturating_add)
                 .min(ranges::MAX_INT)
         });

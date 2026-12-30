@@ -613,10 +613,12 @@ query result:
             5,
         )
     ]
-    # Nine source layers and one authored let leave space for six readers.
+    # Each depth consumes a source layer in addition to the authored let.
     for check in (_diagnostics, _project_diagnostics):
-        assert not check(tmp_path, chain(source, 6))
-        assert _described(check(tmp_path, chain(source, 7))) == expected
+        for depth in (8, 12):
+            walk = source.replace("limit 8", f"limit {depth}")
+            assert not check(tmp_path, chain(walk, 14 - depth))
+            assert _described(check(tmp_path, chain(walk, 15 - depth))) == expected
     # The recursive UNION reads its two inputs side by side, then the let
     # reads its vertex. This costs three levels in files and projects.
     distinct = source.replace("all limit 8", "distinct")
@@ -659,10 +661,10 @@ query result:
     ("mode", "anchor", "step", "line", "column"),
     [
         ("distinct as paths", "1", "1, 2", 3, 37),
-        ("all limit 9 as paths", "1", "1, 2", 3, 40),
+        ("all limit 13 as paths", "1", "1, 2", 3, 41),
         ("distinct as hops", "1", "1, 2", 3, 37),
-        ("distinct as distances", "edges.src", "edges.src, edges.dst", 3, 9),
-        ("all limit 9", "edges.src", "edges.src, edges.dst", 3, 9),
+        ("all limit 13 as distances", "edges.src", "edges.src, edges.dst", 3, 9),
+        ("all limit 13", "edges.src", "edges.src, edges.dst", 3, 9),
         ("all limit 0", "edges.src", "edges.src, edges.missing", 5, 29),
         ("distinct", "(1, 2, 3, 4, 5)", "1, 2", 4, 20),
         ("distinct", '(1, "x")', '(1, "x"), 2', 5, 28),

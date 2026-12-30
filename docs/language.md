@@ -7402,7 +7402,7 @@ NULLs in the same position count as equal when deduplicating vertices.
 Use `as paths` after `all limit N` to keep the sequence of vertices in
 each visit. For a scalar vertex, `path_0` is the seed and `path_1` through
 `path_N` hold successive destinations. For a tuple, the second number
-selects the component. This form accepts N from 0 through 8.
+selects the component. This form accepts N from 0 through 12.
 
 ```pietto
 query trips:
@@ -7429,10 +7429,10 @@ type of `min(depth)`, although every returned group contains a depth.
 | Form | What the result covers |
 | --- | --- |
 | `recursive union all limit N as distances:` | The minimum depth among visits through N edges. Vertices beyond N are absent. Works with literals and tables. |
-| `recursive union distinct as distances:` | The shortest distance to every reachable vertex. The compiler can traverse the whole literal graph. This form refuses tables. |
+| `recursive union distinct as distances:` | The shortest distance to every reachable vertex in a literal or table graph. Omit the limit. |
 
 For the first example, a limit of 1 gives distances 0, 1 and 1 for
-vertices 1, 2 and 3. The unrestricted literal form also returns vertex 4
+vertices 1, 2 and 3. The unrestricted form also returns vertex 4
 once at distance 2. A cycle never increases the distance of a seed above 0.
 
 ### Literal vertices
@@ -7485,11 +7485,48 @@ the result even when the graph has cycles. For seeds 1 and 1 and edges
 (1, 2), (2, 1), (2, NULL) and (NULL, 3), the result is 1, 2 and NULL
 in unspecified order. Only `vertex` is visible. A NULL seed or
 destination contributes one NULL, which follows no further edges.
-Pietto sets no depth bound for this form. Database resource limits
-still apply. In particular MySQL can fail the statement with error
-3636 at `cte_max_recursion_depth`. Pietto leaves this setting unchanged.
+Pietto sets no depth bound for this form.
 
-For a table walk with `union all limit N`, use N from 0 through 8 in a
+To find the shortest distance from any seed, use `as distances` on
+the same two tables.
+
+```pietto
+shape Seed:
+    id: Int | None
+
+source seeds: Seed = sqlite.table("seeds")
+
+shape Edge:
+    src: Int | None
+    dst: Int | None
+
+source edges: Edge = sqlite.table("edges")
+
+query result:
+    let walk:
+        recursive union distinct as distances:
+            anchor seeds.id
+            step edges.src, edges.dst
+    from walk
+    select vertex, distance
+```
+
+For the same data the rows are (1, 0), (2, 1) and (NULL, 2). An empty
+edge table leaves every distinct seed at distance 0. With no seeds,
+the result is empty.
+
+The SQL counts the distinct source and destination pairs in the same
+statement. Call this count E. A shortest walk can omit every cycle, so
+it uses at most E edges. The recursive union keeps each (vertex, depth)
+once, follows edges only below depth E and takes the minimum depth per
+vertex. Parallel edges add no rounds. On a cyclic graph, the union can
+still hold up to E squared rows in addition to the seeds.
+
+Database resource limits apply to both distinct forms. In particular
+MySQL can fail the statement with error 3636 at
+`cte_max_recursion_depth`. Pietto leaves this setting unchanged.
+
+For a table walk with `union all limit N`, use N from 0 through 12 in a
 single file or a project. The compiler generates one layer per depth
 using joins and `UNION ALL`. At limit 0 only anchors contribute rows.
 The query still requires access to every seed, edge source and destination
@@ -7501,7 +7538,8 @@ In a MySQL project each text component of a distinct table walk needs a
 declared bound of at most 16,383 characters across seeds and destinations.
 
 A file allows up to 64 generated auxiliary relations. A distinct table
-walk uses three. For a bounded table walk, count the larger of two or
+walk uses three for reachability and five for distances.
+For a bounded table walk, count the larger of two or
 N + 1, double it for `as paths` or add one for `as distances`. An empty
 literal result uses one. The usual limits of 64 local relations per
 declaration and 16 nested reads also apply. Diagnostics refer back to

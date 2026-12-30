@@ -127,6 +127,7 @@ pub fn _literal_schema(
         } else if policy == ProjectSQLLiteralPolicy::PreserveLiterals {
             Some(Why::Policy)
         } else if specialized_role(position.role)
+            || position.generated_by_walk(ast)
             || ast
                 .literal_origin(position.literal.raw())
                 .is_some_and(LiteralOrigin::is_fixed)

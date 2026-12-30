@@ -17,7 +17,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -247,6 +247,7 @@ query result:
     ]
     for mode, extra in (
         ("distinct", []),
+        ("distinct as distances", [("distance", "Int", True)]),
         ("all limit 2 as paths", path),
         ("all limit 0 as distances", [("distance", "Int", True)]),
     ):
@@ -256,13 +257,15 @@ query result:
             (c["label"], c["logical_type"]["name"], c["nullable"])
             for c in doc["columns"]
         ] == vertex + extra
-        if mode == "distinct" and dialect in TARGETS:
+        if mode.startswith("distinct") and dialect in TARGETS:
             sql = doc["sql"].encode()
+            roles = ("walk_equal", "walk_and", "walk_bound", "walk_increment")
+            compared = [b" = ", b" AND ", b" = "]
+            if mode.endswith("distances"):
+                compared = [b" + 1", *compared, b" AND ", b" < "]
             assert [
-                sql[r["start"] : r["end"]]
-                for r in doc["ranges"]
-                if r["role"] in ("walk_equal", "walk_and")
-            ] == [b" = ", b" AND ", b" = "]
+                sql[r["start"] : r["end"]] for r in doc["ranges"] if r["role"] in roles
+            ] == compared
 
     contract["sources"].pop()
     missing = report("all limit 0 as distances", ", distance")
@@ -273,6 +276,40 @@ query result:
     mismatch = report("distinct")
     assert mismatch["status"] == "BLOCKED" and "sql" not in mismatch
     assert mismatch["blockers"][0]["subject"]["detail"] == "target_release_mismatch"
+
+
+@pytest.mark.parametrize("dialect", TARGETS)
+@pytest.mark.parametrize(
+    ("mode", "column"),
+    (
+        ("distinct as distances", "distance"),
+        ("all limit 0", "depth"),
+        ("all limit 2 as distances", "distance"),
+        ("all limit 2 as paths", "path_1"),
+    ),
+)
+def test_table_walk_keeps_structural_literals_out_of_the_slots(
+    tmp_path: Path, dialect: str, mode: str, column: str
+) -> None:
+    body = f"""query result:
+    let walk:
+        recursive union {mode}:
+            anchor rows.id
+            step rows.id, rows.id
+    from walk
+    where False
+    select {column}, extra = 7
+"""
+    item = probe.parameterized_fixture(dialect, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    options = single(dialect, kind="query", literal_policy="bind-safe")
+    document = same(
+        compile_sql(tmp_path, **options), space_argv(tmp_path, options, batch=False)
+    )
+    assert document["status"] == "VERIFIED", document
+    # A zero-step walk has another false predicate inside its generated SQL.
+    assert [slot["value"] for slot in document["fixed_values"]] == [False, "7"]
 
 
 @pytest.mark.parametrize("dialect", ("duckdb", "sqlite"))
@@ -313,6 +350,14 @@ query direct:
     assert doc["status"] == "VERIFIED"
     (column,) = doc["columns"]
     assert column["label"] == "vertex" and column["nullable"] is True
+    distances = body.replace("distinct:", "distinct as distances:").replace(
+        "select vertex", "select vertex, distance"
+    )
+    graph = target.write(tmp_path / "distances", distances, contract, header)
+    shortest = same(
+        compile_sql(graph, **options), space_argv(graph, options, batch=False)
+    )
+    assert shortest["status"] == "VERIFIED", shortest
     if target is duckdb:
         db = pytest.importorskip("duckdb").connect(config={"temp_directory": ""})
         seeds, edges = "pietto_arrow_0", "pietto_arrow_1"
@@ -329,6 +374,7 @@ query direct:
             f"CREATE {'TEMP ' if target is duckdb else ''}TABLE {edges}({fields[1]})"
         )
         assert db.execute(doc["sql"]).fetchall() == []
+        assert db.execute(shortest["sql"]).fetchall() == []
         roots = [0, 0, -(2**63)]
         links = [
             *((i, i + 1) for i in range(20)),
@@ -344,16 +390,19 @@ query direct:
         ]
         db.executemany(f"INSERT INTO {seeds} VALUES (?)", [(v,) for v in roots])
         db.executemany(f"INSERT INTO {edges} VALUES (?, ?)", links)
-        seen = set(roots)
-        todo = list(seen)
+        distance: dict[int | None, int] = dict.fromkeys(roots, 0)
+        todo = deque(distance)
         while todo:
-            v = todo.pop()
+            v = todo.popleft()
             for src, dst in links:
-                if v is not None and src == v and dst not in seen:
-                    seen.add(dst)
+                if v is not None and src == v and dst not in distance:
+                    distance[dst] = distance[v] + 1
                     todo.append(dst)
         rows = db.execute(doc["sql"]).fetchall()
-        assert len(rows) == len(seen) and set(rows) == {(v,) for v in seen}
+        assert Counter(rows) == Counter((v,) for v in distance)
+        assert Counter(db.execute(shortest["sql"]).fetchall()) == Counter(
+            distance.items()
+        )
 
         # A new physical name must reach both plans in a warm batch.
         session = compiler.ProjectSession(root)

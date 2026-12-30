@@ -150,7 +150,7 @@ fn no_anchor_and_one_null_anchor_differ() {
 
 #[test]
 fn physical_layers_are_separate_and_previous_only() {
-    for depth in [0_usize, 1, 3, 8] {
+    for depth in [0_usize, 1, 3, 8, 12] {
         let p = parse_source(&SOURCES.replace("limit 3", &format!("limit {depth}")), None);
         let defs = locals(&p);
         let (last, layers) = defs.split_last().unwrap();
@@ -209,6 +209,58 @@ fn a_table_fixed_point_keeps_the_edge_key_private() {
 }
 
 #[test]
+fn a_table_distance_counts_distinct_edges_before_recursion() {
+    let file = SOURCES
+        .replace("all limit 3", "distinct as distances")
+        .replace(", depth", ", distance");
+    let p = parse_source(&file, None);
+    let defs = locals(&p);
+    let [seed, distinct, partition, edges, closure, walk] = defs.as_slice() else {
+        panic!("expected the private layers and one public walk")
+    };
+    let select = |layer: &LetRelationDef| {
+        let RelationBody::SelectBody(id) = layer.body else {
+            panic!("expected a projection")
+        };
+        p.nodes.get(id)
+    };
+    assert!(select(distinct).distinct_clause.is_some());
+    let [target, key] = select(distinct).select_items.as_slice() else {
+        panic!("expected both edge endpoints")
+    };
+    let (src, dst) = (&p.nodes.get(*key).span, &p.nodes.get(*target).span);
+    assert_eq!((src.column, dst.column), (18, 29));
+    let scope = &distinct.span;
+    assert!((scope.line, scope.column) <= (src.line, src.column));
+    assert!((dst.end_line, dst.end_column) <= (scope.end_line, scope.end_column));
+    assert_eq!(select(partition).select_items.len(), 3);
+    let Expr::WindowExpr(count) = p.nodes.get(select(edges).select_items[2]).expression else {
+        panic!("expected a window count")
+    };
+    let window = p.nodes.get(count);
+    assert_eq!(window.identity.name, "count");
+    assert!(p.nodes.get(window.call).arguments.is_empty());
+    assert_eq!(p.nodes.get(window.spec).partition_by.len(), 1);
+    assert!(p.nodes.get(window.spec).order_by.is_empty());
+    let RelationBody::SetOperationBody(id) = closure.body else {
+        panic!("expected a recursive union")
+    };
+    let set = p.nodes.get(id);
+    assert_eq!(set.kind.value(), "recursive_union");
+    assert_eq!(set.quantifier.unwrap().value(), "distinct");
+    assert_eq!(p.nodes.get(set.operands[0]).relation_name, seed.name);
+    assert_eq!(p.nodes.get(set.operands[1]).relation_name, edges.name);
+    assert_eq!(walk.name, "walk");
+    let projection = select(walk);
+    assert!(projection.group_by_clause.is_some());
+    assert_eq!(projection.select_items.len(), 2);
+    assert_eq!(
+        p.nodes.get(projection.select_items[1]).alias.as_deref(),
+        Some("distance")
+    );
+}
+
+#[test]
 fn malformed_bounds_sources_and_excess_work_fail_at_the_authored_line() {
     for (file, line) in [
         (GRAPH.replace("limit 3", "limit 257"), 3),
@@ -229,7 +281,7 @@ fn malformed_bounds_sources_and_excess_work_fail_at_the_authored_line() {
                 .replace("step 4, 1", "step 4, 1\n            step 4, 1"),
             6,
         ),
-        (SOURCES.replace("limit 3", "limit 9"), 13),
+        (SOURCES.replace("limit 3", "limit 13"), 13),
         (SOURCES.replace("all limit 3", "distinct limit 8"), 13),
         (
             SOURCES

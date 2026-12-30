@@ -139,7 +139,15 @@ fn set_holds(
             || seed.values.len() != set.columns.len()
             || edges.values.len() != set.columns.len()
             || !seed.values.iter().take(width).all(is_column)
-            || !seed.values.iter().skip(width).all(is_null)
+            || !seed.values.iter().skip(width).take(width).all(is_null)
+            || seed
+                .values
+                .get(2 * width)
+                .is_some_and(|value| !is_column(value))
+            || set
+                .columns
+                .get(2 * width)
+                .is_some_and(|column| column.collate)
             || !edges.values.iter().all(is_column)
             || !set
                 .columns

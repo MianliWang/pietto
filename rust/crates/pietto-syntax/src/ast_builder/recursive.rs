@@ -95,10 +95,10 @@ impl B<'_, '_> {
         let output = match self.r(body, RULE_identifier) {
             None => Output::Visits,
             Some(n) => match self.text(n).as_str() {
-                "paths" if depth.is_some_and(|limit| limit <= 8) => Output::Paths,
+                "paths" if depth.is_some_and(|limit| limit <= 12) => Output::Paths,
                 "paths" => {
                     return Err(
-                        self.graph_error(n, "Paths need UNION ALL with a limit from 0 to 8.")
+                        self.graph_error(n, "Paths need UNION ALL with a limit from 0 to 12.")
                     );
                 }
                 "distances" => Output::Distances,
@@ -130,14 +130,19 @@ impl B<'_, '_> {
                     "Use one anchor and one step with both endpoints from the same source.",
                 ));
             };
-            if depth.is_some_and(|n| n > 8) {
+            if depth.is_some_and(|n| n > 12) {
                 return Err(
-                    self.graph_error(body, "A recursive source walk supports at most 8 steps.")
+                    self.graph_error(body, "A bounded source walk supports at most 12 steps.")
                 );
             }
             let anchor = self.graph_endpoint(*a)?;
             let from = self.graph_endpoint(*src)?;
-            let to = self.graph_endpoint(*dst)?;
+            // Every step query reads both endpoints. Its container must span
+            // both, while individual reads retain their own field locations.
+            let to = Endpoint {
+                at: self.required(body, RULE_recursiveStep)?,
+                ..self.graph_endpoint(*dst)?
+            };
             if from.source != to.source {
                 return Err(
                     self.graph_error(*dst, "Both step endpoints must belong to the same source.")
@@ -154,15 +159,9 @@ impl B<'_, '_> {
                 }
             }
             let endpoints = [anchor, from, to];
-            match (depth, output) {
-                (Some(limit), _) => self.physical_walk(body, limit, endpoints, output, out)?,
-                (None, Output::Visits) => self.reachable(body, endpoints, out)?,
-                _ => {
-                    return Err(self.graph_error(
-                        body,
-                        "For tables, distances need UNION ALL with an explicit depth limit.",
-                    ));
-                }
+            match depth {
+                Some(limit) => self.physical_walk(body, limit, endpoints, output, out)?,
+                None => self.reachable(body, endpoints, output == Output::Distances, out)?,
             }
         } else {
             self.literal_graph(
@@ -470,12 +469,77 @@ impl B<'_, '_> {
         ))
     }
 
-    // Each iteration resets every edge key to NULL. Only the vertex
-    // participates in the fixed point, never the incoming edge or depth.
+    fn edge_fields(&mut self, at: u32, source: &str, width: usize) -> Vec<J> {
+        let mut items = Vec::new();
+        for base in ["vertex", "edge_key"] {
+            for i in 0..width {
+                let label = column(base, width, i);
+                let read = self.graph_read(at, source, &label);
+                items.push(self.graph_item(at, &label, read));
+            }
+        }
+        items
+    }
+
+    // Count the edges in the same snapshot that supplies their endpoints.
+    // A constant key gives every row the same partition on every backend.
+    fn edge_count(&mut self, at: u32, input: &str) -> J {
+        let callee = obj(
+            "NameExpr",
+            vec![("span", self.graph_span(at)), ("name", J::s("count"))],
+        );
+        let call = obj(
+            "CallExpr",
+            vec![
+                ("span", self.graph_span(at)),
+                ("callee", callee),
+                ("arguments", J::Arr(vec![])),
+                ("aggregate_order_by", J::Arr(vec![])),
+            ],
+        );
+        let spec = obj(
+            "WindowSpec",
+            vec![
+                ("span", self.graph_span(at)),
+                (
+                    "partition_by",
+                    J::Arr(vec![self.graph_read(at, input, "bucket")]),
+                ),
+                ("order_by", J::Arr(vec![])),
+                ("frame", omitted_frame()),
+            ],
+        );
+        let identity = obj(
+            "WindowFunctionIdentity",
+            vec![
+                ("namespace", J::Arr(vec![])),
+                ("name", J::s("count")),
+                ("role", J::s("window_function")),
+            ],
+        );
+        obj(
+            "WindowExpr",
+            vec![
+                ("span", self.graph_span(at)),
+                ("call", call),
+                ("spec", spec),
+                ("identity", identity),
+                ("use_kind", J::s("inline")),
+                ("base", J::Null),
+                ("nth_direction", J::Null),
+                ("null_treatment", J::Null),
+            ],
+        )
+    }
+
+    // A shortest walk never needs a repeated edge. For distances, cap
+    // expansion at the number of edges and deduplicate (vertex, depth)
+    // at each step. Incoming keys never participate in either fixed point.
     fn reachable(
         &mut self,
         body: u32,
         [anchor, from, to]: [Endpoint; 3],
+        distances: bool,
         out: &mut Vec<J>,
     ) -> BR<J> {
         let mut operands = Vec::new();
@@ -495,13 +559,37 @@ impl B<'_, '_> {
                 };
                 items.push(self.graph_item(span, &column("edge_key", width, i), key));
             }
-            let input =
-                self.graph_select(at, &endpoint.source, items, vec![], false, Projection::Rows);
+            let mut source = endpoint.source.clone();
+            if distances {
+                let zero = self.graph_literal(at, J::int(0));
+                let value = if edge {
+                    // Parallel edges never shorten a walk. Deduplicate their
+                    // endpoints before counting so they add no extra rounds.
+                    // Keep DISTINCT over direct source fields alone.
+                    let unique =
+                        self.graph_select(at, &source, items, vec![], false, Projection::Distinct);
+                    source = self.graph_layer(body, at, unique, out)?;
+                    items = self.edge_fields(at, &source, width);
+                    items.push(self.graph_item(at, "bucket", zero));
+                    let raw =
+                        self.graph_select(at, &source, items, vec![], false, Projection::Rows);
+                    source = self.graph_layer(body, at, raw, out)?;
+                    items = self.edge_fields(at, &source, width);
+                    self.edge_count(at, &source)
+                } else {
+                    zero
+                };
+                items.push(self.graph_item(at, "distance", value));
+            }
+            let input = self.graph_select(at, &source, items, vec![], false, Projection::Rows);
             let name = self.graph_layer(body, at, input, out)?;
             operands.push(self.graph_operand(at, &name));
         }
         let union = self.graph_union(body, operands, "recursive_union", "distinct")?;
         let name = self.graph_layer(body, body, union, out)?;
+        if distances {
+            return Ok(self.minimum_distance(body, &name, width));
+        }
         let mut items = Vec::new();
         for i in 0..width {
             let label = column("vertex", width, i);
@@ -605,17 +693,21 @@ impl B<'_, '_> {
             return Ok(union);
         }
         let name = self.graph_layer(body, body, union, out)?;
+        Ok(self.minimum_distance(body, &name, width))
+    }
+
+    fn minimum_distance(&mut self, body: u32, name: &str, width: usize) -> J {
         let mut keys = Vec::new();
         let mut items = Vec::new();
         for i in 0..width {
             let label = column("vertex", width, i);
-            let read = self.graph_read(body, &name, &label);
+            let read = self.graph_read(body, name, &label);
             items.push(self.graph_item(body, &label, read));
             keys.push(obj(
                 "GroupByItem",
                 vec![
                     ("span", self.graph_span(body)),
-                    ("key", self.graph_read(body, &name, &label)),
+                    ("key", self.graph_read(body, name, &label)),
                 ],
             ));
         }
@@ -630,13 +722,13 @@ impl B<'_, '_> {
                 ("callee", callee),
                 (
                     "arguments",
-                    J::Arr(vec![self.graph_read(body, &name, depth_column)]),
+                    J::Arr(vec![self.graph_read(body, name, "distance")]),
                 ),
                 ("aggregate_order_by", J::Arr(vec![])),
             ],
         );
         items.push(self.graph_item(body, "distance", min));
-        Ok(self.graph_select(body, &name, items, vec![], false, Projection::Group(keys)))
+        self.graph_select(body, name, items, vec![], false, Projection::Group(keys))
     }
 
     fn graph_union(&self, body: u32, operands: Vec<J>, kind: &str, mode: &str) -> BR<J> {

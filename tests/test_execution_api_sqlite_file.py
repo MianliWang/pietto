@@ -2679,6 +2679,9 @@ _VERTEX = ("vertex", "int64", True)
 def _walk(
     root: Path, seed: str = "seeds", mode: str = "distinct"
 ) -> execution.CompiledQuery:
+    extra = "" if mode == "distinct" else ", depth"
+    if mode.endswith("as distances"):
+        extra = ", distance"
     return _views(
         root,
         f"""    let walk:
@@ -2686,7 +2689,7 @@ def _walk(
             anchor {seed}.id
             step edges.src, edges.dst
     from walk
-    select vertex{", depth" if mode != "distinct" else ""}
+    select vertex{extra}
 """,
         {
             seed: {"id": "Int | None"},
@@ -2721,6 +2724,13 @@ def test_table_walk_runs_from_a_file(
             _handle(paths, path, parameters={}),
             [(1, 0), (2, 1), (1, 2), (None, 2)] * 2,
             (_VERTEX, ("depth", "int64", False)),
+            ordered=False,
+        )
+        distances = _walk(tmp_path / "distances", mode="distinct as distances")
+        _judged(
+            _handle(api.reloaded(distances), path, parameters={}),
+            [(1, 0), (2, 1), (None, 2)],
+            (_VERTEX, ("distance", "int64", True)),
             ordered=False,
         )
     _judged(

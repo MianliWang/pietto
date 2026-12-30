@@ -15,8 +15,8 @@ pub(super) enum Target {
 }
 
 /// Neither the edge key nor an outer row marker can affect the fixed point.
-/// The recursive relation holds only the vertex. A NULL vertex is one set
-/// member, and ordinary equality never follows an edge with a NULL key.
+/// The recursive relation holds the vertex and, for a shortest walk, the
+/// depth. Ordinary equality never follows an edge with a NULL key.
 pub(super) fn render(
     target: Target,
     relation: &RelationIR,
@@ -119,23 +119,57 @@ pub(super) fn render(
         nulls.push(format!("{none} AS {k}"));
     }
     let union = super::keyword(set);
-    let initial = initial.join(", ");
-    let next = next.join(", ");
-    let on = equalities.join(" AND ");
     output.extend(nulls);
-    let output = output.join(", ");
+    let mut extra_distance = String::new();
+    if let Some(distance) = fields.get(2 * width) {
+        let integer = |field: &RowFieldIR| {
+            field.name == "distance"
+                && field.type_ref.canonical_name == "Int"
+                && field.type_ref.canonical_kind == TypeKindIR::Builtin
+                && field.nullability == NullabilityIR::NonNull
+        };
+        if !integer(distance)
+            || !anchor.columns[2 * width].as_ref().is_some_and(integer)
+            || !step.columns[2 * width].as_ref().is_some_and(integer)
+        {
+            return Err(invalid());
+        }
+        let depth = quoted("distance")?;
+        let start = format!("{seed}.{depth}");
+        let start = match target {
+            Target::Postgres => format!("CAST({start} AS pg_catalog.int8)"),
+            Target::MySql => format!("CAST({start} AS SIGNED)"),
+            Target::Sqlite => start,
+        };
+        initial.push(format!("{start} AS {depth}"));
+        equalities.push(format!("{walk}.{depth} < {edge}.{depth}"));
+        if widen {
+            extra_distance = format!(", CAST(0 AS SIGNED) AS {depth}");
+        }
+        output.push(depth);
+    }
     // MySQL infers widths from the nonrecursive terms alone. Include the
     // already-bound destination type without adding even one spurious seed.
     let (prefix, extra, source) = if widen {
         let name = quoted(&format!("{}$edges", relation.name))?;
+        let columns = next.join(", ");
         (
             format!("{name} AS (\n{edges}\n),\n"),
-            format!("{union}\nSELECT {next}\nFROM {name} AS {edge}\nWHERE FALSE\n"),
+            format!(
+                "{union}\nSELECT {columns}{extra_distance}\nFROM {name} AS {edge}\nWHERE FALSE\n"
+            ),
             name,
         )
     } else {
         (String::new(), String::new(), format!("(\n{edges}\n)"))
     };
+    if let Some(depth) = output.get(2 * width) {
+        next.push(format!("{walk}.{depth} + 1 AS {depth}"));
+    }
+    let initial = initial.join(", ");
+    let next = next.join(", ");
+    let on = equalities.join(" AND ");
+    let output = output.join(", ");
     Ok(format!(
         "WITH RECURSIVE {prefix}{walk} AS (\n\
          SELECT {initial}\nFROM (\n{seeds}\n) AS {seed}\n\

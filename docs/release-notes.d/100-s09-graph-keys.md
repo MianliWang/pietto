@@ -7,12 +7,12 @@ component prevents an edge match. Table walks require access to every
 seed and edge field in the walk, even at limit 0 or when selecting only
 `depth`.
 
-Use `all limit N as paths` through depth 8 to retain each visit's
+Use `all limit N as paths` through depth 12 to retain each visit's
 sequence of vertices, with NULLs after the last step. Use `all limit N
 as distances` to return the minimum depth per reached vertex within the
 bound. For shortest distances across a complete literal graph use
-`distinct as distances`. The latter form refuses table inputs. Offline
-warehouse dialects accept only integer literal graphs.
+`distinct as distances`. Offline warehouse dialects accept only integer
+literal graphs.
 
 In PostgreSQL projects, `union all` now preserves a text column's
 collation beside `None`. This lets `lower` and `upper` use that collation

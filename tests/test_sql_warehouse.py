@@ -1013,6 +1013,13 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
             [(-(2**63), 0), (1, 1)],
         ),
         (
+            "all limit 12 as paths",
+            "anchor 3",
+            "step 3, 3",
+            "vertex, depth, path_0, path_12",
+            [(3, i, 3, 3 if i == 12 else None) for i in range(13)],
+        ),
+        (
             "all limit 1 as paths",
             "anchor (1, 2)",
             "step (1, 2), (3, None)\n            step (1, 2), (3, None)",

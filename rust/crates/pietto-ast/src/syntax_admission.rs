@@ -170,13 +170,15 @@ pub const MAX_RELATION_LETS: usize = 64;
 /// identity before lowering replaces local names with resolved symbols.
 pub const WALK_PREFIX: &str = "$walk$";
 
-/// A graph key is one scalar or a flat tuple. A recursive working row
-/// contains a vertex followed by exactly one edge key of the same width.
+/// A graph key is one scalar or a flat tuple.
 pub const MAX_VERTEX_COMPONENTS: usize = 4;
 
+/// A recursive row contains a vertex followed by an edge key of the
+/// same width. A distance calculation adds one final Int, zero on seeds,
+/// the distinct edge count on the step input and the depth on visits.
 #[must_use]
 pub const fn recursive_width(columns: usize) -> Option<usize> {
-    if columns >= 2 && columns <= 2 * MAX_VERTEX_COMPONENTS && columns.is_multiple_of(2) {
+    if columns >= 2 && columns <= 2 * MAX_VERTEX_COMPONENTS + 1 {
         Some(columns / 2)
     } else {
         None

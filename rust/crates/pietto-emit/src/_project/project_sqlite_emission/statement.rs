@@ -278,7 +278,10 @@ impl Builder<'_, '_> {
                 .exports
                 .get(*position)
                 .and_then(|export| _type_name(export));
-            if recursive && !matches!(tag.as_deref(), Some("Int" | "Text")) {
+            if recursive
+                && (!matches!(tag.as_deref(), Some("Int" | "Text"))
+                    || columns.len() == 2 * (exports.len() / 2) && tag.as_deref() != Some("Int"))
+            {
                 return Err(Missing);
             }
             columns.push(SQLiteSetColumn {

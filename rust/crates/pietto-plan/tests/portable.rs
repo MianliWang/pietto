@@ -270,6 +270,16 @@ const CHANGED: &[(&str, &[&str], &[&str])] = &[
             "error unsupported_transport_value",
         ],
     ),
+    // In `None not in tag_ids`, the verified plan preserves a nullable Int.
+    // The oracle's transport omitted its contextual_typed_null reason.
+    (
+        "harvest-project/728f879e916c7e5f#3",
+        &[
+            "error unsupported_transport_value",
+            "error unsupported_transport_value",
+        ],
+        &["ok 1fc669d1efdc6596 836869", "ok f1cbdd9b0309b9c3 863827"],
+    ),
     // The project check now warns of an `Int` division (PIE-S2106) and of a window that skips
     // None or counts from its last row (PIE-S2385), and the document lists the warning.
     (

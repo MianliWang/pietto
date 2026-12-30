@@ -599,6 +599,124 @@ fn portable(roots: &Roots) -> (Arc<ProjectSQLPlan>, Arc<ProjectSQLPlanPortable>)
     (plan, product)
 }
 
+#[test]
+fn recursive_distance_is_a_non_null_integer_inside_the_set() {
+    use pietto_observe::_project::project_query_block_ir_pure_boundary::{
+        ProjectQueryBlockIRPureStatus, ProjectQueryBlockIRRecordKind as Kind,
+        evaluate_project_query_block_ir_document,
+    };
+    use pietto_qbir::_project::project_query_block_ir_inspection::build_project_query_block_ir_inspection;
+
+    let roots = forge::roots(
+        "distance",
+        "shape Row:
+    src: Int | None
+    dst: Int
+source edges: Row = postgres.table(\"edges\")
+query result:
+    let walk:
+        recursive union distinct as distances:
+            anchor edges.src
+            step edges.src, edges.dst
+    from walk
+    select vertex, distance
+",
+    );
+    let inspection =
+        build_project_query_block_ir_inspection(&roots.bundle, &roots.ast).expect("inspection");
+    assert_eq!(
+        evaluate_project_query_block_ir_document(&inspection.document).status,
+        ProjectQueryBlockIRPureStatus::Ok
+    );
+    // The seed's NULL needs positive evidence. Merely having an unknown
+    // type does not establish that the edge key is always NULL.
+    let mut missing = (*inspection.document).clone();
+    let evidence = missing
+        .records
+        .iter_mut()
+        .flat_map(|r| &mut r.fields)
+        .filter_map(|f| f.value.text.as_mut())
+        .find(|t| {
+            t.as_str()
+                .is_some_and(|s| s.contains("\"untyped_none\":true"))
+        })
+        .expect("untyped edge key");
+    *evidence = evidence
+        .as_str()
+        .unwrap()
+        .replace(",\"untyped_none\":true", "")
+        .as_str()
+        .into();
+    assert_ne!(
+        evaluate_project_query_block_ir_document(&missing).status,
+        ProjectQueryBlockIRPureStatus::Ok
+    );
+    let mut widened = (*inspection.document).clone();
+    let distance = widened
+        .records
+        .iter()
+        .rfind(|r| r.kind == Kind::SetFieldMap)
+        .and_then(|r| r.fields.iter().find(|f| f.key == "output"))
+        .and_then(|f| f.value.r#ref)
+        .expect("last column of the recursive union");
+    let internal = widened
+        .records
+        .iter_mut()
+        .find(|r| {
+            r.kind == Kind::RowField
+                && r.fields
+                    .iter()
+                    .any(|f| f.key == "ref" && f.value.r#ref == Some(distance))
+        })
+        .expect("distance output");
+    internal
+        .fields
+        .iter_mut()
+        .find(|f| f.key == "nullability")
+        .expect("nullability")
+        .value
+        .enumeration = Some("nullable".into());
+    assert_eq!(
+        evaluate_project_query_block_ir_document(&widened).status,
+        ProjectQueryBlockIRPureStatus::InvalidValue
+    );
+    let (plan, product) = portable(&roots);
+    assert_eq!(plan.set_columns.len(), 3);
+    let document = &product.document;
+    let lookup = |record: &Record, name: &str| {
+        let Data::Ref(reference) = &field(record, name).data else {
+            panic!("expected a reference")
+        };
+        document
+            .records
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.r#ref == *reference)
+            .expect("record")
+    };
+    let column = document
+        .records
+        .iter()
+        .filter(|r| kind(r, "project_sql_set_column"))
+        .nth(2)
+        .expect("distance");
+    let (_, occurrence) = lookup(column, "field");
+    let (index, record) = lookup(occurrence, "evidence");
+    assert!(matches!(&field(record, "name").data, Data::Text(t) if t.as_str() == Some("distance")));
+    // The minimum is nullable. The internal distance used as a recursion
+    // guard must never be widened to that result type.
+    let nullable = Value {
+        tag: Tag::Enum,
+        data: Data::Text("nullable".into()),
+    };
+    let changed = with_field(record, "nullability", &nullable);
+    let damaged = with_record(document, index, changed);
+    assert_ne!(
+        evaluate_project_sql_plan_document(&damaged).status,
+        Status::Ok
+    );
+}
+
 /// tests/test_plan_selected_scan.py::test_predicate_plan_observation_refuses_call_and_binding_damage
 ///
 /// The check that each call's expansion is some plan expression's node is not ported: the Rust
