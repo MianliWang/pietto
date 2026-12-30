@@ -155,6 +155,9 @@ fn asks_keys<P: Program, Q: Program>(
     let more = after_all((ast, &old.filters()), (nodes, &tests))?;
     let (beside, more) = more.split_at_checked(added.beside.len())?;
     sure(repeats(&new, &added.beside, beside, &of(0)))?;
+    if matches!(added.form, Form::Transfer { .. }) {
+        return sure(more.is_empty() && new.joins.is_empty());
+    }
     let own = |value: Expr, scope: Scope| is_key(&new, added, value, scope, (0, &added.field));
     match (more, new.joins.as_slice()) {
         // `FIELD in KEYS`, with `from TABLE where TESTS select KEY`.
@@ -269,6 +272,6 @@ fn is_key<R: Clone + Eq + std::hash::Hash, S>(
             matches!(parts.as_deref(), Some([value, or]) if is(*value) && literal(*or, none))
         }
         (Form::Partner { .. }, _) => is(found),
-        (Form::Own { .. }, _) => false,
+        (Form::Own { .. } | Form::Transfer { .. }, _) => false,
     }
 }

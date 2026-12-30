@@ -16318,6 +16318,38 @@ That is rule K below. For MySQL the shape of `sales` has to declare the index th
 `by_part = index(part_id)`. Rule C does the same for
 [a `left join` whose aggregates share a test](#common-test-in-the-join).
 
+On PostgreSQL the reader can pick a short list of part numbers directly.
+
+```pietto
+shape Part:
+    part_id: Int
+    part_key = unique(part_id)
+
+shape Sale:
+    part_id: Int
+
+source parts: Part = postgres.table("parts")
+
+source sales: Sale = postgres.table("sales")
+
+query sale_counts:
+    from sales
+    group by part_id
+    select part_id, n = count()
+
+query selected_parts:
+    from parts
+    inner join sale_counts on sale_counts.part_id == parts.part_id
+    where parts.part_id in (11, 19, 23)
+    select parts.part_id, sale_counts.n
+```
+
+Each matching sale has one of those part numbers. Rule K copies the list
+to `where sales.part_id in (11, 19, 23)` before grouping. This avoids a
+second read of `parts` and leaves PostgreSQL free to stream the groups.
+The original JOIN and test stay in place, so repeated and missing parts
+have the same effect. A NULL part number cannot match by `==`.
+
 It adds conditions and takes nothing away, and compiles what comes out as any
 other program. The query `part_average` stays as it is for
 every other statement that reads it. The authored statement is compiled
@@ -16365,7 +16397,7 @@ with an offset counts as what can fail, since MySQL adds the offset to the key. 
 | Part | K |
 | --- | --- |
 | LHS | a relation X that groups, or has windows or DISTINCT, and that the statement reads once, as an input of a JOIN, in FROM or in an `any(...)` that a `where` requires |
-| RHS | the same with one more condition in X's `where`. A project writes `u in keys`, with `keys` a relation of its own, a file `any(...)`. PostgreSQL stores (`AS MATERIALIZED`) the groups that a partner's keys pick, or it could compute them again for each row of another relation. The partner's key stands there as it is, so MySQL begins with the partner or with X's rows as its own counts tell. What the reader itself asks of X's keys, as in `x.day >= "2024-01-01"`, is written into X's `where` too, for PostgreSQL takes no test below groups that it stores |
+| RHS | the same with one more condition in X's `where`. PostgreSQL can copy a short list directly as in `selected_parts`. When another read is needed, a project writes `u in keys`, with `keys` a relation of its own, a file `any(...)`. PostgreSQL then stores (`AS MATERIALIZED`) the groups that a partner's keys pick, or it could compute them again for each row of another relation. The partner's key stands there as it is, so MySQL begins with the partner or with X's rows as its own counts tell. What the reader itself asks of X's keys, as in `x.day >= "2024-01-01"`, is written into X's `where` too, for PostgreSQL takes no test below groups that it stores |
 | The keys | either those of a **partner**, a table that the reader joins to X's column u by `==`, at once or through other equal columns, in the rows that pass the reader's tests on it; or those of X's **own rows** that pass the reader's tests on columns which X hands on unchanged, where windows are X's only barrier. A test on a column that is equal to the key, or to a column of X, counts for that one as well. There both sides are `coalesce(u, c)` with one constant c, since the rows without a key are one partition |
 | Observation domain | the result rows with their multiplicities and values, NULLs included. An error of a group or partition that no result row needs may go; no new one comes |
 | Premises | (1) u is a field of the input that X's FROM names, not an output of its groups that has the name of one, and a key of X's `group by`, of the `partition by` of each of its windows, and of DISTINCT, of all that X has; X may read, or be read through, other relations with one input each that keep this. (2) None of them has a `limit`, JOINs another input or adds up Floats, whose last digits depend on the order of the rows. Nor does the reader or a relation above it, for the server can hand on fewer rows of X in another order. The mean of an `Int` adds up Floats, that of a `Decimal` does not. Nor does a total that only tests a Float, as `sum(1 if rate > 0.5 else 0)`. (3) The reader has no RIGHT or FULL JOIN and does not take X as the later side of an as-of JOIN. Each test is one that every row of X in the result has passed: a condition of the reader's `where`, of the `on` of an INNER JOIN or of an `any(...)`, of the `on` that joins X, and of the `on` of a LEFT JOIN only where another test drops the rows that it fills. Where X itself stands on the filled side, a test of the `where` that reads X counts only if one such test drops the filled rows; `x.v not in ()` does not, for it is true of None. (4) Equal columns have one type, `Int`, `Text`, `Bool`, `Date`, `Timestamp` or `UUID`, in which equal values are the same value. (5) The tests are built of fields, literals and parameters by comparisons, `in` a list, `like`, NULL tests, `and`, `or`, `not` and `coalesce` with a literal beside which the type has room for each value, so none can fail, and each name in them means what it means to the reader: a `let` of the query goes before a field of the same name of the row that `any(...)` reads. (6) The table gives two reads of one statement the same rows, as a table does; a view that calls a volatile function such as `random()` may not. (7) Nothing in the statement can fail, but for the two kinds of value above: no test of a `where`, `on`, `having`, `qualify` or `any(...)`, no key, no `order by` beside a `limit` and no output, of each relation that the statement reads |
@@ -16388,7 +16420,8 @@ the second read is small, without any statistics:
   is unique or X already selects a value of the grouping field.
 - a window counts only if something reads what it gives, for a server computes no other;
 - the partner's key is a declared `unique` field of its table, or the partner is
-  X's own table. A false declaration costs time and no row;
+  X's own table. On PostgreSQL a short selection on another declared key
+  can also qualify, as described below. A false declaration costs time and no row;
 - the reader does not already ask for few groups by `==` or `in`, which goes below them on both
   servers: on PostgreSQL by a test of any key of X, also one that reaches the key
   through `==`, as in `days.day == "2024-12-24"` beside `days.day == x.day`, or in the `where` of a
@@ -16407,6 +16440,26 @@ the second read is small, without any statistics:
   first rows in the order of X's key, as a page of a list does, where the server
   groups along an index and stops, and no `any(...)` in an output or beside
   `or` asks X again for each row.
+
+For the short selection, X groups a table and the reader joins X to one
+table by a single `inner join` on equal `Int` fields. Its only `where` test
+selects a declared unique `Int` field by `==` or `in` with integer
+literals. If this is the joining field, PostgreSQL already propagates
+a single value. For two to eight values Pietto copies the list as in
+`selected_parts`. If the reader selects one or two values of a different
+field, as in `offers.offer_id == 11` when joining on `offers.part_id`, Pietto
+can check membership in the matching part numbers before grouping.
+Several offers may have the same part number. Membership keeps each sale
+once and the original JOIN still counts every matching offer.
+
+On PostgreSQL 18.7, grouping 225,000 synthetic rows for one ID among
+12,000 took about 0.33 ms with the membership check and 44 ms with
+`--rewrite-rules off`, with indexes on the grouping field and the selected
+ID. Without either index the same comparison was 15 ms and 45 ms. A short
+list can still pick most of the rows. With 80,000 rows and four fifths of
+the non-NULL keys at one value, copying a three-value list took 14.4 ms
+against 13.4 ms with `off`. These are median planning and execution times
+over 15 paired runs.
 
 A relation that the statement reads twice, one over a JOIN, a test in a reader's
 reader, and a partner that X's module does not name keep the authored form for

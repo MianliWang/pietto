@@ -82,9 +82,9 @@ pub fn with_added<R>(
     Some(ast.push(changed))
 }
 
-/// The condition of `added` on the relation at `at` of `definition`: `FIELD in KEYS` over a new
-/// relation beside it, which this gives where that is no `let`, or in a file, which has no such
-/// test, `any(...)`.
+/// Add the tests on the input fields. If the condition also needs a read of
+/// the keys, add `any(...)` in a file or `FIELD in KEYS` in a project. Return
+/// the new relation of keys where it stands outside the definition.
 fn with_keys<R>(
     ast: &mut Ast,
     definition: &mut Definition,
@@ -100,14 +100,19 @@ fn with_keys<R>(
         next: Box::new(after(&span)),
     };
     let mut tests = nodes.tests(&added.beside, &input);
-    let field = nodes.key(added, &input, &added.field);
-    let (condition, keys) = if file {
-        (nodes.any(added, field), None)
+    let keys = if matches!(added.form, Form::Transfer { .. }) {
+        // The test of the key already stands in the input's WHERE.
+        None
     } else {
-        let member = nodes.member(field, at.keys());
-        (member, Some(nodes.keys(added, &span)))
+        let field = nodes.key(added, &input, &added.field);
+        if file {
+            tests.push(nodes.any(added, field));
+            None
+        } else {
+            tests.push(nodes.member(field, at.keys()));
+            Some(nodes.keys(added, &span))
+        }
     };
-    tests.push(condition);
     let condition = nodes.all(tests)?;
     if at.local.is_some() {
         *definition = with_local(ast, *definition, at, condition, keys, &span)?;
@@ -374,7 +379,7 @@ impl Nodes<'_> {
                     by: None,
                 }))
             }
-            Form::Partner { .. } => field,
+            Form::Partner { .. } | Form::Transfer { .. } => field,
         }
     }
 
@@ -470,7 +475,7 @@ impl Nodes<'_> {
         });
         let key = self.key(added, &added.table, &added.key);
         let label = match added.form {
-            Form::Partner { .. } => PARTNER_KEY,
+            Form::Partner { .. } | Form::Transfer { .. } => PARTNER_KEY,
             Form::Own { .. } => OWN_KEY,
         };
         body.select_items.push(self.ast.push(SelectItem {

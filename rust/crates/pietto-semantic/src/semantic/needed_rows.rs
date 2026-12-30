@@ -126,8 +126,8 @@ impl<R> Change<R> {
     }
 }
 
-/// The condition of rule K: a relation keeps the rows of its input whose `field` is
-/// one of the values of `key` in the rows of the table `table` for which `tests` hold.
+/// The condition of rule K: a relation keeps the rows of its input whose `field` can
+/// meet `tests` on the `key` of `table`, either directly or by reading its keys.
 #[derive(Clone, Debug)]
 pub struct Added<R> {
     /// The relations from the one that `reader` takes to the one that gets the condition; each has
@@ -163,6 +163,9 @@ pub enum Form {
     /// that shows the field to the key. The key stands as it is: hidden from its index, a server
     /// would read the whole table for a relation of a few rows, whose size no program tells.
     Partner { path: Vec<(usize, String)> },
+    /// A test of the partner's key itself, transferred along the equality to the
+    /// relation's key. Only the copied condition in `beside` is needed.
+    Transfer { path: Vec<(usize, String)> },
     /// On the rows of the relation itself. Both sides take `none` for None, as its rows without a
     /// key are one partition.
     Own { none: LiteralValue },
@@ -1655,7 +1658,7 @@ fn narrowed<P: Program>(
     let (field, form, table, key, tests) = by_partner(ast, program, &x, &read, server)
         .or_else(|| by_own_rows(ast, program, &x, &read, &keys))?;
     let beside = match &form {
-        Form::Partner { .. } => read.beside(program, &x)?,
+        Form::Partner { .. } | Form::Transfer { .. } => read.beside(program, &x)?,
         // They stand among its tests.
         Form::Own { .. } => Vec::new(),
     };
@@ -1676,7 +1679,7 @@ fn narrowed<P: Program>(
     // beside it leaves. So the few groups may fail where it can compute no group that the authored
     // plan does not: beside no other input, and none of the partner's rows passes the condition alone.
     let partner = match &form {
-        Form::Partner { path } => path.last().map(|(at, _)| *at),
+        Form::Partner { path } | Form::Transfer { path } => path.last().map(|(at, _)| *at),
         Form::Own { .. } => None,
     };
     let stands = |(test, scope): &(Expr, Scope)| {
@@ -1996,8 +1999,66 @@ impl<R: Clone + Eq + std::hash::Hash> Reader<'_, R> {
 /// The field of the relation, the form, the table, its key and the tests.
 type Found = (String, Form, String, String, Vec<Test>);
 
-/// The keys of a table that the reader joins and tests: a table whose declared key they are, or the
-/// relation's own. So the table that is read again has one row for a key, or is read anyway.
+/// A short selection of one integer field in a two-input inner join. An equality
+/// to one value of the joining field already travels through the join on PostgreSQL.
+fn selected_field<'a, R: Clone + Eq + std::hash::Hash>(
+    block: &Block<'_, R>,
+    place: usize,
+    key: &str,
+    tests: &'a [Test],
+) -> Option<&'a str> {
+    let [join] = block.joins.as_slice() else {
+        return None;
+    };
+    let [test] = tests else {
+        return None;
+    };
+    let ast = block.ast;
+    if join.kind != AuthoredJoinKind::Inner
+        || join.asof
+        || !matches!(join.on, Some(Expr::ComparisonExpr(id)) if ast.get(id).operator == "==")
+        || block.clauses.limit.is_some()
+        || ast.get(block.clauses.filter?).expression != test.written
+        || !test.by.is_empty()
+    {
+        return None;
+    }
+    let Value::Node(node, parts) = &test.value else {
+        return None;
+    };
+    let integer = |value: &Value| {
+        let Value::Constant(value) = value else {
+            return false;
+        };
+        let value = match *value {
+            Expr::UnaryExpr(id) if ast.get(id).operator == "-" => ast.get(id).operand,
+            other => other,
+        };
+        matches!(value, Expr::LiteralExpr(id) if matches!(ast.get(id).value, LiteralValue::Int(_)))
+    };
+    // Copying the list avoids a scan. Reading another set of keys made small
+    // grouped queries slower at eight values, so keep that case to two.
+    let limit = |name: &str| if name == key { 8 } else { 2 };
+    let name = match (*node, parts.as_slice()) {
+        (Expr::MembershipExpr(id), [Value::Field(name), values @ ..])
+            if !ast.get(id).negated
+                && (1..=limit(name)).contains(&values.len())
+                && values.iter().all(integer) =>
+        {
+            name
+        }
+        (Expr::ComparisonExpr(id), [Value::Field(name), value] | [value, Value::Field(name)])
+            if ast.get(id).operator == "==" && integer(value) =>
+        {
+            name
+        }
+        _ => return None,
+    };
+    (block.type_of(&(place, name.clone())) == Some("Int")).then_some(name)
+}
+
+/// The keys of a table that the reader joins and tests. A declared key may
+/// make another read worthwhile, but never proves the added condition.
 fn by_partner<P: Program>(
     ast: &Ast,
     program: &mut P,
@@ -2021,14 +2082,34 @@ fn by_partner<P: Program>(
             let Some(partner) = block.input(at).filter(|_| at != *place).cloned() else {
                 continue;
             };
-            let declared = |rows: Arc<RowFacts>| {
-                let mut rules = rows.rules.iter();
-                rules.any(|rule| rule.is_key() && rule.given == [key.as_str()])
-            };
-            let known = table(ast, program, &partner).is_some()
-                && (Some(&partner) == x.base.as_ref()
-                    || program.fields(&partner).is_some_and(declared));
+            if table(ast, program, &partner).is_none() {
+                continue;
+            }
             let tests = reader.tests(program, relation, at);
+            let rows = program.fields(&partner);
+            let declared = |name: &str| {
+                rows.as_ref().is_some_and(|rows| {
+                    rows.rules
+                        .iter()
+                        .any(|rule| rule.is_key() && rule.given == [name])
+                })
+            };
+            // The grouped cases won against the previous plan. A window alone
+            // could already stop its index scan early, and did worse in the probe.
+            let selected = if server.streams
+                && path.len() == 2
+                && held.tests.len() == 2
+                && block.type_of(&from) == Some("Int")
+                && !x.windowed
+                && x.chain.len() == 1
+                && x.keys.len() == 1
+                && x.base.as_ref() == Some(&x.input)
+            {
+                selected_field(block, at, &key, &tests).filter(|name| declared(name))
+            } else {
+                None
+            };
+            let known = selected.is_some() || Some(&partner) == x.base.as_ref() || declared(&key);
             let own = tests.iter().filter(|test| test.by.is_empty());
             let values: Vec<_> = own.map(|test| &test.value).collect();
             let bool = |name: &str| block.is_bool(at, name);
@@ -2046,7 +2127,11 @@ fn by_partner<P: Program>(
             else {
                 continue;
             };
-            let form = Form::Partner { path };
+            let form = if selected == Some(key.as_str()) {
+                Form::Transfer { path }
+            } else {
+                Form::Partner { path }
+            };
             return Some((field.clone(), form, table.to_owned(), key, tests));
         }
     }

@@ -209,7 +209,7 @@ fn holds<P: Program>(ast: &Ast, program: &mut P, root: &P::Id, added: &Added<P::
         down(ast, program, &graph, &added.chain, field)?;
     }
     match &added.form {
-        Form::Partner { path } => {
+        Form::Partner { path } | Form::Transfer { path } => {
             // The fields are equal from the output that shows the field to the table's key.
             let (first, last) = (path.first()?, path.last()?);
             sure(first.0 == added.place && keys.contains(&first.1) && linked(path))?;
@@ -217,6 +217,15 @@ fn holds<P: Program>(ast: &Ast, program: &mut P, root: &P::Id, added: &Added<P::
             sure(block.input(last.0) == Some(&read))?;
             let same = |name: &str| Some(name.to_owned());
             sure((added.tests.iter()).all(|test| stands(test, last.0, &same)))?;
+            if matches!(added.form, Form::Transfer { .. }) {
+                // The test on the input must be the partner's own condition,
+                // transported back over exactly the equality just checked.
+                let ([original], [copy]) = (added.tests.as_slice(), added.beside.as_slice()) else {
+                    return None;
+                };
+                sure(original.by.is_empty() && original.written == copy.written)?;
+                sure(copy.by.iter().eq(path.iter().rev()))?;
+            }
         }
         Form::Own { .. } => {
             sure(own.input(0) == Some(&read) && added.key == added.field)?;
@@ -619,8 +628,8 @@ fn joined<R: Clone + Eq + std::hash::Hash>(
     }
 }
 
-/// Whether `after` is `before` but for `change` at `at`: one more condition of the `where` and in a
-/// project the relation of keys that it names, or more conditions of the `on` of one JOIN.
+/// Whether `after` is `before` but for `change` at `at`: one more condition of the `where` and any
+/// relation of keys that it names, or more conditions of the `on` of one JOIN.
 /// [`super::check_changed`] reads them.
 #[must_use]
 pub fn only_adds<R>(
@@ -631,13 +640,18 @@ pub fn only_adds<R>(
     change: &Change<R>,
 ) -> bool {
     let joins = matches!(change, Change::Shared(_));
-    let keys = at.keys();
+    let keys = match change {
+        Change::Keys(added) if !matches!(added.form, Form::Transfer { .. }) => Some(at.keys()),
+        _ => None,
+    };
     let (before, after) = (ast.get(before), ast.get(after));
     let mut left = after.definitions.clone();
-    left.retain(|definition| declared(ast, *definition) != Some(keys.as_str()));
+    if let Some(name) = keys.as_deref() {
+        left.retain(|definition| declared(ast, *definition) != Some(name));
+    }
     let same = |(one, other): (&Definition, &Definition)| {
         if declared(ast, *one) == Some(at.declaration.as_str()) {
-            narrows(ast, *one, *other, at, joins)
+            narrows(ast, *one, *other, keys.as_deref(), joins)
         } else {
             one == other
         }
@@ -653,7 +667,7 @@ pub fn only_adds<R>(
 
 /// Whether two declarations differ by one more condition of one `where` and by the `let` of the
 /// keys, or, for `joins`, by more conditions of one `on`.
-fn narrows(ast: &Ast, one: Definition, other: Definition, at: &At, joins: bool) -> bool {
+fn narrows(ast: &Ast, one: Definition, other: Definition, keys: Option<&str>, joins: bool) -> bool {
     let mut pairs = vec![(one.raw(), other.raw())];
     let mut added = 0;
     while let Some((one, other)) = pairs.pop() {
@@ -680,10 +694,12 @@ fn narrows(ast: &Ast, one: Definition, other: Definition, at: &At, joins: bool) 
         }
         let children = |node| crate::semantic::inline_functions::_children(ast, node);
         let (ones, mut others) = (children(one), children(other));
-        others.retain(|node| {
-            let local = ast.cast::<pietto_ast::ast_nodes::LetRelationDef>(*node);
-            local.is_none_or(|local| ast.get(local).name != at.keys())
-        });
+        if let Some(name) = keys {
+            others.retain(|node| {
+                let local = ast.cast::<pietto_ast::ast_nodes::LetRelationDef>(*node);
+                local.is_none_or(|local| ast.get(local).name != name)
+            });
+        }
         let is_where = |node: &pietto_ast::ast_nodes::NodeId| {
             ast.cast::<pietto_ast::ast_nodes::WhereClause>(*node)
         };

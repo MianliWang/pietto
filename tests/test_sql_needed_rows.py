@@ -318,6 +318,101 @@ def test_what_the_reader_asks_of_a_key_stands_beside_the_condition(
         assert changed == authored
 
 
+def test_postgres_transfers_a_list_on_the_join_key_without_a_second_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = PARTNER.replace('p.tag == "a"', "p.pid in (-3, 11, 11, 19, 23, 40, 41, 55)")
+    texts = both(tmp_path, capsys, body, "postgres")
+    for authored, changed in texts.values():
+        assert authored.count(" IN (") == 1
+        assert changed.count(" IN (") == 2
+        assert changed.index(" IN (") < changed.index("GROUP BY")
+        assert "MATERIALIZED" not in changed and "EXISTS" not in changed
+        assert " IN (SELECT " not in changed and "INNER JOIN" in changed
+    # A bound list keeps each original slot and use.
+    place = tmp_path / "p"
+    assert emit(place, "postgres", rewrite_rules="v1")["sql"] == texts["project"][0]
+    assert emit(place, "postgres", literal_policy="bind-safe") == emit(
+        place, "postgres", literal_policy="bind-safe", rewrite_rules="off"
+    )
+
+
+def test_postgres_keeps_the_partner_read_for_a_broader_selection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for i, test in enumerate(
+        [
+            "p.pid in (11, 19) and p.x > 1",
+            "p.pid in (11, None)",
+            "p.pid in (1, 2, 3, 4, 5, 6, 7, 8, 9)",
+        ]
+    ):
+        body = PARTNER.replace('p.tag == "a"', test)
+        for mode, (_, changed) in both(
+            tmp_path / str(i), capsys, body, "postgres"
+        ).items():
+            assert "MATERIALIZED" in changed
+            assert (
+                " IN (SELECT " if mode == "project" else "EXISTS (SELECT "
+            ) in changed
+
+
+@pytest.mark.parametrize("test", ["11 == p.pid", "p.pid in (-3, 11)"])
+def test_postgres_can_restrict_a_group_by_another_key_of_the_partner(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], test: str
+) -> None:
+    # pid is the declared key. Many matching rows may have the same pj.
+    body = PARTNER.replace("== p.pid", "== p.pj").replace('p.tag == "a"', test)
+    texts = both(tmp_path, capsys, body, "postgres")
+    for mode, (authored, changed) in texts.items():
+        assert "MATERIALIZED" not in authored
+        assert "MATERIALIZED" in changed and "INNER JOIN" in changed
+        assert (" IN (SELECT " if mode == "project" else "EXISTS (SELECT ") in changed
+    # The wider statement would exceed the caller's budget.
+    place = tmp_path / "p"
+    path = place / "contract.json"
+    contract = json.loads(path.read_text(encoding="utf-8"))
+    contract["environment"].append(
+        {
+            "key": "resource_limits",
+            "scope": "statement",
+            "value": {"sql_bytes": len(texts["project"][0].encode())},
+        }
+    )
+    path.write_text(json.dumps(contract), encoding="utf-8")
+    assert emit(place, "postgres") == emit(place, "postgres", rewrite_rules="off")
+
+
+def test_postgres_keeps_unproven_or_failing_group_reads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = PARTNER.replace("== p.pid", "== p.pj").replace('p.tag == "a"', "p.pid == 11")
+    cases = [
+        body.replace("p.pid ==", "p.x =="),
+        body.replace("p.pid == 11", "p.pid == 11 or p.x == 23"),
+        body.replace("p.pid == 11", "p.pid not in (11, 19)"),
+        body.replace("p.pid == 11", "p.pid in (11, None)"),
+        body.replace("p.pid == 11", "p.pid in (11, 19, 23)"),
+        body.replace("p.pj", "p.tag").replace(
+            "group by k\n    select k,", "group by t\n    select k = t,"
+        ),
+        body.replace("inner join", "left join"),
+        body.replace("count(v)", "sum(v)"),
+        body.replace("count(v)", "max(v + 1)"),
+        PARTNER.replace('p.tag == "a"', "p.pid in (11, 19)").replace(
+            "count(v)", "max(v + 1)"
+        ),
+        body.replace(GROUPS, FIRST)
+        .replace("per_k.total", "first.id")
+        .replace("per_k", "first"),
+    ]
+    for i, case in enumerate(cases):
+        for authored, changed in both(
+            tmp_path / str(i), capsys, case, "postgres"
+        ).values():
+            assert changed == authored, case
+
+
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
 def test_a_statement_in_which_something_else_can_fail(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], dialect: str

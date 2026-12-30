@@ -143,6 +143,7 @@ fn found_in(file: &File, dialect: &str) -> Vec<String> {
         .map(|item| {
             let form = match item.form {
                 Form::Partner { .. } => "partner",
+                Form::Transfer { .. } => "transfer",
                 Form::Own { .. } => "own",
             };
             let relation = file.name(item.relation().expect("a relation"));
@@ -1510,6 +1511,39 @@ fn a_test_of_many_lets_is_not_read() {
     };
     assert_eq!(found(&nested(4), "postgres").len(), 1);
     none(&nested(12));
+}
+
+#[test]
+fn a_transferred_condition_needs_the_same_key_and_test() {
+    let file = file(
+        "query q:\n    from users\n    inner join per_user on users.user_id == per_user.user_id\n    where users.user_id in (2, 5)\n    select users.user_id, per_user.spent\n",
+    );
+    let [item @ Change::Keys(keys)] = &file.changes("postgres")[..] else {
+        panic!("one key filter");
+    };
+    assert!(matches!(keys.form, Form::Transfer { .. }));
+    let mut wrong = keys.clone();
+    wrong.beside[0].by.reverse();
+    assert!(!file.holds(&Change::Keys(wrong)));
+    let mut missing = keys.clone();
+    missing.beside.clear();
+    assert!(!file.holds(&Change::Keys(missing)));
+    let mut extra = keys.clone();
+    let Form::Transfer { path } = extra.form else {
+        panic!("a transferred key");
+    };
+    extra.form = Form::Partner { path };
+    let at = At::new("per_user", None);
+    let mut ast = file.ast.clone();
+    let changed = with_added(&mut ast, file.script, &at, item, true).expect("the filter");
+    assert!(only_adds(&ast, file.script, changed, &at, item));
+    assert!(file.has(&mut ast, changed, item));
+    let extra = Change::Keys(extra);
+    let reread = with_added(&mut ast, file.script, &at, &extra, true).expect("a semijoin");
+    assert!(!file.has(&mut ast, reread, item));
+    let project = with_added(&mut ast, file.script, &at, &extra, false).expect("a key relation");
+    assert!(only_adds(&ast, file.script, project, &at, &extra));
+    assert!(!only_adds(&ast, file.script, project, &at, item));
 }
 
 #[test]
