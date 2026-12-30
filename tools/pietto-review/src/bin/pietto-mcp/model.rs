@@ -4,8 +4,9 @@
 
 use super::{Target, context};
 use pietto_diag::generated::pietto_parser as grammar;
+use pietto_project_core::_project::row_expression_type_facts::_PROJECT_BUILTIN_TYPE_NAMES;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "clauses.rs"]
 mod clauses;
@@ -105,13 +106,13 @@ impl Grants {
         properties["measures"] = schema(&self.measures, 1);
         json!({"tools":[
             {"name":"describe",
-             "description":"Check granted labels without SQL. Omitted lists select all grants of that role. Never executes SQL.",
+             "description":"Check granted labels and report their output types and nullability without SQL. Omitted lists select all grants of that role. Never executes SQL.",
              "inputSchema":{"type":"object","properties":{
                  "dimensions":properties["dimensions"],"measures":properties["measures"]
              },"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"openWorldHint":false}},
             {"name":"compile_request",
-             "description":format!("Compile selected model fields with optional filters, ordering and keyset pagination. Return per-request additivity. {disclosure} Never executes SQL."),
+             "description":format!("Compile selected model fields with optional filters, ordering and keyset pagination. Read every contribution, even for repeated labels. Scope is group, global_total or unknown. Overlap keys identify dimensions across which the same row can count in several groups. Additive contributions do not imply a ratio can be summed. {disclosure} Never executes SQL."),
              "inputSchema":{"type":"object","properties":properties,
                  "required":["measures"],"additionalProperties":false},
              "annotations":{"readOnlyHint":true,"openWorldHint":false}}
@@ -227,7 +228,7 @@ impl Selection<'_> {
         {
             return None;
         }
-        let outputs = self.outputs(&doc["measures"]["outputs"])?;
+        let outputs = self.outputs(&doc["measures"])?;
         if !self.clauses.accepts_cursor(columns) {
             return Some(json!({"status":"INVALID_ARGUMENTS"}));
         }
@@ -236,6 +237,8 @@ impl Selection<'_> {
         if name == "describe" {
             summary["status"] = json!("CHECKED");
             summary["measures"] = json!(labels(&self.measures));
+            summary["columns"] =
+                Value::Array(columns.iter().map(public_column).collect::<Option<_>>()?);
         } else {
             summary["measures"] = json!({"outputs":outputs});
             if target.details {
@@ -245,28 +248,204 @@ impl Selection<'_> {
         Some(summary)
     }
 
-    fn outputs(&self, value: &Value) -> Option<Vec<Value>> {
+    fn outputs(&self, measures: &Value) -> Option<Vec<Value>> {
+        let groups = measures["group_keys"].as_array()?;
+        if groups.iter().ne(self.dimensions.iter().map(|f| &f.label)) {
+            return None;
+        }
+        let scopes = branch_scopes(measures)?;
         let mut covered = BTreeSet::new();
         let mut outputs = Vec::new();
         // A derived measure can have more than one contributing branch. Retain
         // each entry in compiler order, even when the output name repeats.
-        for row in value.as_array()? {
+        for row in measures["outputs"].as_array()? {
             let field = self
                 .measures
                 .iter()
                 .find(|f| row["output"] == f.label && row["read"] == f.path)?;
             let keys = row["overlap_keys"].as_array()?;
             let additive = row["additive"].as_bool()?;
+            let scope = match row.get("branch")? {
+                Value::Null => "unknown",
+                id => *scopes.get(&id.as_u64()?)?,
+            };
+            // Overlap keys preserve the grouping order and occur at most once.
+            let mut remaining = groups.iter();
             if additive != keys.is_empty()
-                || keys
-                    .iter()
-                    .any(|key| !self.dimensions.iter().any(|f| *key == f.label))
+                || (scope == "global_total" && !keys.is_empty())
+                || keys.iter().any(|key| !remaining.any(|group| group == key))
             {
                 return None;
             }
             covered.insert(&field.label);
-            outputs.push(json!({"output":field.label, "additive":additive, "overlap_keys":keys}));
+            outputs.push(json!({
+                "output":field.label, "scope":scope, "additive":additive, "overlap_keys":keys
+            }));
         }
         (covered.len() == self.measures.len()).then_some(outputs)
+    }
+}
+
+// Only scalar type facts can leave the verified request. A column can also
+// carry physical names, representation details and source correspondence.
+fn public_column(column: &Value) -> Option<Value> {
+    let logical = &column["logical_type"];
+    let name = logical["name"].as_str()?;
+    let nullable = column.get("nullable")?;
+    if logical["kind"] != "builtin"
+        || !_PROJECT_BUILTIN_TYPE_NAMES.contains(&name)
+        || !(nullable.is_boolean() || nullable == "unknown")
+    {
+        return None;
+    }
+    let parameters = logical.get("parameters")?;
+    let parameters = if name == "Decimal" {
+        let precision = parameters["precision"].as_u64()?;
+        let scale = parameters["scale"].as_u64()?;
+        if !(1..=65).contains(&precision) || scale > precision {
+            return None;
+        }
+        json!({"precision":precision,"scale":scale})
+    } else {
+        parameters.is_null().then_some(Value::Null)?
+    };
+    Some(json!({
+        "label":column["label"],
+        "logical_type":{"kind":"builtin","name":name,"parameters":parameters},
+        "nullable":nullable
+    }))
+}
+
+// A model can request only a global total. Its branch numbers identify
+// the actual joins, which can be ordered differently from the outputs.
+fn branch_scopes(measures: &Value) -> Option<BTreeMap<u64, &'static str>> {
+    let mut total_ids = BTreeSet::new();
+    match measures["totals"].as_array()?.as_slice() {
+        [] => {}
+        [total] if total["by"].as_array()?.is_empty() && total["join"] == "cross" => {
+            for id in total["branches"].as_array()? {
+                if !total_ids.insert(id.as_u64()?) {
+                    return None;
+                }
+            }
+            if total_ids.is_empty() {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let mut scopes = BTreeMap::new();
+    for branch in measures["branches"].as_array()? {
+        let id = branch["branch"].as_u64()?;
+        let scope = match (branch.get("total_by"), total_ids.remove(&id)) {
+            (None, false) => "group",
+            (Some(Value::Array(by)), true) if by.is_empty() => "global_total",
+            _ => return None,
+        };
+        if scopes.insert(id, scope).is_some() {
+            return None;
+        }
+    }
+    (!scopes.is_empty() && total_ids.is_empty()).then_some(scopes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_projection_keeps_unknown_nullability_and_only_public_type_facts() {
+        let mut column = json!({
+            "label":"amount", "nullable":"unknown", "representation":"private",
+            "logical_type":{"kind":"builtin","name":"Decimal","extra":"private",
+                "parameters":{"precision":65,"scale":0,"extra":"private"}}
+        });
+        assert_eq!(
+            public_column(&column),
+            Some(json!({
+                "label":"amount", "nullable":"unknown",
+                "logical_type":{"kind":"builtin","name":"Decimal","parameters":{"precision":65,"scale":0}}
+            }))
+        );
+        for parameters in [
+            json!(null),
+            json!({"precision":0,"scale":0}),
+            json!({"precision":66,"scale":0}),
+            json!({"precision":2,"scale":3}),
+            json!({"precision":5,"scale":-1}),
+        ] {
+            column["logical_type"]["parameters"] = parameters;
+            assert!(public_column(&column).is_none());
+        }
+        column["logical_type"] = json!({"kind":"builtin","name":"private","parameters":null});
+        assert!(public_column(&column).is_none());
+        column["logical_type"]["name"] = json!("Text");
+        column["nullable"] = json!("private");
+        assert!(public_column(&column).is_none());
+    }
+
+    #[test]
+    fn contribution_scope_requires_matching_evidence_for_the_named_branch()
+    -> Result<(), &'static str> {
+        fn outputs(measures: &Value) -> Option<Vec<Value>> {
+            let mut grants = Grants::default();
+            grants.add(false, "mode=lines.l_shipmode")?;
+            grants.add(false, "number=lines.l_linenumber")?;
+            grants.add(true, "share=order_share")?;
+            grants
+                .select("describe", &Map::new(), "orders")?
+                .outputs(measures)
+        }
+        let read = |id| {
+            json!({
+                "output":"share","read":"order_share","branch":id,"additive":true,"overlap_keys":[]
+            })
+        };
+        let plan = json!({
+            "group_keys":["mode","number"],
+            "branches":[{"branch":0},{"branch":1,"total_by":[]}],
+            "totals":[{"branches":[1],"by":[],"join":"cross"}],
+            "outputs":[read(json!(1)),read(Value::Null),read(json!(0))]
+        });
+        let projected = outputs(&plan).map(Value::Array);
+        assert_eq!(
+            projected,
+            Some(json!([
+                {"output":"share","scope":"global_total","additive":true,"overlap_keys":[]},
+                {"output":"share","scope":"unknown","additive":true,"overlap_keys":[]},
+                {"output":"share","scope":"group","additive":true,"overlap_keys":[]}
+            ]))
+        );
+        for (path, value) in [
+            ("/group_keys", json!(["number", "mode"])),
+            ("/group_keys/1", json!("private")),
+            ("/branches/0/branch", json!(1)),
+            ("/branches/1/total_by", json!(["private"])),
+            ("/totals", json!([])),
+            ("/totals/0/branches", json!([1, 1])),
+            ("/totals/0/branches", json!([1, 2])),
+            ("/totals/0/by", json!(["private"])),
+            ("/totals/0/join", json!("keys")),
+            ("/outputs/1/branch", json!(2)),
+            ("/outputs/1/read", json!("private")),
+            ("/outputs/1/additive", json!(false)),
+        ] {
+            let mut changed = plan.clone();
+            *changed.pointer_mut(path).ok_or(path)? = value;
+            assert!(outputs(&changed).is_none(), "{path}");
+        }
+        for (branch, keys) in [
+            (1, json!(["mode"])),
+            (0, json!(["mode", "mode"])),
+            (0, json!(["number", "mode"])),
+            (0, json!(["private"])),
+        ] {
+            let mut changed = plan.clone();
+            changed["outputs"][0]["branch"] = json!(branch);
+            changed["outputs"][0]["additive"] = json!(false);
+            changed["outputs"][0]["overlap_keys"] = keys;
+            assert!(outputs(&changed).is_none());
+        }
+        Ok(())
     }
 }

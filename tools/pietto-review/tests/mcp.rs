@@ -361,6 +361,15 @@ fn compile_model(id: i64, arguments: Value) -> Value {
     )
 }
 
+fn shipping_contributions() -> Value {
+    json!([
+        {"output":"qty","scope":"group","additive":true,"overlap_keys":[]},
+        {"output":"order_total","scope":"group","additive":false,"overlap_keys":["mode"]},
+        {"output":"order_share","scope":"group","additive":false,"overlap_keys":["mode"]},
+        {"output":"order_share","scope":"global_total","additive":true,"overlap_keys":[]}
+    ])
+}
+
 fn compare_model_page(cmd: &mut Command, root: &std::path::Path, dialect: &str) {
     // A separate request written in Pietto uses the original field path for
     // the row filter and the output names for both group predicates.
@@ -396,14 +405,38 @@ fn compare_model_page(cmd: &mut Command, root: &std::path::Path, dialect: &str) 
         "order_share",
         "--details",
     ]);
-    let out = exchange(cmd, transcript(&[compile_model(1, args)]).as_bytes());
+    let describe = modern(
+        2,
+        "tools/call",
+        json!({"name":"describe","arguments":{
+            "dimensions":["country"],"measures":["total","order_share","n"]
+        }}),
+    );
+    let out = exchange(
+        cmd,
+        transcript(&[compile_model(1, args), describe]).as_bytes(),
+    );
     let actual = structured(&out[0]);
     assert_eq!(actual["status"], "VERIFIED", "{dialect}: {actual}");
     assert_eq!(actual["sql"], expected["sql"], "{dialect}");
-    let outputs = expected["measures"]["outputs"].as_array().unwrap().iter()
-        .map(|x| json!({"output":x["output"],"additive":x["additive"],"overlap_keys":x["overlap_keys"]}))
+    // With a country per order both contributions are additive. Their
+    // overlap keys cannot tell a group from the total over all orders.
+    assert_eq!(
+        actual["measures"]["outputs"],
+        json!([
+            {"output":"total","scope":"group","additive":true,"overlap_keys":[]},
+            {"output":"order_share","scope":"group","additive":true,"overlap_keys":[]},
+            {"output":"order_share","scope":"global_total","additive":true,"overlap_keys":[]},
+            {"output":"n","scope":"group","additive":true,"overlap_keys":[]}
+        ])
+    );
+    let columns = expected["columns"].as_array().unwrap().iter()
+        .map(|c| json!({"label":c["label"],"logical_type":c["logical_type"],"nullable":c["nullable"]}))
         .collect::<Vec<_>>();
-    assert_eq!(actual["measures"]["outputs"], Value::Array(outputs));
+    let catalog = structured(&out[1]);
+    assert_eq!(catalog["columns"], Value::Array(columns), "{dialect}");
+    assert!(!out[1].to_string().contains("priority"));
+    assert!(catalog.get("sql").is_none());
 }
 
 #[test]
@@ -456,21 +489,23 @@ fn model_calls_keep_the_selection_order_and_each_contributing_branch() {
         catalog["measures"],
         json!(["order_total", "qty", "order_share"])
     );
-    let grouped = structured(&out[2]);
-    assert_eq!(grouped["status"], "VERIFIED");
+    let amount = json!({"kind":"builtin","name":"Decimal","parameters":{"precision":34,"scale":2}});
     assert_eq!(
-        grouped["measures"]["outputs"],
+        catalog["columns"],
         json!([
-            {"output":"qty","additive":true,"overlap_keys":[]},
-            {"output":"order_total","additive":false,"overlap_keys":["mode"]},
-            {"output":"order_share","additive":false,"overlap_keys":["mode"]},
-            {"output":"order_share","additive":true,"overlap_keys":[]}
+            {"label":"mode","logical_type":{"kind":"builtin","name":"Text","parameters":null},"nullable":true},
+            {"label":"order_total","logical_type":amount,"nullable":false},
+            {"label":"qty","logical_type":amount,"nullable":false},
+            {"label":"order_share","logical_type":{"kind":"builtin","name":"Decimal","parameters":{"precision":38,"scale":12}},"nullable":true}
         ])
     );
+    let grouped = structured(&out[2]);
+    assert_eq!(grouped["status"], "VERIFIED");
+    assert_eq!(grouped["measures"]["outputs"], shipping_contributions());
     assert_eq!(
         structured(&out[3])["measures"]["outputs"],
         json!([
-            {"output":"order_total","additive":true,"overlap_keys":[]}
+            {"output":"order_total","scope":"group","additive":true,"overlap_keys":[]}
         ])
     );
     assert_eq!(out[4]["error"]["code"], -32602);
@@ -538,11 +573,73 @@ fn model_grants_bind_paths_roles_and_dialect_across_protocols() {
         for res in &out[1..] {
             assert_eq!(
                 structured(res)["measures"]["outputs"],
-                json!([{"output":"total","additive":true,"overlap_keys":[]}]),
+                json!([{"output":"total","scope":"group","additive":true,"overlap_keys":[]}]),
                 "{dialect}: {res}"
             );
         }
         compare_model_page(&mut cmd, &root, dialect);
+    }
+    // A total can appear before any group output. A read across the orders
+    // and line branches has no single branch number in the compiler plan.
+    let models = root.join("models.pietto");
+    let source = std::fs::read_to_string(&models).unwrap();
+    std::fs::write(
+        &models,
+        source.replace(
+            "model orders:\n",
+            "model orders:\n    all_orders = total(count())\n    per_order = lines.revenue / order_count\n",
+        ),
+    )
+    .unwrap();
+    let out = exchange(
+        model("duckdb").current_dir(&root).args([
+            "--dimension",
+            "mode=lines.l_shipmode",
+            "--dimension",
+            "number=lines.l_linenumber",
+            "--dimension",
+            "country=customer.nation.n_name",
+            "--measure",
+            "grand=all_orders",
+            "--measure",
+            "n=order_count",
+            "--measure",
+            "unit=per_order",
+        ]),
+        transcript(&[
+            compile_model(
+                1,
+                json!({"dimensions":["mode","number"],"measures":["grand","n"]}),
+            ),
+            compile_model(
+                2,
+                json!({"dimensions":["country"],"measures":["unit","grand"]}),
+            ),
+        ])
+        .as_bytes(),
+    );
+    assert_eq!(
+        structured(&out[0])["measures"]["outputs"],
+        json!([
+            {"output":"grand","scope":"global_total","additive":true,"overlap_keys":[]},
+            {"output":"n","scope":"group","additive":false,"overlap_keys":["mode","number"]}
+        ])
+    );
+    assert_eq!(
+        structured(&out[1])["measures"]["outputs"],
+        json!([
+            {"output":"unit","scope":"unknown","additive":true,"overlap_keys":[]},
+            {"output":"grand","scope":"global_total","additive":true,"overlap_keys":[]}
+        ])
+    );
+    for hidden in [
+        "per_order",
+        "all_orders",
+        "revenue",
+        "order_count",
+        "SELECT ",
+    ] {
+        assert!(!json!(&out).to_string().contains(hidden));
     }
     // Model requests check the entire project. A separate query can block
     // every grant without disclosing its file, name or source in the result.
@@ -625,15 +722,7 @@ fn model_filters_use_authorized_paths_and_keep_request_metadata() {
     );
     let page = structured(&out[1]);
     assert_eq!(page["status"], "VERIFIED", "{page}");
-    assert_eq!(
-        page["measures"]["outputs"],
-        json!([
-            {"output":"qty","additive":true,"overlap_keys":[]},
-            {"output":"order_total","additive":false,"overlap_keys":["mode"]},
-            {"output":"order_share","additive":false,"overlap_keys":["mode"]},
-            {"output":"order_share","additive":true,"overlap_keys":[]}
-        ])
-    );
+    assert_eq!(page["measures"]["outputs"], shipping_contributions());
     for word in [
         "country",
         "customer",
@@ -974,6 +1063,7 @@ fn describe_checks_a_subset_even_if_the_full_combination_is_blocked() {
     );
     assert!(fields.get("where").is_none());
     assert_eq!(structured(&out[1])["status"], "BLOCKED");
+    assert!(structured(&out[1]).get("columns").is_none());
     assert_eq!(structured(&out[2])["status"], "CHECKED");
     assert_eq!(structured(&out[2])["dimensions"], json!(["mode"]));
     assert_eq!(structured(&out[2])["measures"], json!(["total"]));
@@ -983,6 +1073,16 @@ fn describe_checks_a_subset_even_if_the_full_combination_is_blocked() {
         structured(&out[3])["measures"],
         json!(["total", "quantity"])
     );
+    for (response, names) in [
+        (&out[2], ["mode", "total"]),
+        (&out[3], ["total", "quantity"]),
+    ] {
+        let columns = structured(response)["columns"].as_array().unwrap();
+        assert_eq!(
+            columns.iter().map(|c| &c["label"]).collect::<Vec<_>>(),
+            names
+        );
+    }
     for response in &out[4..] {
         assert_eq!(structured(response)["status"], "INVALID_ARGUMENTS");
     }
@@ -1330,13 +1430,20 @@ fn offline_compilation_keeps_grants_and_cursor_checks() {
             "CHECKED",
             "{dialect}: {out:?}"
         );
+        let columns = &structured(&out[0])["columns"];
+        assert_eq!(columns[1]["logical_type"]["name"], "Bool");
+        assert_eq!(columns[2]["nullable"], false);
+        assert_eq!(
+            columns[3],
+            json!({"label":"amount","logical_type":{"kind":"builtin","name":"Int","parameters":null},"nullable":true})
+        );
         let page = structured(&out[1]);
         assert_eq!(page["status"], "VERIFIED", "{dialect}: {page}");
         assert_eq!(
             page["measures"]["outputs"],
             json!([
-                {"output":"rows","additive":true,"overlap_keys":[]},
-                {"output":"gross","additive":true,"overlap_keys":[]},
+                {"output":"rows","scope":"group","additive":true,"overlap_keys":[]},
+                {"output":"gross","scope":"group","additive":true,"overlap_keys":[]},
             ])
         );
         assert_eq!(structured(&out[2])["status"], "INVALID_ARGUMENTS");

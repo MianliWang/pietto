@@ -104,15 +104,63 @@ each request.
   its role. The server translates [structured options](#filter-sort-and-page-a-model)
   to [`pietto.request.v1`](../../docs/spec/request-v1.md). It rejects paths,
   expressions, extra keys, role changes and raw requests from the client.
-* Read every entry of `measures.outputs` in a `VERIFIED` result. For call 3,
-  `qty` is additive. `order_total` has `additive: false` and
-  `overlap_keys: ["mode"]` because an order can span modes. `order_share`
-  contributes two entries with different additivity. Keep both. Call 4
-  computes the total independently and its overlap list is empty.
 * The model summary omits the underlying path mapping, source text, SQL and
   full document. In model mode `--details` adds SQL only to verified
   `compile_request` results. SQL can reveal physical names, predicates and
   literals. Allow it only for clients trusted with those details.
+
+### Read the selected types and contributions
+
+A `CHECKED` result from `describe` keeps the `dimensions` and `measures`
+lists. Its `columns` describe exactly those outputs, dimensions first,
+then measures, in each list's order. Each column gives the public label,
+the logical type of this selection and its nullability. For example,
+call 2 includes these entries for the shipping mode and the share.
+
+```json
+[
+  {"label":"mode","logical_type":{"kind":"builtin","name":"Text","parameters":null},"nullable":true},
+  {"label":"order_share","logical_type":{"kind":"builtin","name":"Decimal","parameters":{"precision":38,"scale":12}},"nullable":true}
+]
+```
+
+A missing line can make the mode null even when every stored line has a
+mode. A zero total gives a null share. `nullable` can be `true`, `false`
+or `"unknown"`. Only `true` allows a null cursor value. Decimal parameters
+give the precision and scale. Other scalar types have `parameters: null`.
+Use the [cursor rules](#filter-sort-and-page-a-model) to check which
+types can continue a page.
+
+In a `VERIFIED` result from `compile_request`, keep every entry of
+`measures.outputs` in order, including repeated labels. Call 3 gives
+the following contributions.
+
+| `output` | `scope` | `additive` | `overlap_keys` |
+| --- | --- | --- | --- |
+| `qty` | `group` | `true` | `[]` |
+| `order_total` | `group` | `false` | `["mode"]` |
+| `order_share` | `group` | `false` | `["mode"]` |
+| `order_share` | `global_total` | `true` | `[]` |
+
+* `group` means the current group. With no dimensions all rows form one
+  group, as in call 4. `global_total` means an explicit total over the
+  rows left by `where`, before group filtering, sorting or paging.
+* `unknown` means the compiler identifies no single branch for this read.
+  For example, revenue per order can combine a sum over lines with a count
+  over orders. A missing or contradictory branch record makes the tool return
+  `UNKNOWN` for the whole request. The server checks the compiler's
+  [measure plan](../../docs/spec/project-cli-json-v2.md#measures) internally.
+* `overlap_keys` lists, in selection order, the dimensions across which a
+  row can contribute to several groups. A nonempty list sets `additive`
+  to `false`. In the [sample orders](../../docs/models.md#can-i-add-the-groups),
+  two AIR lines count toward quantity. Their order amount counts once in
+  AIR and again in RAIL. Summing group amounts gives 300, while the
+  orders total 200. Request the overall amount separately, as in call 4.
+
+Grouping by order priority instead would make both contributions to
+`order_share` additive. The ratio still cannot be summed. The entries
+describe each contribution's scope and potential overlap. Their order
+does not identify a numerator or denominator.
 
 ### Filter, sort and page a model
 
@@ -239,7 +287,7 @@ messages, paths and suggestions. Both `execution.limitation` and
 | --- | --- |
 | `BLOCKED` | Review diagnostics and blockers in the project. |
 | `INPUT_REJECTED` | Check the project, selection and contract locally. |
-| `INVALID_ARGUMENTS` | Check the advertised labels and field roles for `compile_request`. Other tools take an empty object. |
+| `INVALID_ARGUMENTS` | Check the selected labels and roles for either model tool. Only `compile_request` accepts filters and page options. Query tools take an empty object. |
 | `RATE_LIMITED` | Wait for the rolling minute to expire before retrying. |
 | `UNKNOWN` | Check with the local CLI. The adapter could not verify the result or fit it within its budget. |
 

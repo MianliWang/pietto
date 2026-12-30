@@ -43,7 +43,9 @@ granted dimension and measure labels. If `describe` accepts lists, a blocked
 combination can be narrowed to the fields needed for the report. Use
 structured filters and sort keys only when the tool advertises them.
 A page cursor must carry all sort values from the last row. Never infer a
-missing value. Preserve every `measures.outputs`
+missing value. When available, read the selected types and nullability in
+`describe.columns` and the `scope` of each contribution. Even additive
+inputs do not make a ratio additive. Preserve every `measures.outputs`
 entry, including repeated output labels. If an entry has `additive: false`,
 report its `overlap_keys` and compile the total separately when permitted.
 Keep missing location details unspecified and respect the disclosure

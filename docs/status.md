@@ -41,7 +41,7 @@ separately on Linux.
 | Work | Scope and limits |
 | --- | --- |
 | Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile a subset that includes bounded integer expressions and ranking windows. The checks run offline. No live service has been qualified. |
-| Model requests | An [MCP server](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) can accept structured filters, grouping, sorting, limits and cursors over authorized fields. SQL stays hidden by default. |
+| Model requests | An [MCP server](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) can accept structured filters, grouping, sorting, limits and cursors over authorized fields. It reports selected types, nullability and the scope of each contribution. SQL stays hidden by default. |
 | Recursive queries | [Graph walks](language.md#recursive-relation-lets) accept integer and text keys with up to four components. See [paths and distances](language.md#paths-and-distances) for the difference between a depth bound and shortest distances on a complete literal graph. Files can use bounded table walks and [`explain`](language.md#checking-and-inspecting-a-walk). |
 | Cross-database reports | [Plan and verify](../tools/pietto-review/FEDERATION.md) against provider snapshots and policy evidence offline. The tool cannot move data or create a coordinated snapshot. |
 | Export one report | [dbt or Cube](models.md#export-one-report-at-its-original-grain) can receive a fixed PostgreSQL request or one model member at its original grain, including measures that cannot be regrouped safely. |
