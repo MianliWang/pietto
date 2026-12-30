@@ -779,6 +779,10 @@ pub(crate) enum Lookup {
     Page,
     /// One row per key, so direct fields supply its minimum and maximum.
     Single(Arc<RelationIR>),
+    /// Only row number one of each partition reaches the lookup.
+    FirstRow(ExpressionIR),
+    /// A LEFT JOIN never reads a value of these single-match groups.
+    EmptyGroup,
     /// Drive the two lookups from the input that supplies both fields.
     Drive,
     /// Visit the grouped lookup before the other lookup of the same key.

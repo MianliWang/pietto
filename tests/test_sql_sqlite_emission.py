@@ -2012,11 +2012,14 @@ def test_an_indexed_page_starts_with_the_ordered_table(
     sqlite.grows_as_the_rows(sql)
 
 
+_SOLD_PRODUCTS = ("from sales", _OF_PROD, "select p = prod.id, sales.id, sales.cust")
+
+
 def test_a_group_and_a_lookup_can_group_by_the_key_of_the_sale(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Each sale finds one product. The product alone can find many sales."""
-    joined = ("from sales", _OF_PROD, "select p = prod.id, sales.id, sales.cust")
+    joined = _SOLD_PRODUCTS
     result = (
         "from joined",
         "inner join latest on joined.cust == latest.cust",
@@ -2025,6 +2028,7 @@ def test_a_group_and_a_lookup_can_group_by_the_key_of_the_sale(
     )
     sql = _shop_sql(tmp_path, capsys, result, joined)
     assert "GROUP BY +`joined`.`p`, `joined`.`id`" in sql
+    assert "MAX(`sales`.`id`)" in sql and "ROW_NUMBER()" not in sql
     sqlite.grows_as_the_rows(sql)
     # With the windowed input first, group the matching sales by id
     # before the product. Both keys and every row must survive.
@@ -2035,6 +2039,7 @@ def test_a_group_and_a_lookup_can_group_by_the_key_of_the_sale(
     )
     other = _shop_sql(tmp_path, capsys, reverse, joined)
     assert "GROUP BY `joined`.`id`, `joined`.`p`" in other
+    assert "ROW_NUMBER()" in other
     with closing(sqlite3.connect(":memory:")) as db:
         sqlite.shop(db, 1000, key=True, indexed=True)
         assert (
@@ -2051,6 +2056,275 @@ _TWO_LOOKUPS = (
     "inner join refunds on sales.cust == refunds.id",
     "select p = prod.id, sales.id, cust = refunds.id",
 )
+
+
+def test_a_small_ranking_table_keeps_an_index_on_the_other_lookup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A shared shape can describe very different numbers of rows."""
+    header = sqlite.SHOP_HEADER + 'source history: Of_sales = sqlite.table("history")\n'
+    queries = sqlite.SHOP_QUERIES.replace("from sales", "from history", 1)
+    result = (
+        "from joined",
+        "inner join latest on latest.cust == joined.cust",
+        "select joined.p, joined.id",
+        "order by joined.p, joined.id",
+    )
+    sql = _shop_sql(
+        tmp_path, capsys, result, _TWO_LOOKUPS, header=header, queries=queries
+    )
+    grouped = (
+        *result[:2],
+        "group by joined.p, latest.prod",
+        "select joined.p, latest.prod, n = count()",
+    )
+    groups = _shop_sql(
+        tmp_path, capsys, grouped, _TWO_LOOKUPS, header=header, queries=queries
+    )
+    assert "ROW_NUMBER()" in sql and "ROW_NUMBER()" in groups
+    with closing(sqlite3.connect(":memory:")) as db:
+        size = 1500
+        sqlite.shop(db, size, key=False, indexed=False)
+        db.executescript("""
+            CREATE TABLE history (id INTEGER, cust INTEGER, prod INTEGER, code TEXT) STRICT;
+            INSERT INTO history VALUES (42, -1, 71, 'x');
+            DELETE FROM prod WHERE id >= 15;
+            DELETE FROM refunds WHERE id >= 75;
+            UPDATE sales SET cust = cust % 75, prod = prod % 15;
+            ANALYZE;
+        """)
+        # Grouping the one history row caused SQLite to scan all refunds
+        # for each sale. Keep enough headroom to build an automatic index.
+        if sqlite.observe(db) == sqlite.QUALIFIED_SQLITE_BUILD:
+            db.set_progress_handler(lambda: 1, 200 * size)
+        assert db.execute(sql).fetchall() == []
+        db.execute("UPDATE history SET cust = 1")
+        assert db.execute(sql).fetchall() == sorted(
+            (i * 11 % 15, i) for i in range(size) if i * 7 % 75 == 1
+        )
+        assert db.execute(groups).fetchall() == [(8, 71, 20)]
+
+
+def test_an_unread_left_group_keeps_the_column_read_and_each_sale(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = (
+        "from sales",
+        "left join totals on totals.cust == sales.cust",
+        "select sales.id",
+        "order by sales.id",
+    )
+    header = sqlite.SHOP_HEADER.replace("cust: Int", "cust: Int | None")
+    sql = _shop_sql(tmp_path, capsys, result, (), header=header)
+    assert "FROM `refunds` WHERE 0 GROUP BY `refunds`.`cust`" in sql
+
+    def deny_group(
+        action: int, table: str | None, column: str | None, *_: object
+    ) -> int:
+        if action == sqlite3.SQLITE_READ and (table, column) == ("refunds", "cust"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales (id INTEGER, cust INTEGER) STRICT;
+            CREATE TABLE refunds (cust INTEGER, false INTEGER) STRICT;
+            INSERT INTO sales VALUES (1, 2), (2, 2), (3, 4), (4, NULL);
+        """)
+        expected = [(1,), (2,), (3,), (4,)]
+        assert db.execute(sql).fetchall() == expected
+        db.execute("INSERT INTO refunds VALUES (2, 1), (2, 1), (NULL, 1)")
+        assert db.execute(sql).fetchall() == expected
+        db.set_authorizer(deny_group)
+        with pytest.raises(sqlite3.DatabaseError, match="refunds.cust"):
+            db.execute(sql)
+
+
+def test_a_left_group_can_still_set_order_multiply_rows_or_fail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = (
+        "from sales",
+        "left join totals on totals.cust == sales.cust",
+        "select sales.id",
+    )
+    ordered = _shop_sql(
+        tmp_path, capsys, (*result, "order by totals.cust, sales.id"), ()
+    )
+    totals = "query totals:\n    from refunds\n    group by cust\n    select cust, n = count()\n"
+    multiple = _shop_sql(
+        tmp_path,
+        capsys,
+        result,
+        (),
+        queries=totals.replace("group by cust", "group by cust, sale"),
+    )
+    checked = _shop_sql(
+        tmp_path,
+        capsys,
+        result,
+        (),
+        queries=totals.replace(
+            "group by cust", "where 7 / sale > 0\n    group by cust"
+        ),
+    )
+    shared = _shop_sql(
+        tmp_path,
+        capsys,
+        tuple(line.replace("sales", "joined") for line in result),
+        ("from sales", _OF_TOTALS, "select sales.id, sales.cust"),
+    )
+    assert all("WHERE 0" not in sql for sql in (ordered, multiple, checked, shared))
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales (id INTEGER, cust INTEGER) STRICT;
+            CREATE TABLE refunds (cust INTEGER, sale INTEGER) STRICT;
+            INSERT INTO sales VALUES (1, 7), (2, 2), (3, 4);
+            INSERT INTO refunds VALUES (2, 0), (2, 1), (4, 2);
+        """)
+        assert db.execute(ordered).fetchall() == [(2,), (3,), (1,)]
+        assert sorted(db.execute(multiple)) == [(1,), (2,), (2,), (3,)]
+        assert sorted(db.execute(shared)) == [(2,), (3,)]
+        with pytest.raises(sqlite3.OperationalError, match="Int division by zero"):
+            db.execute(checked).fetchall()
+
+
+@pytest.mark.parametrize(
+    ("kind", "direction", "pick", "products"),
+    [
+        ("inner", "desc", "MAX", (3, 3, 7)),
+        ("left", "asc", "MIN", (8, 8, 11)),
+    ],
+)
+def test_a_lookup_reads_other_fields_of_the_first_sale(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    direction: str,
+    pick: str,
+    products: tuple[int, ...],
+) -> None:
+    result = (
+        "from joined",
+        f"{kind} join ranked on ranked.cust == joined.cust",
+        "where 1 == ranked.pos",
+        "select joined.id, item = ranked.prod, n = ranked.pos",
+        "order by joined.id",
+    )
+    header = sqlite.SHOP_HEADER.replace(
+        "    k = unique(id)",
+        "    stamp: Int\n    k = unique(id)\n    seq = unique(stamp)",
+        1,
+    )
+    ranked = sqlite.SHOP_QUERIES.replace(
+        "order by id desc", f"order by stamp {direction}", 1
+    )
+    sql = _shop_sql(
+        tmp_path, capsys, result, _SOLD_PRODUCTS, header=header, queries=ranked
+    )
+    assert "CROSS JOIN `ranked`" in sql and "ROW_NUMBER()" not in sql
+    assert f"{pick}(`sales`.`stamp`)" in sql and "GROUP BY `sales`.`cust`" in sql
+
+    def deny_stamp(
+        action: int, table: str | None, column: str | None, *_: object
+    ) -> int:
+        if action == sqlite3.SQLITE_READ and (table, column) == ("sales", "stamp"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE sales (id INTEGER, cust INTEGER, prod INTEGER, stamp INTEGER) STRICT;
+            CREATE TABLE prod (id INTEGER) STRICT;
+            INSERT INTO prod VALUES (1);
+        """)
+        assert db.execute(sql).fetchall() == []
+        db.executescript("""
+            INSERT INTO sales VALUES (1, 1, 1, 7), (2, 1, 1, 8), (3, 2, 1, -2),
+                (4, 3, 3, 3), (5, 1, 8, -9223372036854775808),
+                (6, 1, 3, 9223372036854775807), (7, 2, 7, 0), (8, 2, 11, -4);
+        """)
+        expected = [(i, product, 1) for i, product in enumerate(products, 1)]
+        assert db.execute(sql).fetchall() == expected
+        db.executescript("CREATE INDEX by_sale ON sales(cust, stamp DESC); ANALYZE;")
+        assert db.execute(sql).fetchall() == expected
+        # Only the window order needs this column.
+        db.set_authorizer(deny_stamp)
+        with pytest.raises(sqlite3.DatabaseError, match="sales.stamp"):
+            db.execute(sql)
+
+
+@pytest.mark.parametrize(
+    ("predicate", "order", "item"),
+    [
+        ("ranked.pos == 2", "id desc", "ranked.prod"),
+        ("ranked.pos == 1 or joined.id == 0", "id desc", "ranked.prod"),
+        ("ranked.pos == 1", "prod, id", "ranked.prod"),
+        ("ranked.pos == 1", "id desc", "7 / ranked.prod"),
+    ],
+)
+def test_a_lookup_keeps_the_window_for_other_rows_keys_or_checks(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    predicate: str,
+    order: str,
+    item: str,
+) -> None:
+    result = (
+        "from joined",
+        "inner join ranked on ranked.cust == joined.cust",
+        f"where {predicate}",
+        f"select joined.id, item = {item}",
+    )
+    ranked = sqlite.SHOP_QUERIES.replace("order by id desc", f"order by {order}", 1)
+    sql = _shop_sql(tmp_path, capsys, result, _SOLD_PRODUCTS, queries=ranked)
+    assert "ROW_NUMBER()" in sql
+    if "/" in item:
+        with closing(sqlite3.connect(":memory:")) as db:
+            sqlite.shop(db, 100, key=True, indexed=True)
+            with pytest.raises(sqlite3.OperationalError, match="Int division by zero"):
+                db.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        sqlite.SHOP_HEADER.replace("k = unique(id)", "k = unique(cust, id)", 1),
+        sqlite.SHOP_HEADER.replace("cust: Int", "cust: Int | None", 1),
+    ],
+)
+def test_a_lookup_requires_a_non_null_partition_and_a_single_order_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], header: str
+) -> None:
+    result = (
+        "from joined",
+        "inner join ranked on ranked.cust == joined.cust",
+        "where ranked.pos == 1",
+        "select joined.id, item = ranked.prod",
+    )
+    sql = _shop_sql(tmp_path, capsys, result, _SOLD_PRODUCTS, header=header)
+    assert "ROW_NUMBER()" in sql
+
+
+def test_a_second_reader_still_sees_later_ranks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    joined = (
+        "from ranked",
+        "inner join prod on prod.id == ranked.prod",
+        "select ranked.id, ranked.cust",
+    )
+    result = (
+        "from joined",
+        "inner join ranked on ranked.cust == joined.cust",
+        "where ranked.pos == 1",
+        "select joined.id, newest = ranked.id",
+    )
+    sql = _shop_sql(tmp_path, capsys, result, joined)
+    assert "ROW_NUMBER()" in sql
+    with closing(sqlite3.connect(":memory:")) as db:
+        sqlite.shop(db, 100, key=True, indexed=False)
+        assert sorted(db.execute(sql)) == [(i, 80 + i % 20) for i in range(100)]
 
 
 @pytest.mark.parametrize("join", ["inner", "left"])
@@ -2590,12 +2864,18 @@ query result:
 
 
 def _shop_sql(
-    tmp_path: Path, capsys: Any, result: tuple[str, ...], joined: tuple[str, ...]
+    tmp_path: Path,
+    capsys: Any,
+    result: tuple[str, ...],
+    joined: tuple[str, ...],
+    *,
+    queries: str = sqlite.SHOP_QUERIES,
+    header: str = sqlite.SHOP_HEADER,
 ) -> str:
     """The SQL of `result` as one line, from a file with the queries of the shop."""
     path = tmp_path / "shop.pietto"
-    body = sqlite.shop_body(result, joined) + sqlite.SHOP_QUERIES
-    path.write_text(f"{sqlite.SHOP_HEADER}\n{body}", encoding="utf-8")
+    body = sqlite.shop_body(result, joined) + queries
+    path.write_text(f"{header}\n{body}", encoding="utf-8")
     assert cli.main(["emit-sql", str(path), "--dialect=sqlite", "--format=json"]) == 0
     artifacts = json.loads(capsys.readouterr().out)["artifacts"]
     (sql,) = (item["sql"] for item in artifacts if item["name"] == "result")

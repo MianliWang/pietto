@@ -2,6 +2,7 @@
 //! Pietto 191f0eed): SQLite rendering of one single-file table or query (D78.01, PL.47) with those
 //! that it reads as CTEs, every field qualified with the table name, or after a JOIN with its
 //! input's name; each other form raises `SqliteRenderError`.
+#![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1259,6 +1260,12 @@ impl _Statement<'_> {
         if key_first {
             group_sql.reverse();
         }
+        let first = if let Some(Lookup::FirstRow(partition)) = lookup {
+            group_sql.push(self.key(partition, None)?);
+            true
+        } else {
+            false
+        };
         // The keys of an aggregated relation, whose values are keys, aggregates and what these
         // make: SQLite takes any other field from a row of the group that it chooses.
         let keys = (!group.is_empty()
@@ -1288,7 +1295,7 @@ impl _Statement<'_> {
                 let sort = if plus { "+" } else { "" };
                 Ok(format!(
                     "    {sort}{}",
-                    self.projection(projection, &shown, keys, casts, walk)?
+                    self.projection(projection, &shown, keys, casts, walk, first)?
                 ))
             })
             .collect::<SqlResultOf<Vec<_>>>()?;
@@ -1313,6 +1320,11 @@ impl _Statement<'_> {
             false,
         )?;
         lines.extend(joins);
+        if matches!(lookup, Some(Lookup::EmptyGroup)) {
+            // Keep the table, column reads and JOIN for authorization.
+            // A column named FALSE could mask the SQL boolean literal.
+            conditions.push("0".to_owned());
+        }
         if let Some(Lookup::Point {
             source,
             column,
@@ -1525,6 +1537,7 @@ impl _Statement<'_> {
         keys: Option<&[ExpressionIR]>,
         casts: &dyn Fn(&str) -> bool,
         walk: bool,
+        first: bool,
     ) -> SqlResultOf<String> {
         let Some(name) = &projection.name else {
             return Err(sqlite_error(
@@ -1536,7 +1549,7 @@ impl _Statement<'_> {
                 let (field, input) = self.field(field)?;
                 input.column(field)?
             }
-            ExpressionIR::WindowCallIR(call) => self.window(call, keys)?,
+            ExpressionIR::WindowCallIR(call) => self.window(call, keys, first)?,
             ExpressionIR::AggregateWindowCallIR(call) => self.aggregate_window(call, keys)?,
             // SQLite types no column, so a None output has a type nowhere.
             _ if is_untyped_null(shown) => "NULL".to_owned(),
@@ -2568,9 +2581,9 @@ impl _Statement<'_> {
                 crate::sql::expressions::render_group_test(function, &test)
             });
         }
+        let extremum = lookup(_EXTREMA, function);
         if !expression.order_by.is_empty()
-            || !(matches!(function, "count" | "count_distinct" | "avg")
-                || lookup(_EXTREMA, function).is_some())
+            || !(matches!(function, "count" | "count_distinct" | "avg") || extremum.is_some())
         {
             return Err(_unsupported(&format!("aggregate {function}")));
         }
@@ -2647,10 +2660,8 @@ impl _Statement<'_> {
                 "SQLite aggregate {function} violates its IR contract"
             )));
         }
-        Ok(format!(
-            "{}({argument_sql})",
-            lookup(_EXTREMA, function).expect("an extremum")
-        ))
+        let extremum = extremum.ok_or_else(|| _unsupported(&format!("aggregate {function}")))?;
+        Ok(format!("{extremum}({argument_sql})"))
     }
 
     /// A `sum` of the row values that `value` writes, of a group or `over` a window, NULL where
@@ -2723,7 +2734,9 @@ impl _Statement<'_> {
         render::expression(over_limit, || match (function, of) {
             ("count", _) => total("COUNT"),
             ("min" | "max", of) if _EXTREMA_TYPES.contains(&of) => {
-                let extreme = total(lookup(_EXTREMA, function).unwrap_or_default())?;
+                let pick = lookup(_EXTREMA, function)
+                    .ok_or_else(|| _unsupported(&format!("window {function} of {of}")))?;
+                let extreme = total(pick)?;
                 let zero = if of == "Float" { FILE_ONE_ZERO } else { "" };
                 Ok(format!("{extreme}{zero}"))
             }
@@ -2752,7 +2765,12 @@ impl _Statement<'_> {
     }
 
     /// A window that numbers rows or takes the value of another row.
-    fn window(&self, call: &WindowCallIR, keys: Option<&[ExpressionIR]>) -> SqlResultOf<String> {
+    fn window(
+        &self,
+        call: &WindowCallIR,
+        keys: Option<&[ExpressionIR]>,
+        first: bool,
+    ) -> SqlResultOf<String> {
         let name = call.identity.name.as_str();
         let refused = || _unsupported(&format!("window {name}"));
         // The language names each function as SQLite does.
@@ -2792,6 +2810,20 @@ impl _Statement<'_> {
             )));
         }
         let over = self.over(&call.spec, keys)?;
+        if first {
+            // With exactly one plain MIN or MAX, SQLite takes every bare
+            // column from the extremal row. The order key is unique and
+            // non-null. Keep its read and the original rank predicate.
+            let [order] = call.spec.order_by.as_slice() else {
+                return Err(refused());
+            };
+            let pick = match order.direction {
+                OrderDirectionIR::Asc => "MIN",
+                OrderDirectionIR::Desc => "MAX",
+            };
+            let key = self.key(&order.expression, keys)?;
+            return Ok(format!("CASE WHEN {pick}({key}) IS NOT NULL THEN 1 END"));
+        }
         Ok(format!("{function}({}){over}", arguments.join(", ")))
     }
 

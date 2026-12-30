@@ -1846,6 +1846,35 @@ For `sales.prod == prod.id` and `sales.prod == totals.prod`, the SQL can also gi
 key, the two lookups can instead share the last `ON`. This needs two plain integer
 equalities, with no other filter or check in the way.
 
+In a single SQLite file, a join can look up just the first row of each
+partition. For example, a sales query computes
+`pos = row_number() window(partition by cust order by id desc)`, and a
+reader joins it on `cust` and keeps `where pos == 1`. When both fields are
+non-null `Int` columns and `id` has its own `unique(id)`, the SQL can group
+by `cust` and use `MAX(id)` to pick the sale. With ascending order it uses
+`MIN(id)`. SQLite takes the other fields from
+[the same row as that single extremum](https://www.sqlite.org/lang_select.html#bareagg).
+The unique key rules out ties. The SQL still reads `id` even when the
+reader wants only the customer and the quantity.
+
+The numbered rows must have a single reader. This form applies to a
+lookup on the right of a join that SQLite must run after the left input.
+Both inputs must start from the same declared table. A separate history
+table with the same row shape could be tiny, and grouping its rows can
+lead SQLite to scan a different table for each sale. The test can be in
+the reader or in a projection between the two queries. The window stays
+when the numbered rows come first, another reader needs them or a check
+could fail. Asking for the numbered query itself still returns all its
+rows.
+
+A left join can skip building groups that have no effect on its rows.
+Suppose `totals` groups refunds by the single `Int` key `cust`. A sale
+joined by `totals.cust == sales.cust` appears exactly once whether or not
+it has a match. If only that test reads the groups and no check can
+fail, the SQL can put `WHERE 0` before the grouping. SQLite still checks
+access to the refunds column. Ordering by a field of `totals` or grouping
+refunds by a second key keeps the original grouping.
+
 For a final page of up to 1,000 rows, a single file can write just the first
 sort column. For example, suppose `sales.id` is an `Int` with `unique(id)`
 and each sale looks up one group by `totals.cust == sales.cust`. Then
