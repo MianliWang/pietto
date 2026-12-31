@@ -59,13 +59,13 @@ pub fn create_reference_sink(
         root => root,
     };
     let created = || -> Result<ReferenceSinkDescriptor, Box<Raised>> {
-        let busy = busy_seconds
-            .float()
+        // An int past every float is out of the bound, as infinity is.
+        let busy = (busy_seconds.float())
             .expect("an int or a float")
-            .map_err(|text| Raised::new(("builtins", "OverflowError"), text))?;
+            .unwrap_or(f64::INFINITY);
         // `create_sink` refuses a value of another type by the same check, after the same earlier
         // ones, as a value out of its range: such a value is passed as an out-of-range one. An int
-        // beyond i128 keeps its sign (its INSERT fails as any int above i64 does).
+        // beyond i128 keeps its sign.
         let epoch = match epoch {
             Value::Int(n) => {
                 let digits = n.decimal_unlimited();

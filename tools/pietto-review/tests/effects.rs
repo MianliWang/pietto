@@ -185,6 +185,53 @@ fn joined_aliases_are_never_selected_as_a_unique_target() {
 }
 
 #[test]
+fn mysql_modifiers_are_never_taken_for_a_table() {
+    let accounts = json!([{"name":"accounts","quote":null}]);
+    for sql in [
+        "UPDATE IGNORE accounts SET balance = 0",
+        "UPDATE LOW_PRIORITY ignore accounts AS a SET a.balance = 0",
+        "DELETE QUICK FROM accounts",
+        "DELETE LOW_PRIORITY /* now */ QUICK IGNORE FROM accounts WHERE id = 1",
+    ] {
+        let doc = review(sql, "mysql");
+        let row = &doc["statements"][0];
+        assert_eq!(row["effect"]["target"], accounts, "{doc}");
+        assert_eq!(row["evidence"]["inputs"][0]["name"], accounts, "{doc}");
+        assert_eq!(row["end"], json!({"line":1,"column":sql.len() + 1}));
+    }
+    let e = parsed(
+        "DELETE IGNORE a FROM accounts a JOIN b ON a.i=b.i;
+        DELETE QUICK FROM a USING accounts a JOIN b ON a.i=b.i;
+        EXPLAIN UPDATE IGNORE accounts SET balance = 0;
+        INSERT INTO accounts VALUES (1) ON DUPLICATE KEY UPDATE quick = 1;",
+        "mysql",
+        &["delete", "delete", "explain", "insert"],
+    );
+    for item in &e[..2] {
+        assert_eq!(item["target_aliases"], json!([[{"name":"a","quote":null}]]));
+    }
+    assert_eq!(e[2]["statement"]["target"], accounts);
+    // A word before a dot is the name of a database.
+    let e = parsed(
+        "UPDATE ignore.t SET i=1; UPDATE IGNORE low_priority.t SET i=1;
+        DELETE quick.t FROM quick.t JOIN b ON quick.t.i=b.i;",
+        "mysql",
+        &["update", "update", "delete"],
+    );
+    assert_eq!(e[0]["target"][0]["name"], "ignore");
+    assert_eq!(e[1]["target"][0]["name"], "low_priority");
+    assert_eq!(e[2]["target_aliases"][0][0]["name"], "quick");
+    // A quoted name is a name, and the words are names of tables for the other engines.
+    for (sql, dialect) in [
+        ("UPDATE `ignore` accounts SET balance = 0", "mysql"),
+        ("UPDATE ignore accounts SET balance = 0", "postgres"),
+    ] {
+        let e = parsed(sql, dialect, &["update"]);
+        assert_eq!(e[0]["target"][0]["name"], "ignore");
+    }
+}
+
+#[test]
 fn dialect_forms_preserve_conflict_actions_and_multiple_ddl_targets() {
     let mysql = parsed(
         "REPLACE INTO t VALUES(1); INSERT INTO t VALUES(1) ON DUPLICATE KEY UPDATE i=3;",
@@ -199,6 +246,21 @@ fn dialect_forms_preserve_conflict_actions_and_multiple_ddl_targets() {
         &["insert", "update"],
     );
     assert!(sqlite.iter().all(|s| s["replace"] == true));
+    for (word, dialect, ignore, conflict) in [
+        ("OR IGNORE", "sqlite", true, Value::Null),
+        ("OR IGNORE", "duckdb", true, Value::Null),
+        ("OR ROLLBACK", "sqlite", false, json!("unknown")),
+        ("", "sqlite", false, Value::Null),
+    ] {
+        let sql = format!("INSERT {word} INTO t VALUES(1);");
+        let e = parsed(&sql, dialect, &["insert"]);
+        let found = [&e[0]["ignore"], &e[0]["replace"], &e[0]["conflict"]];
+        assert_eq!(found, [&json!(ignore), &json!(false), &conflict], "{sql}");
+    }
+    // SQLite rolls back for a key that the ON CONFLICT clause does not name.
+    let both = "INSERT OR ROLLBACK INTO t VALUES(1) ON CONFLICT(i) DO NOTHING;";
+    let e = parsed(both, "sqlite", &["insert"]);
+    assert_eq!(e[0]["conflict"], "unknown");
     let duck = parsed(
         "MERGE INTO t USING u ON t.i=u.i WHEN MATCHED THEN DELETE
         WHEN NOT MATCHED THEN INSERT VALUES(u.i);",
@@ -245,6 +307,12 @@ fn multi_action_changes_retain_targets_and_defer_trigger_body() {
     assert_eq!(mysql[0]["actions"][0]["from"], mysql[0]["actions"][1]["to"]);
     assert_eq!(mysql[0]["actions"][1]["from"][0]["name"], "c");
     assert_eq!(mysql[1]["locks"][0]["kind"], "WRITE");
+    let flush = review("FLUSH TABLES WITH READ LOCK; UNLOCK TABLES;", "mysql");
+    let rows = &flush["statements"];
+    assert_eq!(rows[0]["end"], json!({"line":1,"column":28}), "{flush}");
+    assert_eq!(rows[1]["effect"]["kind"], "unlock_tables");
+    let open = review("FLUSH TABLES )", "mysql");
+    assert_eq!(open["issue"]["code"], "statement_boundary");
     let sqlite = parsed(
         "BEGIN IMMEDIATE; CREATE TRIGGER tr AFTER INSERT ON foo BEGIN
         DELETE FROM y; UPDATE t SET x=2; END; ROLLBACK;",
@@ -319,6 +387,66 @@ fn incomplete_or_unbounded_script_never_leaves_a_partial_list() {
         if code == "statement_boundary" {
             assert_eq!(doc["issue"]["unexpected"], json!({"line":2,"column":11}));
         }
+    }
+}
+
+#[test]
+fn a_carriage_return_in_a_duckdb_comment_never_hides_a_statement() {
+    let script = "SELECT 1; -- note\rDELETE FROM t;";
+    let doc = review(script, "duckdb");
+    assert_eq!(doc["status"], "unknown", "{doc}");
+    assert_eq!(doc["issue"], json!({"code":"sql_conditional_comment"}));
+    assert_eq!(doc["statements"], json!([]));
+    for (sql, dialect) in [
+        (script.replace('\r', "\r\n"), "duckdb"),
+        (script.to_owned(), "postgres"),
+    ] {
+        parsed(&sql, dialect, &["query", "delete"]);
+    }
+}
+
+#[test]
+fn an_absolute_path_needs_no_permission_to_list_its_directories() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = std::env::temp_dir().join(format!("pietto-effects-path-{}", std::process::id()));
+    let home = root.join("home");
+    fs::create_dir_all(home.join("me")).unwrap();
+    fs::write(home.join("me/up.sql"), "SELECT 1").unwrap();
+    symlink("me", home.join("link")).unwrap();
+    let mode = |path: &std::path::Path, bits| {
+        fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+    };
+    let run = |path: &str| {
+        Command::new(env!("CARGO_BIN_EXE_pietto-import"))
+            .args([
+                "review-effects",
+                home.join(path).to_str().unwrap(),
+                "duckdb",
+            ])
+            .output()
+            .unwrap()
+    };
+    for path in [home.join("me"), home.clone()] {
+        mode(&path, 0o311);
+    }
+    let (read, linked) = (run("me/up.sql"), run("link/up.sql"));
+    for path in [&home, &home.join("me")] {
+        mode(path, 0o700);
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(read.status.success(), "{read:?}");
+    assert_eq!(linked.status.code(), Some(2));
+    assert_eq!(linked.stderr, b"{\"error\":\"not_regular\"}\n");
+}
+
+#[test]
+fn a_byte_order_mark_is_no_part_of_the_first_statement() {
+    let sql = "DELETE FROM t;";
+    let marked = format!("\u{feff}{sql}");
+    for dialect in ["postgres", "mysql", "duckdb", "sqlite"] {
+        let doc = review(&marked, dialect);
+        assert_eq!(doc["statements"], review(sql, dialect)["statements"]);
+        assert_eq!(doc["statements"][0]["start"], json!({"line":1,"column":1}));
     }
 }
 

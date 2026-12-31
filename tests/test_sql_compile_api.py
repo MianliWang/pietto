@@ -262,7 +262,8 @@ query result:
             roles = ("walk_equal", "walk_and", "walk_bound", "walk_increment")
             compared = [b" = ", b" AND ", b" = "]
             if mode.endswith("distances"):
-                compared = [b" + 1", *compared, b" AND ", b" < "]
+                # The first walk only counts the vertices that it reaches.
+                compared = [*compared, b" + 1", *compared, b" AND ", b" < "]
             assert [
                 sql[r["start"] : r["end"]] for r in doc["ranges"] if r["role"] in roles
             ] == compared
@@ -1598,7 +1599,7 @@ def refused(
         "format": "pietto.emission-contract.v1",
         "target": {
             "family": target,
-            "release": ("18.7", "8.4.13", "2.0.1", "3.53.1")[at],
+            "release": ("18.7", "8.4.13", "2.0.1", "3.53.2")[at],
         },
         "sources": sources,
         "environment": [
@@ -1638,6 +1639,11 @@ RUNNING = "sum(part) window(order by id)"
 FIRST = "first_value(1) window(order by id)"
 SPREAD = "table spread:\n    from rows\n    group by cid\n    select cid, dev = stddev(price)\n\n"
 LAG = "lag(rows.price, 1, rows.price) window(order by rows.id)"
+# The earlier query lists the fields in another order than its source.
+REORDERED = (
+    "table some:\n    from rows\n    select id, price, cid\n\n"
+    "query result:\n    from some\n    select distinct id\n    order by price\n"
+)
 SIDES = "".join(
     f"table {name}:\n    from rows\n    select id, mood\n\n" for name in "ab"
 )
@@ -1769,6 +1775,13 @@ PLACES: tuple[tuple[tuple[str, ...], str, str, str, str | None], ...] = (
         "| the key, or the set operation |",
         "dev",
     ),
+    *(
+        (targets, REORDERED, word, "| the ORDER BY item |", "price")
+        for targets, word in (
+            (BOTH, "hidden_order_key_not_admitted"),
+            (("duckdb", "sqlite"), "order_key_not_admitted"),
+        )
+    ),
 )
 
 
@@ -1830,7 +1843,7 @@ def test_a_contract_mistake_is_named_beside_the_check_that_it_breaks(
     assert [(b["subject"]["detail"], at, len(b["related"])) for b, at in found] == [
         ("contract_fields_mismatch", declared, 1),
     ]
-    assert "the contract leaves out |" in detail_row("contract_fields_mismatch")
+    assert "left out or out of order |" in detail_row("contract_fields_mismatch")
 
     decimal = {"kind": CARRIERS["Decimal(9, 2)"][0][FAMILIES.index(target)]}
     found = refused(
@@ -1978,6 +1991,26 @@ def test_tables_that_keep_many_keys_compile_in_little_memory(
             field["representation"]["nullable"] = True
         item["contract"] = json.dumps(contract)
     assert compiles_in_seconds(tmp_path, item) < 400
+
+
+# A limit of the address space counts a whole stack: 512 MiB for the command, 32 for the
+# reader of pietto.toml. One that takes nearly all that is left leaves its thread no heap,
+# and the process ends without an exception, where less room is enough for the same call.
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux enforces RLIMIT_AS")
+@pytest.mark.parametrize("room", (24, 33, 560, 735, 900))
+def test_a_compile_ends_in_its_status_in_a_limited_address_space(
+    tmp_path: Path, room: int
+) -> None:
+    root, _ = project(tmp_path, "postgres")
+    call = f'print(compile_sql(".", **{single("postgres")!r}).status)'
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", cli_public.in_room(room, call)],
+        cwd=root,
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert (child.returncode, child.stdout, child.stderr) == (0, "VERIFIED\n", "")
 
 
 def test_a_real_child_process_prints_the_same_bytes(tmp_path: Path) -> None:

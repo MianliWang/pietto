@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use pietto_execution::execution::_access::PostgresAccess;
-use pietto_execution::execution::_relay::{RelayError, relay_live};
+use pietto_execution::execution::_relay::relay_live;
 use pietto_execution::execution::_saved::save;
 use pietto_execution::py::{Instance, Value};
 use pietto_jobs::_project::project_job_workspace::DEFAULT_BUDGET;
@@ -51,10 +51,6 @@ fn test_relay_requires_a_sink_before_opening_the_workspace() {
             supported(),
         )
         .map(|_| ())
-        .map_err(|error| match error {
-            RelayError::RequestRejected(rejected) => rejected,
-            RelayError::Raised(raised) => panic!("not a RequestRejected: {raised:?}"),
-        })
     };
     // Ruling Q2 (a): with a sink root the same request goes on past this check.
     assert_ne!(refusal(relay(&s("/not-opened"))).1, "sink_root_missing");
@@ -161,11 +157,7 @@ fn test_relay_runs_a_now_read_as_one_statement() {
             &Value::None,
             supported(),
         )
-        .map(|_| ())
-        .map_err(|error| match error {
-            RelayError::RequestRejected(rejected) => rejected,
-            RelayError::Raised(raised) => panic!("{id}: not a RequestRejected: {raised:?}"),
-        });
+        .map(|_| ());
         let (code, detail) = refusal(relayed);
         assert_eq!((code.as_str(), detail.as_str()), expected, "{id}");
         let saved = save(
@@ -243,10 +235,6 @@ fn relay_as(
         &Value::None,
         supported(),
     )
-    .map_err(|error| match error {
-        RelayError::RequestRejected(rejected) => rejected,
-        RelayError::Raised(raised) => panic!("not a RequestRejected: {raised:?}"),
-    })
 }
 
 /// A fresh public workspace (`DEFAULT_BUDGET`) and reference sink (`namespace="relay"`,
@@ -330,7 +318,7 @@ fn limits_of(batch_rows: i64) -> Value {
 
 /// `_controlled_postgres_source(monkeypatch, batches)` over `database`: each batch one fetch
 /// of `(id, label)` rows (pinned extras answered by the shell).
-fn control(database: &str, batches: &[&[(i64, &str)]]) {
+pub(super) fn control(database: &str, batches: &[&[(i64, &str)]]) {
     use pietto_results::_project::project_arrow_result::Value as Row;
     let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
     let row = |(id, label): &(i64, &str)| {
@@ -357,6 +345,8 @@ fn test_sink_mismatches_fail_before_live_source_work() {
         type_name: "object".to_owned(),
         repr: "<object object>".to_owned(),
     };
+    let past_every_float = pyvalue::PyStr::from(format!("1{}", "0".repeat(400)).as_str());
+    let past_every_float = pyvalue::PyInt::parse(&past_every_float).expect("an int");
     let cases = [
         (1, s(&format!("snk-{}", "0".repeat(32)))),
         (2, s("other")),
@@ -364,6 +354,7 @@ fn test_sink_mismatches_fail_before_live_source_work() {
         (4, s("wrong")),
         (5, int(DEFAULT_BUDGET + 1)),
         (6, int(0)),
+        (6, Value::Int(past_every_float)),
         (6, object),
     ];
     for (n, (field, value)) in cases.into_iter().enumerate() {
@@ -497,6 +488,64 @@ fn test_pending_relay_keeps_its_runtime_until_explicit_cleanup() {
     );
     cleanup.close().expect("cleanup.close");
     assert!(cleanup.closed());
+}
+
+/// A relay keeps its reply, with the handle of its cleanup, where the workspace cannot be read again
+/// after it.
+#[test]
+fn a_relay_outlives_a_workspace_that_cannot_be_read_after_it() {
+    use pietto_jobs::_project::project_job_workspace::{Number, open_workspace, read};
+    let query = example("table", "active_items", "");
+    let Some((workspace, sink)) = workspace_and_sink("relay-unread") else {
+        return;
+    };
+    let Value::Object(Instance::WorkspaceRef(held)) = &workspace else {
+        unreachable!("create_workspace gives a WorkspaceRef")
+    };
+    let away = format!("{}-away", held.root);
+    let database = format!("l5fp_jobs2_relay_unread_{}", std::process::id());
+    control(&database, &[&[(2, "two")]]);
+    let path = format!("{}/sink.sqlite", sink.root);
+    let admitted = pietto_drivers::in_process::admit(std::path::Path::new(&path)).expect("admit");
+    let lock = rusqlite::Connection::open(&path).expect("connect");
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("BEGIN IMMEDIATE");
+    let arguments = sink_arguments(&sink);
+    let reply = std::thread::scope(|scope| {
+        // The workspace goes while the relay waits its `busy_seconds` for the sink.
+        scope.spawn(|| {
+            let opened = open_workspace(&held.root, &held.identity, Number::Float(5.0));
+            let opened = opened.expect("open_workspace");
+            let sql = "SELECT count(*) FROM stream_issuance";
+            let issued = || {
+                read(&opened, |c| {
+                    Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)
+                })
+            };
+            let mut tries = 0..4000;
+            while tries.next().is_some() && issued().expect("read") == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            opened.close().expect("close");
+            std::fs::rename(&held.root, &away).expect("rename");
+        });
+        relay(
+            &workspace,
+            &query,
+            "postgres_rows",
+            &access_to(&database),
+            &premise(),
+            arguments.each_ref(),
+            &limits_of(1),
+        )
+    });
+    std::fs::rename(&away, &held.root).expect("rename back");
+    lock.execute_batch("ROLLBACK").expect("ROLLBACK");
+    drop((lock, admitted));
+    let reply = reply.expect("a reply");
+    assert!(reply.terminal.is_none() && reply.operation.is_none());
+    let cleanup = reply.cleanup.clone().expect("a pending cleanup");
+    cleanup.close().expect("cleanup.close");
 }
 
 /// A relay into a sink without room for a row ends with that, and says so again from the workspace.

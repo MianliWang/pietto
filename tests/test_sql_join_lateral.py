@@ -205,6 +205,182 @@ def test_a_mysql_join_tests_a_row_of_a_let_that_mysql_keeps_apart(
         assert emission_public.decode_public(raw) == document
 
 
+FIRST_AND_LAST = """table sales:
+    from lhs
+    select id, key
+table firsts:
+    let first:
+        capture s
+        from sales
+        where sales.key == s.key
+        select id
+        order by id
+        limit 1
+    let s = sales
+    from s
+    inner join rhs on rhs.id == s.id
+    where s.id == (scalar first.id)
+    select id = s.id, key = s.key
+table latest:
+    let last:
+        capture firsts
+        from rhs
+        where rhs.key == firsts.key
+        select last = id
+        order by id desc
+        limit 1
+    from firsts
+    left join lhs on lhs.id == firsts.id
+    inner join last on True
+    select id = lhs.id, last = last.last
+query result:
+"""
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+@pytest.mark.parametrize(
+    "read",
+    [
+        "    inner join firsts on firsts.id == latest.id\n",
+        "    let again = latest\n    inner join again on again.last == latest.id\n",
+    ],
+)
+def test_a_last_row_beside_a_relation_that_the_statement_stores_has_a_statement(
+    tmp_path: Path, target: str, policy: str, read: str
+) -> None:
+    """MySQL must not merge the LATERAL table of `latest` into the last JOIN. It ends in a LIMIT, which
+    it needs only beside that of `firsts`."""
+    body = f"{FIRST_AND_LAST}    from latest\n{read}    select latest.id, latest.last\n"
+    item = probe.join_witness(target, body, policy=policy)
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = json.loads(raw)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    latest = "FROM `p5` AS `t1` LIMIT 18446744073709551615)"
+    assert (latest in document["sql"]) == (target == "mysql")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+@pytest.mark.parametrize(
+    ("limit", "join", "column", "rows"),
+    [
+        (True, "inner join m1 on True", "lhs.id", True),
+        (True, "cross join m1", "lhs.id", True),
+        (True, "inner join m1 on m1.id > 1", "lhs.id", True),
+        (True, "left join m1 on True\n    where m1.id is not None", "lhs.id", True),
+        # Pietto ends this one in a LIMIT of its own.
+        (None, "left join m1 on True\n    where m1.v is not None", "lhs.id", True),
+        (True, "left join m1 on True", "lhs.id", False),
+        (True, "left join m1 on True\n    where m1.id is None", "lhs.id", False),
+        # No index has a column of the `let`, and MySQL merges one without a LIMIT.
+        (True, "inner join m1 on True", "m1.id", False),
+        (False, "inner join m1 on True", "lhs.id", False),
+    ],
+)
+def test_mysql_looks_up_no_extreme_that_a_let_can_drop(
+    tmp_path: Path,
+    target: str,
+    policy: str,
+    limit: bool | None,
+    join: str,
+    column: str,
+    rows: bool,
+) -> None:
+    """MySQL took the greatest `lhs.id` from an index, also where the `let` has no row for it."""
+    let = TOP_K if limit else LET
+    if limit is None:
+        let = LET.replace(
+            "            id\n            v = rhs.key\n", "            v = lhs.key\n"
+        )
+    body = f"{let}    let m1 = m\n    {join}\n    select:\n        a = max({column})\n        n = count()\n"
+    item = probe.join_witness(target, body, policy=policy)
+    _, raw = probe.compile_case(
+        tmp_path, item["source"], item["contract"], item["policy"]
+    )
+    document = emission_public.decode_public(raw)
+    assert document["status"] == "VERIFIED", document
+    assert ("MAX(COALESCE(" in document["sql"]) == (target == "mysql" and rows)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("order", ("", "        order by id\n"))
+@pytest.mark.parametrize(
+    ("value", "on", "preserved", "bound"),
+    [
+        ("lhs.key + 1", "m1.v == m1.w", "`m0`.", None),
+        ("lhs.key + 1", "m1.v == m1.w and m1.w > 2", "`m0`.", None),
+        ("coalesce(lhs.key, 7)", "m1.w == m1.v", "`m0`.", "`m0`."),
+        ("lhs.key", "same_value(m1.v, m1.w)", "`m0`.", "`m0`."),
+        ("lhs.key", "not m1.v != m1.w + 1", "`m0`.", "`m0`."),
+        ("lhs.key", "m1.v in (m1.w + 1,) and m1.id > 1", "`m0`.", "`m0`."),
+        # MySQL is right for two fields of one type, for another test and without a column of the `let`.
+        ("lhs.key", "m1.v == m1.w", "", ""),
+        ("lhs.key + 1", "m1.v < m1.w", "", ""),
+        ("lhs.key + 1", "m1.w == 3", "", ""),
+        ("lhs.key + 1", "m1.v == m1.w or m1.id > 3", "", ""),
+    ],
+)
+def test_mysql_compares_a_captured_value_itself_under_a_left_join(
+    tmp_path: Path,
+    target: str,
+    order: str,
+    value: str,
+    on: str,
+    preserved: str,
+    bound: str | None,
+) -> None:
+    """MySQL merges the `let` and takes its column `w`, a value of `lhs` alone, for NULL once a row of
+    `lhs` had no match. The ON names the value itself, or the `let` is stored where that holds a
+    `?`, which stands once."""
+    columns = f"            v = rhs.key\n            w = {value}\n{order}"
+    body = LET.replace("            v = rhs.key\n", columns)
+    body += f"    let m1 = m\n    left join m1 on {on}\n    select:\n        a = lhs.id\n        b = m1.id\n"
+    for policy, written in (
+        ("preserve_literals", preserved),
+        ("bind_safe_literals", bound),
+    ):
+        item = probe.join_witness(target, body, policy=policy)
+        _, raw = probe.compile_case(
+            tmp_path / policy, item["source"], item["contract"], item["policy"]
+        )
+        document = emission_public.decode_public(raw)
+        assert document["status"] == "VERIFIED", document
+        test = document["sql"].rsplit(" ON ", 1)[1].split(" SELECT ", 1)[0]
+        mysql = target == "mysql"
+        assert ("`m0`." in test) == (mysql and bool(written)), document["sql"]
+        assert document["sql"].count(EVERY_ROW) == (mysql and written is None)
+
+
+@pytest.mark.parametrize(
+    ("captured", "own", "itself"),
+    [
+        ("my_char", "my_varchar", True),
+        ("my_varchar", "my_char", True),
+        ("my_varchar", "my_varchar", False),
+        ("my_char", "my_char", False),
+    ],
+)
+def test_mysql_compares_a_captured_char_itself_beside_a_varchar(
+    tmp_path: Path, captured: str, own: str, itself: bool
+) -> None:
+    """The two hold the same texts, but MySQL reads only fields of one type as they are."""
+    columns = "            v = rhs.label\n            w = lhs.label\n"
+    body = LET.replace("            v = rhs.key\n", columns)
+    body += "    let m1 = m\n    left join m1 on m1.v == m1.w\n    select:\n        a = lhs.id\n        b = m1.id\n"
+    item = probe.labelled_join_witness("mysql", body)
+    contract = json.loads(item["contract"])
+    for source, kind in zip(contract["sources"], (captured, own), strict=True):
+        source["fields"][2]["representation"]["storage"] = {"kind": kind, "length": 64}
+    _, raw = probe.compile_case(tmp_path, item["source"], json.dumps(contract))
+    document = json.loads(raw)
+    assert document["status"] == "VERIFIED", document
+    test = document["sql"].rsplit(" ON ", 1)[1].split(" SELECT ", 1)[0]
+    assert ("`m0`." in test) == itself, document["sql"]
+
+
 # MySQL fills the table of `m` again for each row before it: a LATERAL let with a limit.
 _FIRST = TOP_K.partition("    from lhs\n")[0].removeprefix("query result:\n")
 _JOIN_M = "    let m1 = m\n    left join m1 on True\n"

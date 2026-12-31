@@ -342,7 +342,7 @@ fn refused(name: &str, dependencies: &str, packages: &[&Package], expected: &str
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Records each directory the run makes: the seam fires after every `mkdirat`.
+/// Records each directory and file the run makes: the seam fires after every one.
 fn recorder() -> Rc<RefCell<Vec<String>>> {
     let made = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&made);
@@ -1184,8 +1184,8 @@ fn an_interrupt_between_packages_or_before_the_lines_removes_what_the_run_create
     project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
     let before = listing(&dir);
     let streams = streams(&dir, &[&a, &b]);
-    // Polls: a's turn, a's location, b's turn, b's location, then once after the run-end load.
-    for stop in [3, 5] {
+    // Polls: a's turn, a's location, b's turn, b's location, then before and after the run-end load.
+    for stop in [3, 5, 6] {
         let polls = Cell::new(0);
         let interrupted = || {
             polls.set(polls.get() + 1);
@@ -1202,7 +1202,30 @@ fn an_interrupt_between_packages_or_before_the_lines_removes_what_the_run_create
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The last poll follows the run-end load: a fifth poll that removes a placed module and answers
+/// A package of many modules is left between two of them, not only after the last one.
+#[test]
+fn an_interrupt_within_a_large_package_removes_what_the_run_created() {
+    let dir = scratch("interrupt-within");
+    let modules: Vec<String> = (0..200).map(|n| format!("f{n:03}/m.pietto")).collect();
+    let assets: Vec<(&str, &str)> = modules.iter().map(|path| (path.as_str(), "")).collect();
+    let a = package("a", &assets, "");
+    project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+    let before = listing(&dir);
+    let streams = streams(&dir, &[&a]);
+    let written = |module: &str| dir.join("vendor/a").join(module).exists();
+    let interrupted = || {
+        assert!(!written(&modules[199]), "every module is written");
+        written(&modules[0])
+    };
+    assert_eq!(
+        fetch_with(&dir, &[streams.to_str().unwrap()], &interrupted, LIMITS),
+        (2, String::new(), String::new())
+    );
+    assert_eq!(listing(&dir), before);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The last poll follows the run-end load: a sixth poll that removes a placed module and answers
 /// false leaves the load's verdict, and the lines, as they were.
 #[test]
 fn the_last_poll_follows_the_run_end_load() {
@@ -1214,7 +1237,7 @@ fn the_last_poll_follows_the_run_end_load() {
     let polls = Cell::new(0);
     let interrupted = || {
         polls.set(polls.get() + 1);
-        if polls.get() == 5 {
+        if polls.get() == 6 {
             fs::remove_file(&module).unwrap();
         }
         false
@@ -1231,30 +1254,75 @@ fn the_last_poll_follows_the_run_end_load() {
             String::new()
         )
     );
-    assert_eq!(polls.get(), 5);
+    assert_eq!(polls.get(), 6);
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The descriptors a run holds do not grow with its packages: this test binary, run again with
-/// only [`many_packages_under_a_low_descriptor_limit`] and a soft `RLIMIT_NOFILE` of 64 (the
-/// child's own; this process's limits stay as they are), places 100 packages.
-#[test]
-fn a_run_holds_descriptors_independent_of_its_packages() {
+/// This test binary, run again with only the ignored `test` and a soft `limit` of `ulimit` (the
+/// child's own; this process's limits stay as they are), passes.
+fn passes_under(limit: &str, test: &str) {
     let child = std::process::Command::new("sh")
-        .args(["-c", "ulimit -S -n 64 && exec \"$0\" \"$@\""])
+        .arg("-c")
+        .arg(format!("ulimit -S {limit} && exec \"$0\" \"$@\""))
         .arg(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "tests::many_packages_under_a_low_descriptor_limit",
-            "--ignored",
-            "--quiet",
-            "--test-threads=1",
-        ])
+        .args(["--exact", test, "--ignored", "--quiet", "--test-threads=1"])
         .output()
         .unwrap();
     let report = String::from_utf8_lossy(&child.stdout);
     assert!(child.status.success(), "{}", report);
     assert!(report.contains("1 passed"), "{report}");
+}
+
+/// The descriptors a run holds do not grow with its packages: it places 100 of them with 64.
+#[test]
+fn a_run_holds_descriptors_independent_of_its_packages() {
+    passes_under("-n 64", "tests::many_packages_under_a_low_descriptor_limit");
+}
+
+/// What a run records of each directory does not grow with the path above the package: 23,000 of
+/// them below 3,500 bytes of names fit into 60 MB, where a copy of that path for each takes 80 MB.
+#[cfg(target_os = "linux")] // Linux enforces RLIMIT_DATA
+#[test]
+fn a_run_keeps_a_long_path_above_a_package_once() {
+    passes_under(
+        "-d 60000",
+        "tests::a_wide_package_below_long_names_under_a_low_memory_limit",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a child process with a low memory limit, spawned by a parent test"]
+fn a_wide_package_below_long_names_under_a_low_memory_limit() {
+    let dir = scratch("memory");
+    let folders = "/d".repeat(44);
+    let modules: Vec<String> = (0..512).map(|n| format!("{n}{folders}/m.pietto")).collect();
+    let assets: Vec<(&str, &str)> = modules.iter().map(|path| (path.as_str(), "")).collect();
+    let a = package("a", &assets, "");
+    let above = vec!["n".repeat(250); 14].join("/");
+    project(
+        &dir,
+        &dependency("a", &pin(&a.stream), &format!("../{above}/a")),
+    );
+    let before = listing(&dir);
+    let streams = streams(&dir, &[&a]);
+    let made = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&made);
+    AT.set(Some(Box::new(move |_: &str| seen.set(seen.get() + 1))));
+    // Polls: the package's turn, its location, then one for each 64 modules. The last of them comes
+    // before the 512th module, so no load is needed.
+    let polls = Cell::new(0);
+    let interrupted = || {
+        polls.set(polls.get() + 1);
+        polls.get() == 10
+    };
+    let outcome = fetch_with(&dir, &[streams.to_str().unwrap()], &interrupted, LIMITS);
+    AT.set(None);
+    assert_eq!(outcome, (2, String::new(), String::new()));
+    // The package's directory with those above it, its manifest, and 45 folders for each module.
+    assert_eq!(made.get(), 15 + 1 + 511 * 46);
+    assert_eq!(listing(&dir), before);
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -1343,12 +1411,9 @@ fn a_mount_swapped_for_a_link_mid_write_creates_nothing_outside_the_root() {
         (
             2,
             String::new(),
-            "pietto fetch: error: fetch_destination: Path vendor/a changed while fetch wrote it.\n\
-             pietto fetch: error: fetch_destination: Fetch could not remove vendor/a, which it \
-             created; remove it by hand.\n\
-             pietto fetch: error: fetch_destination: Fetch could not remove vendor, which it \
-             created; remove it by hand.\n"
+            "pietto fetch: error: fetch_destination: Path vendor/a changed while fetch wrote it.\n"
                 .to_owned()
+                + &left(&["vendor/a", "vendor"])
         )
     );
     assert!(listing(&outside).is_empty(), "nothing outside the root");
@@ -1409,14 +1474,9 @@ fn cleanup_leaves_and_names_an_entry_that_is_no_longer_its_own() {
                 2,
                 String::new(),
                 "pietto fetch: error: fetch_location: No --from location and no source holds the \
-                 pinned stream of acme/c@1.0.0.\n\
-                 pietto fetch: error: fetch_destination: Fetch could not remove vendor/a/a.pietto, \
-                 which it created; remove it by hand.\n\
-                 pietto fetch: error: fetch_destination: Fetch could not remove vendor/a, which it \
-                 created; remove it by hand.\n\
-                 pietto fetch: error: fetch_destination: Fetch could not remove vendor, which it \
-                 created; remove it by hand.\n"
+                 pinned stream of acme/c@1.0.0.\n"
                     .to_owned()
+                    + &left(&["vendor/a/a.pietto", "vendor/a", "vendor"])
             ),
             "{replacement}"
         );
@@ -1424,6 +1484,97 @@ fn cleanup_leaves_and_names_an_entry_that_is_no_longer_its_own() {
         assert_eq!(left.is_symlink(), replacement == "link");
         fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// What another writer puts into a file of this run, or into a new file at its name, which some
+/// file systems give the old one's inode number, is not this run's to remove: right after the
+/// run wrote it as well as later. Later that shows even where the size and the time are the same.
+#[test]
+fn cleanup_leaves_and_names_a_file_that_was_written_later() {
+    for (moment, again, same_size) in [
+        ("vendor/a/a.pietto", false, false),
+        ("vendor/a/a.pietto", true, false),
+        ("vendor/a/deps", false, false),
+        ("vendor/a/deps", true, false),
+        ("vendor/a/deps", false, true),
+        ("vendor/a/deps", true, true),
+    ] {
+        let case = format!("{moment} {again} {same_size}");
+        let dir = scratch("cleanup-later");
+        let (a, b) = chain();
+        let c = package("c", &[("c.pietto", "")], "");
+        let entries = format!(
+            "{}{}",
+            dependency("a", &pin(&a.stream), "../vendor/a"),
+            dependency("c", &pin(&c.stream), "../vendor/c")
+        );
+        project(&dir, &entries);
+        // c's stream is in no location: TL1 once a and b are placed.
+        let streams = streams(&dir, &[&a, &b]);
+        let file = dir.join("vendor/a/a.pietto");
+        let size = if same_size { a.assets[0].1.len() } else { 7 };
+        let (theirs, text) = (file.clone(), "#".repeat(size));
+        let written = text.clone();
+        AT.set(Some(Box::new(move |path: &str| {
+            if path == moment {
+                let time = fs::metadata(&theirs).unwrap().modified().unwrap();
+                // Some kernels advance the times of files only every few milliseconds.
+                std::thread::sleep(Duration::from_millis(50));
+                if again {
+                    fs::remove_file(&theirs).unwrap();
+                }
+                fs::write(&theirs, &written).unwrap();
+                let file = fs::File::options().write(true).open(&theirs).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        })));
+        let (code, _, stderr) = fetch(&dir, &[&streams]);
+        AT.set(None);
+        assert_eq!(code, 2, "{case}");
+        assert_eq!(
+            named_left(&stderr),
+            ["vendor/a/a.pietto", "vendor/a", "vendor"],
+            "{case}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), text, "{case}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// What is still as the run made it, and cannot be removed, holds nothing of anyone else: TD6.
+#[test]
+fn cleanup_names_an_entry_of_its_own_that_it_cannot_remove() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("cleanup-denied");
+    let (a, _) = chain();
+    project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+    // b's stream is in no location: TL1 once a is placed.
+    let streams = streams(&dir, &[&a]);
+    let vendor = dir.join("vendor");
+    let closed = vendor.clone();
+    AT.set(Some(Box::new(move |path: &str| {
+        if path == "vendor/a/a.pietto" {
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    })));
+    let outcome = fetch(&dir, &[&streams]);
+    AT.set(None);
+    fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        outcome,
+        (
+            2,
+            String::new(),
+            "pietto fetch: error: fetch_location: No --from location and no source holds the \
+             pinned stream of acme/b@1.0.0.\n\
+             pietto fetch: error: fetch_destination: Fetch could not remove vendor/a, which it \
+             created; remove it by hand.\n"
+                .to_owned()
+                + &left(&["vendor"])
+        )
+    );
+    assert_eq!(listing(&vendor), ["a"]);
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A file that another writer puts at a module's name before fetch creates it (a hard link to
@@ -1451,12 +1602,9 @@ fn a_file_planted_at_a_modules_name_is_never_written_through() {
             2,
             String::new(),
             "pietto fetch: error: fetch_destination: Path vendor/a/a.pietto changed while fetch \
-             wrote it.\n\
-             pietto fetch: error: fetch_destination: Fetch could not remove vendor/a, which it \
-             created; remove it by hand.\n\
-             pietto fetch: error: fetch_destination: Fetch could not remove vendor, which it \
-             created; remove it by hand.\n"
+             wrote it.\n"
                 .to_owned()
+                + &left(&["vendor/a", "vendor"])
         )
     );
     fs::remove_dir_all(&dir).unwrap();
@@ -1496,13 +1644,12 @@ fn a_made_folder_swapped_before_its_next_module_is_never_written_through() {
         })));
         let outcome = fetch(&dir, &[&streams]);
         AT.set(None);
-        // Cleanup cannot reach x through a link, so TD6 names it; beneath the other writer's
+        // Cleanup cannot reach x through a link, so it is named; beneath the other writer's
         // directory nothing is at x's path, so nothing names it. Either way x stays aside.
         let x = if replacement != "directory" {
-            "pietto fetch: error: fetch_destination: Fetch could not remove vendor/n/f/x.pietto, \
-             which it created; remove it by hand.\n"
+            left(&["vendor/n/f/x.pietto"])
         } else {
-            ""
+            String::new()
         };
         assert_eq!(
             outcome,
@@ -1512,24 +1659,19 @@ fn a_made_folder_swapped_before_its_next_module_is_never_written_through() {
                 format!(
                     "pietto fetch: error: fetch_destination: Path vendor/n/f changed while fetch \
                      wrote it.\n\
-                     {x}\
-                     pietto fetch: error: fetch_destination: Fetch could not remove vendor/n/f, \
-                     which it created; remove it by hand.\n\
-                     pietto fetch: error: fetch_destination: Fetch could not remove vendor/n, \
-                     which it created; remove it by hand.\n\
-                     pietto fetch: error: fetch_destination: Fetch could not remove vendor, \
-                     which it created; remove it by hand.\n"
+                     {x}{}",
+                    left(&["vendor/n/f", "vendor/n", "vendor"])
                 )
             ),
             "{replacement}"
         );
-        let mut left = vec!["n", "n/aside", "n/aside/x.pietto", "n/f"];
+        let mut stays = vec!["n", "n/aside", "n/aside/x.pietto", "n/f"];
         if replacement == "directory" {
-            left.push("n/f/theirs.txt");
+            stays.push("n/f/theirs.txt");
             let theirs = fs::read_to_string(dir.join("vendor/n/f/theirs.txt")).unwrap();
             assert_eq!(theirs, "theirs");
         }
-        assert_eq!(listing(&dir.join("vendor")), left, "{replacement}");
+        assert_eq!(listing(&dir.join("vendor")), stays, "{replacement}");
         assert!(
             listing(&outside).is_empty(),
             "{replacement}: nothing outside the root"
@@ -1539,23 +1681,30 @@ fn a_made_folder_swapped_before_its_next_module_is_never_written_through() {
     }
 }
 
-/// The paths that TD6 names in `stderr`, in order.
-fn not_removed(stderr: &str) -> Vec<&str> {
+const LEFT: [&str; 2] = [
+    "pietto fetch: error: fetch_destination: Fetch left ",
+    ", which another program may have changed; look at it before you remove it.\n",
+];
+
+/// The lines of a cleanup that leaves `paths`, where another program's bytes can be.
+fn left(paths: &[&str]) -> String {
+    paths.iter().map(|&path| LEFT.join(path)).collect()
+}
+
+/// The paths that such lines in `stderr` name, in order.
+fn named_left(stderr: &str) -> Vec<&str> {
     stderr
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("pietto fetch: error: fetch_destination: Fetch could not remove ")
-        })
-        .map(|rest| rest.split_once(", which it created").unwrap().0)
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_prefix(LEFT[0])?.strip_suffix(LEFT[1]))
         .collect()
 }
 
 /// A directory the run made above b's mount (`vendor/a/deps`), moved away by another writer
-/// before b's last module is written, with nothing, a link out of the root, a file or a
-/// directory of the writer's own left at its name. The loader refuses the project and nothing
-/// outside the root changes. What the run made beneath the moved directory stays where it went;
-/// TD6 names it, by the paths the run created it at, only where a link or a file on the way keeps
-/// cleanup from reaching those paths.
+/// before b's last module is written, with nothing, a link out of the root or to where it went, a
+/// file or a directory of the writer's own left at its name. The loader refuses the project and
+/// nothing outside the root changes. What the run made beneath the moved directory stays where it
+/// went; it is named, by the paths the run created it at, only where a link or a file on the way
+/// keeps cleanup from reaching those paths.
 #[test]
 fn entries_another_writer_moves_stay_where_they_went() {
     let beneath = [
@@ -1570,6 +1719,7 @@ fn entries_another_writer_moves_stay_where_they_went() {
     for (replacement, named) in [
         ("nothing", Vec::new()),
         ("link", unreachable.clone()),
+        ("own-link", unreachable.clone()),
         ("file", unreachable.clone()),
         ("directory", above.to_vec()),
     ] {
@@ -1586,6 +1736,7 @@ fn entries_another_writer_moves_stay_where_they_went() {
                 fs::rename(&deps, root.join("aside")).unwrap();
                 match replacement {
                     "link" => std::os::unix::fs::symlink(&target, &deps).unwrap(),
+                    "own-link" => std::os::unix::fs::symlink("../../aside", &deps).unwrap(),
                     "file" => fs::write(&deps, "theirs").unwrap(),
                     "directory" => fs::create_dir(&deps).unwrap(),
                     _ => {}
@@ -1599,7 +1750,7 @@ fn entries_another_writer_moves_stay_where_they_went() {
             stderr.starts_with("project error: "),
             "{replacement}: {stderr}"
         );
-        assert_eq!(not_removed(&stderr), named, "{replacement}");
+        assert_eq!(named_left(&stderr), named, "{replacement}");
         assert_eq!(
             listing(&dir.join("aside")),
             [
@@ -2097,5 +2248,101 @@ fn the_ca_file_is_read_at_run_start_before_the_project() {
             )
         );
     }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nothing that fetch creates lies deeper than 64 names. A manifest of 1 MB can name one module, or
+/// one dependency's directory, below 500,000 others: they are refused before their number costs.
+#[test]
+fn a_path_of_more_than_64_names_is_refused() {
+    let b = package("b", &[("b.pietto", "")], "");
+    for module in [true, false] {
+        // `vendor/a`, the folders and the file make 64, 65 and many more names.
+        for folders in [61, 62, 500_000] {
+            let deep = vec!["d"; folders].join("/");
+            let (name, a) = if module {
+                let path = format!("{deep}/a.pietto");
+                ("a", package("a", &[(&path, "")], ""))
+            } else {
+                let declared = dependency("b", &pin(&b.stream), &deep);
+                ("b", package("a", &[("a.pietto", "")], &declared))
+            };
+            let dir = scratch(&format!("deep-{module}-{folders}"));
+            project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+            let before = listing(&dir);
+            let (code, _, stderr) = fetch(&dir, &[&streams(&dir, &[&a, &b])]);
+            let path = format!("vendor/a/{deep}/{name}.pietto");
+            if folders == 61 {
+                assert_eq!((code, stderr.as_str()), (0, ""));
+                assert!(dir.join(path).is_file());
+            } else {
+                let names: Vec<&str> = path.split('/').take(65).collect();
+                let expected = format!(
+                    "pietto fetch: error: fetch_destination: Path {} of acme/{name}@1.0.0 has a \
+                     name that fetch does not create: a place deeper than 64 names.\n",
+                    names.join("/")
+                );
+                assert_eq!((code, stderr), (2, expected));
+                assert_eq!(listing(&dir), before);
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// No load could open a path of 4096 bytes: it is refused before anything is created, although
+/// each of its names is short enough.
+#[test]
+fn a_path_that_no_load_can_open_is_refused() {
+    for (folders, placed) in [(3, true), (17, false)] {
+        let dir = scratch(&format!("long-path-{folders}"));
+        let long = vec!["d".repeat(250); folders].join("/");
+        let path = format!("{long}/a.pietto");
+        let a = package("a", &[(&path, "")], "");
+        project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+        let before = listing(&dir);
+        let streams = streams(&dir, &[&a]);
+        let made = recorder();
+        let (code, _, stderr) = fetch(&dir, &[&streams]);
+        AT.set(None);
+        if placed {
+            assert_eq!((code, stderr.as_str()), (0, ""));
+            assert!(dir.join("vendor/a").join(path).is_file());
+        } else {
+            let expected = format!(
+                "pietto fetch: error: fetch_destination: Path vendor/a/{long} could not be \
+                 created.\n"
+            );
+            assert_eq!((code, stderr), (2, expected));
+            assert!(made.borrow().is_empty());
+            assert_eq!(listing(&dir), before);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A project of `schema_version = 3` can declare packages, so a run that places none is no success:
+/// it ends as `check --project` does.
+#[test]
+fn a_schema_3_project_is_refused_as_check_refuses_it() {
+    let dir = scratch("schema-3");
+    let (a, _) = chain();
+    project(&dir, &dependency("a", &pin(&a.stream), "../vendor/a"));
+    let config = dir.join("pietto.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let text = text.replace("schema_version = 4", "schema_version = 3");
+    fs::write(&config, text.replace("\n[capability_environment]\n", "")).unwrap();
+    let before = listing(&dir);
+    let project = PyStr::from(dir.to_str().unwrap());
+    let (_, _, checked) =
+        cli::capture(|| cli::_run_project_check(&project, cli::_FORMAT_TEXT, &[]));
+    let checked = String::from_utf8(checked).unwrap();
+    assert!(checked.starts_with("project error: config_schema: "));
+    assert!(checked.ends_with(" once converted to schema_version 4. (path: pietto.toml)\n"));
+    assert_eq!(
+        fetch(&dir, &[&streams(&dir, &[&a])]),
+        (2, String::new(), checked)
+    );
+    assert_eq!(listing(&dir), before);
     fs::remove_dir_all(&dir).unwrap();
 }

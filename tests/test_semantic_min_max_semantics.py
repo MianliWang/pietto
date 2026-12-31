@@ -294,7 +294,7 @@ _TEXT_EXTREMUM = (
                     13,
                     # `first` reads a field, and `w` is computed.
                     f"Aggregate function min {_TEXT_EXTREMUM}; write "
-                    "`first(x, order by x, ...)` (not on MySQL); the order has to end in a unique key",
+                    "`first(..., order by ..., ...)` (not on MySQL); the order has to end in a unique key",
                 )
             ],
             id="computed_unsupported_type",

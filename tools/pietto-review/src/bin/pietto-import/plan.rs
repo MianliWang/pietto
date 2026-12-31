@@ -3,7 +3,7 @@
 mod columns;
 pub(super) mod federation;
 use super::{R, digest, effects, evidence, read_json};
-use pietto_import::parse::parsed;
+use pietto_import::parse::{parsed, unmarked};
 use serde_json::{Map, Value, json};
 use sqlparser::ast::Statement;
 use std::{collections::BTreeSet, path::Path};
@@ -62,7 +62,8 @@ fn side() -> Value {
     value
 }
 
-fn template(sql: &str, dialect: &str) -> R<Value> {
+fn template(file: &str, dialect: &str) -> R<Value> {
+    let sql = unmarked(file);
     parsed(sql, dialect, |statements| {
         let [stmt @ Statement::Query(q)] = statements else {
             return Err("plan_query");
@@ -82,7 +83,7 @@ fn template(sql: &str, dialect: &str) -> R<Value> {
             })
             .collect();
         Ok(
-            json!({"format":"pietto-review-plan-v1","sql_sha256":digest(sql),
+            json!({"format":"pietto-review-plan-v1","sql_sha256":digest(file),
             "dialect":dialect,"common_snapshot":null,"executor":null,"inputs":rows}),
         )
     })
@@ -402,6 +403,12 @@ mod tests {
             ),
             ("sqlite", "SELECT id, 1 FROM main.ledger", json!(["id"])),
             ("mysql", "SELECT id, FALSE FROM app.ledger", json!(["id"])),
+            // Behind a dot DELETE is a column, and QUICK is its label.
+            (
+                "mysql",
+                "SELECT l.delete quick FROM app.ledger l",
+                json!(["delete"]),
+            ),
             (
                 "mysql",
                 "SELECT l.utc_date FROM app.ledger l",
@@ -416,6 +423,15 @@ mod tests {
             let expected = template(query, dialect).unwrap();
             assert_eq!(expected["inputs"][0]["references"], references, "{query}");
         }
+        // DuckDB filters by a column that the parser leaves in the comment.
+        let hidden = "SELECT qty FROM app.ledger -- all\rWHERE secret = 1";
+        let refused = template(hidden, "duckdb").unwrap_err();
+        assert_eq!(refused, "sql_conditional_comment");
+        let expected = template(&hidden.replace('\r', "\r\n"), "duckdb").unwrap();
+        assert_eq!(
+            expected["inputs"][0]["references"],
+            json!(["secret", "qty"])
+        );
     }
 
     #[test]

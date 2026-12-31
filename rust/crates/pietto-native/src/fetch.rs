@@ -63,15 +63,16 @@ pub(crate) fn interruptible<T: Send>(
 }
 
 /// Runs a request [`interruptible`], with the system resolver, and returns its exit code and
-/// writes. The walk checks signals between packages, between location reads, at least once a
-/// second while a GET waits on the network, and before the lines print (as `serve_lsp`'s server
-/// does); after an exception the run removes what it created and the exception propagates
-/// uncaught, as for `pietto lsp`. A signal after the last check leaves what the run did in place,
-/// and it raises once this returns, before `cli.py`'s `_main` replays anything. So the run's own
-/// writes (TD6 lines, or the report) go to `sys.stderr` and `sys.stdout` here, and only those that
-/// fail are returned for `_main`, which names the failure. A signal that cuts a waiting write short
-/// raises from it: that is no failed write, and ends the run with what the stream took.
-/// An interrupted run drops them: a failing write never replaces the interrupt.
+/// writes. The walk checks signals between packages, among the modules of a large one, between
+/// location reads, at least once a second while a GET waits on the network, and before the lines
+/// print (as `serve_lsp`'s server does); after an exception the run removes what it created and
+/// the exception propagates uncaught, as for `pietto lsp`. A signal after the last check leaves
+/// what the run did in place, and it raises once this returns, before `cli.py`'s `_main` replays
+/// anything. So the run's own writes (what cleanup names, or the report) go to `sys.stderr` and
+/// `sys.stdout` here, and only those that fail are returned for `_main`, which names the failure.
+/// A signal that cuts a waiting write short raises from it: that is no failed write, and ends the
+/// run with what the stream took. An interrupted run drops them: a failing write never replaces
+/// the interrupt.
 fn detached(
     py: Python<'_>,
     command: impl FnOnce(&dyn Fn() -> bool, &pietto_fetch::Resolve) -> (i64, Vec<Chunk>) + Send,

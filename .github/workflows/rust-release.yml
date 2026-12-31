@@ -5,8 +5,9 @@
 # that set on each platform's interpreters. The wheels and SHA256SUMS stay run artifacts: nothing
 # here signs, attests or uploads them anywhere else, and the token is read-only. Actions are
 # pinned by commit SHA to ci.yml's pins, with no cache (pinned actions and generated artifacts are
-# trust boundaries); the manylinux_2_28 images are pinned by digest, Rust by rustup-init's sha256
-# and maturin and delocate by hash.
+# trust boundaries); the manylinux_2_28 images are pinned by digest, maturin and delocate by hash and,
+# on Linux, Rust by rustup-init's sha256. macOS and Windows take the same Rust release through the
+# runner image's rustup.
 name: Release wheels
 
 on:

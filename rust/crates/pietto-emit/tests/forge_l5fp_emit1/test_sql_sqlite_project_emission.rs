@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use pietto_ast::ast_nodes::LiteralValue;
 use pietto_emit::_project::project_sql_emission_cli::{POLICIES, emit_project, serialize_emission};
 use pietto_emit::_project::project_sqlite_emission::{
-    SQLiteArtifact, SQLiteEmission, verify_artifact,
+    _holds, SQLiteArtifact, SQLiteEmission, verify_artifact,
 };
 use pietto_emit::_project::project_sqlite_sql::SQLiteExpression as E;
 use pietto_emit::_project::project_sqlite_sql::*;
@@ -51,6 +51,9 @@ fn emitted_with(function: &str, query: Option<&str>) -> Arc<SQLiteEmission> {
         let Key::Str(name) = name else { panic!("name") };
         let name = name.as_str().expect("UTF-8");
         let mut content = text(body);
+        if name == "contract.json" {
+            content = crate::sqlite_emission::current_contract(&content);
+        }
         if name == "main.pietto"
             && let Some(query) = query
         {
@@ -246,6 +249,7 @@ fn test_the_sql_ast_writes_no_comment_and_the_minimum_once() {
     let select = SQLiteSelect {
         float_keys: Default::default(),
         known: Default::default(),
+        texts: Default::default(),
         unique: Default::default(),
         float_picks: Default::default(),
         qualify: None,
@@ -656,6 +660,43 @@ fn distinct_and_membership_are_bound_to_the_verified_plan() {
     }
 }
 
+/// A query computes a value that only a branch of a later one asks for behind a copy of its test. The
+/// rules hold only if the copy knows the same texts of its input, which its SQL compares by their bytes.
+#[test]
+fn the_rules_keep_the_texts_of_a_copied_subquery() {
+    let query = "query result:\n    from fees\n    select id, own = fee if any(o.note == fees.note or o.id == fees.amount for o in orders) else None\n\ntable fees:\n    from orders\n    select id, amount, note, fee = amount * 1000\n";
+    let outcome = emitted_with("test_the_verifier_refuses_a_changed_artifact", Some(query));
+    let artifact = outcome.artifact.as_ref().expect("artifact");
+    let holds = |ast: &SQLiteSelect| {
+        let plan = artifact.plan().expect("a plan");
+        matches!(
+            _holds(&artifact.arena, ast, plan, &artifact.contract),
+            Ok(true)
+        )
+    };
+    let mut ast = (*artifact.ast).clone();
+    assert!(holds(&ast));
+    let copy = &mut ast.relations[0].select;
+    assert_eq!(copy.nested.len(), 1);
+    assert!(copy.texts.remove(&(1, 2)), "{:?}", copy.texts);
+    assert!(!holds(&ast));
+}
+
+/// SQLite 3.53.2 writes the constant of `x = 'c'` into `LOWER(x)`, and can then read that from an index
+/// before it has found the row. The verifier refuses that form of the constant.
+#[test]
+fn the_verifier_keeps_a_constant_apart_from_a_call() {
+    let query = "query result:\n    from orders\n    let late = orders\n    cross join late\n    where late.note == \"c\" and lower(late.note) == orders.note\n    select a = orders.id, b = late.id\n";
+    let outcome = emitted_with("test_the_verifier_refuses_a_changed_artifact", Some(query));
+    let artifact = outcome.artifact.as_ref().expect("artifact");
+    assert!(verify_artifact(artifact));
+    let changed = artifact_with(artifact, |a| {
+        let (apart, carried) = (b"` COLLATE BINARY = 'c'", b"` = 'c' COLLATE BINARY");
+        a.sql = replaced(&a.sql, apart, carried);
+    });
+    assert!(!verify_artifact(&changed));
+}
+
 /// A checked `Float` value has its own name in the tree. The verifier refuses the plain name, which
 /// writes no check, and another operator, and the rules keep the operands and the frame.
 #[test]
@@ -738,6 +779,7 @@ fn the_ast_rules_keep_a_having_to_the_ranks_of_the_results() {
     let select = |having: SQLiteExpression| SQLiteSelect {
         float_keys: Default::default(),
         known: Default::default(),
+        texts: Default::default(),
         unique: Default::default(),
         float_picks: Default::default(),
         qualify: None,
@@ -828,6 +870,7 @@ fn test_the_ast_rules_keep_each_subquery_to_its_nested_input() {
     let select = SQLiteSelect {
         float_keys: Default::default(),
         known: Default::default(),
+        texts: Default::default(),
         unique: Default::default(),
         float_picks: Default::default(),
         qualify: None,
@@ -1008,6 +1051,7 @@ fn test_the_ast_rules_keep_an_asof_join_to_its_tests() {
         reads: Default::default(),
         float_keys: Default::default(),
         known: Default::default(),
+        texts: Default::default(),
         unique: Default::default(),
         float_picks: Default::default(),
     };

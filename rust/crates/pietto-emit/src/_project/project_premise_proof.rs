@@ -44,17 +44,19 @@ pub struct RelationFacts {
 /// `default` itself, and one `spelled` as its locale comes first. One text
 /// serves PostgreSQL 15 to 18, which name a locale's column in two ways and have ICU rules from 16
 /// on: a bare name is the catalog's column where the server has one, else the NULL of `absent`.
+/// Printed statements hold it too, so each operator, function, type and relation names its schema,
+/// and `absent` has each column that a release lacks: `d.x` calls a function `x` where `d` has none.
 #[macro_export]
 macro_rules! postgres_collation_names {
     () => {
-        "WITH k AS (SELECT x.* FROM (SELECT NULL::text AS datlocale,NULL::text AS daticulocale,NULL::text AS daticurules,NULL::text AS colllocale,NULL::text AS colliculocale,NULL::text AS collicurules) AS absent CROSS JOIN LATERAL (SELECT c.oid,c.collname,c.collnamespace,c.collencoding,d.encoding,CASE c.oid WHEN 100 THEN d.datlocprovider ELSE c.collprovider END AS p,CASE c.oid WHEN 100 THEN coalesce(datlocale,daticulocale,d.datcollate) ELSE coalesce(colllocale,colliculocale,c.collcollate) END AS l,CASE c.oid WHEN 100 THEN daticurules ELSE collicurules END AS r FROM pg_catalog.pg_collation c CROSS JOIN pg_catalog.pg_database d WHERE d.datname=pg_catalog.current_database() AND c.collisdeterministic) AS x),s AS (SELECT k.*,CASE WHEN k.p IN ('b','c') AND k.l IN ('C','POSIX') THEN 'C' ELSE k.p::text||':'||pg_catalog.regexp_replace(k.l,'[.]utf-?8$','.utf8','i')||':'||coalesce(k.r,'') END AS rule FROM k),names AS (SELECT c.oid,n.collname,n.oid=100 AS last,n.collname=n.l AS spelled FROM s c JOIN s n ON n.rule=c.rule AND (c.oid=100 OR n.oid=c.oid) WHERE n.collnamespace='pg_catalog'::pg_catalog.regnamespace AND n.collencoding IN (-1,n.encoding))"
+        "WITH k AS (SELECT x.* FROM (SELECT NULL::pg_catalog.text AS datlocprovider,NULL::pg_catalog.text AS datlocale,NULL::pg_catalog.text AS daticulocale,NULL::pg_catalog.text AS daticurules,NULL::pg_catalog.text AS colllocale,NULL::pg_catalog.text AS colliculocale,NULL::pg_catalog.text AS collicurules) AS absent CROSS JOIN LATERAL (SELECT c.oid,c.collname,c.collnamespace,c.collencoding,d.encoding,CASE WHEN c.oid OPERATOR(pg_catalog.=) 100::pg_catalog.oid THEN datlocprovider ELSE c.collprovider END AS p,CASE WHEN c.oid OPERATOR(pg_catalog.=) 100::pg_catalog.oid THEN coalesce(datlocale,daticulocale,d.datcollate) ELSE coalesce(colllocale,colliculocale,c.collcollate) END AS l,CASE WHEN c.oid OPERATOR(pg_catalog.=) 100::pg_catalog.oid THEN daticurules ELSE collicurules END AS r FROM pg_catalog.pg_collation c CROSS JOIN pg_catalog.pg_database d WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() AND c.collisdeterministic) AS x),s AS (SELECT k.*,CASE WHEN (k.p OPERATOR(pg_catalog.=) 'b' OR k.p OPERATOR(pg_catalog.=) 'c') AND (k.l OPERATOR(pg_catalog.=) 'C' OR k.l OPERATOR(pg_catalog.=) 'POSIX') THEN 'C' ELSE k.p::pg_catalog.text OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) pg_catalog.regexp_replace(k.l,'[.]utf-?8$','.utf8','i') OPERATOR(pg_catalog.||) ':' OPERATOR(pg_catalog.||) coalesce(k.r,'') END AS rule FROM k),names AS (SELECT c.oid,n.collname,n.oid OPERATOR(pg_catalog.=) 100::pg_catalog.oid AS last,n.collname OPERATOR(pg_catalog.=) n.l AS spelled FROM s c JOIN s n ON n.rule OPERATOR(pg_catalog.=) c.rule AND (c.oid OPERATOR(pg_catalog.=) 100::pg_catalog.oid OR n.oid OPERATOR(pg_catalog.=) c.oid) WHERE n.collnamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid AND (n.collencoding OPERATOR(pg_catalog.=) -1 OR n.collencoding OPERATOR(pg_catalog.=) n.encoding))"
     };
 }
 
 /// The columns of the relation `$1` beside each name that proves their collation.
 pub const POSTGRES_COLLATIONS_SQL: &str = concat!(
     postgres_collation_names!(),
-    " SELECT a.attname::text,n.collname::text FROM pg_catalog.pg_attribute a JOIN names n ON n.oid=a.attcollation WHERE a.attrelid=$1::oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum,n.collname"
+    " SELECT a.attname::pg_catalog.text,n.collname::pg_catalog.text FROM pg_catalog.pg_attribute a JOIN names n ON n.oid OPERATOR(pg_catalog.=) a.attcollation WHERE a.attrelid OPERATOR(pg_catalog.=) $1::oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ORDER BY a.attnum,n.collname"
 );
 
 /// The Text columns of one MySQL relation beside their collation.

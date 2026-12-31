@@ -5,15 +5,29 @@
 use std::borrow::Cow;
 use std::thread;
 
+use pietto_contract::inventory::holds_return;
 use pietto_emit::_project::project_sql_emission_rendering::mysql_needs;
+use pyvalue::threading::stack_in_room;
 use sqlparser::ast::{Ident, Query, SetExpr, Spanned, Statement};
-use sqlparser::dialect::dialect_from_str;
+use sqlparser::dialect::{Dialect, DuckDbDialect, MySqlDialect, dialect_from_str};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Whitespace, Word};
 
 use crate::R;
 use crate::refusal::{At, Located, Refusal};
+
+/// The parser calls T-SQL mssql. Use the same dialect for the tree, its
+/// tokens and the independent spelling checks.
+fn reader(dialect: &str) -> Option<Box<dyn Dialect>> {
+    dialect_from_str(if dialect == "tsql" { "mssql" } else { dialect })
+}
+
+/// The text of a file without the byte order mark at its start, which is no part of the SQL and has
+/// no column.
+pub fn unmarked(file: &str) -> &str {
+    file.strip_prefix('\u{feff}').unwrap_or(file)
+}
 
 /// Report only a syntactic classification. A query can contain a modifying CTE.
 pub fn inspect(sql: &str, dialect: &str) -> R<usize> {
@@ -27,21 +41,17 @@ pub fn parsed<T: Send, E: From<Refusal> + Send>(
 ) -> Result<T, E> {
     with_parser(sql, dialect, |parser| {
         let end = place_of(sql, sql.trim_end().len());
-        let statements = located_statements(parser, end)?;
+        let (statements, starts) = located_statements(parser, dialect, end)?;
         if statements.is_empty() {
             return Err(Refusal::from("sql_empty").into());
         }
-        if let Some(other) = statements
-            .iter()
-            .find(|s| !matches!(s, Statement::Query(_)))
+        if let Some((other, start)) = (statements.iter().zip(starts))
+            .find(|(statement, _)| !matches!(statement, Statement::Query(_)))
         {
             // The parser keeps no place of some statements, such as DESC.
             return Err(Refusal::from("sql_not_query")
                 .at_span(other.span(), "statement")
-                .at_span(
-                    place_of(sql, sql.len() - sql.trim_start().len()),
-                    "statement",
-                )
+                .at_span(start, "statement")
                 .into());
         }
         consume(&statements)
@@ -91,23 +101,106 @@ pub(crate) fn compound<'a>(body: &'a SetExpr, dialect: &str) -> Cow<'a, SetExpr>
     }
 }
 
-/// Every statement of the text: the parser stops, without an error, at an END after one.
-/// `end` is the place of an error at the end of the text, whose token has none.
-fn located_statements(parser: &mut Parser<'_>, end: Span) -> Located<Vec<Statement>> {
-    let result = parser.parse_statements();
-    let next = parser.peek_token_ref();
-    match result {
-        Ok(statements) if next.token == Token::EOF => Ok(statements),
-        Ok(_) => Err(Refusal::from("sql_syntax").at_span(next.span, "SQL text")),
-        Err(error) => {
-            let next = Some(next.span).filter(|span| *span != Span::empty());
-            let span = place(&error).or(next).unwrap_or(end);
-            let construct = match error {
-                ParserError::RecursionLimitExceeded => "nesting too deep",
-                _ => "SQL text",
-            };
-            Err(Refusal::from(parser_error(error)).at_span(span, construct))
+/// Whether SQLite reads `name` in the ORDER BY of a set operation as the output at `index`, which has
+/// this name in the first query. From the first query on, it looks for the label behind an AS and
+/// then for an output that is the column `name`, if one table alone of that query has it.
+pub(crate) fn sqlite_orders_by(body: &SetExpr, name: &str, index: usize) -> bool {
+    use sqlparser::ast::{Expr, SelectItem};
+    let (mut sides, mut selects) = (vec![body], Vec::new());
+    while let Some(side) = sides.pop() {
+        match side {
+            SetExpr::SetOperation { left, right, .. } => sides.extend([&**right, &**left]),
+            SetExpr::Select(select) => selects.push(select),
+            _ => return false,
         }
+    }
+    let is = |id: &Ident| id.value.eq_ignore_ascii_case(name);
+    let labelled =
+        |item: &SelectItem| matches!(item, SelectItem::ExprWithAlias { alias, .. } if is(alias));
+    let column = |item: &SelectItem| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            let mut expr = expr;
+            while let Expr::Nested(inside) = expr {
+                expr = inside;
+            }
+            match expr {
+                Expr::Identifier(id) => is(id),
+                Expr::CompoundIdentifier(path) => path.last().is_some_and(is),
+                _ => false,
+            }
+        }
+        // A `*` can hold the column.
+        _ => true,
+    };
+    let Some(first) = selects.first() else {
+        return false;
+    };
+    if let Some(place) = first.projection.iter().position(labelled) {
+        // A `*` before the label moves it.
+        let mut before = first.projection.iter().take(place);
+        return place == index
+            && before.all(|i| {
+                matches!(
+                    i,
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                )
+            });
+    }
+    if matches!(first.from.as_slice(), [table] if table.joins.is_empty()) {
+        let read = first.projection.iter().find(|item| column(item));
+        return !matches!(read, Some(SelectItem::ExprWithAlias { .. }));
+    }
+    let mut items = selects.iter().flat_map(|s| s.projection.iter().enumerate());
+    items.all(|(i, item)| match item {
+        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {
+            i == index || !labelled(item) && !column(item)
+        }
+        _ => false,
+    })
+}
+
+/// Every statement of the text and the place where each one begins.
+/// `end` is the place of an error at the end of the text, whose token has none.
+fn located_statements(
+    parser: &mut Parser<'_>,
+    dialect: &str,
+    end: Span,
+) -> Located<(Vec<Statement>, Vec<Span>)> {
+    let (mut statements, mut starts) = (Vec::new(), Vec::new());
+    loop {
+        let mut apart = statements.is_empty();
+        while parser.consume_token(&Token::SemiColon) {
+            apart = true;
+        }
+        let next = parser.peek_token_ref().clone();
+        let keyword = match &next.token {
+            Token::EOF => return Ok((statements, starts)),
+            Token::Word(word) => word.keyword,
+            _ => Keyword::NoKeyword,
+        };
+        // The parser would take this END for a COMMIT.
+        if !apart && keyword == Keyword::END {
+            return Err(Refusal::from("sql_syntax").at_span(next.span, "SQL text"));
+        }
+        // SQL Server needs a semicolon between two statements only before a WITH.
+        let statement = if apart || dialect == "tsql" && keyword != Keyword::WITH {
+            parser.parse_statement()
+        } else {
+            parser.expected_ref("end of statement", &next)
+        };
+        match statement {
+            Ok(statement) => statements.push(statement),
+            Err(error) => {
+                let next = Some(parser.peek_token_ref().span).filter(|span| *span != Span::empty());
+                let span = place(&error).or(next).unwrap_or(end);
+                let construct = match error {
+                    ParserError::RecursionLimitExceeded => "nesting too deep",
+                    _ => "SQL text",
+                };
+                return Err(Refusal::from(parser_error(error)).at_span(span, construct));
+            }
+        }
+        starts.push(Span::new(next.span.start, next.span.start));
     }
 }
 
@@ -144,23 +237,16 @@ pub(crate) fn comment(sql: &str, dialect: &str, marker: &str) -> Option<usize> {
     (sql.match_indices(marker).map(|(at, _)| at)).find(|&at| !own_hint(sql, dialect, at))
 }
 
-// Bound lexical work first. The parser's recursion counter does not cover all
-// code paths (notably JOINs), and left-associative trees can be deep on drop.
-// Finish parsing, translation and destruction on one bounded, joined stack.
-pub fn with_parser<T: Send, E: From<Refusal> + Send>(
-    sql: &str,
-    dialect: &str,
-    consume: impl FnOnce(&mut Parser<'_>) -> Result<T, E> + Send,
-) -> Result<T, E> {
-    let refuse = |word: &'static str| E::from(Refusal::from(word));
+/// Check the original text, including any batch separator the parser never sees.
+pub(crate) fn check_text(sql: &str, dialect: &str) -> Located<()> {
     let found = |word: &'static str, at: usize, construct| {
-        E::from(Refusal::from(word).at_span(place_of(sql, at), construct))
+        Refusal::from(word).at_span(place_of(sql, at), construct)
     };
     if sql.len() > SQL_BYTES {
-        return Err(refuse("sql_limit"));
+        return Err("sql_limit".into());
     }
-    if !matches!(dialect, "postgres" | "mysql" | "duckdb" | "sqlite") {
-        return Err(refuse("sql_dialect"));
+    if !matches!(dialect, "postgres" | "mysql" | "duckdb" | "sqlite" | "tsql") {
+        return Err("sql_dialect".into());
     }
     if let Some(at) = sql.find('\0') {
         return Err(found("sql_syntax", at, "NUL character"));
@@ -175,11 +261,28 @@ pub fn with_parser<T: Send, E: From<Refusal> + Send>(
     if let Some(at) = first(&["{{", "{%", "{#"]) {
         return Err(found("sql_template", at, "template"));
     }
+    Ok(())
+}
+
+// Bound lexical work first. The parser's recursion counter does not cover all
+// code paths (notably JOINs), and left-associative trees can be deep on drop.
+// Finish parsing, translation and destruction on one bounded, joined stack.
+pub fn with_parser<T: Send, E: From<Refusal> + Send>(
+    sql: &str,
+    dialect: &str,
+    consume: impl FnOnce(&mut Parser<'_>) -> Result<T, E> + Send,
+) -> Result<T, E> {
+    let refuse = |word: &'static str| E::from(Refusal::from(word));
+    check_text(sql, dialect)?;
+    // An unoptimized debug build needs over 41 MiB to map the longest
+    // admitted addition chain. Keep the release budget and input limits.
+    let stack_mib = if cfg!(debug_assertions) { 64 } else { 32 };
+    let stack = stack_in_room(stack_mib << 20).ok_or_else(|| refuse("sql_parser"))?;
     thread::scope(|scope| {
         thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
+            .stack_size(stack)
             .spawn_scoped(scope, move || {
-                let dialect = dialect_from_str(dialect).ok_or_else(|| refuse("sql_dialect"))?;
+                let dialect = reader(dialect).ok_or_else(|| refuse("sql_dialect"))?;
                 let mut tokens = tokenize(&*dialect, sql).map_err(E::from)?;
                 if sql.contains("/*+") {
                     // Pietto's own hint. The parser would put it into its tree, where the allowlist
@@ -209,6 +312,15 @@ pub fn with_parser<T: Send, E: From<Refusal> + Send>(
                         return Err(E::from(Refusal::from("sql_limit").at_span(token.span, limit)));
                     }
                 }
+                if dialect.is::<DuckDbDialect>()
+                    && let Some(comment) = tokens.iter().find(|t| holds_return(&t.token))
+                {
+                    let refusal = Refusal::from("sql_comment");
+                    return Err(E::from(refusal.at_span(comment.span, "comment")));
+                }
+                if dialect.is::<MySqlDialect>() {
+                    remove_modifiers(&mut tokens);
+                }
                 let mut parser = Parser::new(&*dialect)
                     .with_recursion_limit(RECURSION)
                     .with_tokens_with_locations(tokens);
@@ -218,6 +330,37 @@ pub fn with_parser<T: Send, E: From<Refusal> + Send>(
             .join()
             .map_err(|_| refuse("sql_parser"))?
     })
+}
+
+/// Remove what MySQL lets stand between UPDATE or DELETE and the table, as in `UPDATE IGNORE t`.
+/// The parser has no place for these words and takes one of them for the table.
+fn remove_modifiers(tokens: &mut Vec<TokenWithSpan>) {
+    let modifier = |verb, word: &Word| match (verb, word.keyword) {
+        (Keyword::UPDATE | Keyword::DELETE, Keyword::LOW_PRIORITY | Keyword::IGNORE) => true,
+        (Keyword::DELETE, _) => {
+            word.quote_style.is_none() && word.value.eq_ignore_ascii_case("quick")
+        }
+        _ => false,
+    };
+    let (mut verb, mut after_dot) = (Keyword::NoKeyword, false);
+    let mut rest = std::mem::take(tokens).into_iter().peekable();
+    while let Some(t) = rest.next() {
+        // A word directly before a dot is a name, as in `UPDATE ignore.t`.
+        let name = (rest.peek()).is_some_and(|next| next.token == Token::Period);
+        match &t.token {
+            Token::Whitespace(_) => {}
+            Token::Word(word) if !name && modifier(verb, word) => continue,
+            token => {
+                // `t.delete` is a column.
+                verb = match token {
+                    Token::Word(word) if !after_dot => word.keyword,
+                    _ => Keyword::NoKeyword,
+                };
+                after_dot = *token == Token::Period;
+            }
+        }
+        tokens.push(t);
+    }
 }
 
 /// More than 16 open brackets take, whatever stands between them: the count of the brackets is
@@ -237,7 +380,7 @@ fn tokenize(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Located<Vec
 
 /// The tokens of `sql` but for its spaces and comments.
 pub(crate) fn solid(sql: &str, dialect: &str) -> Option<Vec<TokenWithSpan>> {
-    let mut tokens = tokenize(&*dialect_from_str(dialect)?, sql).ok()?;
+    let mut tokens = tokenize(&*reader(dialect)?, sql).ok()?;
     tokens.retain(|t| !matches!(t.token, Token::Whitespace(_)));
     Some(tokens)
 }
@@ -315,7 +458,7 @@ pub(crate) fn check_tokens(
     dialect: &str,
     conversion: bool,
 ) -> Located<()> {
-    let d = dialect_from_str(dialect).ok_or("sql_dialect")?;
+    let d = reader(dialect).ok_or("sql_dialect")?;
     let tokens = |text: &str| -> Located<Vec<TokenWithSpan>> {
         let mut tokens = tokenize(&*d, text)?;
         if conversion && dialect == "mysql" {
@@ -360,7 +503,17 @@ pub(crate) fn check_tokens(
         // The printer leaves out the escape of a backslash, which only a text can hold.
         printed = printed.replace('\\', "\\\\");
     }
+    let mut after_full = false;
     for TokenWithSpan { token, .. } in tokens(&printed).map_err(|e| e.word)? {
+        // The parser stores both spellings as FullOuter and prints FULL JOIN.
+        // Match the optional word only between these two matched keywords.
+        if after_full
+            && matches!(&token, Token::Word(w) if w.keyword == Keyword::JOIN)
+            && matches!(original.peek().map(|t| &t.token), Some(Token::Word(w)) if w.keyword == Keyword::OUTER)
+        {
+            original.next();
+        }
+        after_full = matches!(&token, Token::Word(w) if w.keyword == Keyword::FULL);
         if matches!(&token, Token::Word(w) if w.keyword == Keyword::FROM) {
             before_from = false;
         }
@@ -628,16 +781,12 @@ pub(crate) fn check_spaces(sql: &str, dialect: &str) -> Located<()> {
     if let Some(at) = ambiguous_space(sql, dialect) {
         return Err(Refusal::from("sql_unsupported").at_span(place_of(sql, at), "space character"));
     }
-    let d = dialect_from_str(dialect).ok_or("sql_dialect")?;
+    let d = reader(dialect).ok_or("sql_dialect")?;
     for token in tokenize(&*d, sql)? {
         let split = match &token.token {
-            // DuckDB ends it at a carriage return.
-            Token::Whitespace(Whitespace::SingleLineComment { comment, .. }) => {
-                comment.trim_end_matches(['\r', '\n']).contains('\r')
-            }
             // Only some engines read a comment within a comment.
             Token::Whitespace(Whitespace::MultiLineComment(comment)) => comment.contains("/*"),
-            _ => false,
+            token => holds_return(token),
         };
         if split {
             return Err("sql_comment").at(&token, "comment");

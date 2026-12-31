@@ -1694,6 +1694,7 @@ pub fn _aggregate_attempt(
                 &value_type,
                 Some(&let_expansions),
                 None,
+                false,
             );
             return issue(ast, Kind::WrongArgumentType, concrete(), vec![diagnostic]);
         }

@@ -88,6 +88,7 @@ cubes:
         type: 'string'
     measures:
       - name: 'order_count'
+        sql: '{CUBE}."o_orderkey"'
         type: 'count'
       - name: 'order_total_sum'
         sql: '{CUBE}."o_totalprice"'

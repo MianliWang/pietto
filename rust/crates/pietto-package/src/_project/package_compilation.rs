@@ -21,7 +21,7 @@ use pyvalue::PyStr;
 use pyvalue::repr::repr_str;
 use sha2::{Digest, Sha256};
 
-use crate::_project::discovery::_SELECTED_STATUS;
+use crate::_project::discovery::{_SELECTED_STATUS, PROJECT_CONFIG_FILENAME};
 use crate::_project::package_load_plan::{
     _build_package_load_plan_with, _build_unpinned_package_load_plan, _dependency_prefix,
     _package_canonical_path, _package_catalog, _package_coordinate, _package_project_path,
@@ -61,7 +61,7 @@ pub fn rebased(error: &Error, mount: &str) -> Error {
 fn join(package_root: &Path, path: &str) -> PathBuf {
     path.split('/')
         .fold(package_root.to_path_buf(), |joined, part| {
-            pyvalue::path::joinpath(&joined, &PyStr::from(part)).expect("manifest text encodes")
+            pyvalue::path::joinpath(joined, &PyStr::from(part)).expect("manifest text encodes")
         })
 }
 
@@ -135,8 +135,9 @@ pub(crate) fn _load_package_plan(
         return Err(location.errors);
     };
 
-    // Root manifest validation names the manifest by its K already; every other root-load path
-    // is package-relative, as the loader reports them.
+    // Root manifest validation names the manifest by its K already, and pietto.toml for a value
+    // that stands there; every other root-load path is package-relative, as the loader reports
+    // them, and none of those is pietto.toml.
     let root_mount = activation.path.as_str();
     let root_manifest = rebase(root_mount, _PACKAGE_MANIFEST_FILENAME);
     let load = _load_root_package_with(located_root, frames.saturating_sub(1));
@@ -148,7 +149,7 @@ pub(crate) fn _load_package_plan(
                 if error
                     .path
                     .as_ref()
-                    .is_some_and(|path| *path == root_manifest)
+                    .is_some_and(|path| *path == root_manifest || *path == PROJECT_CONFIG_FILENAME)
                 {
                     Arc::clone(error)
                 } else {

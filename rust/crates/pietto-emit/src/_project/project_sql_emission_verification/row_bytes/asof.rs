@@ -4,6 +4,7 @@
 use super::joins::shown_columns;
 use super::*;
 use crate::_project::project_asof_joins::{LatestRows, LatestTest};
+use crate::_project::project_sql_emission_extremes::misread_bound;
 use crate::_project::project_sql_emission_rows::SQLStageReference;
 
 /// One read of a generated column, one of an input's key or time, a generated name, or syntax.
@@ -279,7 +280,24 @@ impl RowBytes<'_> {
                 Name("asof_time", "lo"),
                 Text("asof_from", " FROM "),
                 Input(right, "y", sub(&right.original.r#ref())),
+                Text("asof_keyed_open", " WHERE EXISTS (SELECT 1 FROM "),
+                Input(left, "e", sub(&left.original.r#ref())),
             ]);
+            // The equalities alone: a further test could leave out the key of an order.
+            for (n, key) in keys.iter().enumerate() {
+                let before = if n == 0 {
+                    Text("asof_where", " WHERE ")
+                } else {
+                    AND
+                };
+                first.extend([
+                    before,
+                    Field("e", "asof_key", &key.earlier),
+                    EQUAL,
+                    Field("y", "asof_key", &key.joined),
+                ]);
+            }
+            first.push(Text("asof_keyed_close", ")"));
             for (n, key) in keys.iter().enumerate() {
                 let before = if n == 0 { " GROUP BY " } else { ", " };
                 first.extend([
@@ -391,10 +409,17 @@ impl RowBytes<'_> {
                     COMMA,
                 ]);
             }
+            let misread =
+                !own && !marks.iter().any(|mark| mark.0) && misread_bound(self.ast, first, tests);
+            let (open, close) = if misread {
+                ("MAX(COALESCE(", ")) AS ")
+            } else {
+                ("MAX(", ") AS ")
+            };
             parts.extend([
-                Text("asof_bound", "MAX("),
+                Text("asof_bound", open),
                 Field("e", "asof_time", &hi.earlier),
-                Text("asof_bound", ") AS "),
+                Text("asof_bound", close),
                 Name("asof_time", "hi"),
                 Text("asof_from", " FROM "),
                 Input(first, "e", sub(&first.original.r#ref())),

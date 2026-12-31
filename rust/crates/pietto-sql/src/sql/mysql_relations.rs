@@ -10,15 +10,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use pietto_ast::syntax_admission::EDGE_KEY;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_ir::ir::model::{
     _field_refs, AggregateCallIR, AggregateWindowCallIR, ExpressionIR, FieldId, FieldRefIR,
     FileRelationsIR, JoinIR, JoinKindIR, NamedWindowDeclarationIR, NamedWindowLocalSpecIR,
     NullabilityIR, OrderDirectionIR, OrderItemIR, ProjectionIR, RelationIR, RelationInputIR,
-    RelationInputRoleIR, RelationSourceIR, RowFieldIR, SourceIR, SourceSpan, StaticValue, SymbolId,
-    SymbolNamespace, TypeKindIR, WindowCallIR, WindowFrameBoundKindIR, WindowFrameUnitIR,
-    WindowFunctionIdentityIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowUseKindIR,
-    quantile_places,
+    RelationInputRoleIR, RelationSourceIR, RowFieldIR, SetKindIR, SourceIR, SourceSpan,
+    StaticValue, SymbolId, SymbolNamespace, TypeKindIR, WindowCallIR, WindowFrameBoundKindIR,
+    WindowFrameUnitIR, WindowFunctionIdentityIR, WindowFunctionRoleIR, WindowOrderItemIR,
+    WindowUseKindIR, quantile_places,
 };
 use pietto_semantic::_generated_names::generated_name;
 use pietto_semantic::semantic::decimal_types::DecimalType;
@@ -32,8 +33,8 @@ use crate::sql::filter_guards::{
     has_outer_join, is_grouped, is_truth, keep_groups, reads_aggregates_alone,
 };
 use crate::sql::grouping_sets::{
-    AND_THE_ROWS_OF, branches, is_totalled, of_no_row, replace_key, rollup, set_column, set_name,
-    told_apart, without_constant_keys, without_equal_keys,
+    AND_THE_ROWS_OF, branches, is_flag, is_totalled, of_no_row, replace_key, rollup, set_column,
+    set_name, told_apart, without_constant_keys, without_equal_keys,
 };
 use crate::sql::joins::{
     ConditionOf, JoinTarget, MYSQL, compared_existence, full_join_key, render_conjunction_sql,
@@ -41,19 +42,21 @@ use crate::sql::joins::{
 };
 use crate::sql::latest_rows::{EVERY_EARLIER_ROW, LatestRows, hashed_rows, latest_stage};
 use crate::sql::mysql_ctes::{
-    Ctes, alone, map_expressions, map_fields, merges, null_without_row, placeless,
+    Ctes, alone, coalesce, coalesced, map_expressions, map_fields, merges, null_without_row,
+    nulls_apart, placeless,
 };
 use crate::sql::mysql_edges::{MORE_WINDOWS, Part};
 use crate::sql::mysql_expressions::{
     _ir_nodes, _is_integer_division, _render_mysql_expression, BINARY_COLLATE, NOT_SHOWN, TESTED,
     authored, canonical_key, cast_type, gives_collated, has_canonical_key, held_digits, hold_alone,
     hold_numbers, hold_outer_join, hold_times, holds_order, holds_outer_join, int_literal, is_enum,
-    is_text, output_sql, output_type, render_mysql_aggregate_window_call, render_mysql_expression,
-    render_mysql_output, render_mysql_value, render_mysql_window_call,
+    is_mysql_double, is_text, output_sql, output_type, render_mysql_aggregate_window_call,
+    render_mysql_expression, render_mysql_output, render_mysql_value, render_mysql_window_call,
     render_mysql_window_components, running_extreme, runs_again, runs_alone, sorted_extreme,
     text_columns, types_times, whole_partition, wide_integer, window_extreme, window_text,
-    with_reader, with_select,
+    with_reader, with_select, without_plus,
 };
+use crate::sql::mysql_filters::reads_relation;
 use crate::sql::mysql_lookups::{hidden_key, with_plain_keys};
 use crate::sql::mysql_render::{
     MYSQL_ALIAS_MAX_CHARACTERS, MYSQL_IDENTIFIER_MAX_CHARACTERS, mysql_error, quote,
@@ -75,7 +78,7 @@ use crate::sql::server_limits::{
     MAX_COPIES, MAX_NESTING, MAX_PARSED, MAX_WINDOWS, cuts, file_limits, parsed_again, size,
 };
 use crate::sql::sets::{
-    in_place, is_operand, mysql_columns, mysql_having, mysql_rows, mysql_union,
+    in_place, is_indexed, is_operand, mysql_columns, mysql_having, mysql_rows, mysql_union,
 };
 use crate::sql::window_strategy::{
     NamedWindowLoweringDecision, NamedWindowLoweringStrategy, WindowTargetDialect,
@@ -1179,6 +1182,14 @@ fn relation_sql(
                     let window = whole_window(&output)?;
                     return Ok(format!("    ROW_NUMBER() OVER {window} AS {name}"));
                 }
+                // An edge key stands in no column of the UNION, and an index serves it alone.
+                let served = is_indexed(&relation.symbol)
+                    && (projection.name.as_deref()).is_some_and(|name| name.starts_with(EDGE_KEY));
+                if served {
+                    let sql =
+                        _render_projection(&output, None, false, false, decision, &mut windows)?;
+                    return Ok(format!("    {sql} AS {name}"));
+                }
                 if is_field(&output) && _builtin_type_name(&output) == Some("Int") {
                     // Widen YEAR before a TINYINT can cut it. A file can also read an unsigned
                     // integer or a wide DECIMAL sum, which CAST AS SIGNED would change.
@@ -1187,8 +1198,8 @@ fn relation_sql(
                         _render_projection(&output, None, false, false, decision, &mut windows)?;
                     return Ok(format!("    {value} + 0 AS {name}"));
                 }
-                if is_text(&output) {
-                    // MySQL gives Texts of two collations no common column (error 1271).
+                if is_text(&output) || is_enum(&output) {
+                    // MySQL gives texts of two collations no common column (error 1271).
                     let value =
                         _render_projection(&output, None, false, false, decision, &mut windows)?;
                     return Ok(format!("    {} AS {name}", canonical_key(&output, value)));
@@ -1234,7 +1245,16 @@ fn relation_sql(
                 String::new()
             };
             let key = if is_collated(key, &relation) {
-                sql
+                match key {
+                    // Beside an output of its name with a COLLATE, a bare one is ambiguous to MySQL
+                    // (warning 1052).
+                    ExpressionIR::FieldRefIR(field)
+                        if gives_collated(&relation.symbol, &field.name) =>
+                    {
+                        format!("{}.{sql}", quote(&input_reference, "relation identifier")?)
+                    }
+                    _ => sql,
+                }
             } else {
                 canonical_key(key, sql)
             };
@@ -1330,35 +1350,165 @@ fn render_grouping_sets(
             replace_key(&mut relation, at, &column, key);
         }
     }
+    let chains = set_chains(&relation);
+    hide_columns(&mut relation, &chains, emission);
+    // MySQL takes a key for an output that has its text, so each of these has a text of its own.
+    for (count, at) in (2..).zip(taken_keys(&relation, emission)) {
+        let key = relation.group_keys[at].clone();
+        replace_key(&mut relation, at, &key, &coalesce(vec![key.clone(); count]));
+    }
     emission.of_sets = Some(relation.symbol.clone());
-    let selects = chain_selects(&relation, sources, relations, emission);
+    let selects = chain_selects(&relation, &chains, sources, relations, emission);
     emission.of_sets = None;
     Ok(selects?.join(AND_THE_ROWS_OF))
+}
+
+/// The places of the keys, of a relation with several grouping sets, whose output MySQL can take from
+/// another key: both are computed, as `x + 0` is of a Float `x`, with one text once MySQL has merged
+/// the relation of the first. Of two such keys of two sources, which can be views, one is enough.
+// server fault: key-of-a-merged-table-taken-for-another
+fn taken_keys(relation: &RelationIR, emission: &MySqlEmission) -> Vec<usize> {
+    let reader = emission.facts.reader(relation, "");
+    let computed: Vec<_> = (relation.group_keys.iter().enumerate())
+        .filter(|(_, key)| !is_field(key) || is_mysql_double(key))
+        .collect();
+    let mut taken = Vec::new();
+    for (at, key) in computed.iter().filter(|(_, key)| shows(relation, key)) {
+        let mut others =
+            (computed.iter()).filter(|(other, _)| other != at && !taken.contains(other));
+        if others.any(|(_, other)| reader.is_taken_for(key, other)) {
+            taken.push(*at);
+        }
+    }
+    taken
+}
+
+/// Whether an output of a relation is its key `key`.
+fn shows(relation: &RelationIR, key: &ExpressionIR) -> bool {
+    let mut outputs = relation.projections.iter();
+    outputs.any(|item| is_key(key, &item.expression))
+}
+
+/// Writes COALESCE(c, c) for the columns `c` that a key of a `WITH ROLLUP` of `chains` must hide
+/// (`Reader::hides`). MySQL takes each equal literal of the SELECT for a key that is one, and has NULL there
+/// in a total over it: for the 1 of a flag, and for the 0 of `COUNT(x) > 0` or `SUM(x) + 0.0`. And it loses
+/// the connection where a HAVING reads a key with a COLLATE or a CAST of a value that MySQL computes while it
+/// plans, behind an outer JOIN. A time stays as it is: MySQL computes a COALESCE of one also for a row that
+/// such a JOIN lacks.
+// server fault: literal-taken-for-a-key-under-rollup, computed-value-in-a-key-under-rollup
+fn hide_columns(relation: &mut RelationIR, chains: &[Chain], emission: &MySqlEmission) {
+    let rollups: Vec<_> = chains.iter().filter(|chain| chain.rolls_up()).collect();
+    let tested = rollups.iter().any(|chain| chain.numbers().is_some());
+    let reader = emission.facts.reader(relation, "");
+    let hidden = |key: &ExpressionIR| {
+        key.rewrite(&mut |part| {
+            let ExpressionIR::FieldRefIR(field) = part else {
+                return None;
+            };
+            let typed = matches!(_builtin_type_name(part), Some("Int" | "Decimal" | "Text"));
+            let hides = typed && reader.hides(field, is_field(without_plus(key)), tested);
+            hides.then(|| coalesced(part))
+        })
+    };
+    let keys = relation.group_keys.clone();
+    let hidden: Vec<_> = (keys.iter().enumerate())
+        .filter(|(at, _)| rollups.iter().any(|chain| chain.keys.contains(at)))
+        .map(|(at, key)| (at, key, hidden(key)))
+        .collect();
+    for (at, key, hidden) in hidden {
+        replace_key(relation, at, key, &hidden);
+    }
+}
+
+/// The keys of a `WITH ROLLUP` of `relation` that a GROUPING names, each with its place. For a column that
+/// is NOT NULL, MySQL knows an `x IS NULL` as a constant. If such a key is one, it loses the connection
+/// beside a JOIN, or drops a test of the key by a column of another table. It computes the
+/// `x <=> NULL` of such a key for each row (`mysql_ctes::null_tests_of_keys`).
+pub(super) fn flagged_keys(relation: &RelationIR) -> Vec<(usize, ExpressionIR)> {
+    if relation.grouping_sets.is_empty() {
+        return Vec::new();
+    }
+    let chains = set_chains(relation);
+    let rollups: Vec<_> = chains.iter().filter(|chain| chain.rolls_up()).collect();
+    let numbered = rollups.iter().any(|chain| chain.numbers().is_some());
+    let named = |key: &ExpressionIR| {
+        let mut outputs = relation.projections.iter();
+        numbered
+            || outputs.any(|item| {
+                matches!(&item.expression, ExpressionIR::AggregateCallIR(call)
+                    if is_flag(call) && call.arguments.iter().any(|named| is_key(key, named)))
+            })
+    };
+    let rolled = |at: &usize| rollups.iter().any(|chain| chain.keys.contains(at));
+    (relation.group_keys.iter().enumerate())
+        .filter(|(at, key)| rolled(at) && named(key))
+        .map(|(at, key)| (at, key.clone()))
+        .collect()
+}
+
+/// The chains of the grouping sets of `relation`.
+fn set_chains(relation: &RelationIR) -> Vec<Chain> {
+    let sets = &relation.grouping_sets;
+    // The ranks of a quantile are those of one set, and a GROUP BY has the key of an enum twice, which
+    // `WITH ROLLUP` would take for two.
+    if has_quantile(relation) || relation.group_keys.iter().any(is_enum) {
+        return sets.iter().cloned().map(Chain::alone).collect();
+    }
+    // MySQL finds a key that holds an `any` in no GROUPING, so there each set with one stands alone.
+    let holds_any =
+        |set: &Vec<usize>| (set.iter()).any(|key| reads_relation(&relation.group_keys[*key]));
+    let rolls_any_up = |chain: &Chain| chain.rolls_up() && holds_any(&chain.keys);
+    let all = chains(sets);
+    if !all.iter().any(rolls_any_up) {
+        return all;
+    }
+    let (own, rest): (Vec<_>, Vec<_>) = sets.iter().cloned().partition(holds_any);
+    let alone = own.into_iter().map(Chain::alone);
+    chains(&rest).into_iter().chain(alone).collect()
+}
+
+/// `relation` with the keys of each grouping set that has a SELECT over its rows without `WITH ROLLUP`.
+/// That of a quantile reads their ranks.
+pub(crate) fn sets_alone(relation: &RelationIR) -> Vec<RelationIR> {
+    if relation.grouping_sets.is_empty() || has_quantile(relation) {
+        return Vec::new();
+    }
+    let of_set = |set: &[usize]| RelationIR {
+        group_keys: (set.iter())
+            .map(|at| relation.group_keys[*at].clone())
+            .collect(),
+        grouping_sets: Vec::new(),
+        ..relation.clone()
+    };
+    (set_chains(relation).iter())
+        .filter(|chain| !chain.rolls_up())
+        .flat_map(|chain| (chain.lengths.iter()).map(|length| of_set(&chain.keys[..*length])))
+        .collect()
 }
 
 /// The SELECTs of `render_grouping_sets`.
 fn chain_selects(
     relation: &RelationIR,
+    chains: &[Chain],
     sources: &Sources,
     relations: &Relations,
     emission: &mut MySqlEmission,
 ) -> SqlResultOf<Vec<String>> {
-    let sets = &relation.grouping_sets;
-    // The ranks of a quantile are those of one set, and a GROUP BY has the key of an enum twice, which
-    // `WITH ROLLUP` would take for two.
-    let chains = if has_quantile(relation) || relation.group_keys.iter().any(is_enum) {
-        sets.iter().cloned().map(Chain::alone).collect()
-    } else {
-        chains(sets)
-    };
-    let apart = LazyCell::new(|| without_equal_keys(relation, relations));
+    let apart = LazyCell::new(|| {
+        let mut own = without_equal_keys(relation, relations);
+        // server fault: rollup-by-a-null-test-without-its-column, tested-key-known-under-rollup
+        for (at, key) in flagged_keys(&own) {
+            replace_key(&mut own, at, &key, &nulls_apart(&key));
+        }
+        own
+    });
     // MySQL knows a computed key in no HAVING, but the column of an output: the SELECTs under one
     // UNION ALL have it all.
     let name = set_name(relation);
     let set = (chains.iter())
         .any(|chain| chain.rolls_up() && chain.numbers().is_some() && !chain.lengths.contains(&0));
     let mut selects = Vec::new();
-    for chain in &chains {
+    for chain in chains {
         if !chain.rolls_up() {
             let mut own = relation.clone();
             own.grouping_sets = (chain.lengths.iter())
@@ -1434,7 +1584,10 @@ fn beside_one_row(relation: &RelationIR, sql: &str, hidden: Option<&str>) -> Sql
 /// The SQL of an output that is the GROUP BY key `item`, whose own text is `value`: None in a total
 /// over it. MySQL knows a key there as the whole item alone, so that any other text, as a MIN of the
 /// key in a CAST, stands in a test of the flag. And over JOIN rows MySQL 8.4.13 gives in ANY_VALUE
-/// the row of a later group, so that the item stands for it.
+/// the row of a later group, so that the item stands for it. MySQL knows a key that holds an `any` by
+/// no text, but no `WITH ROLLUP` has it: the ANY_VALUE stays. No `WITH ROLLUP` has an enum key either.
+/// Both take the COLLATE of the item, as the SELECTs of the sets give a text of two collations no
+/// common column (error 1271).
 // server fault: any-value-of-a-later-group-under-rollup
 fn set_key(output: &ExpressionIR, item: String, value: String, rollup: bool) -> String {
     let mut shown = output;
@@ -1444,8 +1597,14 @@ fn set_key(output: &ExpressionIR, item: String, value: String, rollup: bool) -> 
         // The key of a Float has one zero already.
         shown = &call.arguments[0];
     }
-    if matches!(shown, ExpressionIR::AggregateCallIR(call) if call.function == "any_value") {
+    let of_a_row =
+        matches!(shown, ExpressionIR::AggregateCallIR(call) if call.function == "any_value");
+    if of_a_row && !reads_relation(shown) {
         item
+    } else if is_enum(shown) || of_a_row && is_text(shown) {
+        value + BINARY_COLLATE
+    } else if of_a_row {
+        value
     } else if rollup && value != item {
         format!("CASE WHEN GROUPING({item}) = 0 THEN {value} END")
     } else {
@@ -1676,12 +1835,9 @@ fn read_group_keys(relation: &Arc<RelationIR>, emission: &MySqlEmission) -> Arc<
     {
         return relation.clone();
     }
-    let has_any = |key: &ExpressionIR| {
-        source_order(vec![key.clone()]).any(|item| matches!(item, ExpressionIR::ExistsIR(_)))
-    };
     let item = |expression: &ExpressionIR| {
         let known = !has_canonical_key(expression) && !is_field(expression);
-        if keys.contains(&expression) && !has_any(expression) && known {
+        if keys.contains(&expression) && !reads_relation(expression) && known {
             expression.clone()
         } else {
             read_keys(expression, &keys, false)
@@ -1795,7 +1951,11 @@ pub fn _with_dependencies(
             dropped(|| _cte_sql(item, sources, relations, emission))?;
             sql_text = render_mysql_relation(&cte, sources, relations, emission, false, None)?;
         }
-        if (item.qualify.is_some() || limited.contains(&item.symbol)) && item.limit.is_none() {
+        // MySQL would merge the SELECT around the table of a walk, in which a lookup finds no NULL.
+        // server fault: null-missed-in-a-distinct-union
+        let walk = (item.set.as_ref()).is_some_and(|set| set.kind == SetKindIR::RecursiveUnion);
+        let stored_apart = item.qualify.is_some() || limited.contains(&item.symbol) || walk;
+        if stored_apart && item.limit.is_none() {
             sql_text.push_str(_EVERY_ROW);
         }
         quote(&item.name, "relation identifier")?;
@@ -2303,6 +2463,8 @@ pub fn joined_prefix(relation: &RelationIR, ordinal: usize) -> SqlResultOf<Relat
         group_keys: Vec::new(),
         grouping_sets: Vec::new(),
         result_predicate: None,
+        distinct: None,
+        qualify: None,
         named_windows: Vec::new(),
         order_by: Vec::new(),
         limit: None,
@@ -2329,9 +2491,15 @@ pub fn derived_name(
     if derived.is_some() && relation.source.name.starts_with(base) {
         return relation.source.name.clone();
     }
+    // Only a name that begins with `base` can take one, and a file can have thousands of others.
+    let near = |name: &&String| {
+        !name.is_ascii()
+            || (name.get(..base.len())).is_some_and(|start| start.eq_ignore_ascii_case(base))
+    };
     let mut used: BTreeSet<String> = _join_aliases(relation)
         .iter()
         .chain(relations.keys().map(|symbol| &symbol.name))
+        .filter(near)
         .map(|name| casefold(name))
         .collect();
     generated_name(

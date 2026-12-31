@@ -174,6 +174,34 @@ def test_a_policy_has_its_own_sql_and_the_default_is_the_earlier(
     assert len(set(texts)) == 3
 
 
+@pytest.mark.parametrize(
+    ("time", "tested"),
+    (
+        ("until + days(1)", True),
+        ('date_trunc("week", last_day)', True),
+        ("(add_months(last_day, 1) if last_day < until else until)", True),
+        ("now() + hours(1)", True),
+        # Nothing in these fails.
+        ("until", False),
+        ("last_day", False),
+        # No value before the query runs.
+        ("ts + days(1)", False),
+        ("until + hours(n)", False),
+    ),
+)
+def test_duckdb_tests_a_known_time_before_its_instant(
+    tmp_path: Path, time: str, tested: bool
+) -> None:
+    header = "(until: Timestamp)" if "until" in time else ""
+    entry = f'last_day: Timestamp = "9999-12-31 00:00:00"\n\nquery result{header}:'
+    for number, policy in enumerate(("", ', "later"', ', "raise"')):
+        query = zones.body(f'instant({time}, "{PARIS}"{policy})')
+        root = tmp_path / str(number)
+        document = instants.project(root, "duckdb", query, entry=entry)
+        assert document["status"] == "VERIFIED", _details(document)
+        assert document["sql"].count(" IS NULL THEN NULL ELSE CASE WHEN ") == tested
+
+
 @pytest.mark.parametrize(("target", "policy"), EMITTED)
 def test_a_zone_and_a_policy_may_have_a_name(
     tmp_path: Path, target: str, policy: str

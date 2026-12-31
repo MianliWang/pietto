@@ -610,7 +610,7 @@ _QUANTILE_FRACTION = (
             # A misspelled GROUP BY key that is also selected is reported
             # once, at the key.
             "    group by labl\n    select:\n        labl\n        n = count()\n",
-            [("PIE-S2102", "Unknown field: labl", 8, 14)],
+            [("PIE-S2102", "Unknown field: labl; did you mean `label`?", 8, 14)],
         ),
         (
             # An error around an aggregate, whichever other error stands beside it.
@@ -972,9 +972,9 @@ def test_a_schema_version_1_project_has_no_generator(tmp_path, capsys):
             (
                 "PIE-S2202",
                 "Expected Bool expression in generator test; a condition is a test: write "
-                "`qty != 0`",
+                "`o.qty != 0`",
                 37,
-                "a condition is a test: write `qty != 0`",
+                "a condition is a test: write `o.qty != 0`",
             ),
         ),
         (
@@ -1595,8 +1595,12 @@ def test_a_schema_version_1_project_has_no_test_of_a_group(tmp_path, capsys):
                 "write `o.qty`",
             ),
         ),
+        (
+            "a = any(missing(o.qty) for o in group)",
+            ("PIE-S2103", "Unknown function: missing", 17, None),
+        ),
     ),
-    ids=("all_int", "any_text", "all_if", "whole_relation", "bare_read"),
+    ids=("all_int", "any_text", "all_if", "whole_relation", "bare_read", "unknown"),
 )
 def test_a_project_refuses_a_test_of_a_group_as_a_single_file_does(
     tmp_path, capsys, item, expected

@@ -52,7 +52,7 @@ A usage error that the command line itself has is on stderr, with no document.
 | `module`, `name` | the module that declares the model, `null` in a file, and its name there |
 | `exported` | whether the module exports it |
 | `relation` | `{module, kind, name}` of the source, table or query, where it is declared |
-| `keys` | `{name, fields, strict}`: each `unique(...)` of a source's shape in its order; for a table or query the keys that the check derives, with `name: null`. `strict` says that no field of the key may be None. A relation of one row at most has a key without fields |
+| `keys` | `{name, fields, strict}`: each `unique(...)` of a source's shape in its order; for a table or query the keys that the check derives, with `name: null` and their fields in no promised order. `strict` says that no field of the key may be None. A relation of one row at most has a key without fields |
 | `fields` | `{name, type, nullable}` in order; `null` for a source without a shape |
 | `members` | member objects in source order |
 | `location` | the place of the model's name: `{path, line, column, end_line, end_column}` |
@@ -64,6 +64,11 @@ check found, without such arguments. So has a field of `except` where the operan
 another type than the first one: `Decimal(15, 2)` and `Decimal(20, 2)` give `"Decimal(20, 2)"`.
 An alias shows the type that it stands for. `nullable` is `true`, `false`, or `null` where the
 check does not compute it.
+
+A measure that puts a `round` around an average or a quotient, as
+`round(lines.mean, 2)`, can have other digits here than in a query. The query computes the
+[one rounding](../language.md#one-rounding) of the exact value, and `columns` of its document has
+the type of the result.
 
 ### Member object
 
@@ -79,8 +84,8 @@ Each has `kind`, `name` and `location`, the place of its name.
   without comments.
 - `grain` is `{relation, key}`: the relation whose rows the measure counts once each, and its
   first strict key, or `null` for that key where it has none. A measure whose parts count the
-  rows of several relations, such as `lines.revenue / order_count`, has `grain: null`; its
-  `references` lead to the grain of each part.
+  rows of several relations, such as `lines.revenue / order_count`, or those of one relation
+  behind two paths, has `grain: null`; its `references` lead to the grain of each part.
 - `aggregate` is the function of a measure that is one aggregate call, else `null`, and `empty`
   what that call gives where no row gives it a value: `"0"` for `count`, `count_distinct` and
   `sum`, `"false"` for `any`, `"true"` for `all`, and `null` for None. An expression

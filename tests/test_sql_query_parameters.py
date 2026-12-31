@@ -704,6 +704,25 @@ def test_a_float_total_binds_the_parameter_in_each_writing_of_its_argument(
         assert len(result["parameter_uses"]) == writings, target
 
 
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+@pytest.mark.parametrize(
+    "item", ["median(Float(a + k))", "quantile(Float(a * k), 0.9)"]
+)
+def test_a_quantile_of_a_float_binds_the_parameter_in_each_writing_of_its_value(
+    tmp_path, item, policy
+):
+    """PostgreSQL SQL reads elements of the sorted values. MySQL ranks its rows by them and
+    refuses a value that it may read once."""
+    clauses = f"    group by b\n    select:\n        b\n        n = {item}\n"
+    postgres, mysql = (
+        _scalar_result(tmp_path, target, "(k: Int)", clauses, literal_policy=policy)
+        for target in ("postgres", "mysql")
+    )
+    assert postgres["status"] == "VERIFIED", _blocked(postgres)
+    assert len(postgres["parameter_uses"]) == postgres["sql"].count("$1") == 20
+    assert _blocked(mysql) == [("PIE-B1003", "aggregate_argument_not_admitted")]
+
+
 @pytest.mark.parametrize("target", ["postgres", "mysql"])
 @pytest.mark.parametrize("function", ["sum", "avg"])
 def test_a_float_total_over_a_frame_binds_its_offset_once_in_the_window_clause(
@@ -743,6 +762,28 @@ def test_a_frame_beside_the_current_row_binds_its_other_bound_once(
     assert ("CASE WHEN" in result["sql"]) == tested, result["sql"]
     owners = [use["owner"]["parameter"] for use in result["parameter_uses"]]
     assert owners == ([1, 0] if tested else [0, 1])
+
+
+@pytest.mark.parametrize(
+    ("call", "bounds", "written"),
+    [
+        ("min(a)", "current row and n following", "MIN(COALESCE("),
+        ("min(a)", "unbounded preceding and n following", "FIRST_VALUE("),
+        ("max(a)", "current row and n following", "LAST_VALUE("),
+    ],
+)
+def test_the_mysql_extreme_of_a_first_key_binds_the_end_of_its_frame(
+    tmp_path, call, bounds, written
+):
+    """The least value stands at the start of the frame, which only the window ends."""
+    clauses = (
+        "    select:\n        id\n"
+        f"        edge = {call} window(order by a, id rows between {bounds})\n"
+    )
+    result = _scalar_result(tmp_path, "mysql", "(n: Int)", clauses)
+    assert result["status"] == "VERIFIED", result
+    assert written in result["sql"] and "ROWS BETWEEN" in result["sql"], result["sql"]
+    assert len(result["parameter_uses"]) == 1
 
 
 @pytest.mark.parametrize("function", ["sum(a)", "avg(x)", "last_value(a)", "count(a)"])

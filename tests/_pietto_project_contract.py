@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import _pietto_cli_public as cli
@@ -115,3 +116,18 @@ def details(items: list[dict[str, Any]]) -> list[tuple[str, str | None, str | No
         (item["detail"], (item["source"] or {}).get("name"), item["field"])
         for item in items
     ]
+
+
+def unqualified(sql: str) -> list[str]:
+    """What a PostgreSQL catalog statement leaves to the `search_path`: an operator, a function, a
+    type or a relation without `pg_catalog`, and each form that looks an `=` up under its bare name."""
+    text = re.sub(r"'(?:[^']|'')*'", "''", sql)
+    text = re.sub(r"OPERATOR\(pg_catalog\.[^\w)]+\)|(?<=[.(])\*| -(?=\d)", " ", text)
+    forms = r"\b(?:IN|LIKE|BETWEEN|USING|NULLIF)\b|\bCASE (?!WHEN\b)"
+    found = re.findall(rf"[-+*/<>=~!@#%^&|]+|{forms}|::(?!pg_catalog\.)\"?\w+", text)
+    # The names of its own WITH clauses, and what the grammar itself reads.
+    own = re.findall(r"(\w+)(?:\(\w+\))? AS (?:MATERIALIZED )?\(", text)
+    called = re.findall(r"(?<![\w.])(?<!AS )(?<!RECURSIVE )(\w+)\(", text)
+    found += [name for name in called if name.upper() != "COALESCE"]
+    read = re.findall(r"\b(?:FROM|JOIN) (\w+)\b(?!\.)", text)
+    return found + [name for name in read if name not in (*own, "LATERAL")]

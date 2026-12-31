@@ -5,11 +5,11 @@
 use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi, to_ffi};
 use arrow_array::{Array, RecordBatch, StructArray, cast::AsArray};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
-use pietto_exec::_project::project_duckdb_result::appended;
+use pietto_exec::_project::project_duckdb_result::{appended, renewed};
 use pietto_execution::execution::_handle::Managed;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyCapsule;
+use pyo3::types::{IntoPyDict, PyCapsule};
 
 const SCHEMA: &std::ffi::CStr = c"arrow_schema";
 const ARRAY: &std::ffi::CStr = c"arrow_array";
@@ -121,10 +121,27 @@ pub(crate) fn import_schema(capsule: &Bound<'_, PyAny>) -> Result<Schema, ArrowE
     unpanicked(|| Schema::try_from(&ffi))
 }
 
-/// One chunk through `chunk.__arrow_c_array__()`, imported as it is (no validation beyond the
-/// import's own).
+/// `obj.__arrow_c_array__()` once PyArrow's `validate()` admits `obj`, with `full` its values
+/// too. PyArrow reads a stream without this check, and it alone knows the size of a buffer, which
+/// the C data interface does not give.
+fn valid_pair<'py>(obj: &Bound<'py, PyAny>, full: bool) -> PyResult<Bound<'py, PyAny>> {
+    let options = [("full", full)].into_py_dict(obj.py())?;
+    obj.call_method("validate", (), Some(&options))?;
+    obj.call_method0("__arrow_c_array__")
+}
+
+/// Whether `array`, or one below it, has an offset and no rows. PyArrow admits one whose offsets
+/// buffer is empty, where the import would read the last offset.
+fn offset_alone(array: &FFI_ArrowArray) -> bool {
+    (array.is_empty() && array.offset() > 0)
+        || (0..array.num_children()).any(|i| offset_alone(array.child(i)))
+        || array.dictionary().is_some_and(offset_alone)
+}
+
+/// One chunk of a `pyarrow.Table`, imported as it is: its buffers hold its rows, and its caller
+/// checks the values.
 pub(crate) fn import_array(chunk: &Bound<'_, PyAny>) -> PyResult<arrow_array::ArrayRef> {
-    import_array_pair(&chunk.call_method0("__arrow_c_array__")?).map(|(array, _)| array)
+    import_array_pair(&valid_pair(chunk, false)?).map(|(array, _)| array)
 }
 
 /// The array of a `(schema, array)` capsule pair, imported as it is, and for each of its children
@@ -143,9 +160,13 @@ fn import_array_pair(pair: &Bound<'_, PyAny>) -> PyResult<(arrow_array::ArrayRef
     // alive; `from_raw` moves it out and leaves a released one behind, so the capsule's destructor
     // does not release it twice. A released one moved out is refused before any other field is
     // read (dropping it releases nothing); the `child`/`buffer` reads below then read a live array.
-    let array = unsafe { FFI_ArrowArray::from_raw(array.as_ptr()) };
+    let mut array = unsafe { FFI_ArrowArray::from_raw(array.as_ptr()) };
     if array.is_released() {
         return Err(PyValueError::new_err("Cannot import released ArrowArray"));
+    }
+    if offset_alone(&array) {
+        let text = "Cannot import an ArrowArray with an offset and no rows";
+        return Err(PyValueError::new_err(text));
     }
     let bitmaps = (0..array.num_children())
         .map(|i| array.child(i))
@@ -155,19 +176,36 @@ fn import_array_pair(pair: &Bound<'_, PyAny>) -> PyResult<(arrow_array::ArrayRef
                 && !c.buffer(0).is_null()
         })
         .collect();
+    let stated = array.null_count_opt();
     #[allow(unsafe_code)]
     // SAFETY: the schema is live (`live_schema`) and describes the array: both come from one
     // `__arrow_c_array__` call of a genuine producer (`_result_batch` takes only an exact
     // `pyarrow.RecordBatch`, `import_array` only a `pyarrow.Table`'s chunks), whose pair matches
-    // by the Arrow C data interface; `from_ffi` reads the array by that description.
-    let data = unsafe { from_ffi(array, schema) }.map_err(|e| arrow_error(&e))?;
+    // by the Arrow C data interface. `from_ffi` takes the size of each buffer from the rows, the
+    // offset and the last offset that the array states. PyArrow's `validate()` found the buffers
+    // that long (`valid_pair`), but for the offsets of an array without rows: it has no offset of
+    // its own here (`offset_alone`), so `from_ffi` reads none, and nothing reads one after it
+    // (`renewed`). The offsets between and the text of a chunk are checked before a value is read
+    // (`_duckdb::_valid`), those of a batch are by now.
+    // -1 for the number of NULLs is "not counted", so `from_ffi` counts them in the bitmap: it takes
+    // a stated number as it is, and for 0 it drops the bitmap.
+    let data = unsafe {
+        array.set_null_count(-1);
+        from_ffi(array, schema)
+    };
+    let data = data.map_err(|e| arrow_error(&e))?;
+    if stated.is_some_and(|nulls| nulls != data.null_count()) {
+        let text = "Cannot import an ArrowArray that states another number of NULLs than it has";
+        return Err(PyValueError::new_err(text));
+    }
+    let data = renewed(data).map_err(|e| arrow_error(&e))?;
     Ok((arrow_array::make_array(data), bitmaps))
 }
 
 /// A record batch through `obj.__arrow_c_array__()` (a struct array), its schema's metadata kept.
-/// Its caller passes an exact `pyarrow.RecordBatch`.
+/// Its caller passes an exact `pyarrow.RecordBatch`, whose values nothing checks after PyArrow.
 pub(crate) fn import_batch(obj: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {
-    let pair = obj.call_method0("__arrow_c_array__")?;
+    let pair = valid_pair(obj, true)?;
     let schema_capsule = pair.get_item(0)?;
     let schema_capsule = schema_capsule.cast::<PyCapsule>()?;
     let schema = {

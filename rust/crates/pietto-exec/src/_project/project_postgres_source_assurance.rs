@@ -831,9 +831,10 @@ pub const POPULATED_SQL: &str =
 /// of the current user alone.
 pub const ROW_SECURITY_SQL: &str = "SELECT NOT (r.rolsuper OR r.rolbypassrls) AND (c.relforcerowsecurity OR NOT pg_catalog.pg_has_role(r.oid,c.relowner,'USAGE')) FROM pg_catalog.pg_class c CROSS JOIN pg_catalog.pg_roles r WHERE c.oid=$1::oid AND r.oid=$2::oid";
 
-/// The name, the USING expression and whether it is permissive of each policy of the table `$1` that
-/// a SELECT of the role `$2` applies: of PUBLIC (0), or of a role whose rights it has.
-pub const POLICIES_SQL: &str = "SELECT p.polname::text,p.polqual::text,p.polpermissive FROM pg_catalog.pg_policy p WHERE p.polrelid=$1::oid AND p.polcmd IN ('*','r') AND p.polqual IS NOT NULL AND EXISTS(SELECT 1 FROM pg_catalog.unnest(p.polroles) o(role) WHERE CASE WHEN o.role=0 THEN true ELSE pg_catalog.pg_has_role($2::oid,o.role,'USAGE') END) ORDER BY p.polname";
+/// The name, the USING expression, whether it is permissive and whether its WITH CHECK holds a
+/// subquery, of each policy of the table `$1` that a SELECT of the role `$2` applies: of PUBLIC (0), or
+/// of a role whose rights it has. No name in a tree holds `{SUBLINK `: its blanks are escaped.
+pub const POLICIES_SQL: &str = "SELECT p.polname::text,p.polqual::text,p.polpermissive,coalesce(pg_catalog.strpos(p.polwithcheck::text,'{SUBLINK ')>0,false) FROM pg_catalog.pg_policy p WHERE p.polrelid=$1::oid AND p.polcmd IN ('*','r') AND p.polqual IS NOT NULL AND EXISTS(SELECT 1 FROM pg_catalog.unnest(p.polroles) o(role) WHERE CASE WHEN o.role=0 THEN true ELSE pg_catalog.pg_has_role($2::oid,o.role,'USAGE') END) ORDER BY p.polname";
 
 /// The functions, operators, types and collations of the user that the query of one view names:
 /// PostgreSQL records none of its own. The class is the name that the catalog holds: `regclass` writes

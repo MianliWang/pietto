@@ -12,7 +12,7 @@ use pietto_emit::_project::project_sql_emission_ast::{
 };
 use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_emit::_project::project_sql_emission_extremes::{
-    misread_distinct, misread_extremes, misread_rows,
+    misread_distinct, misread_extremes, misread_keys, misread_rows,
 };
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionArtifact, InspectionColumn, last_columns, unit_columns,
@@ -889,6 +889,23 @@ impl Lowering<'_> {
                 })
                 .collect();
             groups = keys.iter().map(|read| r#ref(alias, &read.name)).collect();
+            if let OutputUnit::Unit(Unit::Row(body)) = unit
+                && misread_keys(self.ast, self.family, body)
+            {
+                // The groups of the distinct keys, which MySQL reads from no index.
+                let quotient = format!("{terminal}quotient");
+                let mut names: Vec<String> = Vec::new();
+                for read in &keys {
+                    if !names.contains(&read.name) {
+                        names.push(read.name.clone());
+                    }
+                }
+                let mut select =
+                    Select::new(reads(alias, &names), Some(relation(&inp.name, alias)));
+                select.make_distinct(true, &quotient);
+                self.publish(&quotient, select)?;
+                relation_name = quotient;
+            }
             key_exprs = std::iter::once(cast_integer(integer(0)))
                 .chain(groups.iter().cloned())
                 .collect();
@@ -909,7 +926,7 @@ impl Lowering<'_> {
                     .collect();
                 let mut select =
                     Select::new(reads(alias, &names), Some(relation(&inp.name, alias)));
-                select.make_distinct(misread_distinct(self.ast, self.family, body));
+                select.make_distinct(misread_distinct(self.ast, self.family, body), &quotient);
                 self.publish(&quotient, select)?;
                 relation_name = quotient;
                 key_exprs = std::iter::once(cast_integer(integer(0)))

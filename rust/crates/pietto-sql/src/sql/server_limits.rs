@@ -376,18 +376,23 @@ pub fn outgrows_jit(sql: &[u8]) -> bool {
 }
 
 /// How often MySQL parses the body of a CTE again: for each read of it but the first, with each
-/// read in a body that it parses again.
+/// read in a body that it parses again. A recursive CTE reads itself each time that it parses the body.
 pub fn parsed_again(sql: &[u8]) -> u64 {
     let scan = Scan::new(sql, true);
+    let recursive = (0..scan.tokens.len()).any(|at| scan.is(at, b"RECURSIVE"));
     let mut times: HashMap<&[u8], u64> = HashMap::from([(&b""[..], 1)]);
     let mut again = 0u64;
     for (name, body) in scan.bodies().into_iter().rev() {
         let read = times.get(name).copied().unwrap_or(0);
         again = again.saturating_add(read.saturating_sub(1));
-        // The name of a CTE in its own body is a table's.
-        for at in body.filter(|at| scan.reads(*at) && scan.text(*at) != name) {
-            let times = times.entry(scan.text(at)).or_default();
-            *times = times.saturating_add(read);
+        for at in body.filter(|at| scan.reads(*at)) {
+            // The name of a CTE in its own body is a table's, but in a recursive one.
+            let count = match scan.text(at) {
+                input if input != name => times.entry(input).or_default(),
+                _ if recursive => &mut again,
+                _ => continue,
+            };
+            *count = count.saturating_add(read);
         }
     }
     again

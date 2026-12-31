@@ -465,15 +465,46 @@ def generated_project(root: Path, case: Any) -> Path:
     )
 
 
+def loses_parameters(tokens: list[tuple[str, str, str]]) -> bool:
+    """Whether DuckDB 2.0.1 would copy the rows of a statement with a parameter and no table:
+    it joins those of a window with their groups where one value holds for a whole partition."""
+    if all(kind != "parameter" for _, kind, _ in tokens) or any(
+        text.startswith("temp.main.") for text, _, _ in tokens
+    ):
+        return False
+    whole = "BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+    for at, (text, _, role) in enumerate(tokens):
+        if role == "window_function" and text in (
+            "count(",
+            "sum(",
+            "avg(",
+            "min(",
+            "max(",
+        ):
+            _, _, rest = "".join(t for t, _, _ in tokens[at:]).partition(" OVER (")
+            window = rest.partition(")")[0]
+            ordered = " ORDER BY " in window and not window.endswith(whole)
+            if (
+                window.startswith("PARTITION BY ")
+                and not ordered
+                and "EXCLUDE" not in window
+            ):
+                return True
+    return False
+
+
 def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
     """Each CTE of a staged statement, read from its tokens alone, and whether
     it is `AS MATERIALIZED (`. Asserts the route page's rules for multiple
     stages: a CTE that two or more later tokens read, a JOIN stage over one,
-    a stage that numbers its rows, and one that a condition, or an aggregate above a
-    JOIN, reads by values of more than 100 columns is fenced, and no other is; and a
+    a stage that numbers its rows or, as "n<n>", tests those of a JOIN for None, the edges
+    that each round of a walk reads, one that a
+    condition, or an aggregate above a JOIN, reads by values of more than 100 columns,
+    and VALUES in a statement that `loses_parameters` is fenced, and no other is; and a
     later token reads every column of a stage, but in a stage of one column and in one
     that keeps its columns:
-    DISTINCT, an ordering by position, a set other than UNION ALL, VALUES."""
+    DISTINCT, an ordering by position, a set other than UNION ALL, VALUES, and the seeds
+    of a walk, which have a None for each edge key."""
     sql = document["sql"].encode()
     tokens = [
         (sql[r["start"] : r["end"]].decode(), r["kind"], r["role"])
@@ -492,13 +523,18 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
     reads = {
         n: sum(t == n and r == "relation" for t, _, r in tokens) - 1 for n in found
     }
-    stored = set()
+    stored, seeds = set(), set()
     for name, (_, body, _) in found.items():
         joined = any(k == "syntax" and " JOIN " in t for t, k, _ in body)
         inputs = [t for t, _, r in body if r == "relation"]
         shared = reads[name] > 1 or joined and any(reads.get(t, 0) > 1 for t in inputs)
-        if shared or any(t.startswith("row_number(") for t, _, _ in body):
+        copied = any("(VALUES " in t for t, _, _ in body) and loses_parameters(tokens)
+        copied |= name.startswith('"n')
+        if shared or copied or any(t.startswith("row_number(") for t, _, _ in body):
             stored.add(name)
+        if name in inputs:  # a walk, which joins its edges with what it reached
+            stored.add(inputs[inputs.index(name) - 1])
+            seeds.add(inputs[0])
     # The stage of a column, and the columns of the stored stages that its value reads, in
     # all and above the lowest JOIN; and the stages with a JOIN in what DuckDB inlines, with
     # the columns that it compares.
@@ -596,7 +632,7 @@ def fenced_ctes(document: dict[str, Any]) -> dict[str, bool]:
             held[label] = (name, every, max(1, above, *(known[2] for known in same)))
     for name, (fenced, body, end) in found.items():
         assert fenced == (name in stored), (name, document["sql"])
-        keeps = any(
+        keeps = name in seeds or any(
             r in ("distinct", "order_key")
             or (r == "set_operation" and t.strip() != "UNION ALL")
             or "(VALUES " in t

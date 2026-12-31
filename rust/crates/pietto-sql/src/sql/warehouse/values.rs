@@ -45,11 +45,18 @@ impl Select {
 pub(super) fn render(d: Dialect, names: &[String], rows: &[Vec<Option<i64>>]) -> Result<String> {
     let mut sql = String::from("(");
     let ty = d.integer_type();
+    // Trino plans a stage for each SELECT of a union and by default takes 150. There the rows after
+    // the first, which names the columns, are one VALUES list.
+    let list = d == Dialect::Trino;
     for i in 0..rows.len().max(1) {
-        if i != 0 {
+        if i == 1 || i > 1 && !list {
             sql.push_str(AND_THE_ROWS_OF);
         }
-        sql.push_str("SELECT ");
+        sql.push_str(match i {
+            1 if list => "VALUES (",
+            2.. if list => ",\n(",
+            _ => "SELECT ",
+        });
         for (j, name) in names.iter().enumerate() {
             if j != 0 {
                 sql.push_str(", ");
@@ -73,9 +80,13 @@ pub(super) fn render(d: Dialect, names: &[String], rows: &[Vec<Option<i64>>]) ->
             }
             check_size(sql.len())?;
         }
+        if list && i > 0 {
+            sql.push(')');
+        }
     }
     if rows.is_empty() {
-        sql.push_str(" WHERE FALSE");
+        // BigQuery takes no WHERE without a FROM.
+        sql.push_str(" LIMIT 0");
     }
     sql.push(')');
     Ok(sql)

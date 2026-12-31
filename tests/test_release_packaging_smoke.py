@@ -5,6 +5,7 @@ import base64
 import hashlib
 import inspect
 import json
+import re
 import subprocess
 import sys
 import zipfile
@@ -435,6 +436,34 @@ def test_prior_scripts_and_all_compiler_packaging_boundaries_are_unchanged() -> 
 def test_project_declares_mit_and_the_reviewed_license_files() -> None:
     contract = smoke._project_contract()
     assert (contract.license, contract.license_files) == ("MIT", LICENSE_FILES)
+
+
+def test_each_license_text_has_its_recorded_digest() -> None:
+    """LICENSES/SOURCES.md has one row for each text but the generated crate list."""
+    directory = REPO_ROOT / "LICENSES"
+    sources = (directory / "SOURCES.md").read_text(encoding="utf-8")
+    recorded = re.findall(r"^\| `([^`]+)` \|.*\| `([0-9a-f]{64})` \|$", sources, re.M)
+    texts = [
+        (
+            path.relative_to(directory).as_posix(),
+            hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+        for path in directory.rglob("*")
+        if path.is_file() and path.name not in ("SOURCES.md", "Rust-crates.txt")
+    ]
+    assert sorted(recorded) == sorted(texts)
+
+
+def test_the_wheel_carries_exactly_the_texts_that_its_notices_name() -> None:
+    notices = (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    wheels, archive, _ = notices.partition("\n## GitHub source archive\n")
+    assert archive
+    named = set(re.findall(r"`(LICENSES/[^`]+)`", wheels))
+    assert named | {"LICENSE", "THIRD_PARTY_NOTICES.md"} == set(LICENSE_FILES)
+    # A row's location is a path of the tree.
+    located = set(re.findall(r"`(rust/[^`]+)`", wheels))
+    assert located
+    assert sorted(path for path in located if not (REPO_ROOT / path).exists()) == []
 
 
 def test_project_declares_the_reviewed_classifiers_urls_and_keywords() -> None:

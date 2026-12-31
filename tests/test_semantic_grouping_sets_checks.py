@@ -789,6 +789,36 @@ def test_a_check_reads_the_groups_of_every_set(tmp_path: Path) -> None:
     assert found(tmp_path, rule) == []
 
 
+@pytest.mark.parametrize(
+    "rule",
+    [
+        # The analysis adds tests of None of its own, for the condition and the outputs.
+        "    from by_nation\n    ensure revenue > 0\n",
+        "    from by_nation\n    select nation, revenue\n    ensure revenue > 0\n",
+        "    from by_nation\n    where revenue > 1\n    select land = nation, r = revenue + 1\n"
+        "    ensure r > 0\n",
+        '    from sales\n    group by rollup(region, nation)\n    ensure nation > "A"\n',
+        # Flags alone make no aggregate, which the query of the groups has all the same.
+        "    from sales\n    group by rollup(region, nation)\n"
+        '    ensure grouping(nation) or nation > "A"\n',
+        "    from sales\n    group by rollup(region, nation)\n"
+        "    ensure grouping_id(region, nation) < 3\n",
+        "    from sales\n    group by rollup(region, nation)\n"
+        "    select region, whole = grouping(region)\n    ensure not whole\n",
+    ],
+)
+def test_a_check_over_totals_has_no_error_that_it_did_not_write(
+    tmp_path: Path, rule: str
+) -> None:
+    assert found(tmp_path, f"{TOTALS}check c:\n{rule}") == []
+
+
+def test_a_check_reports_the_test_of_a_total_that_it_wrote(tmp_path: Path) -> None:
+    rule = "check c:\n    from by_nation\n    ensure nation is None or revenue > 0\n"
+    [line] = refused(tmp_path, TOTALS + rule)
+    assert line.startswith("14 PIE-S2390 `nation is None` cannot tell the total over")
+
+
 def test_explain_says_no_keys_of_a_query_with_sets(tmp_path: Path) -> None:
     path = tmp_path / "main.pietto"
     path.write_text(SHAPE + TOTALS, encoding="utf-8")
@@ -798,6 +828,55 @@ def test_explain_says_no_keys_of_a_query_with_sets(tmp_path: Path) -> None:
     lineage = cli.run("explain", "--lineage", str(path))
     assert lineage.code == 0
     assert "revenue <- aggregate(sum): sales.amount" in lineage.text
+
+
+@pytest.mark.parametrize("call", ["max({}, {})", "min({}, {})"])
+@pytest.mark.parametrize(
+    "other", ['"M"', "region", "first(region, order by id)", 'max(nation, "M")']
+)
+def test_the_larger_of_a_total_and_a_value_tests_none_of_them(
+    tmp_path: Path, call: str, other: str
+) -> None:
+    """It is None with either, in each order of the two."""
+    for value in (call.format("nation", other), call.format(other, "nation")):
+        body = grouped("region", TOTAL, f"most = {value}")
+        assert refused(tmp_path, body) == []
+        [error] = refused(tmp_path, body.replace(value, f'coalesce({value}, "?")'))
+        assert error.startswith(
+            "7 PIE-S2390 `coalesce(..., ...)` cannot tell the total"
+        )
+        assert "as in `coalesce(..., ...) if not grouping(nation) else ...`" in error
+
+
+@pytest.mark.parametrize(
+    ("value", "tested"),
+    [
+        ("max(zone, country)", False),
+        ("min(country, zone)", False),
+        ('(max(zone, "M") if country is not None else "M")', True),
+    ],
+)
+def test_the_larger_of_two_outputs_of_a_check_tests_no_total(
+    tmp_path: Path, value: str, tested: bool
+) -> None:
+    """The condition has the value of each output, which stands in the `select`."""
+    check = "check c:\n    from by_nation\n    select zone = region, country = nation\n"
+    errors = refused(tmp_path, f'{TOTALS}{check}    ensure {value} > "A"\n')
+    assert [error.split(" ")[1] for error in errors] == ["PIE-S2390"] * tested
+
+
+def test_a_having_reads_the_larger_of_an_output_and_a_total(tmp_path: Path) -> None:
+    label = 'label = concat(nation, "!")'
+    having = '    having max(label, nation) > "A"\n'
+    assert refused(tmp_path, grouped("region", TOTAL, label, more=having)) == []
+
+
+def test_a_message_repeats_only_what_the_author_wrote(tmp_path: Path) -> None:
+    body = grouped(TOTAL, 'name = coalesce("x" if amount > 1 else nation, "?")')
+    body = body.replace("rollup(region, nation)", "amount, rollup(nation)")
+    [error] = refused(tmp_path, body)
+    assert error.startswith("6 PIE-S2390 `coalesce(..., ...)` cannot tell the total")
+    assert "over nation from the group whose nation is None" in error
 
 
 FIRST = '"All" if all_nations else coalesce(nation, "none")'

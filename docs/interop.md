@@ -74,6 +74,11 @@ the PostgreSQL ADBC driver. Pietto 0.2.7 has no `analytics` extra.
 | `pietto[arrow,interop-scipy]` | `scipy==1.18.1` | `to_scipy_csr`, `to_scipy_coo` |
 | `pietto[arrow,interop-matplotlib]` | `matplotlib==3.11.2` | `plot_line`, `plot_scatter` |
 
+If you install an extra into a running process, such as a notebook's kernel,
+restart the process. PyArrow looks for NumPy only when it is imported. A process
+that imported it before NumPy was installed gets an `ImportError` from every
+function but `to_polars`.
+
 Pietto `0.2.9` and `0.2.10` use `pyarrow==27.0.0`. The `0.2.8` wheel
 selects `pyarrow==26.0.1`. Only the matching pins on CPython 3.13 on Linux
 x86-64 with glibc 2.28 or later are qualified. The interop functions
@@ -88,8 +93,9 @@ coverage. A result that fails the comparison of step 6 in
 [Errors](#errors) is refused with the fix to install the pinned versions, and
 a change that the comparison does not cover goes unnoticed. PyArrow must
 still match the exact version that `pietto[arrow]` installs. The Arrow routes
-refuse another version with `PIE-R2002` `pyarrow_version_mismatch` (see
-[Install](execution.md#install) in the execution guide).
+refuse another version with `PIE-R2002` (`pyarrow_version_mismatch`, and on
+`postgres_adbc` `driver_profile_mismatch`; see [Install](execution.md#install) in the
+execution guide).
 
 ## An Arrow table through DuckDB
 
@@ -241,7 +247,9 @@ Every call checks in this order and raises the first failure:
    value given and the valid range, and one about SciPy fields that are not
    distinct names the ordinals given.
 4. `ModuleNotFoundError` when the function's extra is not installed, naming
-   that extra; its `name` is the missing library.
+   that extra; its `name` is the missing library. Then, except in `to_polars`,
+   `ImportError` when the process imported PyArrow before NumPy was
+   [installed](#installing).
 5. The target library's own failures, which are not wrapped.
 6. `ValueError` when the target's result fails the comparison the function
    makes after the conversion: the result is refused, never converted. Its
@@ -310,7 +318,7 @@ same types.
 Each fix below is a change to the query or a call of another function. The
 query forms compile on PostgreSQL, MySQL and DuckDB projects. The `sum` of a
 `Decimal(p, s)` [value](spec/duckdb-arrow-route-v1.md#decimal-sums) is a
-nullable `decimal128(P, s)` column on the DuckDB route, where `P` is `p + 19`
+non-null `decimal128(P, s)` column on the DuckDB route, where `P` is `p + 19`
 but at most 38.
 
 | | Refused | Why | What to do instead |

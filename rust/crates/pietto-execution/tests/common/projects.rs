@@ -28,4 +28,30 @@ impl Projects {
             .get(input)
             .unwrap_or_else(|| panic!("{input}: no project tree"))
     }
+
+    /// The SQLite cells need today's release in a working copy. Keep the recorded trees
+    /// under their original digests untouched.
+    #[allow(dead_code)] // Only compile_oracle and sqlite_oracle change the working directory.
+    pub fn enter(&self, input: &str, sqlite: bool) {
+        let recorded = self.join(input);
+        if !sqlite {
+            return std::env::set_current_dir(recorded).unwrap();
+        }
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("sqlite-projects-{}", std::process::id()))
+            .join(recorded.file_name().expect("digest"));
+        let from = recorded.join("project");
+        let to = root.join("project");
+        std::fs::create_dir_all(&to).unwrap();
+        for name in ["pietto.toml", "main.pietto"] {
+            std::fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+        let contract = std::fs::read_to_string(from.join("contract.json")).unwrap();
+        let current = contract.replace(
+            r#""family": "sqlite", "release": "3.53.1""#,
+            r#""family": "sqlite", "release": "3.53.2""#,
+        );
+        std::fs::write(to.join("contract.json"), current).unwrap();
+        std::env::set_current_dir(root).unwrap();
+    }
 }

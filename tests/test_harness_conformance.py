@@ -621,13 +621,25 @@ def test_the_bundle_masks_hide_only_a_well_formed_bundle(
     assert fields(stdout, stderr={"bytes": 0, "sha256": "0" * 64}) == [*whole, None]
 
 
-@pytest.mark.parametrize("server", range(2), ids=("postgres", "mysql"))
-def test_the_two_releases_of_a_server_change_places_and_nothing_else(server) -> None:
+@pytest.mark.parametrize(
+    ("family", "product", "old", "new"),
+    [
+        (b"postgres", b"PostgreSQL", b"18.6", b"18.7"),
+        (b"mysql", b"MySQL", b"8.4.12", b"8.4.13"),
+        (b"sqlite", b"SQLite", b"3.53.1", b"3.53.2"),
+    ],
+    ids=("postgres", "mysql", "sqlite"),
+)
+def test_the_two_releases_of_a_server_change_places_and_nothing_else(
+    family, product, old, new
+) -> None:
     """The exchange takes no other text: not another release, not a digit more, not the same
     digits of a value, and nothing of an engine whose release did not move."""
 
-    old, new = compare._MOVED[server]
-    family, product = ((b"postgres", b"PostgreSQL"), (b"mysql", b"MySQL"))[server]
+    contract = b'{"family": "%b", "release": "%b", "value": "%b"}'
+    before, after = (contract % (family, version, old) for version in (old, new))
+    assert compare.read_release(before) == after
+    assert compare.read_release(after) == before
     for text in (
         b'{"target": {"family": "duckdb", "release": "2.0.1"}}',
         b'{"release": "%b5"}' % old,
@@ -874,15 +886,16 @@ def test_another_platform_is_held_to_the_sqlite_file_route_s_refusal(
     assert failures({f"{db}-wal": new}, {}) == ([f"file {db}-wal: new vs None"], [])
 
 
+@pytest.mark.parametrize("dialect", ["postgres", "sqlite"])
 def test_a_cell_names_the_server_releases_of_the_install_that_runs_it(
-    cells, tmp_path
+    cells, tmp_path, dialect
 ) -> None:
     """The corpus names 0.2.3's releases. This tree's install finds its own in their place;
     with ``moved=False``, as 0.2.3 runs, it finds the corpus's and refuses them."""
     ident = next(
         i
         for i in cells.ids
-        if i.startswith("project.emit.postgres::json::") and not cells.index[i]["exit"]
+        if i.startswith(f"project.emit.{dialect}::json") and not cells.index[i]["exit"]
     )
     record, _ = run.run_cell(cells, sys.executable, ident, tmp_path / "moved")
     assert record["exit"] == 0
@@ -890,7 +903,8 @@ def test_a_cell_names_the_server_releases_of_the_install_that_runs_it(
         cells, sys.executable, ident, tmp_path / "own", moved=False
     )
     refusal = blobs[record["stdout"]["sha256"]]
-    assert record["exit"] == 1 and b"target_release_mismatch" in refusal
+    assert record["exit"] == 1
+    assert b"PIE-B1003" in refusal and b"target_release_mismatch" in refusal
 
 
 def test_off_linux_the_install_is_compared_with_the_reference_release_there(

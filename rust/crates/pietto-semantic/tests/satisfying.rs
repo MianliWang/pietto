@@ -232,7 +232,7 @@ fn satisfying_matches_the_oracle() {
             let (mut ast, root) = decode_document(&text).expect("decode");
             let script = ast.cast(root.expect("an AST")).expect("a Script");
             let got = match catch_unwind(AssertUnwindSafe(|| run(&mut ast, script, cfg))) {
-                Ok(got) => format!("C {cfg} {got}"),
+                Ok(got) => format!("C {cfg} {}", common::in_old_condition_words(&got)),
                 Err(payload) => {
                     let message = payload
                         .downcast_ref::<String>()

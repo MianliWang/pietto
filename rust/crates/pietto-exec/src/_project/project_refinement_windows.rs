@@ -216,10 +216,14 @@ pub fn lower_window(
             names.iter().map(|n| (n.clone(), r#ref(&b, n))).collect(),
             Some(relation_source(relation, &b)),
         );
-        select.make_distinct(misread);
+        select.make_distinct(misread, &endpoint_relation);
         ctes.push(Arc::new(CTE {
             name: endpoint_relation.clone(),
-            columns: names,
+            columns: select
+                .columns
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
             query: SelectOrSetQuery::Select(Arc::new(select)),
         }));
     }

@@ -662,28 +662,39 @@ pub fn counts(ast: &DuckDBSelect) -> Vec<CountBounds> {
     }
 }
 
-/// The counts of a statement without stages, each with its column, or none for the LIMIT.
-fn one_stage_counts(ast: &DuckDBSelect) -> Vec<(Option<usize>, CountBounds)> {
-    let count = |column, parameter: &DuckDBParameter, bounds| {
+/// The counts of a statement without stages, in the order of its SQL, each with the output, the operand
+/// of an ORDER BY key or the LIMIT that it stands in (`_subjects`).
+fn one_stage_counts(ast: &DuckDBSelect) -> Vec<(SubjectKey, CountBounds)> {
+    use SubjectPart::{Index as I, Name as N};
+    let count = |subject, parameter: &DuckDBParameter, bounds| {
         usize::try_from(parameter.placeholder - 1)
             .ok()
             .and_then(|number| ast.parameters.get(number))
-            .map(|ordinal| (column, (*ordinal, bounds)))
+            .map(|ordinal| (subject, (*ordinal, bounds)))
     };
-    let mut found: Vec<_> = (ast.columns.iter().enumerate())
-        .filter_map(|(i, column)| Some((i, column.value.as_ref()?)))
-        .flat_map(|(i, node)| {
+    let outputs = (ast.columns.iter().zip(0..))
+        .filter_map(|(column, i)| Some((column.value.as_ref()?, i, false)));
+    let keys = (ast.order_by.iter().zip(0..)).filter_map(|(key, i)| match &key.computed {
+        Some(DuckDBOrderValue::Hidden(value)) => Some((value, i, true)),
+        _ => None,
+    });
+    let mut found: Vec<_> = (outputs.chain(keys))
+        .flat_map(|(node, i, is_key)| {
             (node.operands.iter().enumerate()).filter_map(move |(position, operand)| {
                 let (_, bounds) = fixed_argument(&node.operator, position)?;
+                let subject = match is_key {
+                    true => vec![N("order_value"), I(i), I(position as i64)],
+                    false => vec![N("export"), I(i)],
+                };
                 match operand {
-                    Term::DuckDBParameter(p) => count(Some(i), p, bounds),
+                    Term::DuckDBParameter(p) => count(subject, p, bounds),
                     _ => None,
                 }
             })
         })
         .collect();
     if let Some(DuckDBLimit::Parameter(p)) = &ast.limit {
-        found.extend(count(None, p, (0, i64::MAX)));
+        found.extend(count(vec![N("limit")], p, (0, i64::MAX)));
     }
     found
 }
@@ -1063,6 +1074,10 @@ pub struct _Values<'a> {
     staged: bool,
     /// Whether the statement may have tests earlier than the query (`DuckDBSelect::early`).
     early: bool,
+    /// Whether a test for None needs a form of its own, which only a stage writes.
+    loses_fields: bool,
+    /// The tests for None that a stage of their own asks, by the JOIN whose rows it reads.
+    none_first: HashMap<Arc<Ref>, Vec<Arc<Ref>>>,
 }
 
 /// A group key or an aggregate: what a stage port carries unmodified.
@@ -1214,7 +1229,9 @@ struct JoinEvidence {
 impl<'a> _Values<'a> {
     /// py: line 497
     pub fn new(ast: &'a Ast, plan: &Arc<ProjectSQLPlan>, early: bool) -> Self {
-        let staged = plan.joins.is_empty() || relations::staged_inputs(ast, plan);
+        let staged = plan.joins.is_empty()
+            || relations::staged_inputs(ast, plan)
+            || early && relations::none_tests(ast, plan, &HashMap::new()).0;
         Self::numbered(ast, plan, staged, early)
     }
     /// The values that `select` reads: one stage and several number the fields of a JOIN apart.
@@ -1231,6 +1248,7 @@ impl<'a> _Values<'a> {
         } else {
             _chain(ast, plan)
         };
+        let (loses_fields, none_first) = relations::none_tests(ast, plan, &HashMap::new());
         let mut starts = IndexMap::new();
         let mut index: IndexMap<Arc<Ref>, i64> = IndexMap::new();
         // Each numbered field's port: a source port, or the port of a JOIN input that reads
@@ -1327,6 +1345,8 @@ impl<'a> _Values<'a> {
             hidden: projected_key_values(plan),
             staged,
             early,
+            loses_fields,
+            none_first,
         }
     }
     /// py: line 543
@@ -2691,7 +2711,7 @@ impl<'a> _Rules<'a> {
         plan: &Arc<ProjectSQLPlan>,
     ) -> Raises<bool> {
         let mut rules = Self::bare(ast, &artifact.checked, &artifact.contract);
-        rules.values = Some(_Values::new(ast, plan, true));
+        rules.values = Some(_Values::new(ast, plan, artifact.ast.early));
         rules.plan = Some(plan.clone());
         rules.shape();
         rules.projections()?;
@@ -4531,20 +4551,20 @@ pub fn _document(ast: &Ast, artifact: &DuckDBArtifact) -> Raises<Vec<u8>> {
             .collect::<Raises<Vec<_>>>()?;
         document.push(("parameters", Value::Array(parameters)));
         let owners: Vec<_> = match &artifact.ast.stages {
-            Some(stages) => stages.counts().iter().map(|(owner, _)| owner).collect(),
-            None => (one_stage_counts(&artifact.ast).into_iter())
-                .filter_map(|(column, _)| match column {
-                    Some(column) => plan.exports.get(column).map(|export| &export.r#ref),
-                    None => plan.result_limits.first().map(|limit| &limit.r#ref),
-                })
-                .collect(),
+            Some(stages) => {
+                let owners = stages.counts().iter().map(|(owner, _)| owner);
+                owners.map(|owner| Some(owner.clone())).collect()
+            }
+            None => (one_stage_counts(&artifact.ast).iter())
+                .map(|(subject, _)| subject_of(subject))
+                .collect::<Raises<_>>()?,
         };
         let obligations = (counts(&artifact.ast).into_iter().zip(owners).enumerate())
             .map(|(i, ((parameter, _), owner))| {
                 object([
                     ("obligation", int(i as i64)),
                     ("kind", string("structural_count_interval")),
-                    ("subject", _ref(Some(owner))),
+                    ("subject", _ref(owner.as_deref())),
                     ("parameters", Value::Array(vec![int(parameter)])),
                 ])
             })
@@ -4903,15 +4923,12 @@ pub fn emit_duckdb_sql(
         )
     };
     let early = emit(true)?;
-    // The tests that stand there again can take a document past a limit.
-    if early
-        .blockers
-        .iter()
-        .any(|blocker| blocker.code == "PIE-B1007")
-    {
-        return emit(false);
+    // The tests that stand there again can take a document past a limit. So can the stages that
+    // `loses_fields` asks for, which also take fewer tests in one condition.
+    if early.blockers.is_empty() {
+        return Ok(early);
     }
-    Ok(early)
+    emit(false)
 }
 
 /// `emit_duckdb_sql`, `early` with the tests that the SQL makes earlier than the query.

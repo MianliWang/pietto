@@ -188,6 +188,12 @@ fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
     let name = g::callee_name(ast, e);
     let head = format!("C {} {name}", sp(ast, e.raw()));
     let x = Expr::CallExpr(e);
+    // The oracle knew no JOIN here, whose rows have other ways.
+    let rows = RowSchema {
+        fields: IndexMap::new(),
+        is_unknown: false,
+        joined: false,
+    };
     let mut lines = vec![
         format!(
             "{head} order {}",
@@ -209,7 +215,8 @@ fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
                 "Bool",
                 &vt("Bool", TypeKind::Builtin),
                 None,
-                None
+                Some(&rows),
+                false
             )))
         ),
         format!(
@@ -220,7 +227,8 @@ fn call_facts(ast: &mut Ast, e: Id<CallExpr>) -> Vec<String> {
                 "Int",
                 &vt("Int", TypeKind::Builtin),
                 None,
-                None
+                Some(&rows),
+                false
             )))
         ),
         format!(

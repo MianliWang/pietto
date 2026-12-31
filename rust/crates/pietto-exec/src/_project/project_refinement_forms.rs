@@ -119,9 +119,11 @@ const RULES: &[(&str, &str)] = &[
     // `DISTINCT` over the side that an outer JOIN fills with NULL, so that MySQL stores it.
     ("null_extension_open", "IF("),
     ("null_extension_then", " IS NULL, NULL, "),
-    // `DISTINCT` where MySQL may miss rows among the keys of an index: the first column of the
-    // page's own is a CASE then (`make_distinct`).
+    // `DISTINCT` where MySQL may miss rows among the keys of an index: the page's own has a CASE of its
+    // first column then (`make_distinct`).
     ("distinct_having", " HAVING COUNT(*) > 0"),
+    // Groups that MySQL may miss there: a page groups such a `DISTINCT` of their keys.
+    ("group_having", " HAVING COUNT(*) > 0"),
     // The `DISTINCT` rows that MySQL sorts once more: those of a page are a relation of its own, which
     // it reads in order.
     ("sorted_open", " FROM ("),

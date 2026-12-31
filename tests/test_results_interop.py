@@ -1,5 +1,6 @@
-"""pietto.interop without PyArrow: lazy import, signatures, the first
-TypeError and the installed consumer's report checker."""
+"""pietto.interop without its target libraries: lazy import, signatures, the
+first TypeError, NumPy installed after PyArrow was imported and the installed
+consumer's report checker."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import platform
 import subprocess
 import sys
 import tomllib
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -114,6 +116,59 @@ def test_a_non_batch_is_the_first_type_error_and_imports_nothing(call, message) 
         call()
     assert raised.value.__context__ is None
     assert {m for m in sys.modules if m.partition(".")[0] in HEAVY} == before
+
+
+def test_numpy_installed_after_pyarrow_was_imported_asks_for_a_restart(
+    monkeypatch,
+) -> None:
+    """As in a notebook that installs the extra which the first call asks for:
+    PyArrow looks for NumPy only as it is imported, and its `to_pandas` then ends
+    the process. Polars reads the batch without NumPy."""
+    pa = pytest.importorskip("pyarrow", reason="a batch holds PyArrow's data")
+    from pietto import _native
+
+    fields = [pa.field(name, pa.int64(), nullable=False) for name in "abc"]
+    rows = pa.record_batch([pa.array([0, 1])] * 3, schema=pa.schema(fields))
+    batch = _native._result_batch(rows, False)
+
+    class Axes:
+        pass
+
+    class Reached(Exception):
+        pass
+
+    def reached(*_arguments):
+        raise Reached
+
+    calls = {
+        "to_pandas": lambda: adapters.to_pandas(batch),
+        "to_numpy": lambda: adapters.to_numpy(batch, 0),
+        "to_scipy_csr": lambda: adapters.to_scipy_csr(batch, 0, 1, 2, (2, 2)),
+        "to_scipy_coo": lambda: adapters.to_scipy_coo(batch, 0, 1, 2, (2, 2)),
+        "plot_line": lambda: adapters.plot_line(batch, 0, 1, ax=Axes()),
+        "plot_scatter": lambda: adapters.plot_scatter(batch, 0, 1, ax=Axes()),
+    }
+    monkeypatch.setattr(pa.lib, "np", None)
+    targets = ("pandas", "polars", "numpy", "scipy", "matplotlib")
+    for name in (*targets, "scipy.sparse", "matplotlib.axes"):
+        module: Any = ModuleType(name)
+        module.Axes, module.from_arrow = Axes, reached
+        monkeypatch.setitem(sys.modules, name, module)
+    for name, call in calls.items():
+        with pytest.raises(ImportError) as refused:
+            call()
+        assert (type(refused.value), str(refused.value)) == (
+            ImportError,
+            f"{name}: this process imported PyArrow before NumPy was installed;"
+            " restart it",
+        )
+    with pytest.raises(Reached):
+        adapters.to_polars(batch)
+    assert not batch.closed
+    # A library that is not there is still named first.
+    monkeypatch.setitem(sys.modules, "pandas", None)
+    with pytest.raises(ModuleNotFoundError, match="^to_pandas needs pandas: install"):
+        calls["to_pandas"]()
 
 
 @pytest.mark.skipif(

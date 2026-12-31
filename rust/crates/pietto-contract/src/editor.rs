@@ -88,9 +88,10 @@ pub fn offer(
     let source = project.sources.get(index)?;
     let read = |text: &str| project.bind_but(text.as_bytes(), dialect, |_| true).ok();
     // An empty file is what an editor's `create` leaves until the user saves the text.
-    let contract = match contract.filter(|text| !text.trim().is_empty()) {
-        Some(text) => Some(read(text)?),
-        None => None,
+    let contract = match contract {
+        Some(text) if text.len() as i64 > MAX_INPUT_BYTES => return None,
+        Some(text) if !text.trim().is_empty() => Some(read(text)?),
+        _ => None,
     };
     let drafted = draft(
         snapshot,

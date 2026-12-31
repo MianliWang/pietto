@@ -444,10 +444,18 @@ fn generated(own: &str, expression: &str, indexed: bool) -> Arc<SourceObject> {
     defined(&[&OPERANDS[..], &[("g", &own)]].concat(), indexed)
 }
 
+/// `table` for an account without a right on its last column: only the definition shows that one.
+fn hidden(table: &Arc<SourceObject>) -> Arc<SourceObject> {
+    with(table, |table| {
+        table.columns.pop();
+    })
+}
+
 /// MySQL reads an indexed generated column in place of its expression, whatever type the column has.
 /// Measured on 8.4.13 (each form that Pietto writes beside a column of each type): the rows stay the
 /// same exactly where the column holds the value. A CAST with fewer digits is the same to MySQL as
-/// Pietto's own, and a TIMESTAMP read or stored passes through the time zone of whoever wrote the row.
+/// Pietto's own, the column of a CAST or a COLLATE stands for its operand too, and a TIMESTAMP read or
+/// stored passes through the time zone of whoever wrote the row.
 #[test]
 fn an_indexed_generated_column_that_does_not_hold_its_expression_counts_as_read() {
     let refused = Err(ViewSourceError::new("MYSQL_SOURCE_READ_TIME_GENERATED"));
@@ -540,10 +548,50 @@ fn an_indexed_generated_column_that_does_not_hold_its_expression_counts_as_read(
             "text",
             "(cast(lower(`t`) as char charset utf8mb4) collate utf8mb4_0900_bin)",
         ),
+        // MySQL reads the column of a CAST, of a COLLATE and of both for the operand too, which the
+        // column does not hold, though it holds the CAST.
+        ("date", "cast(coalesce(`ts`,`us`) as date)"),
+        ("time(6)", "cast(coalesce(`ts`,`us`) as time(6))"),
+        ("year", "cast(coalesce(`dt`,`dt`) as year)"),
+        ("bigint", "cast(coalesce(`ts`,`us`) as signed)"),
+        ("bigint", "cast((`f` - `h`) as signed)"),
+        ("decimal(20,6)", "cast((`f` - `h`) as decimal(20,6))"),
+        ("bigint unsigned", "cast((`a` - `b`) as unsigned)"),
+        (
+            "varchar(20)",
+            "cast((`a` - `b`) as char(20) charset utf8mb4)",
+        ),
+        (
+            "varchar(20)",
+            "(cast(abs(`d`) as char(20) charset utf8mb4) collate utf8mb4_0900_bin)",
+        ),
+        (
+            "varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+            "(trim(`t`) collate utf8mb4_0900_ai_ci)",
+        ),
+        (
+            "varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+            "(cast(trim(`t`) as char(20) charset utf8mb4) collate utf8mb4_0900_ai_ci)",
+        ),
+        // The collation of such a CAST is the one of the session that made the table.
+        ("varchar(20)", "cast(trim(`t`) as char(20) charset utf8mb4)"),
+        (
+            "varbinary(20)",
+            "cast(trim(`t`) as char(20) charset binary)",
+        ),
+        (
+            "varbinary(20)",
+            "cast(trim(`u`) as char(20) charset binary)",
+        ),
     ] {
         let case = format!("{own}: {expression}");
         assert_eq!(
             read(&generated(own, expression, true), &all),
+            refused,
+            "{case}"
+        );
+        assert_eq!(
+            read(&hidden(&generated(own, expression, true)), &all),
             refused,
             "{case}"
         );
@@ -638,10 +686,43 @@ fn an_indexed_generated_column_that_does_not_hold_its_expression_counts_as_read(
         ("smallint", "year(`ts`)"),
         ("date", "(`ts` + interval 30 day)"),
         ("tinyint", "(`a` & 1)"),
+        // A CAST or a COLLATE that holds its operand, and a CAST around a second one, into which MySQL
+        // does not look.
+        ("bigint", "cast((`a` - `b`) as signed)"),
+        ("decimal(20,6)", "cast((`a` - `b`) as decimal(20,6))"),
+        ("double", "cast((`f` - `h`) as double)"),
+        ("datetime(6)", "cast(coalesce(`ts`,`us`) as datetime(6))"),
+        ("datetime", "cast(coalesce(`dt`,`dt`) as datetime)"),
+        ("date", "cast(cast(coalesce(`ts`,`us`) as date) as date)"),
+        (
+            "bigint",
+            "cast(cast((`d` * `e`) as decimal(20,6)) as signed)",
+        ),
+        ("varchar(20)", "(trim(`t`) collate utf8mb4_0900_bin)"),
+        (
+            "varchar(20)",
+            "(cast(trim(`t`) as char(20) charset utf8mb4) collate utf8mb4_0900_bin)",
+        ),
+        // Pietto orders and groups a text of another collation only under a COLLATE of its own, and
+        // writes one around the text that folds beside another.
+        (
+            "varchar(20)",
+            "(coalesce(`t`,`u`) collate utf8mb4_0900_bin)",
+        ),
+        ("varchar(20)", "(trim(`u`) collate utf8mb4_0900_bin)"),
+        ("varchar(20)", "cast(trim(`u`) as char(20) charset utf8mb4)"),
+        (
+            "varchar(20)",
+            "(cast(trim(`u`) as char charset utf8mb4) collate utf8mb4_0900_bin)",
+        ),
     ] {
         let table = generated(own, expression, true);
         assert_eq!(read(&table, &all), Ok(0), "{own}: {expression}");
+        assert_eq!(read(&hidden(&table), &all), Ok(0), "{own}: {expression}");
     }
+    // A hidden column that is not generated, though an index has it.
+    let plain = defined(&[&OPERANDS[..], &[("g", "float NOT NULL")]].concat(), true);
+    assert_eq!(read(&hidden(&plain), &all), Ok(0));
 }
 
 /// MySQL keeps an expression of an index as a hidden column of the expression's own type, so only what
@@ -685,11 +766,80 @@ fn an_index_whose_expression_loses_digits_or_a_time_zone_counts_as_read() {
         ),
         ("(cast(`at` as date))", Ok(0)),
         ("(cast(`ts` as date))", Ok(0)),
+        ("(cast(coalesce(`ts`,`us`) as date))", refused.clone()),
+        ("(cast(cast(coalesce(`ts`,`us`) as date) as date))", Ok(0)),
+        (
+            "((coalesce(`t`,`t`) collate utf8mb4_0900_ai_ci))",
+            refused.clone(),
+        ),
+        ("((coalesce(`t`,`t`) collate utf8mb4_0900_bin))", Ok(0)),
+        ("((coalesce(`u`,`u`) collate utf8mb4_0900_bin))", Ok(0)),
+        ("((`t` collate utf8mb4_0900_ai_ci))", Ok(0)),
         ("(coalesce(`t`,`t`)),(abs(`d`)),((`f` + `h`))", Ok(0)),
         ("`at`,`d`", Ok(0)),
     ] {
         assert_eq!(read(parts, &all), expected, "{parts}");
         assert_eq!(read(parts, &["id", "a", "e"]), Ok(0), "{parts}");
+    }
+}
+
+/// A quoted name can hold a line break, and a quoted name or text the words that stand around the
+/// expression of a generated column.
+#[test]
+fn no_name_and_no_text_hides_a_generated_column_or_an_index() {
+    let found = |table: &Arc<SourceObject>| {
+        let mut found = None;
+        let limits = ViewLimits::default();
+        let tables = std::slice::from_ref(table);
+        let read = |_: usize, _: &str| true;
+        let closure = verify_closure(&[key("b")], &read, tables, &context(), &limits, &mut found);
+        assert_eq!(found.is_some(), closure.is_err());
+        found.map(|g| g.column)
+    };
+    let written = |table: &Arc<SourceObject>, from: &str, to: &str| {
+        assert!(table.native_definition.contains(from));
+        with(table, |table| {
+            table.native_definition = table.native_definition.replace(from, to);
+        })
+    };
+    let difference = "(`f` - `h`)";
+    for name in ["a\n  b", "a GENERATED ALWAYS AS b", "a`\n  KEY b"] {
+        let quoted = format!("`{}`", name.replace('`', "``"));
+        for (own, expected) in [("float", Some(name.to_owned())), ("double", None)] {
+            let table = written(&generated(own, difference, true), "`g`", &quoted);
+            let table = with(&table, |table| {
+                table.columns.last_mut().expect("the generated column")[0] = text(name);
+            });
+            assert_eq!(found(&table), expected, "{own}: {name}");
+            assert_eq!(found(&hidden(&table)), expected, "{own}: {name}");
+            // An operand and an index of that name.
+            let expected = expected.map(|_| "g".to_owned());
+            for other in ["`f`", "`k`"] {
+                let table = written(&generated(own, difference, true), other, &quoted);
+                assert_eq!(found(&table), expected, "{own}: {name} for {other}");
+            }
+        }
+        let index = format!("  KEY {quoted} ((cast(`d` as float))),\n  CONSTRAINT ");
+        let table = written(&defined(&OPERANDS, false), "  CONSTRAINT ", &index);
+        assert_eq!(found(&table), Some(name.to_owned()));
+    }
+    for (own, expression) in [
+        (
+            "enum('x GENERATED ALWAYS AS (y) STORED')",
+            "coalesce(`t`,`t`)",
+        ),
+        (
+            "float",
+            "(case when (`t` = _utf8mb4'it\\'s) STORED') then `f` else `h` end)",
+        ),
+    ] {
+        let table = generated(own, expression, true);
+        assert_eq!(found(&table), Some("g".to_owned()), "{own}: {expression}");
+        assert_eq!(
+            found(&hidden(&table)),
+            Some("g".to_owned()),
+            "{own}: {expression}"
+        );
     }
 }
 
@@ -721,6 +871,7 @@ fn a_view_that_computes_what_an_indexed_generated_column_rounds_is_refused() {
     let product = "select (`b`.`d` * `b`.`e`) AS `n` from `b`";
     let filter = "select `b`.`id` AS `n` from `b` where ((`b`.`e` * 1.125) > `b`.`d`)";
     let late = "select (`b`.`at` > `b`.`ts`) AS `n` from `b`";
+    let local_day = "cast(convert_tz(`ts`,_utf8mb4'+00:00',_utf8mb4'-05:00') as date)";
     for (body, own, expression, expected) in [
         (product, "decimal(20,4)", "(`d` * `e`)", refused.clone()),
         (product, "decimal(20,6)", "(`d` * `e`)", Ok(1)),
@@ -774,43 +925,151 @@ fn a_view_that_computes_what_an_indexed_generated_column_rounds_is_refused() {
             "(cast(`d` as signed) + `e`)",
             refused.clone(),
         ),
+        // Only a view groups by a text that folds as it stands.
+        (
+            "select trim(`b`.`u`) AS `n` from `b` group by trim(`b`.`u`)",
+            "varchar(20)",
+            "(trim(`u`) collate utf8mb4_0900_bin)",
+            refused.clone(),
+        ),
+        (
+            "select `b`.`u` AS `n` from `b`",
+            "varchar(20)",
+            "(trim(`u`) collate utf8mb4_0900_bin)",
+            Ok(1),
+        ),
+        // A view writes `'x'` for the `_utf8mb4'x'` of a table.
+        (
+            "select convert_tz(`b`.`ts`,'+00:00','-05:00') AS `n` from `b`",
+            "date",
+            local_day,
+            refused.clone(),
+        ),
+        // Only the CAST is there, for which the column stands as it should.
+        (
+            "select cast(convert_tz(`b`.`ts`,'+00:00','-05:00') as date) AS `n` from `b` \
+             where (`b`.`ts` > `b`.`us`)",
+            "date",
+            local_day,
+            Ok(1),
+        ),
+        (
+            "select cast((`b`.`d` * `b`.`e`) as signed) AS `n` from `b`",
+            "bigint",
+            "cast((`d` * `e`) as signed)",
+            Ok(1),
+        ),
+        // The CHAR of the view and the one of the table can have two collations.
+        (
+            "select cast(trim(`b`.`t`) as char(9) charset utf8mb4) AS `n` from `b`",
+            "varchar(9)",
+            "cast(trim(`t`) as char(9) charset utf8mb4)",
+            refused.clone(),
+        ),
+        (
+            "select (cast(trim(`b`.`t`) as char(9) charset utf8mb4) collate utf8mb4_0900_as_ci) \
+             AS `n` from `b`",
+            "varchar(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci",
+            "(cast(trim(`t`) as char(9) charset utf8mb4) collate utf8mb4_0900_as_ci)",
+            Ok(1),
+        ),
+        // The view hands both columns on, or computes the value elsewhere.
+        (
+            "select cast((`b`.`d` * `b`.`e`) as signed) AS `n` from `b` where (`b`.`d` > `b`.`e`)",
+            "bigint",
+            "cast((`d` * `e`) as signed)",
+            refused.clone(),
+        ),
+        (
+            "select cast((`b`.`d` * `b`.`e`) as decimal(9,0)) AS `n` from `b`",
+            "bigint",
+            "cast((`d` * `e`) as signed)",
+            refused.clone(),
+        ),
+        // The index over a JSON path that MySQL's manual shows.
+        (
+            "select (cast(json_unquote(json_extract(`b`.`doc`,'$.a')) as char(9) charset utf8mb4) \
+             collate utf8mb4_0900_bin) AS `n` from `b`",
+            "varchar(9) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+            "(cast(json_unquote(json_extract(`doc`,_utf8mb4'$.a')) as char(9) charset utf8mb4) \
+             collate utf8mb4_bin)",
+            Ok(1),
+        ),
+        // What a row holds of a TIMESTAMP or of FROM_UNIXTIME goes by the time zone of its writer. There
+        // too the column of a CAST stands for a value in it, but for no column alone.
+        (
+            "select cast(from_unixtime(`b`.`a`) as date) AS `n` from `b`",
+            "date",
+            "cast(from_unixtime(`a`) as date)",
+            refused.clone(),
+        ),
+        (
+            "select coalesce(`b`.`at`,`b`.`ts`) AS `n` from `b`",
+            "date",
+            "cast(coalesce(`at`,`ts`) as date)",
+            refused.clone(),
+        ),
+        (
+            "select `b`.`at` AS `n` from `b` where (`b`.`ts` > `b`.`us`)",
+            "date",
+            "cast(coalesce(`at`,`ts`) as date)",
+            Ok(1),
+        ),
+        (
+            "select `b`.`at` AS `n` from `b`",
+            "date",
+            "cast(`at` as date)",
+            Ok(1),
+        ),
     ] {
         let table = generated(own, expression, true);
         assert_eq!(read(body, table), expected, "{body}; {own}: {expression}");
     }
-    // One view hands the operands on, and the one above multiplies them.
-    let below = view(
-        "select `b`.`d` AS `d`,`b`.`e` AS `e` from `b`",
-        "w",
-        "INVOKER",
-    );
-    let above = view("select (`w`.`d` * `w`.`e`) AS `n` from `w`", "v", "INVOKER");
-    let pair = [["d", "", ""], ["e", "", ""]];
-    let mut found = None;
-    let closure = verify_closure(
-        &[key("v")],
-        &|_, _| true,
-        &[
-            object(
-                key("v"),
-                "VIEW",
-                None,
-                &[["n", "", ""]],
-                Some(above),
-                &context(),
-            ),
-            object(key("w"), "VIEW", None, &pair, Some(below), &context()),
-            generated("decimal(20,4)", "(`d` * `e`)", true),
-        ],
-        &context(),
-        &ViewLimits::default(),
-        &mut found,
-    );
-    assert!(closure.is_err());
-    assert_eq!(
-        found.map(|g| (g.relation, g.column)),
-        Some((key("b"), "g".to_owned()))
-    );
+    // One view hands the operands on, and the one above computes with them, under other names too.
+    for (below, above, own, expression) in [
+        (
+            "select `b`.`d` AS `d`,`b`.`e` AS `e` from `b`",
+            "select (`w`.`d` * `w`.`e`) AS `n` from `w`",
+            "decimal(20,4)",
+            "(`d` * `e`)",
+        ),
+        (
+            "select `b`.`ts` AS `d`,cast(convert_tz(`b`.`ts`,'+00:00','-05:00') as date) AS `e` \
+             from `b`",
+            "select convert_tz(`w`.`d`,'+00:00','-05:00') AS `n` from `w`",
+            "date",
+            local_day,
+        ),
+    ] {
+        let (below, above) = (view(below, "w", "INVOKER"), view(above, "v", "INVOKER"));
+        let pair = [["d", "", ""], ["e", "", ""]];
+        let mut found = None;
+        let closure = verify_closure(
+            &[key("v")],
+            &|_, _| true,
+            &[
+                object(
+                    key("v"),
+                    "VIEW",
+                    None,
+                    &[["n", "", ""]],
+                    Some(above),
+                    &context(),
+                ),
+                object(key("w"), "VIEW", None, &pair, Some(below), &context()),
+                generated(own, expression, true),
+            ],
+            &context(),
+            &ViewLimits::default(),
+            &mut found,
+        );
+        assert!(closure.is_err(), "{expression}");
+        assert_eq!(
+            found.map(|g| (g.relation, g.column)),
+            Some((key("b"), "g".to_owned())),
+            "{expression}"
+        );
+    }
 }
 
 /// tests/test_execution_mysql_source.py::test_native_lexical_context_cannot_be_relabelled

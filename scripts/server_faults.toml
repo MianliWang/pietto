@@ -508,11 +508,12 @@ server = "mysql"
 what = "A lookup in the table of a UNION DISTINCT finds no NULL."
 wrong = ["8.4.12", "8.4.13.1"]
 right = []
-repair = "a `union distinct` that another relation reads is the groups of a UNION ALL in a file, and SELECT DISTINCT over one in a project. Refuse a view with UNION DISTINCT beside a membership test or an alternative that can look up a NULL"
+repair = "a `union distinct` that another relation reads is the groups of a UNION ALL in a file, and SELECT DISTINCT over one in a project. A walk of a file ends in a LIMIT, which keeps its rows in a table without the key. Refuse a view with UNION DISTINCT beside a membership test or an alternative that can look up a NULL"
 code = [
   "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/sets.rs",
   "rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs",
   "rust/crates/pietto-exec/src/_project/project_refinement_lowering.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
   "rust/crates/pietto-sql/src/sql/sets.rs",
 ]
 reported = "no"
@@ -1147,10 +1148,10 @@ expected = ["2"]
 [[fault]]
 name = "group-read-from-one-key"
 server = "mysql"
-what = "Over an index on the group and the value, MIN, MAX, DISTINCT and COUNT(DISTINCT) read one key of each group and test a condition on that key alone, so groups are lost."
+what = "Over an index on the group and the value, MIN, MAX, DISTINCT, COUNT(DISTINCT) and a GROUP BY without an aggregate read one key of each group and test a condition on that key alone, so groups are lost."
 wrong = ["8.4.12", "8.4.13.1"]
 right = []
-repair = "the argument stands in a COALESCE, and a DISTINCT is a GROUP BY with a HAVING"
+repair = "the argument stands in a COALESCE, a DISTINCT is a GROUP BY with a HAVING, and so are groups without an aggregate"
 code = [
   "rust/crates/pietto-emit/src/_project/project_sql_emission_extremes.rs",
   "rust/crates/pietto-sql/src/sql/mysql_extremes.rs",
@@ -1204,6 +1205,46 @@ INSERT INTO t VALUES (3), (4), (5), (6);
 statement = "SELECT MAX(n) FROM t WHERE n <= CAST(4.5 AS DECIMAL(2,1));"
 repaired = "SELECT MAX(COALESCE(n)) FROM t WHERE n <= CAST(4.5 AS DECIMAL(2,1));"
 expected = ["4"]
+
+[[fault]]
+name = "extreme-by-another-collation"
+server = "mysql"
+what = "A MIN or MAX without groups beside `s = 'open' COLLATE utf8mb4_0900_bin` is looked up in an index by the collation of the column, which can hold 'Open' for equal, and the test is not run on the row found: the value of a row that fails it."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the argument stands in a COALESCE"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_extremes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci, KEY (s));
+INSERT INTO t VALUES (1, 'open'), (2, 'Open');
+'''
+statement = "SELECT MAX(id) FROM t WHERE s = 'open' COLLATE utf8mb4_0900_bin;"
+repaired = "SELECT MAX(COALESCE(id)) FROM t WHERE s = 'open' COLLATE utf8mb4_0900_bin;"
+expected = ["1"]
+
+[[fault]]
+name = "extreme-beside-a-lateral-table"
+server = "mysql"
+what = "A MIN or MAX without groups is looked up in an index of a table beside an inner JOIN with a LATERAL table that is filled for each of its rows, and no one asks whether the row found has any: the value of a row that the JOIN drops."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the argument stands in a COALESCE"
+code = ["rust/crates/pietto-emit/src/_project/project_sql_emission_extremes.rs"]
+one_mode = "a single file writes no LATERAL table"
+reported = "no"
+setup = '''
+CREATE TABLE c (id INT PRIMARY KEY);
+CREATE TABLE o (id INT PRIMARY KEY, c INT);
+INSERT INTO c VALUES (1), (2), (3);
+INSERT INTO o VALUES (10, 1), (11, 2);
+'''
+statement = "SELECT MAX(c.id) FROM c JOIN LATERAL (SELECT o.id FROM o WHERE o.c = c.id ORDER BY o.id LIMIT 1) AS l ON TRUE;"
+repaired = "SELECT MAX(COALESCE(c.id)) FROM c JOIN LATERAL (SELECT o.id FROM o WHERE o.c = c.id ORDER BY o.id LIMIT 1) AS l ON TRUE;"
+expected = ["2"]
 
 [[fault]]
 name = "char-key-without-its-end"
@@ -1570,7 +1611,7 @@ server = "mysql"
 what = "COUNT(DISTINCT x) of a value that is computed once for all rows is 1 where the value is NULL. In a session with `big_tables=on` it counts every row."
 wrong = ["8.4.12", "8.4.13.1"]
 right = []
-repair = "`LEAST(COUNT(x), COUNT(DISTINCT x))`, which keeps the count of every row under `big_tables=on`; a route refuses it over a column that a view computes in a subquery"
+repair = "`LEAST(COUNT(x), 1)` where each row has the same value, else `LEAST(COUNT(x), COUNT(DISTINCT x))`, which keeps the count of every row under `big_tables=on`; a route refuses it over a column that a view computes in a subquery"
 code = [
   "rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs",
   "rust/crates/pietto-emit/src/_project/project_sql_emission_late.rs",
@@ -1583,7 +1624,7 @@ CREATE TABLE e (id INT);
 INSERT INTO t VALUES (1), (2);
 '''
 statement = "SELECT COUNT(DISTINCT x) FROM (SELECT (SELECT MAX(id) FROM e) AS x FROM t) AS g;"
-repaired = "SELECT LEAST(COUNT(x), COUNT(DISTINCT x)) FROM (SELECT (SELECT MAX(id) FROM e) AS x FROM t) AS g;"
+repaired = "SELECT LEAST(COUNT(x), 1) FROM (SELECT (SELECT MAX(id) FROM e) AS x FROM t) AS g;"
 expected = ["0"]
 
 [[fault]]
@@ -1728,6 +1769,34 @@ FROM (SELECT 1 FROM t
 expected = ["3"]
 
 [[fault]]
+name = "constants-compared-by-the-collation-of-a-column"
+server = "mysql"
+what = "MySQL puts the constant of `s = 'Open' COLLATE utf8mb4_0900_bin` in the place of `s` in the other tests of the same AND, also of an OR in it. An `s = 'open'` in an AND of that OR has lost its COLLATE by then, so the collation of the column compares the two constants. Where it holds them equal, the test is TRUE whatever the row has."
+wrong = ["8.4.13.1", "9.7.4.1", "26.10.0.1"]
+right = []
+repair = "in an AND below an OR a single file writes the equality again in a COALESCE, and a project writes `s IN ('open', NULL)`"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_listed.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_expressions.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_texts.rs",
+]
+reported = "MySQL bug 99413, kept by decision"
+setup = '''
+CREATE TABLE t (id INT, s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci);
+INSERT INTO t VALUES (1, 'Open'), (2, 'open');
+'''
+statement = '''
+SELECT COUNT(*) FROM t
+WHERE ((id < 5 AND s = 'open' COLLATE utf8mb4_0900_bin) OR id = 7) AND s = 'Open' COLLATE utf8mb4_0900_bin;
+'''
+repaired = '''
+SELECT COUNT(*) FROM t
+WHERE ((id < 5 AND s = 'open' COLLATE utf8mb4_0900_bin AND COALESCE(s = 'open' COLLATE utf8mb4_0900_bin))
+       OR id = 7) AND s = 'Open' COLLATE utf8mb4_0900_bin;
+'''
+expected = ["0"]
+
+[[fault]]
 name = "time-literals-compared-as-texts"
 server = "mysql"
 what = "Two texts beside one DATE or DATETIME value are compared with each other as texts, so two spellings of one day are never equal."
@@ -1777,10 +1846,11 @@ server = "mysql"
 what = "A computed column of a relation that MySQL merges into the side of an outer JOIN keeps its value where the JOIN found no row."
 wrong = ["8.4.12", "8.4.13.1"]
 right = []
-repair = "`IF(column IS NULL, NULL, value)` in the reader, or the relation ends in `LIMIT 18446744073709551615`"
+repair = "`IF(column IS NULL, NULL, value)` in the reader, or the relation ends in `LIMIT 18446744073709551615`. A second GROUP BY key that is the same constant time is a `NULLIF(k, NULL)`, as a COALESCE of one has a value there"
 code = [
   "rust/crates/pietto-emit/src/_project/project_sql_emission_rendering/mysql.rs",
   "rust/crates/pietto-exec/src/_project/project_execution_mysql_context.rs",
+  "rust/crates/pietto-sql/src/sql/grouping_sets.rs",
   "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
 ]
 reported = "no"
@@ -1799,6 +1869,26 @@ WITH k AS (SELECT id, CAST(1 AS SIGNED) AS found FROM c)
 SELECT o.id FROM o LEFT JOIN k ON k.id = o.c WHERE IF(k.id IS NULL, NULL, k.found) IS NULL;
 '''
 expected = ["2"]
+
+[[fault]]
+name = "captured-value-taken-for-null"
+server = "mysql"
+what = "The ON of a LEFT JOIN compares a column of a merged LATERAL table with another one of it that is a value of the row around alone. MySQL computes that value as the key of a hash JOIN before it reads a row of the table, and takes it for NULL there once the row before found no match: no later row finds one."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the ON names the value itself, or the LATERAL table is stored where the value holds a `?`"
+code = ["rust/crates/pietto-emit/src/_project/project_sql_emission_captured.rs"]
+one_mode = "a single file writes no LATERAL table"
+reported = "no"
+setup = '''
+CREATE TABLE c (id INT PRIMARY KEY, cap INT);
+CREATE TABLE o (id INT PRIMARY KEY, c INT, n BIGINT);
+INSERT INTO c VALUES (1, 50), (2, 100), (3, 7);
+INSERT INTO o VALUES (10, 2, 100), (11, 3, 7);
+'''
+statement = "SELECT c.id, l.id FROM c LEFT JOIN LATERAL (SELECT o.id, o.n, c.cap FROM o WHERE o.c = c.id) AS l ON l.n = l.cap;"
+repaired = "SELECT c.id, l.id FROM c LEFT JOIN LATERAL (SELECT o.id, o.n, c.cap FROM o WHERE o.c = c.id) AS l ON l.n = c.cap;"
+expected = ["1\tNULL", "2\t10", "3\t11"]
 
 [[fault]]
 name = "two-constants-as-one-key"
@@ -1888,6 +1978,27 @@ SELECT u.id FROM u LEFT JOIN b ON b.id = u.id WHERE ((b.v <=> NULL) OR b.v < 9) 
 expected = ["2"]
 
 [[fault]]
+name = "pushed-null-test-of-a-day"
+server = "mysql"
+what = "An `x IS NULL` of a day or a time that is pushed into the operands of a set becomes `x = '0000-00-00'` where the column is NOT NULL in each table, and fails with error 1525 under NO_ZERO_DATE, which the default sql_mode has."
+wrong = ["8.4.13.1"]
+right = []
+repair = "`x <=> NULL` for a day or a time of a set in a condition of its reader"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_guards.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE a (id INT, d DATE NOT NULL);
+CREATE TABLE b (id INT, d DATE NOT NULL);
+INSERT INTO a VALUES (1, '2024-01-31');
+'''
+statement = "WITH u AS (SELECT * FROM a UNION ALL SELECT * FROM b) SELECT COUNT(*) FROM u WHERE d IS NULL;"
+repaired = "WITH u AS (SELECT * FROM a UNION ALL SELECT * FROM b) SELECT COUNT(*) FROM u WHERE d <=> NULL;"
+expected = ["0"]
+
+[[fault]]
 name = "compared-time-without-its-row"
 server = "mysql"
 what = "`a < b`, `a <= b` and `a <> b` over columns that are NOT NULL are true for the row that an outer JOIN did not find, where the reader takes the value around them as a time."
@@ -1972,6 +2083,32 @@ repaired = "SELECT i.id, i.net AS amount FROM v AS i ORDER BY i.amount LIMIT 1;"
 expected = ["1\t3"]
 
 [[fault]]
+name = "key-of-a-merged-table-taken-for-another"
+server = "mysql"
+what = "A GROUP BY has two computed keys that become one text once a relation or a view is merged, as `v.x + 0` does of a view over a table with the alias `t` beside `t.x + 0`. An output then shows the other key, with or without WITH ROLLUP, or the statement fails with error 1055 or 3602."
+wrong = ["8.4.13.1"]
+right = []
+repair = "in the SQL of several grouping sets one of the two stands in a COALESCE. A plain GROUP BY shows such a key by ANY_VALUE, and `key-taken-for-an-output` gives the direct input an alias of its own where an output has the name of a column"
+code = ["rust/crates/pietto-sql/src/sql/mysql_relations.rs"]
+one_mode = "a project numbers the columns of its relations, so no two keys have one text"
+reported = "no"
+setup = '''
+CREATE TABLE p (id INT, boss INT, x DOUBLE);
+INSERT INTO p VALUES (1, 2, 0.5), (2, 1, 1.5);
+'''
+statement = '''
+WITH b AS (SELECT p.id, p.x FROM p)
+SELECT b.x + 0 AS y, COUNT(*) AS n FROM p JOIN b ON b.id = p.boss
+GROUP BY p.x + 0, b.x + 0 WITH ROLLUP;
+'''
+repaired = '''
+WITH b AS (SELECT p.id, p.x FROM p)
+SELECT COALESCE(b.x, b.x) + 0 AS y, COUNT(*) AS n FROM p JOIN b ON b.id = p.boss
+GROUP BY p.x + 0, COALESCE(b.x, b.x) + 0 WITH ROLLUP;
+'''
+expected = ["0.5\t1", "1.5\t1", "NULL\t1", "NULL\t1", "NULL\t2"]
+
+[[fault]]
 name = "group-key-unknown-in-having"
 server = "mysql"
 what = "HAVING does not find a computed GROUP BY key of a relation that MySQL merges (error 1054), or reads it from another row."
@@ -1997,11 +2134,11 @@ expected = ["2"]
 name = "exclude-ties-counts-the-current-row"
 server = "postgres"
 what = "`first_value`, `last_value` and `nth_value` count the current row in a ROWS frame with EXCLUDE TIES that leaves it out: they give NULL or a wrong row, or fail (XX000)."
-wrong = ["18.6", "18.7"]
+wrong = ["14.25", "15.20", "16.16", "17.12", "18.6", "18.7", "19.0"]
 right = []
 repair = "refused, and the message names EXCLUDE GROUP, which keeps the same rows"
 code = ["rust/crates/pietto-semantic/src/semantic/window_semantics.rs"]
-reported = "no"
+reported = "PostgreSQL bugs 19731 and 19732"
 setup = '''
 CREATE TABLE t (id int, k int);
 INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 3);
@@ -2048,14 +2185,14 @@ expected = ["1"]
 name = "average-fails-by-its-squares"
 server = "postgres"
 what = "`avg` of double precision values also adds the squares of their distances, which it does not return, and fails (22003) where that sum passes the largest double."
-wrong = ["18.6", "18.7"]
+wrong = ["14.25", "15.20", "16.16", "17.12", "18.6", "18.7", "19.0"]
 right = []
 repair = "`SUM(x + 0.0) / COUNT(x)`, in a project `(SUM(x) + 0.0) / COUNT(x)`"
 code = [
   "rust/crates/pietto-emit/src/_project/project_sql_emission_aggregation.rs",
   "rust/crates/pietto-sql/src/sql/expressions.rs",
 ]
-reported = "no"
+reported = "PostgreSQL bug 19741, kept by decision"
 setup = '''
 CREATE TABLE t (x double precision);
 INSERT INTO t VALUES (1e200), (3e200);
@@ -2110,6 +2247,88 @@ SET enable_self_join_elimination = off;
 SELECT count(*) FROM r JOIN p AS x ON r.b = x.a JOIN p AS y ON x.a = y.b AND x.id = y.id;
 '''
 expected = ["0"]
+
+[[fault]]
+name = "self-joined-key-in-a-total"
+server = "postgres"
+what = "Where the removal of a JOIN of a table with itself makes one column of two keys of grouping sets, an output or a HAVING that computes with the second reads the first: it has a value in a total over its key."
+wrong = ["18.6", "18.7", "19.0"]
+right = ["14.25", "15.20", "16.16", "17.12"]
+repair = "the groups show each key alone, and a SELECT around them computes with it"
+code = ["rust/crates/pietto-sql/src/sql/relations.rs"]
+one_mode = "a project groups the rows of a relation of its own, whose columns PostgreSQL keeps apart"
+reported = "PostgreSQL bug 19800"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, x double precision);
+INSERT INTO t VALUES (1, 1.5), (2, 2.5);
+'''
+statement = "SELECT t.x + 0 AS x, u.x + 0 AS y, COUNT(*) AS n FROM t JOIN t AS u ON u.id = t.id GROUP BY ROLLUP (t.x, u.x);"
+repaired = "SELECT x + 0 AS x, y + 0 AS y, n AS n FROM (SELECT t.x AS x, u.x AS y, COUNT(*) AS n FROM t JOIN t AS u ON u.id = t.id GROUP BY ROLLUP (t.x, u.x)) AS s;"
+expected = ["1.5\t1.5\t1", "1.5\tNULL\t1", "2.5\t2.5\t1", "2.5\tNULL\t1", "NULL\tNULL\t2"]
+
+[[fault]]
+name = "constant-key-in-a-total"
+server = "postgres"
+what = "An output or a HAVING that computes with a key of grouping sets that is a constant, such as `COALESCE(5, 5) + 0`, is one constant for all rows: it has its value in a total over the key."
+wrong = ["14.25", "15.20", "16.16", "17.12", "18.6", "18.7", "19.0"]
+right = []
+repair = "the groups show each key alone, and a SELECT around them computes with it"
+code = ["rust/crates/pietto-sql/src/sql/relations.rs"]
+one_mode = "a project groups the rows of a relation of its own, whose constants PostgreSQL keeps as columns"
+reported = "PostgreSQL bug 19752, kept by decision"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY);
+INSERT INTO t VALUES (1), (2);
+'''
+statement = "SELECT id, COALESCE(CAST('2.5' AS float8), CAST('2.5' AS float8)) + 0 AS c, COUNT(*) AS n FROM t GROUP BY ROLLUP (id, COALESCE(CAST('2.5' AS float8), CAST('2.5' AS float8)));"
+repaired = "SELECT id AS id, c + 0 AS c, n AS n FROM (SELECT id AS id, COALESCE(CAST('2.5' AS float8), CAST('2.5' AS float8)) AS c, COUNT(*) AS n FROM t GROUP BY ROLLUP (id, COALESCE(CAST('2.5' AS float8), CAST('2.5' AS float8)))) AS s;"
+expected = ["1\t2.5\t1", "1\tNULL\t1", "2\t2.5\t1", "2\tNULL\t1", "NULL\tNULL\t2"]
+
+[[fault]]
+name = "rollup-by-a-null-test-without-its-column"
+server = "mysql"
+what = "A GROUPING of a key that is a constant once `x IS NULL` of a NOT NULL column is one, and that is no column of the SELECT, loses the connection beside a JOIN, a semijoin or a subquery in another key."
+wrong = ["8.4.13.1"]
+right = []
+repair = "`x <=> NULL` in such a key"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_grouping_sets.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+reported = "no"
+withheld = true
+
+[[fault]]
+name = "tested-key-known-under-rollup"
+server = "mysql"
+what = "A relation that MySQL merges computes a key of a WITH ROLLUP from `x IS NULL`, which is a constant where the table declares x NOT NULL. If a GROUPING reads the key, a test of it by a column of an EXISTS, a NOT EXISTS or a LEFT JOIN is dropped, and the groups count other rows."
+wrong = ["8.4.13.1"]
+right = []
+repair = "`x <=> NULL` in such a key"
+code = [
+  "rust/crates/pietto-emit/src/_project/project_sql_emission_grouping_sets.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_ctes.rs",
+  "rust/crates/pietto-sql/src/sql/mysql_relations.rs",
+]
+reported = "no"
+setup = '''
+CREATE TABLE o (id INT PRIMARY KEY, a INT NOT NULL);
+CREATE TABLE r (o INT, k INT);
+INSERT INTO o VALUES (1, 0), (2, 0), (3, 0), (4, 0);
+INSERT INTO r VALUES (1, 9), (2, 2), (3, 9);
+'''
+statement = '''
+WITH d AS (SELECT id, CASE WHEN a IS NULL THEN 1 ELSE 2 END AS k FROM o)
+SELECT d.k, GROUPING(d.k) AS f, COUNT(*) AS n FROM d
+WHERE EXISTS (SELECT 1 FROM r WHERE r.o = d.id AND r.k = d.k) GROUP BY d.k WITH ROLLUP;
+'''
+repaired = '''
+WITH d AS (SELECT id, CASE WHEN (a <=> NULL) THEN 1 ELSE 2 END AS k FROM o)
+SELECT d.k, GROUPING(d.k) AS f, COUNT(*) AS n FROM d
+WHERE EXISTS (SELECT 1 FROM r WHERE r.o = d.id AND r.k = d.k) GROUP BY d.k WITH ROLLUP;
+'''
+expected = ["2\t0\t1", "NULL\t1\t1"]
 
 [[fault]]
 name = "any-value-of-a-later-group-under-rollup"
@@ -2208,6 +2427,36 @@ repaired = "SELECT a, k, RANK() OVER (ORDER BY k) AS r FROM (SELECT a, k FROM (S
 expected = ["1\t5\t4", "1\tNULL\t1", "2\t5\t4", "2\tNULL\t1", "NULL\tNULL\t1"]
 
 [[fault]]
+name = "literal-taken-for-a-key-under-rollup"
+server = "mysql"
+what = "Where a GROUP BY key of a WITH ROLLUP is a literal of a derived table, CTE or view that MySQL merges, MySQL takes each equal literal of the SELECT for the key, also one within an expression, such as the 0 of `COUNT(*) > 0`. In a total over the key it is NULL there, and so in each group for which an outer JOIN left the literal out."
+wrong = ["8.4.13.1", "9.7.4.1", "26.10.0.1"]
+right = []
+repair = "the key is COALESCE(k, k), another item of the same value, for an Int, a Decimal or a Text. The key of a Float is a sum, and no SELECT of the groups has a literal of another type"
+code = ["rust/crates/pietto-sql/src/sql/mysql_relations.rs"]
+one_mode = "a project writes each number in a CAST, which is no literal to MySQL"
+reported = "no"
+setup = '''
+CREATE TABLE t (b INT);
+INSERT INTO t VALUES (1), (2);
+'''
+statement = "SELECT b, COUNT(*) > 0 AS y, SUM(b) + 0.0 AS z FROM (SELECT b, 0 AS k, 0.00 AS n FROM t) AS x GROUP BY b, k, n WITH ROLLUP;"
+repaired = "SELECT b, COUNT(*) > 0 AS y, SUM(b) + 0.0 AS z FROM (SELECT b, 0 AS k, 0.00 AS n FROM t) AS x GROUP BY b, COALESCE(k, k), COALESCE(n, n) WITH ROLLUP;"
+expected = ["1\t1\t1.0", "1\t1\t1.0", "1\t1\t1.0", "2\t1\t2.0", "2\t1\t2.0", "2\t1\t2.0", "NULL\t1\t3.0"]
+
+[[fault]]
+name = "computed-value-in-a-key-under-rollup"
+server = "mysql"
+what = "A GROUP BY key of a WITH ROLLUP with a COLLATE of a column that MySQL can compute while it plans loses the connection where MySQL merges the derived table, CTE or view that computes the column behind an outer JOIN, and the HAVING reads the key or its GROUPING. Such a column is a constant, as a CONCAT of two literals, or a value of a table of which the WHERE gives one row by its PRIMARY KEY. On 8.4.13.1 a CAST AS CHAR of it does so too."
+wrong = ["8.4.13.1", "9.7.4.1", "26.10.0.1"]
+right = []
+repair = "the key reads the column as COALESCE(c, c), another item of the same value"
+code = ["rust/crates/pietto-sql/src/sql/mysql_relations.rs"]
+one_mode = "a project reads a value through an IF on a column of its own relation, unless it is NULL without its row. One that is, as `nullif(name, \"\")`, can still end the server"
+reported = "no"
+withheld = true
+
+[[fault]]
 name = "computed-order-under-rollup"
 server = "mysql"
 what = "When ORDER BY compares a NOT NULL column of a WITH ROLLUP to a constant, the total can sort as if it had a value for that column, even though the key is NULL there. LIMIT can then return the wrong row. A window partitioned by such a comparison can include the total in the wrong partition."
@@ -2225,14 +2474,32 @@ repaired = "SELECT a, n FROM (SELECT a, GROUPING(a) AS g, COUNT(*) AS n FROM t G
 expected = ["NULL\t3"]
 
 [[fault]]
+name = "count-of-a-key-under-rollup"
+server = "mysql"
+what = "COUNT of a key of a WITH ROLLUP as a window function is NULL and not 0 where the partition of a row, or the part of it up to that row in the order, has no value of the key, as that of a total can have none."
+wrong = ["8.4.13.1"]
+right = []
+repair = "the groups stand in a query of their own, whose key is a column to the window function; `pietto import` names the premise `rollup_values` where the original has such a count"
+code = ["rust/crates/pietto-import/src/map.rs"]
+reported = "no"
+setup = '''
+CREATE TABLE t (a INT);
+INSERT INTO t VALUES (1), (2);
+'''
+statement = "SELECT a, COUNT(a) OVER (PARTITION BY a) AS n FROM t GROUP BY a WITH ROLLUP;"
+repaired = "SELECT a, COUNT(a) OVER (PARTITION BY a) AS n FROM (SELECT a FROM t GROUP BY a WITH ROLLUP) AS x;"
+expected = ["1\t1", "2\t1", "NULL\t0"]
+
+[[fault]]
 name = "two-keys-of-one-item-under-rollup"
 server = "mysql"
-what = "Two GROUP BY keys that are one column of a table, or one value, once MySQL has merged the CTE or derived table that names them are one key under WITH ROLLUP: GROUPING of the second is 0 in a total over it alone, or the key has its value there."
-wrong = ["8.4.13.1"]
+what = "Two GROUP BY keys that are one column of a table, or one value, once MySQL has merged the CTE or derived table that names them are one key under WITH ROLLUP: GROUPING of the second is 0 in a total over it alone, or the key has its value there. So are two tests of which its parser makes one, as `a < 2` and `NOT (NOT (a < 2))` or `NOT (a >= 2)`."
+wrong = ["8.4.13.1", "9.7.4.1", "26.10.0.1"]
 right = []
 repair = "each further key is a COALESCE of one more argument, COALESCE(k, k) and COALESCE(k, k, k), or COALESCE(k, NULL) and COALESCE(k, NULL, NULL) in a project, another item of the same value"
 code = [
     "rust/crates/pietto-emit/src/_project/project_sql_emission_grouping_sets.rs",
+    "rust/crates/pietto-sql/src/sql/filter_guards.rs",
     "rust/crates/pietto-sql/src/sql/grouping_sets.rs",
 ]
 reported = "no"
@@ -2240,8 +2507,8 @@ setup = '''
 CREATE TABLE t (k INT);
 INSERT INTO t VALUES (1), (2);
 '''
-statement = "WITH w AS (SELECT k AS a, k AS b FROM t) SELECT a, b, GROUPING(b) AS f, COUNT(*) AS n FROM w GROUP BY a, b WITH ROLLUP;"
-repaired = "WITH w AS (SELECT k AS a, k AS b FROM t) SELECT a, COALESCE(b, b) AS b, GROUPING(COALESCE(b, b)) AS f, COUNT(*) AS n FROM w GROUP BY a, COALESCE(b, b) WITH ROLLUP;"
+statement = "WITH w AS (SELECT k AS a, k AS b FROM t) SELECT a, b AS x, GROUPING(b) AS f, COUNT(*) AS n FROM w GROUP BY a, b WITH ROLLUP;"
+repaired = "WITH w AS (SELECT k AS a, k AS b FROM t) SELECT a, COALESCE(b, b) AS x, GROUPING(COALESCE(b, b)) AS f, COUNT(*) AS n FROM w GROUP BY a, COALESCE(b, b) WITH ROLLUP;"
 expected = ["1\t1\t0\t1", "1\tNULL\t1\t1", "2\t2\t0\t1", "2\tNULL\t1\t1", "NULL\tNULL\t1\t2"]
 
 [[fault]]
@@ -2279,6 +2546,24 @@ INSERT INTO t (id, a, b) VALUES (1, 1.0040, 1), (2, 3, 1);
 '''
 statement = "SELECT id FROM t WHERE CAST(a * b AS DECIMAL(20,6)) = 1.0040;"
 repaired = "SELECT id FROM t WHERE CAST(a * b + 0 AS DECIMAL(20,6)) = 1.0040;"
+expected = ["1"]
+
+[[fault]]
+name = "cast-read-for-its-operand"
+server = "mysql"
+what = "MySQL reads the index of `CAST(x AS type)`, of `x COLLATE name` and of both also in the place of `x`, and does not ask whether the type or the collation holds it: the day of `DATE(x)` for the time `x`, or an order that ignores case."
+wrong = ["8.4.13.1", "9.7.4.1", "26.10.0.1"]
+right = []
+repair = "the route refuses the attempt where the CAST or the COLLATE does not hold its operand"
+code = ["rust/crates/pietto-exec/src/_project/project_mysql_view_source_verification.rs"]
+one_mode = "SQL that runs elsewhere, as that of a single file does, meets no catalog that Pietto reads"
+reported = "no"
+setup = '''
+CREATE TABLE t (id INT PRIMARY KEY, a DATETIME, b DATETIME, KEY ((DATE(COALESCE(a, b)))));
+INSERT INTO t VALUES (1, NULL, '2024-01-02 09:00:00'), (2, NULL, '2024-01-03 09:00:00');
+'''
+statement = "SELECT id FROM t WHERE COALESCE(a, b) = TIMESTAMP'2024-01-02 09:00:00';"
+repaired = "SELECT id FROM t WHERE COALESCE(a, b, NULL) = TIMESTAMP'2024-01-02 09:00:00';"
 expected = ["1"]
 
 [[fault]]

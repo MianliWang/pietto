@@ -1456,11 +1456,16 @@ check grouped:
 }
 
 #[test]
-fn a_staged_condition_is_the_test_of_another_query_but_for_a_lone_any() {
+fn a_staged_condition_and_one_with_a_pair_are_the_test_of_another_query() {
     let checks = "\
 check plain:
     from lines
     ensure order_id > 1
+
+check larger:
+    from lines
+    where order_id > 0
+    ensure order_id == 7 or max(order_id, 1) > 1
 
 check matched:
     from lines
@@ -1499,13 +1504,14 @@ check one:
         let (_, _, read) = violating_stages(&source, staged);
         read
     };
-    assert_eq!(read(false), ["beside_a_window", "one"]);
+    assert_eq!(read(false), ["larger", "beside_a_window", "one"]);
     assert_eq!(
         read(true),
         [
             "lines.order_id.type.Small",
             "lines.sane",
             "plain",
+            "larger",
             "matched_or_none",
             "matched_after_a_join",
             "beside_a_window",

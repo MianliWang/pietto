@@ -8,7 +8,8 @@ use sqlparser::ast::{Expr, FunctionArgExpr, Spanned};
 use sqlparser::tokenizer::Span;
 
 use super::{
-    Checker, Clauses, GroupKey, Kind, MISMATCH, Place, Reads, Scope, Val, mismatch, sure, val,
+    Checker, Clauses, GroupKey, Kind, MISMATCH, Place, Reads, Scope, Val, Worth, mismatch, sure,
+    val,
 };
 use crate::refusal::{At, Located};
 
@@ -175,7 +176,10 @@ impl<'a> Checker<'a> {
             )?;
             self.at_node(key, *flag, scope, reads)?;
         }
-        Ok(val(Kind::Int, 0, false))
+        Ok(Val {
+            worth: Worth::Nonnegative,
+            ..val(Kind::Int, 0, false)
+        })
     }
 
     /// Whether the node is `count() > 0`, which leaves out the total of an empty input.

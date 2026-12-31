@@ -32,7 +32,8 @@ see the [query import guide](../../docs/import.md).
 - `parsed_unbound` means sqlparser parsed the full script using the requested
   dialect profile. The parser may accept syntax the selected server version
   rejects. Check each `statements` entry against the original SQL. Ordinals,
-  lines and columns start at 1. The end coordinate is exclusive. Statement
+  lines and columns start at 1. A byte order mark at the start of the file has
+  no column. The end coordinate is exclusive. Statement
   spans exclude adjacent whitespace, comments and separating semicolons.
 - `effect.kind` describes syntax. `impact` flags a potential area of change.
   Inspect nested CTEs, sources, set branches, view definitions and wrapped
@@ -53,7 +54,7 @@ see the [query import guide](../../docs/import.md).
 
 | Observed syntax | Next check |
 | --- | --- |
-| `INSERT`, `UPDATE`, `DELETE` | Check replace, overwrite, conflict actions, filters, keys and returning values. `where_present` only records the presence of a clause. |
+| `INSERT`, `UPDATE`, `DELETE` | Check replace, overwrite, conflict actions, filters, keys and returning values. `where_present` only records the presence of a clause. `ignore` is true for `INSERT IGNORE` and `INSERT OR IGNORE`. `conflict` is `unknown` for `INSERT OR ABORT`, `OR FAIL` and `OR ROLLBACK`. An `UPDATE` with one of these four words, or a MySQL `UPDATE` or `DELETE` with `IGNORE`, `LOW_PRIORITY` or `QUICK`, is reported without it. Look for them in the original: with `IGNORE` a row that breaks a key or a `CHECK` is skipped without an error, and MySQL stores another value where one does not fit its column. |
 | Joined updates and multi-target deletes | Resolve each `assignment_targets` entry or `target_aliases` name against its scope. Joined updates keep a null target. A tuple assignment keeps its columns grouped. |
 | `MERGE`, `TRUNCATE`, `COPY`, `SELECT INTO` | Inspect each merge condition, identity reset, cascade and transfer destination. Only plain PostgreSQL identifier destinations of `SELECT INTO` are named. COPY file or program arguments are omitted. |
 | `CREATE TABLE`, `ALTER TABLE`, `RENAME TABLE`, `DROP` | Compare every name and ordered alteration with a schema snapshot. Review defaults, constraints, dependencies, data loss and rollback manually. Unclassified alterations stay in place as `unknown`. |
@@ -85,7 +86,10 @@ parsed. They exclude NULs, template opening markers, conditional comments and
 optimizer hint markers even inside strings. The one exception is the
 [hint](../../docs/language.md#mysqls-optimizer-switches) that Pietto writes into
 each MySQL query, byte for byte: it chooses how the server computes the rows and
-not which rows are right, and every command reads the query as if it were absent. The shared parser limits the
+not which rows are right, and every command reads the query as if it were absent.
+DuckDB ends a `--` comment at a carriage return, and the parser reads on to the end of
+the line. A DuckDB file with a carriage return inside such a comment stops with
+`sql_conditional_comment`: save it with LF or CRLF line ends. The shared parser limits the
 whole file to 2,048 non-whitespace tokens, 32 JOIN keywords, 32 open brackets and a
 parser recursion limit of 128. Review unsupported scripts in their original
 toolchain, keeping delimiters, transaction boundaries and raw bytes intact.

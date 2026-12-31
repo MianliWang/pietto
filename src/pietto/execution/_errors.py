@@ -174,3 +174,7 @@ class CompileRejected(Exception):
         super().__init__(text)
         self.status = status
         self.emission = emission
+
+    def __reduce__(self) -> tuple[object, ...]:
+        # An exception is copied and unpickled from its args, which hold the text alone.
+        return type(self), (self.status, self.emission, str(self)), self.__dict__

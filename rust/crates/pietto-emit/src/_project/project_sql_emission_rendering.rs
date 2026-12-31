@@ -39,11 +39,13 @@ use crate::_project::project_sql_emission_ast::{
 };
 use crate::_project::project_sql_emission_branches::{Branches, branch_outputs};
 use crate::_project::project_sql_emission_contract::{
-    CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
+    BoundSource, CompiledPreparedEmission, PreparedEmission, emission_origin_subjects,
 };
 use crate::_project::project_sql_emission_durations as durations;
 use crate::_project::project_sql_emission_enums as enums;
-use crate::_project::project_sql_emission_extremes::{misread_distinct, misread_extremes};
+use crate::_project::project_sql_emission_extremes::{
+    misread_distinct, misread_extremes, misread_keys, misread_rows,
+};
 use crate::_project::project_sql_emission_guards::{
     FENCE, Guards, KeptTests, ROW, ROW_VALUE, Reading, Telling, Test, Told, guards, has_outer_join,
     has_sets, is_true, kept_name, postgres_guards,
@@ -51,7 +53,10 @@ use crate::_project::project_sql_emission_guards::{
 use crate::_project::project_sql_emission_joins::{
     JoinBody, JoinColumn, JoinInput, JoinOutput, SENTINEL, null_rejected_ports, value_id,
 };
-use crate::_project::project_sql_emission_late::{counted_before, late_arguments, single_operands};
+use crate::_project::project_sql_emission_late::{
+    Late, counted_before, late_arguments, single_operands,
+};
+use crate::_project::project_sql_emission_listed::{listed_texts, text_test};
 use crate::_project::project_sql_emission_looked_up::{Form, LookedUp};
 use crate::_project::project_sql_emission_nested::{
     self as collecting, CollectLateral, CollectOrdinal,
@@ -122,11 +127,14 @@ pub use mysql::{
 pub(super) use mysql::{
     Place, read_inputs, reads_stored, split_tests, stored_readers, where_place,
 };
-use mysql::{
-    chained_windows, guarded, keeps, kept_keys, kept_places, lateral_body, limited, merged_too_far,
-    mysql_copies, repeats_read, rowless, told_column, told_items, told_of_set, told_of_table,
+pub(in crate::_project) use mysql::{
+    captures, lateral_body, member_set, member_sets, merged_inputs, merges_let, scanned,
+    uncorrelated,
 };
-pub(in crate::_project) use mysql::{member_sets, merged_inputs, scanned, uncorrelated};
+use mysql::{
+    chained_windows, guarded, keeps, kept_keys, kept_places, limited, merged_too_far, mysql_copies,
+    repeats_read, rowless, told_column, told_items, told_of_set, told_of_table,
+};
 pub use results::_result_select;
 use results::{direction, sort_key};
 pub use scalars::OPERATORS;
@@ -257,6 +265,16 @@ pub enum WriterRequest<'a> {
     Compiled(&'a Arc<CompiledPreparedEmission>),
 }
 
+impl WriterRequest<'_> {
+    /// The sources that the query reads.
+    pub fn read_sources(&self) -> Vec<Arc<BoundSource>> {
+        match self {
+            Self::Project(request) => request.read_sources(),
+            Self::Compiled(request) => request.sources.clone(),
+        }
+    }
+}
+
 pub struct _Writer<'a> {
     pub ast: &'a Ast,
     pub request: WriterRequest<'a>,
@@ -297,6 +315,8 @@ pub struct _Writer<'a> {
     /// among them the LATERAL bodies of `unmerged_lets`, the CTEs of `rerun_relations`, those of
     /// `cut` and `whole` and those of `apart` that end in it.
     stored: HashSet<Unit>,
+    /// Those of them that hold the edges of a recursive walk, with a key.
+    edges: HashSet<Unit>,
     /// The CTEs that the server must store so that it merges no more than it can take, and those
     /// that PostgreSQL keeps apart without storing them: `cuts`.
     cut: HashSet<Unit>,
@@ -318,9 +338,13 @@ pub struct _Writer<'a> {
     /// One direct text equality whose native comparison the caller chose to add.
     text_lookup: Option<Arc<JoinBody>>,
     /// `late_arguments` of a MySQL statement.
-    late: HashMap<PlanRef, Vec<bool>>,
+    late: HashMap<PlanRef, Late>,
     /// `single_operands` of a MySQL statement.
     single: HashMap<Arc<SQLOperation>, usize>,
+    /// `listed_texts` of a MySQL statement.
+    listed: HashSet<Arc<SQLOperation>>,
+    /// The null tests of `test_days_as`.
+    by_row: HashSet<Subject>,
     /// `nullable_units` of a MySQL statement, and its `mysql_copies`.
     nullable: HashSet<Unit>,
     copied: HashSet<Unit>,
@@ -439,10 +463,11 @@ impl<'a> _Writer<'a> {
         request: WriterRequest<'a>,
         subjects: Option<&'a IndexMap<MapSubject, Arc<ProjectSQLMappedSubject>>>,
     ) -> Self {
-        let (family, premises, sources) = match request {
-            WriterRequest::Project(r) => (r.family.as_str(), &r.premises, &r.sources),
-            WriterRequest::Compiled(r) => (r.family.as_str(), &r.premises, &r.sources),
+        let (family, premises) = match request {
+            WriterRequest::Project(r) => (r.family.as_str(), &r.premises),
+            WriterRequest::Compiled(r) => (r.family.as_str(), &r.premises),
         };
+        let sources = request.read_sources();
         let parameterized = match request {
             WriterRequest::Project(r) => r.plan().is_ok_and(|plan| !plan.parameters.is_empty()),
             WriterRequest::Compiled(r) => !r.plan().parameters.is_empty(),
@@ -480,6 +505,7 @@ impl<'a> _Writer<'a> {
             equated: HashSet::new(),
             markers: HashMap::new(),
             stored: HashSet::new(),
+            edges: HashSet::new(),
             cut: HashSet::new(),
             fenced: HashSet::new(),
             apart: HashMap::new(),
@@ -493,6 +519,8 @@ impl<'a> _Writer<'a> {
             text_lookup: None,
             late: HashMap::new(),
             single: HashMap::new(),
+            listed: HashSet::new(),
+            by_row: HashSet::new(),
             nullable: HashSet::new(),
             copied: HashSet::new(),
             shared: HashSet::new(),
@@ -513,8 +541,8 @@ impl<'a> _Writer<'a> {
             hinted: MysqlNeeds::default(),
             needs: MysqlNeeds::default(),
             handed: HashSet::new(),
-            char_sources: rows::char_sources(family, sources),
-            binary_sources: rows::binary_sources(sources),
+            char_sources: rows::char_sources(family, &sources),
+            binary_sources: rows::binary_sources(&sources),
             text_sources: false,
             held: false,
             opened: Vec::new(),
@@ -700,6 +728,7 @@ impl<'a> _Writer<'a> {
             self.pushed = page_equalities(self.ast, units);
             self.late = late_arguments(units);
             self.single = single_operands(self.ast, units);
+            self.listed = listed_texts(self.ast, units);
         } else {
             for unit in units {
                 if let Unit::Join(join) = unit {
@@ -707,6 +736,20 @@ impl<'a> _Writer<'a> {
                 }
             }
         }
+    }
+
+    /// Writes each null test of a day or a time that `rendered`, the statement of a page, writes as
+    /// `x <=> NULL` (`Guards::nulls`) so too.
+    pub fn test_days_as(&mut self, rendered: &RenderedSQL) {
+        let by_row = rendered.events.iter().filter(|event| {
+            let [start, end] = [event.start, event.end].map(|at| usize::try_from(at).ok());
+            let text = start
+                .zip(end)
+                .and_then(|(start, end)| rendered.sql.get(start..end));
+            event.role == "is_null_test" && text == Some(b" <=> NULL")
+        });
+        self.by_row
+            .extend(by_row.map(|event| event.subject.clone()));
     }
 
     /// Writes the values as the statement of `units` does, but for the guards around them, and as in

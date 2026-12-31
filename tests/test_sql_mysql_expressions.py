@@ -154,6 +154,10 @@ def test_upper_and_lower_write_over_a_copy_of_a_computed_column(tmp_path: Path) 
             "LPAD({0}, 9, 'x') END)".format(mysql_lower("`email`")),
         ),
         (
+            'lower(nullif(lower(email), "x"))',
+            f"LOWER(NULLIF({mysql_lower('`email`')}, 'x' COLLATE utf8mb4_0900_bin))",
+        ),
+        (
             'nullif(lower("A"), upper("b"))',
             "NULLIF(LOWER('A') COLLATE utf8mb4_0900_bin, "
             "UPPER('b') COLLATE utf8mb4_0900_bin)",
@@ -180,6 +184,14 @@ def test_upper_and_lower_write_over_a_copy_of_a_computed_column(tmp_path: Path) 
         (
             "upper(coalesce(upper(email), Text(id)))",
             mysql_upper(f"COALESCE({mysql_upper('`email`')}, (CAST(`id` AS CHAR)))"),
+        ),
+        # So does the COLLATE by which a NULLIF compares two texts of the row.
+        (
+            "lower(nullif(lower(email), unit))",
+            mysql_lower(
+                f"NULLIF({mysql_lower('`email`')} COLLATE utf8mb4_0900_bin, "
+                "`unit` COLLATE utf8mb4_0900_bin)"
+            ),
         ),
         (
             "lower(lower(email) if id > 1 else lower(unit))",

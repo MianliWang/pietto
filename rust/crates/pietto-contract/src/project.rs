@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use pietto_ast::ast_nodes::{ComparisonExpr, Definition, DottedNameExpr, Expr, ShapeItem};
+use pietto_ast::ast_nodes::{
+    ComparisonExpr, Definition, DottedNameExpr, Expr, ModuleDeclarationKind, ShapeItem,
+};
 use pietto_emit::_project::project_sql_emission::EmissionOutcome;
 use pietto_emit::_project::project_sql_emission_cli::{
     _EmissionContext, _prepare_contract_context, contract_family, inputs_context,
@@ -19,7 +21,6 @@ use pietto_emit::_project::{project_duckdb_contract, project_sqlite_contract};
 use pietto_project_base::_project::project_compiled_schema::CompileInputs;
 use pietto_project_core::_project::model::{
     ProjectNominalDeclarationIdentity, ProjectResolvedTypeKind, ProjectRowFieldNullability,
-    ProjectSymbolKind,
 };
 use pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence;
 use pietto_project_core::_project::trusted_source::ProjectSource as TrustedSource;
@@ -196,7 +197,6 @@ fn project(context: Arc<_EmissionContext>) -> Project {
         .semantic_result
         .module_type_source_resolutions
         .as_ref();
-    let exports = (context.completed.semantic_result).module_exports.as_ref();
     let root_snapshot = context.bundle.root();
     let mut sources = Vec::new();
     for owner in &root_snapshot.owners {
@@ -297,14 +297,8 @@ fn project(context: Arc<_EmissionContext>) -> Project {
                 .and_then(|r| r.find_module_path(&module.path).into_iter().next())
                 .and_then(|scope| scope.find_source(ast, source).into_iter().next())
                 .map(|shape| declared(&shape.target_symbol.target_identity)),
-            exported: exports
-                .and_then(|e| e.find_module_path(&module.path).into_iter().next())
-                .is_some_and(|surface| {
-                    (surface.entries.iter()).any(|e| {
-                        e.declaration_kind == ProjectSymbolKind::Source
-                            && e.exposed_name == def.name
-                    })
-                }),
+            exported: (module.parsed_input.as_ref())
+                .is_some_and(|m| m.exports(ast, ModuleDeclarationKind::Source, &def.name)),
         });
     }
     let relationships = relationships(&context);
@@ -640,15 +634,27 @@ relationship Private(a, b: Line): b.qty == a.order_id
     #[test]
     fn a_project_in_memory_gives_its_shapes_its_exports_and_its_pure_relationships() {
         let shop = "from \"a/types.pietto\" import shape Line as Row, relationship LineOrder as Has
-export relationship Has, source lines
+export relationship Has, source lines, model lines
 
 source lines: Row = postgres.table(\"app.lines\")
 
 source hidden: Row = postgres.table(\"app.hidden\")
+
+model lines:
+    others = hidden on others.order_id == lines.qty
+";
+        // A read over the path makes `hidden` no export.
+        let reader = "from \"shop.pietto\" import model lines
+
+query matched:
+    from lines
+    where any(o.qty > 1 for o in others)
+    select order_id
 ";
         let inputs = CompileInputs {
             modules: vec![
                 ("a/types.pietto".into(), TYPES.to_owned()),
+                ("reader.pietto".into(), reader.to_owned()),
                 ("shop.pietto".into(), shop.to_owned()),
             ],
             constants: Vec::new(),

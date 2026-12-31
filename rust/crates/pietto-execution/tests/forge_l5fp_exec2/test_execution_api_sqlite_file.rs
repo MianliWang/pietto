@@ -29,7 +29,8 @@ use pietto_execution::execution::_errors::{AttemptFailed, ExecutionError, Reques
 use pietto_execution::execution::_handle::{ResultHandle, execute};
 use pietto_execution::execution::_query::{CompiledQuery, Template, compile_query};
 use pietto_execution::execution::_sqlite::{
-    AttemptState, SQLiteAttempt, SQLiteExecutionFacts, SQLiteTemplate, ViewReads, execution_facts,
+    AttemptState, CALLS, SQLiteAttempt, SQLiteExecutionFacts, SQLiteTemplate, ViewReads,
+    execution_facts,
 };
 use pietto_execution::py::{Instance, Value};
 use pietto_project_base::_project::project_compiled_schema::{VERSIONS, Value as CompiledValue};
@@ -245,7 +246,7 @@ fn entry(name: &str, fields: &[(&str, &str, bool)], ranges: &[(&str, i64, i64)])
 /// `contract(*sources)`.
 fn contract(sources: &[String]) -> String {
     format!(
-        r#"{{"format": "pietto.emission-contract.v1", "target": {{"family": "sqlite", "release": "3.53.1"}}, "sources": [{}], "environment": [{{"key": "client_encoding", "scope": "statement", "value": "UTF-8"}}, {{"key": "operator_environment", "scope": "statement", "value": "builtin_only"}}, {{"key": "parameter_protocol", "scope": "statement", "value": "sqlite_prepared"}}]}}"#,
+        r#"{{"format": "pietto.emission-contract.v1", "target": {{"family": "sqlite", "release": "3.53.2"}}, "sources": [{}], "environment": [{{"key": "client_encoding", "scope": "statement", "value": "UTF-8"}}, {{"key": "operator_environment", "scope": "statement", "value": "builtin_only"}}, {{"key": "parameter_protocol", "scope": "statement", "value": "sqlite_prepared"}}]}}"#,
         sources.join(", ")
     )
 }
@@ -637,6 +638,23 @@ fn checked(facts: &SQLiteExecutionFacts) -> Vec<String> {
         .collect()
 }
 
+/// The page names each function that the authorizer allows, and no other.
+#[test]
+fn the_page_lists_the_functions_that_the_authorizer_allows() {
+    let page =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/spec/sqlite-project-v1.md");
+    // A checkout of the Rust workspace alone has no `docs`.
+    if !page.is_file() {
+        return;
+    }
+    let page = std::fs::read_to_string(page).expect("the page");
+    let list = &page[page.find("the functions `count`").expect("the list")..];
+    let (list, _) = (list.split_once("each under the lower-case name")).expect("its end");
+    let listed = (list.split('`').skip(1).step_by(2)).map(str::to_owned);
+    let listed: std::collections::BTreeSet<_> = listed.collect();
+    assert_eq!(*CALLS, listed);
+}
+
 /// tests/test_execution_api_sqlite_file.py::test_compile_query_compiles_a_join
 #[test]
 fn test_compile_query_compiles_a_join() {
@@ -956,7 +974,7 @@ fn test_request_checks_refuse_in_order_before_any_file_opens() {
     }
     fn forged() -> SQLiteBuild {
         SQLiteBuild {
-            release: "3.53.2",
+            release: "3.53.1",
             ..measured()
         }
     }
@@ -1578,6 +1596,63 @@ fn test_a_joined_read_stops_after_the_batch_that_crosses_the_limits() {
     );
 }
 
+/// A chunk takes far more memory than a row, so a read in batches of one row keeps few of them.
+#[test]
+fn a_read_in_batches_of_one_row_keeps_few_chunks() {
+    use pietto_execution::execution::_handle::_handle;
+
+    let _build = measured_build();
+    let tmp = scratch("chunks");
+    let note = |n: i64| match n % 3 {
+        0 => "NULL".to_owned(),
+        _ => format!("'{n}'"),
+    };
+    let stored: Vec<String> = (0..70)
+        .map(|n| format!("({n}, {n}, {}, {}, {n}.5)", note(n), n % 2))
+        .collect();
+    let stored: Vec<&str> = stored.iter().map(String::as_str).collect();
+    let path = database(&tmp.join("orders.db"), &stored, SCHEMA, &[]);
+    let body = "query q:\n    union all orders, orders\n";
+    let query = compiled(&tmp.join("p"), body, &contract(&[orders(&[])]), HEADER);
+    let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("verified"));
+    let limits = ExecutionLimits {
+        batch_rows: int(1),
+        ..ExecutionLimits::default()
+    };
+    let attempt = Arc::new(SQLiteAttempt::new(
+        facts,
+        PyStr::from(path.to_str().expect("UTF-8")),
+        vec![],
+        limits.verified().unwrap_or_else(|_| panic!("limits")),
+    ));
+    let handle = _handle(attempt.clone(), "sqlite_file");
+    handle
+        .__enter__()
+        .unwrap_or_else(|error| panic!("open: {}", described(&error)));
+    let chunks: Vec<usize> = {
+        let batches = attempt._batches.lock().expect("no panic");
+        let table = batches.as_ref().and_then(|batches| batches._table.as_ref());
+        let chunks = &table.expect("a result").batches;
+        chunks.iter().map(|chunk| chunk.num_rows()).collect()
+    };
+    assert_eq!(chunks, [vec![32; 4], vec![1; 12]].concat());
+    // Each batch is still one row, with the rows of the file in their order.
+    let mut got = Vec::new();
+    while let Some(batch) =
+        (handle.__next__()).unwrap_or_else(|error| panic!("a batch: {}", described(&error)))
+    {
+        let rows = rows_of(&batch.__arrow_c_array__().expect("a batch"));
+        assert_eq!(rows.len(), 1);
+        got.extend(rows);
+    }
+    assert!(!handle.__exit__(None));
+    let row = |n: i64| {
+        let ok = if n % 2 == 1 { "True" } else { "False" };
+        format!("{n}|{n}|{}|{ok}|{n}.5", note(n).replace("NULL", "None"))
+    };
+    assert_eq!(got, (0..70).chain(0..70).map(row).collect::<Vec<_>>());
+}
+
 /// `_armed(react)`: the deadline check answers `react` once the session holds its snapshot.
 fn armed_deadline(state: &Arc<Mutex<AttemptState>>) -> bool {
     locked(state).session_id.is_some()
@@ -1622,16 +1697,35 @@ fn a_walk_releases_its_recursive_relation_on_success_and_interrupt() {
             };
             SQLiteAttempt::_authorize(&attempt.state, &attempt.facts, &call)
         };
-        let (source, field, main) = (Some("orders"), Some("id"), Some("main"));
-        for action in [SQLITE_SELECT, SQLITE_RECURSIVE] {
-            assert_eq!(admits(action, inner, None, None, None), active);
-            assert!(!admits(action, Some("other"), None, None, None));
-            assert!(!admits(action, inner, source, None, None));
-            assert!(!admits(action, inner, None, field, None));
-            assert!(!admits(action, inner, None, None, main));
+        // The recursion's own SELECTs and steps, and the rows of a source that it reads by the
+        // rowid alone. Even a checked column is read by its source SELECT, never by the recursion.
+        let (bare, rows) = ((None, None, None), (Some("orders"), Some(""), Some("main")));
+        let names = ["", "orders", "id", name, "customers", "sum"].map(Some);
+        let names = [&[None][..], &names].concat();
+        for action in -1..=SQLITE_RECURSIVE {
+            let admitted = match action {
+                SQLITE_SELECT | SQLITE_RECURSIVE => Some(bare),
+                SQLITE_READ => Some(rows),
+                _ => None,
+            };
+            for &first in &names {
+                for &second in &names {
+                    for database in [None, Some("main"), Some("temp")] {
+                        let call = (first, second, database);
+                        let admits = |inner| admits(action, inner, first, second, database);
+                        let wanted = active && admitted == Some(call);
+                        assert_eq!(admits(inner), wanted, "{action} {call:?}");
+                        assert!(!admits(Some("other")), "{action} {call:?}");
+                        // Another relation of the statement can read the rows of the recursion.
+                        if first == inner {
+                            let read = (SQLITE_READ, (inner, Some(""), None));
+                            let wanted = active && (action, call) == read;
+                            assert_eq!(admits(Some("q0")), wanted, "{action} {call:?}");
+                        }
+                    }
+                }
+            }
         }
-        // Even a checked column is read by its source SELECT, never by the recursion.
-        assert!(!admits(SQLITE_READ, inner, source, field, main));
     }
     thread_local! {
         static OBSERVED: Cell<bool> = const { Cell::new(false) };
@@ -1645,18 +1739,27 @@ fn a_walk_releases_its_recursive_relation_on_success_and_interrupt() {
 
     let _build = measured_build();
     let tmp = scratch("walk");
-    let path = database(&tmp.join("orders.db"), ROWS, SCHEMA, &[]);
-    let body = "query q:
+    // The anchor and one end of the step are a column, and the rowid.
+    let rowid = SCHEMA.replacen("id INTEGER NOT NULL", "id INTEGER PRIMARY KEY", 1);
+    let paths = [("column", SCHEMA), ("rowid", &rowid)]
+        .map(|(name, schema)| database(&tmp.join(name), ROWS, schema, &[]));
+    let facts = ["distinct", "distinct as distances"].map(|mode| {
+        let body = format!(
+            "query q:
     let walk:
-        recursive union distinct:
+        recursive union {mode}:
             anchor orders.id
             step orders.id, orders.amount
     from walk
     select n = count()
-";
-    let query = compiled(&tmp.join("p"), body, &contract(&[orders(&[])]), HEADER);
-    let facts = execution_facts(&query._template).unwrap_or_else(|_| panic!("verified"));
-    for interrupt in [false, true] {
+"
+        );
+        let query = compiled(&tmp.join(mode), &body, &contract(&[orders(&[])]), HEADER);
+        execution_facts(&query._template).unwrap_or_else(|_| panic!("verified"))
+    });
+    let runs = (facts.iter()).flat_map(|facts| paths.iter().map(move |path| (facts, path)));
+    for ((facts, path), interrupt) in runs.flat_map(|run| [(run, false), (run, true)]) {
+        OBSERVED.set(false);
         let limits = ExecutionLimits::default()
             .verified()
             .unwrap_or_else(|_| panic!("limits"));

@@ -262,7 +262,7 @@ def test_satisfying_over_an_unknown_row_reads_a_count_output_as_an_int() -> None
             "PIE-S2105",
             15,
             12,
-            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `c != 0`",
+            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `c != 0` for `c`",
         ),
         (
             "PIE-S2105",
@@ -430,7 +430,7 @@ def test_invalid_and_or_operands_reuse_operator_diagnostic() -> None:
     assert _errors(result) == [
         (
             "PIE-S2105",
-            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `total_amount != 0`",
+            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `total_amount != 0` for `total_amount`",
         ),
     ]
 

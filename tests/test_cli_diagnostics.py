@@ -44,6 +44,31 @@ def test_multiple_check_diagnostics_remain_ordered_and_off_stdout(
     assert "Unknown type: MissingTwo" in lines[1]
 
 
+def test_the_errors_of_names_come_in_source_order(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The second `let` is found before the relation that the first one tests."""
+    path = _write(
+        tmp_path,
+        "names.pietto",
+        "shape S:\n    id: Int\n"
+        'source s: S = postgres.table("s")\n'
+        'source b: S = postgres.table("b1")\n'
+        'source b: S = postgres.table("b2")\n'
+        "query q:\n    from s\n    let some = any(True for x in b)\n"
+        "    let z = 1\n    let z = 2\n    select id\n",
+    )
+
+    assert cli.main(["check", str(path)]) == 1
+
+    lines = capsys.readouterr().err.splitlines()
+    assert [line.split(" error: ")[1] for line in lines] == [
+        "Ambiguous ANY input: b",
+        "Duplicate query local name: z",
+    ]
+
+
 def test_a_single_file_reports_its_diagnostics_stage_by_stage(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

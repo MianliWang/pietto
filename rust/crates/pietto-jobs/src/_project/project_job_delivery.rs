@@ -1097,10 +1097,15 @@ impl Issued {
         })
     }
     /// Keep a position's outcome. False when no later one is to be tried now: a busy sink made
-    /// this one wait for `busy_seconds`, and would make each of them.
+    /// this one wait for `busy_seconds`, and would make each of them. That the seconds are over
+    /// says nothing new of a row that was refused before.
     fn _record(&self, position: i64, outcome: (String, Detail)) -> bool {
-        let busy = matches!(&outcome.1, Detail::Text(text) if text == SINK_BUSY);
-        self._outcomes.borrow_mut().insert(position, outcome);
+        let is = |word: &str| matches!(&outcome.1, Detail::Text(text) if text == word);
+        let (busy, over) = (is(SINK_BUSY), is("ACCEPTANCE_EXPIRED"));
+        let mut outcomes = self._outcomes.borrow_mut();
+        if !over || !outcomes.contains_key(&position) {
+            outcomes.insert(position, outcome);
+        }
         !busy
     }
     fn statuses(&self) -> IndexMap<i64, String> {
@@ -1353,6 +1358,15 @@ fn store_text<T>(result: JobResult<T>) -> JobResult<Result<T, String>> {
             None => Err(error),
         },
     }
+}
+
+/// [`store_text`] of a call on the sink. A directory or a database of the sink that the system does not
+/// find or open ends the relay, as the sink's failure: the workspace is not the cause.
+fn sink_text<T>(result: JobResult<T>) -> JobResult<Result<T, String>> {
+    store_text(result).map_err(|error| match error {
+        JobError::Os(_) => JobError::store("SINK_OBJECT"),
+        other => other,
+    })
 }
 
 fn unknown(text: String) -> (String, Detail) {
@@ -1934,7 +1948,7 @@ impl StreamSession {
     }
     /// py: line 1343
     pub fn _submit(&self, issued: &Issued, effect: &SinkEffect) -> JobResult<(String, Detail)> {
-        Ok(match store_text(self.sink._handle.submit(effect))? {
+        Ok(match sink_text(self.sink._handle.submit(effect))? {
             Err(error) => unknown(error),
             Ok(reply) => self._validated(issued, effect, reply, "submit"),
         })
@@ -1943,7 +1957,7 @@ impl StreamSession {
     /// One query; only if the exact incarnation reports the key absent, one resubmission of the
     /// same key and payload under current authority.
     pub fn _reconcile(&self, issued: &Issued, effect: &SinkEffect) -> JobResult<(String, Detail)> {
-        let reply = match store_text(self.sink._handle.query(effect))? {
+        let reply = match sink_text(self.sink._handle.query(effect))? {
             Err(error) => return Ok(unknown(error)),
             Ok(reply) => reply,
         };
@@ -1971,8 +1985,7 @@ impl StreamSession {
                 continue;
             }
             if let Err(error) = store_text(self._live(Some(issued)))? {
-                let outcome = ("NOT_SENT".to_owned(), Detail::Text(error));
-                issued._outcomes.borrow_mut().insert(position, outcome);
+                issued._record(position, ("NOT_SENT".to_owned(), Detail::Text(error)));
                 break;
             }
             let outcome = if issued.prior.contains(&position) {
@@ -2005,8 +2018,7 @@ impl StreamSession {
                 continue;
             }
             if let Err(error) = store_text(self._live(Some(issued)))? {
-                let outcome = ("NOT_SENT".to_owned(), Detail::Text(error));
-                issued._outcomes.borrow_mut().insert(position, outcome);
+                issued._record(position, ("NOT_SENT".to_owned(), Detail::Text(error)));
                 break;
             }
             let outcome = self._reconcile(issued, effect)?;

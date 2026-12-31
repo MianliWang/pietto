@@ -76,6 +76,20 @@ def run(*argv: str | os.PathLike[str], cwd: str | os.PathLike[str] = ".") -> Run
     return Run(code, out.buffer.getvalue(), err.buffer.getvalue())
 
 
+def in_room(mebibytes: int, call: str = "sys.exit(main(sys.argv[1:]))") -> str:
+    """A program for `python -c`: `call` in a process that can map only `mebibytes` MiB more.
+    Linux alone enforces the limit."""
+    return f"""import resource, sys
+from pietto.cli import main
+from pietto.compiler import compile_sql
+from pietto.parser_api import parse_source
+size = open("/proc/self/status").read().split("VmSize:")[1].split()[0]
+limit = (int(size) << 10) + ({mebibytes} << 20)
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+{call}
+"""
+
+
 def source(directory: Path, text: str, name: str = "main.pietto") -> Path:
     """Write one source file; JSON output names it by `name` when run from `directory`."""
     path = directory / name

@@ -663,7 +663,9 @@ impl Stream<'_> {
             return Ok(None);
         }
         #[allow(unsafe_code)]
-        // SAFETY: the array and the schema come from the same stream (the C data interface).
+        // SAFETY: the array and the schema come from the same stream (the C data interface),
+        // whose driver built the buffers as long as its rows and offsets state: the interface
+        // gives no sizes to check.
         let data = unsafe { from_ffi(array, &self.schema) };
         let data = data.map_err(|e| Error::manager(IO, e.to_string()))?;
         Ok(Some(make_array(data)))

@@ -15,6 +15,7 @@ pub(super) fn page(
     sources: &Sources,
     native: bool,
     used: &mut BTreeSet<String>,
+    next: &mut HashMap<&'static str, u64>,
 ) -> Option<Relations> {
     let [join] = relation.joins.as_slice() else {
         return None;
@@ -143,7 +144,7 @@ pub(super) fn page(
         ..relation.clone()
     };
     let mut all = Relations::new();
-    let first_name = free("__pietto_first", used);
+    let first_name = numbered("__pietto_first", used, next);
     let (mut rest, ports) = _full_outer_stage(relation, 0, &first_name).ok()?;
     rest.filter = None;
 
@@ -158,7 +159,7 @@ pub(super) fn page(
                 needed.insert(field.name.clone(), field.clone());
             }
         }
-        let name = free("__pietto_prices", used);
+        let name = numbered("__pietto_prices", used, next);
         right_rows.name = name.clone();
         right_rows.symbol = symbol(&name);
         right_rows.projections = project(needed);
@@ -175,7 +176,7 @@ pub(super) fn page(
         all.insert(covered.symbol.clone(), Arc::new(covered));
     }
 
-    right_rows.name = free("__pietto_eligible", used);
+    right_rows.name = numbered("__pietto_eligible", used, next);
     right_rows.symbol = symbol(&right_rows.name);
     right_rows.projections = project(columns);
     let (minimum, keys) = right_rows.projections.split_last_mut()?;

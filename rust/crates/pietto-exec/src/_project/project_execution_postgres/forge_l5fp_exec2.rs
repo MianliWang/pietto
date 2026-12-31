@@ -237,7 +237,7 @@ fn test_failures_are_not_eof_success() {
     let (artifact, sql) = product();
     for (fail, phase_name, transaction) in [
         ("execute", "execute", "ROLLBACK_ACK"),
-        ("read", "read", "ROLLBACK_ACK"),
+        ("read", "check", "ROLLBACK_ACK"),
         ("commit", "transaction", "UNKNOWN"),
     ] {
         let data = sql.clone();

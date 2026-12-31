@@ -23,15 +23,16 @@ use rusqlite::types::Value as SqlValue;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 
 #[cfg(unix)]
-use crate::_project::project_job_chunks::{field, keys, read_coordinate};
+use crate::_project::project_job_chunks::{_write_all, field, keys, read_coordinate};
 #[cfg(unix)]
 use crate::_project::project_job_store::{_stored, _stored_str};
 #[cfg(unix)]
 use crate::_project::project_job_workspace::{
     _abandon_creation, _busy, _canonical_root, _configure, _private, _private_file,
     CONTROL_RESERVE, DIRECTORY_FLAGS, FileIdentity, JobError, JobResult, MAX_BUDGET, MIN_BUDGET,
-    Number, PAGE_SIZE, SCHEMA_QUERY, StorageProfile, category, commit, execute, identity_of, join,
-    list_names, new_identity, quote, rows, scalar, stat_at, storage_profile, valid_identity,
+    Number, PAGE_SIZE, SCHEMA_QUERY, StorageProfile, category, commit, disk_full, execute,
+    file_bytes, identity_of, join, list_names, new_directory, new_identity, quote, rolled_back,
+    rows, scalar, stat_at, storage_profile, valid_identity,
 };
 
 /// py: `_project/project_job_sink.py:53`
@@ -105,7 +106,7 @@ pub(crate) mod fault {
         pub(crate) static QUERIES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
         /// `_admit` refuses (SINK_BUDGET).
         pub(crate) static OVER_BUDGET: Cell<bool> = const { Cell::new(false) };
-        /// The effect INSERT fails as SQLITE_FULL (rolled back).
+        /// The effect INSERT fails as SQLITE_FULL, which ends the transaction.
         pub(crate) static FULL: Cell<bool> = const { Cell::new(false) };
         /// `close` closes the connection and reports its close as failed.
         pub(crate) static CLOSE_FAILS: Cell<bool> = const { Cell::new(false) };
@@ -673,6 +674,7 @@ pub struct Sink {
     _connection: RefCell<Option<Admitted<Connection>>>,
     _root_fd: RefCell<Option<OwnedFd>>,
     _root_state: Stat,
+    _database: FileIdentity,
     _pid: rustix::process::Pid,
     _closed: Cell<bool>,
     _retired: Cell<bool>,
@@ -724,6 +726,7 @@ impl Sink {
         profile: StorageProfile,
         connection: Admitted<Connection>,
         root_fd: OwnedFd,
+        database: FileIdentity,
     ) -> JobResult<Self> {
         let root_state = rustix::fs::fstat(&root_fd)?;
         Ok(Self {
@@ -738,6 +741,7 @@ impl Sink {
             _connection: RefCell::new(Some(connection)),
             _root_fd: RefCell::new(Some(root_fd)),
             _root_state: root_state,
+            _database: database,
             _pid: rustix::process::getpid(),
             _closed: Cell::new(false),
             _retired: Cell::new(false),
@@ -772,6 +776,11 @@ impl Sink {
         Ok(Ref::map(self._connection.borrow(), |c| {
             &**c.as_ref().expect("open until retired or closed")
         }))
+    }
+
+    /// Whether only a fresh open can use the sink again.
+    pub fn _retired(&self) -> bool {
+        self._retired.get()
     }
 
     /// py: line 444
@@ -817,7 +826,7 @@ impl Sink {
         let result = match body(&connection) {
             Ok(result) => result,
             Err(primary) => {
-                if execute(&connection, "ROLLBACK", []).is_err() {
+                if !rolled_back(&connection) {
                     drop(connection);
                     self.retire();
                 }
@@ -912,19 +921,7 @@ impl Sink {
         }
         let root = self._root_fd.borrow();
         let root = root.as_ref().expect("open until closed");
-        let mut total = 0;
-        for name in [
-            DATABASE.to_owned(),
-            format!("{DATABASE}-wal"),
-            format!("{DATABASE}-shm"),
-            ENVELOPE.to_owned(),
-        ] {
-            match stat_at(root.as_fd(), &name) {
-                Ok(state) => total += state.st_size,
-                Err(rustix::io::Errno::NOENT) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        let total = file_bytes(root.as_fd(), DATABASE, self._database, ENVELOPE)?;
         let need = 3 * payload + CONTROL_RESERVE;
         if total + need > self.budget {
             return Err(sink_error("SINK_BUDGET"));
@@ -1027,6 +1024,7 @@ impl Sink {
             #[cfg(test)]
             let inserted = inserted.and_then(|()| {
                 if fault::FULL.get() {
+                    execute(&connection, "ROLLBACK", [])?;
                     return Err(rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
                         Some("injected full".to_owned()),
@@ -1058,7 +1056,7 @@ impl Sink {
             Ok(Ok(committed)) => committed,
             Ok(Err(reply)) => return Ok(reply),
             Err(primary) => {
-                if execute(&connection, "ROLLBACK", []).is_err() {
+                if !rolled_back(&connection) {
                     drop(connection);
                     // shortcut: Python adds the note "rollback failed; sink retired".
                     self.retire();
@@ -1145,6 +1143,8 @@ pub fn create_sink(
     if !(MIN_BUDGET..=MAX_BUDGET).contains(&budget_bytes) {
         return Err(sink_error("SINK_BUDGET_BOUND"));
     }
+    // An epoch that SQLite cannot store is out of range, as 0 is.
+    let epoch = i64::try_from(epoch).unwrap_or(0);
     if !namespace_fullmatch(namespace)
         || epoch < 1
         || !(1..=MAX_RETENTION_SECONDS).contains(&retention_seconds)
@@ -1172,7 +1172,7 @@ pub fn _create_sink_profiled(
     parent: String,
     name: String,
     namespace: &str,
-    epoch: i128,
+    epoch: i64,
     retention_seconds: i64,
     budget_bytes: i64,
     busy: f64,
@@ -1191,16 +1191,10 @@ pub fn _create_sink_profiled(
     let mut root_fd: Option<OwnedFd> = None;
     let mut connection: Option<Admitted<Connection>> = None;
     let mut attempt = || -> JobResult<Sink> {
-        match rustix::fs::mkdirat(&parent_fd, name.as_str(), Mode::from_raw_mode(0o700)) {
+        let root_owned = match new_directory(parent_fd.as_fd(), &name) {
             Err(rustix::io::Errno::EXIST) => return Err(sink_error("SINK_EXISTS")),
-            other => other?,
-        }
-        let root_owned = root_fd.insert(rustix::fs::openat(
-            &parent_fd,
-            name.as_str(),
-            DIRECTORY_FLAGS,
-            Mode::empty(),
-        )?);
+            made => root_fd.insert(made?),
+        };
         _private(
             &rustix::fs::fstat(&*root_owned)?,
             FileType::Directory,
@@ -1214,7 +1208,7 @@ pub fn _create_sink_profiled(
          -> JobResult<()> {
             let fd = rustix::fs::openat(directory, child, LOCKED_FILE, Mode::from_raw_mode(0o600))?;
             owned.insert(child.to_owned(), identity_of(&rustix::fs::fstat(&fd)?));
-            rustix::io::write(&fd, data)?;
+            _write_all(fd.as_fd(), data)?;
             rustix::fs::fsync(&fd)?;
             Ok(())
         };
@@ -1233,13 +1227,6 @@ pub fn _create_sink_profiled(
         }
         execute(c, &format!("PRAGMA application_id = {APPLICATION_ID}"), [])?;
         execute(c, &format!("PRAGMA user_version = {SCHEMA_VERSION}"), [])?;
-        // sqlite3 binds an int above i64 as OverflowError (any int above i128 arrives clamped).
-        let epoch = i64::try_from(epoch).map_err(|_| {
-            JobError::Py(pyvalue::PyError {
-                kind: pyvalue::PyErrorKind::OverflowError,
-                message: "Python int too large to convert to SQLite INTEGER".to_owned(),
-            })
-        })?;
         execute(
             c,
             "INSERT INTO sink(singleton, identity, format, namespace, epoch, retention) VALUES (1, ?, ?, ?, ?, ?)",
@@ -1267,6 +1254,7 @@ pub fn _create_sink_profiled(
             profile.clone(),
             connection.take().expect("set above"),
             root_fd.take().expect("set above"),
+            owned[DATABASE],
         )
     };
     let created = attempt();
@@ -1280,6 +1268,7 @@ pub fn _create_sink_profiled(
             &owned,
         );
         match error {
+            full if disk_full(&full) => sink_error("SINK_SPACE"),
             JobError::Sqlite(_) => sink_error("SINK_SETTINGS"),
             other => other,
         }
@@ -1314,7 +1303,7 @@ pub fn _open_sink_checked(
     )
     .map_err(|_| sink_error("SINK_OBJECT"))?;
     let mut connection: Option<Admitted<Connection>> = None;
-    let attempt = || -> JobResult<(SinkEnvelope, StorageProfile)> {
+    let attempt = || -> JobResult<(SinkEnvelope, StorageProfile, FileIdentity)> {
         _private(&rustix::fs::fstat(&root_fd)?, FileType::Directory, false)?;
         let profile = profile(&root)?;
         let names: Vec<String> = list_names(root_fd.as_fd())?;
@@ -1353,7 +1342,7 @@ pub fn _open_sink_checked(
         if identity != expected_identity {
             return Err(sink_error("SINK_IDENTITY"));
         }
-        let database = stat_at(root_fd.as_fd(), DATABASE)?;
+        let database = identity_of(&stat_at(root_fd.as_fd(), DATABASE)?);
         let c = connection.insert(_connect(&root, busy)?);
         _configure(c, *budget, busy)?;
         if rows(c, "PRAGMA database_list", 3)?
@@ -1366,29 +1355,32 @@ pub fn _open_sink_checked(
         }
         _verify_database(c, identity, namespace, *epoch, retention)?;
         let after = stat_at(root_fd.as_fd(), DATABASE)?;
-        if identity_of(&after) != identity_of(&database) {
+        if identity_of(&after) != database {
             return Err(sink_error("SINK_OBJECT"));
         }
-        Ok((envelope, profile))
+        Ok((envelope, profile, database))
     };
     match attempt() {
-        Ok(((identity, budget, namespace, epoch, retention, until), profile)) => Sink::new(
-            root,
-            identity,
-            budget,
-            namespace,
-            epoch,
-            retention,
-            until,
-            profile,
-            connection.take().expect("opened"),
-            root_fd,
-        ),
+        Ok(((identity, budget, namespace, epoch, retention, until), profile, database)) => {
+            Sink::new(
+                root,
+                identity,
+                budget,
+                namespace,
+                epoch,
+                retention,
+                until,
+                profile,
+                connection.take().expect("opened"),
+                root_fd,
+                database,
+            )
+        }
         Err(error) => {
             _close(connection.take(), root_fd);
             Err(match error {
-                JobError::Sqlite(error) => match database_error(&error) {
-                    busy if busy.category() == Some(SINK_BUSY) => busy,
+                JobError::Sqlite(error) => match category(&error) {
+                    "STORE_BUSY" | "STORE_FULL" => database_error(&error),
                     _ => sink_error("SINK_SCHEMA"),
                 },
                 JobError::Os(_) => sink_error("SINK_OBJECT"),

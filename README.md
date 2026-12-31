@@ -72,6 +72,10 @@ pietto emit-sql shop.pietto --dialect postgres
 ```
 
 `check` validates the query. `emit-sql` prints SQL. Both work offline.
+For MySQL, write `mysql.table(...)` in both sources and pass
+`--dialect mysql`. For SQLite, name each table alone, as in
+`sqlite.table("customers")`, and pass `--dialect sqlite`. DuckDB needs a
+[project](https://github.com/MianliWang/pietto/blob/v0.2.10/examples/README.md#duckdb).
 
 The `left join` keeps customers without orders. `count(orders.id)` skips
 NULLs. With no amounts to sum, the total is 0.
@@ -93,8 +97,8 @@ that drop customers or double-count credit.
   including finite recursion and `emit-change` for reviewing DDL and DML.
   Pietto never applies those changes.
 - [Browse the guides](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/README.md)
-  for project contracts, dialect differences and Python execution. DuckDB
-  requires a project. For Arrow, pandas and NumPy together, install
+  for project contracts, dialect differences and Python execution. For Arrow,
+  pandas and NumPy together, install
   `pietto[arrow,interop-pandas,interop-numpy]==0.2.10`.
   See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/interop.md#installing)
   for the combined installation.
@@ -105,6 +109,9 @@ that drop customers or double-count credit.
 - [Review tools and MCP server](https://github.com/MianliWang/pietto/tree/v0.2.10/tools/pietto-review)
   are Linux experiments built separately from source. The installed
   `pietto import` command can convert supported SQL without those tools.
+- [Migrate a SQL Server report](https://github.com/MianliWang/pietto/blob/v0.2.10/examples/import/tsql/README.md)
+  walks through a T-SQL inventory, read-only conversion and a duplicate
+  row that changes the total. The example works offline.
 
 ## License
 

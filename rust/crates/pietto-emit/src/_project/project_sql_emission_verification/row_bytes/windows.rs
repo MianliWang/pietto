@@ -659,7 +659,9 @@ impl RowBytes<'_> {
         let tested = none && none_first == descending;
         let from_first = start == Some(i64::MIN);
         let once = from_first && matches!(end, Some(0 | i64::MAX));
-        if once || start.is_none() || !coalesced && !tested {
+        // It begins or ends at the current row and does not hold it: then it holds no row.
+        let bare = column.guard.is_some() && [start, end].contains(&Some(0));
+        if once || bare || start.is_none() || !coalesced && !tested {
             return plain;
         }
         // What stands at the first row of the frame and at its last; nothing for a partition's end.
@@ -690,6 +692,9 @@ impl RowBytes<'_> {
         let ends = |edge: Option<Piece>, call| edge.or(empty.then_some(Piece::Own(call, false)));
         if !none || in_first != none_first {
             return Some(match ends(value, call) {
+                // The offset of a header parameter has its place in the window itself.
+                None if end.is_none() => vec![Piece::Own(call, false)],
+                Some(Piece::Value) if end.is_none() => return plain,
                 None => vec![whole],
                 Some(Piece::Value) => when(whole, Piece::Value),
                 Some(edge) => vec![edge],

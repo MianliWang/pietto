@@ -14,6 +14,7 @@ use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyError, PyErrorKind, PyStr};
 
 use crate::draft::Item;
+use crate::dump::UNSTATED;
 
 /// The document's `format`.
 pub const FORMAT: &str = "pietto.catalog-snapshot.v1";
@@ -578,6 +579,11 @@ pub(crate) fn assemble(
     }
     if dialect != "postgres" {
         respell(&mut relations);
+    }
+    // An index may name a column twice, as `(a, a DESC)`, which is unique where `(a)` is.
+    for key in relations.iter_mut().flat_map(|r| &mut r.keys) {
+        let mut seen = HashSet::new();
+        key.columns.retain(|column| seen.insert(column.clone()));
     }
     Ok(Snapshot {
         dialect: dialect.to_owned(),
@@ -1387,6 +1393,16 @@ fn sqlite_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
             format!("sqlite_file does not read {namespace}.{name}: {why}"),
         )
     });
+    // SQLite counts no columns of a view that it cannot compile, nor of those that it lists after one.
+    let unstated = (kind == RelationKind::View && columns.is_empty()).then(|| {
+        (
+            UNSTATED,
+            format!(
+                "the snapshot does not list the columns of the view {namespace}.{name}: SQLite \
+                 cannot compile it or another view of the file"
+            ),
+        )
+    });
     Ok(Relation {
         namespace,
         name,
@@ -1395,7 +1411,7 @@ fn sqlite_relation(value: &Value, path: String) -> Result<Relation, SnapshotErro
         keys,
         // Each connection turns enforcement on or off for itself.
         foreign_keys: grouped_foreign_keys(rows, Some("enforced per connection")),
-        unreadable,
+        unreadable: unreadable.or(unstated),
     })
 }
 
@@ -1409,7 +1425,7 @@ mod tests {
     }
 
     const SQLITE: &str = r#"{"format":"pietto.catalog-snapshot.v1","dialect":"sqlite",
-      "server":{"version":"3.53.1","encoding":"UTF-8"},
+      "server":{"version":"3.53.2","encoding":"UTF-8"},
       "relations":[{"namespace":"main","name":"t","kind":"table","strict":0,"without_rowid":0,
         "columns":[{"ordinal":2,"name":"k","type":"TEXT","not_null":0,"primary_key_position":0,"hidden":0},
                    {"ordinal":1,"name":"id","type":"integer","not_null":0,"primary_key_position":1,"hidden":0}],
@@ -1460,8 +1476,17 @@ mod tests {
         let view = columns.replacen("\"kind\":\"table\"", "\"kind\":\"view\"", 1)
             + r#""indexes":[],"foreign_keys":[]}]}"#;
         let generated = plain.replacen("\"hidden\":0}", "\"hidden\":3}", 1);
-        let cases: [(&str, Option<&str>); 5] = [
+        let (head, _) = view.split_once("\"columns\"").expect("the columns");
+        let broken = format!(r#"{head}"columns":[],"indexes":[],"foreign_keys":[]}}]}}"#);
+        let cases: [(&str, Option<&str>); 6] = [
             (&view, None),
+            (
+                &broken,
+                Some(
+                    "source_column_unrepresentable: the snapshot does not list the columns of the \
+                     view main.t: SQLite cannot compile it or another view of the file",
+                ),
+            ),
             (
                 SQLITE,
                 Some("source_object_mismatch: its index t_k has a WHERE clause"),

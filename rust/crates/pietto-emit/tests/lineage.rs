@@ -300,7 +300,7 @@ fn every_target_refuses_a_plan_that_differs_from_its_lineage() {
         ),
         (
             "sqlite",
-            "3.53.1",
+            "3.53.2",
             r#"sqlite.table("t")"#,
             "main",
             "relation_rows",

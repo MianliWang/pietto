@@ -122,10 +122,9 @@ pub fn identity_fullmatch(value: &str) -> bool {
 pub type SqliteBuild = (&'static str, &'static str, &'static [&'static str]);
 
 /// py: `_project/project_job_workspace.py:62`
-/// The Rust build's own bundled SQLite (owner, 2026-12-02): Python's options with the real
-/// `COMPILER=` of the release recipe's linux-x86_64 build (PL.138 (8); `rust/.cargo/config.toml`
-/// aligns the rest). Only Linux x86-64 qualifies: elsewhere the list is empty, so linux-aarch64
-/// refuses with WORKSPACE_PROFILE_SQLITE.
+/// The wheel's bundled SQLite (PL.138 (8)) must match every option, including the release
+/// toolchain's `COMPILER=`. Only Linux x86-64 qualifies. Elsewhere the list is empty, so
+/// linux-aarch64 refuses with WORKSPACE_PROFILE_SQLITE.
 pub const QUALIFIED_SQLITE: &[SqliteBuild] =
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         QUALIFIED_X86_64
@@ -134,8 +133,8 @@ pub const QUALIFIED_SQLITE: &[SqliteBuild] =
     };
 
 const QUALIFIED_X86_64: &[SqliteBuild] = &[(
-    "3.53.1",
-    "2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9",
+    "3.53.2",
+    "2026-06-03 19:12:13 d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24",
     &[
         "ATOMIC_INTRINSICS=1",
         "COMPILER=gcc-14.2.1 20250110 (Red Hat 14.2.1-11)",
@@ -1192,10 +1191,25 @@ pub fn category(error: &rusqlite::Error) -> &'static str {
         rusqlite::Error::SqliteFailure(failure, _) => match failure.code {
             ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => "STORE_BUSY",
             ErrorCode::DiskFull => "STORE_FULL",
+            // No room for the index of the write-ahead log, which the first read of a file makes.
+            _ if failure.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE => "STORE_FULL",
             ErrorCode::ConstraintViolation => "STORE_CONSTRAINT",
             _ => "STORE_IO",
         },
         _ => "STORE_IO",
+    }
+}
+
+/// Whether the disk has no room left, as SQLite or a call on a file says it.
+#[cfg(unix)]
+pub(crate) fn disk_full(error: &JobError) -> bool {
+    use rustix::io::Errno;
+    match error {
+        JobError::Sqlite(error) => category(error) == "STORE_FULL",
+        JobError::Os(error) => [Errno::NOSPC, Errno::DQUOT]
+            .iter()
+            .any(|full| error.raw_os_error() == Some(full.raw_os_error())),
+        _ => false,
     }
 }
 
@@ -1425,6 +1439,7 @@ pub struct Workspace {
     _root_fd: Mutex<Option<Arc<OwnedFd>>>,
     _locks_fd: Mutex<Option<Arc<OwnedFd>>>,
     _root_state: Stat,
+    _database: FileIdentity,
     pub _directories: IndexMap<String, FileIdentity>,
     _pid: rustix::process::Pid,
     _closed: AtomicBool,
@@ -1483,6 +1498,7 @@ impl Workspace {
         root_fd: OwnedFd,
         locks_fd: OwnedFd,
         format: String,
+        database: FileIdentity,
         directories: IndexMap<String, FileIdentity>,
     ) -> JobResult<Self> {
         let root_state = rustix::fs::fstat(&root_fd)?;
@@ -1496,6 +1512,7 @@ impl Workspace {
             _root_fd: Mutex::new(Some(Arc::new(root_fd))),
             _locks_fd: Mutex::new(Some(Arc::new(locks_fd))),
             _root_state: root_state,
+            _database: database,
             _directories: directories,
             _pid: rustix::process::getpid(),
             _closed: AtomicBool::new(false),
@@ -1660,9 +1677,10 @@ pub fn write<T>(
     Ok(result)
 }
 
-/// `connection.execute("ROLLBACK")` returned.
+/// No transaction is open any more: SQLite ended it by itself, as it does after some failed reads and
+/// writes, or `connection.execute("ROLLBACK")` returned.
 #[cfg(unix)]
-fn rolled_back(connection: &Connection) -> bool {
+pub(crate) fn rolled_back(connection: &Connection) -> bool {
     // Test seam (Q2(b)): Python's tests wrap the connection so that ROLLBACK raises.
     #[cfg(test)]
     if fault::at(
@@ -1674,7 +1692,7 @@ fn rolled_back(connection: &Connection) -> bool {
     {
         return false;
     }
-    execute(connection, "ROLLBACK", []).is_ok()
+    connection.is_autocommit() || execute(connection, "ROLLBACK", []).is_ok()
 }
 
 /// py: `_project/project_job_workspace.py:898`
@@ -1714,38 +1732,62 @@ pub fn stat_at(fd: BorrowedFd<'_>, name: &str) -> rustix::io::Result<Stat> {
 #[cfg(unix)]
 pub fn metadata_bytes(workspace: &Workspace) -> JobResult<i64> {
     let root = workspace.root_fd();
+    file_bytes(root.as_fd(), DATABASE, workspace._database, ENVELOPE).map_err(|error| match error {
+        rustix::io::Errno::NOENT => JobError::store("WORKSPACE_OBJECT"),
+        other => other.into(),
+    })
+}
+
+/// The bytes of `database` in `root` with its WAL and its SHM, and of `envelope`. `Errno::NOENT` where
+/// its name is no longer that of the file `opened`: SQLite goes on writing into a database that is
+/// deleted or replaced, and what it writes would be lost.
+#[cfg(unix)]
+pub(crate) fn file_bytes(
+    root: BorrowedFd<'_>,
+    database: &str,
+    opened: FileIdentity,
+    envelope: &str,
+) -> rustix::io::Result<i64> {
+    let (wal, shm) = (format!("{database}-wal"), format!("{database}-shm"));
     let mut total = 0;
-    for name in [
-        DATABASE.to_owned(),
-        format!("{DATABASE}-wal"),
-        format!("{DATABASE}-shm"),
-        ENVELOPE.to_owned(),
-    ] {
-        match stat_at(root.as_fd(), &name) {
+    for name in [database, &wal, &shm, envelope] {
+        match stat_at(root, name) {
+            Ok(state) if name == database && identity_of(&state) != opened => {
+                return Err(rustix::io::Errno::NOENT);
+            }
             Ok(state) => total += state.st_size,
-            Err(rustix::io::Errno::NOENT) => {}
-            Err(error) => return Err(error.into()),
+            Err(rustix::io::Errno::NOENT) if name != database => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(total)
 }
 
 /// py: `_project/project_job_workspace.py:929`
-/// v7 accounting inside one transaction: measured metadata files, every claimed chunk file not
-/// yet observed removed (one charge per claim) and each open admission's unused allowance.
+/// v7 accounting inside one transaction: measured metadata files and [`claimed_bytes`].
 #[cfg(unix)]
 pub fn charged_bytes(connection: &Connection, workspace: &Workspace) -> JobResult<i64> {
-    let (claimed, reserved): (i64, i64) = connection.query_row(
-        "SELECT (SELECT coalesce(sum(c.bytes), 0) FROM chunk_claim c WHERE NOT EXISTS \
-         (SELECT 1 FROM removal r WHERE r.chunk = c.chunk)), \
-         (SELECT coalesce(sum(max(a.durable - (SELECT coalesce(sum(k.bytes), 0) \
-         FROM chunk_claim k WHERE k.admission = a.identity), 0)), 0) FROM admission a \
+    Ok(metadata_bytes(workspace)? + claimed_bytes(connection)?)
+}
+
+/// Every claimed chunk file not yet observed removed (one charge per claim) and each open
+/// admission's unused allowance.
+///
+/// A settled admission takes no further claim, and its settlement holds their sum: a call reads
+/// the claims of open admissions alone, however many the workspace holds.
+#[cfg(unix)]
+pub fn claimed_bytes(connection: &Connection) -> JobResult<i64> {
+    Ok(connection.query_row(
+        "SELECT (SELECT coalesce(sum(claimed), 0) FROM admission_settlement) \
+         + (SELECT coalesce(sum(max(a.durable, (SELECT coalesce(sum(k.bytes), 0) \
+         FROM chunk_claim k WHERE k.admission = a.identity))), 0) FROM admission a \
          WHERE NOT EXISTS (SELECT 1 FROM admission_settlement s \
-         WHERE s.admission = a.identity))",
+         WHERE s.admission = a.identity)) \
+         - (SELECT coalesce(sum((SELECT c.bytes FROM chunk_claim c WHERE c.chunk = r.chunk)), 0) \
+         FROM removal r)",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(metadata_bytes(workspace)? + claimed + reserved)
+        |r| r.get(0),
+    )?)
 }
 
 /// `os.listdir(fd)` / `os.scandir(fd)` names (no `.` or `..`).
@@ -1792,11 +1834,15 @@ pub fn accounted_bytes(workspace: &Workspace) -> JobResult<i64> {
 }
 
 /// py: `_project/project_job_workspace.py:967`
-/// Conservative admission; data operations leave the control reserve intact.
+/// Conservative admission; data operations leave the control reserve intact. From v7 on
+/// [`charged_bytes`] bounds the budget in the writer's transaction, where the claim of each chunk
+/// file stands for the file: no call looks at every file that the workspace holds.
 #[cfg(unix)]
 pub fn admit(workspace: &Workspace, payload: i64, control: bool) -> JobResult<()> {
     let need = 3 * payload + if control { 0 } else { CONTROL_RESERVE };
-    if accounted_bytes(workspace)? + need > workspace.budget {
+    if !supports(workspace, "bounded-job-runtime")
+        && accounted_bytes(workspace)? + need > workspace.budget
+    {
         return Err(JobError::store("WORKSPACE_BUDGET"));
     }
     let space = rustix::fs::fstatvfs(&*workspace.root_fd())?;
@@ -1940,7 +1986,12 @@ pub fn _create_profiled(
             &state.owned,
         );
     }
-    created
+    created.map_err(|error| {
+        if disk_full(&error) {
+            return JobError::store("STORE_FULL");
+        }
+        error
+    })
 }
 
 #[cfg(unix)]
@@ -1956,16 +2007,10 @@ fn _create(
     profile: StorageProfile,
 ) -> JobResult<Workspace> {
     let known = known(format);
-    match rustix::fs::mkdirat(parent_fd, name, Mode::from_raw_mode(0o700)) {
+    let root_fd = match new_directory(parent_fd.as_fd(), name) {
         Err(rustix::io::Errno::EXIST) => return Err(JobError::store("WORKSPACE_EXISTS")),
-        other => other?,
-    }
-    let root_fd = state.root_fd.insert(rustix::fs::openat(
-        parent_fd,
-        name,
-        DIRECTORY_FLAGS,
-        Mode::empty(),
-    )?);
+        made => state.root_fd.insert(made?),
+    };
     _private(&rustix::fs::fstat(&*root_fd)?, FileType::Directory, false)?;
     rustix::fs::fsync(parent_fd)?;
     let root_fd = state.root_fd.as_ref().expect("set above").as_fd();
@@ -1980,7 +2025,7 @@ fn _create(
             )?;
             let file_state = rustix::fs::fstat(&fd)?;
             owned.insert(child.to_owned(), identity_of(&file_state));
-            rustix::io::write(&fd, data)?;
+            crate::_project::project_job_chunks::_write_all(fd.as_fd(), data)?;
             rustix::fs::fsync(&fd)?;
             Ok(())
         };
@@ -1990,13 +2035,7 @@ fn _create(
         CREATING,
         format!("{identity}\n").as_bytes(),
     )?;
-    rustix::fs::mkdirat(root_fd, LOCKS, Mode::from_raw_mode(0o700))?;
-    let locks_fd = state.locks_fd.insert(rustix::fs::openat(
-        root_fd,
-        LOCKS,
-        DIRECTORY_FLAGS,
-        Mode::empty(),
-    )?);
+    let locks_fd = state.locks_fd.insert(new_directory(root_fd, LOCKS)?);
     let lock_state = rustix::fs::fstat(&*locks_fd)?;
     state
         .owned
@@ -2062,8 +2101,19 @@ fn _create(
         state.root_fd.take().expect("set above"),
         state.locks_fd.take().expect("set above"),
         format.to_owned(),
+        state.owned[DATABASE],
         directories,
     )
+}
+
+/// Makes the private directory `name` in `parent` and opens it. What was made and cannot be opened
+/// goes again; what was there before (`Errno::EXIST`) stays.
+#[cfg(unix)]
+pub(crate) fn new_directory(parent: BorrowedFd<'_>, name: &str) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o700))?;
+    rustix::fs::openat(parent, name, DIRECTORY_FLAGS, Mode::empty()).inspect_err(|_| {
+        let _ = rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR);
+    })
 }
 
 /// py: `_project/project_job_workspace.py:1097`
@@ -2094,15 +2144,21 @@ pub fn _abandon_creation(
                 if [LOCKS, CHUNKS, STAGING].contains(&child.as_str()) {
                     rustix::fs::unlinkat(&root_fd, child.as_str(), AtFlags::REMOVEDIR)
                 } else {
-                    rustix::fs::unlinkat(&root_fd, child.as_str(), AtFlags::empty())
+                    rustix::fs::unlinkat(&root_fd, child.as_str(), AtFlags::empty())?;
+                    // SQLite leaves its files beside a database that it closes on a full disk.
+                    for beside in ["-wal", "-shm", "-journal"] {
+                        let name = format!("{child}{beside}");
+                        let _ = rustix::fs::unlinkat(&root_fd, name.as_str(), AtFlags::empty());
+                    }
+                    Ok(())
                 }
             })();
             let _ = removed;
         }
-        if list_names(root_fd.as_fd())?.is_empty() {
-            rustix::fs::unlinkat(parent_fd, name, AtFlags::REMOVEDIR)?;
-            rustix::fs::fsync(parent_fd)?;
-        }
+        // The system keeps a directory with a file that is not the call's. To list it first would take
+        // a descriptor, and the process may have none left.
+        rustix::fs::unlinkat(parent_fd, name, AtFlags::REMOVEDIR)?;
+        rustix::fs::fsync(parent_fd)?;
         Ok(())
     };
     let _ = attempt();
@@ -2173,7 +2229,7 @@ pub fn _open_checked(
         profile,
     );
     match opened {
-        Ok((identity, budget, format, found, profile)) => Workspace::new(
+        Ok((identity, budget, format, database, found, profile)) => Workspace::new(
             root,
             identity,
             budget,
@@ -2182,15 +2238,15 @@ pub fn _open_checked(
             root_fd,
             locks_fd.take().expect("opened"),
             format,
+            database,
             found,
         ),
         Err(error) => {
             _close_partial(connection, locks_fd, root_fd);
             Err(match error {
-                JobError::Sqlite(error) => JobError::store(if category(&error) == "STORE_BUSY" {
-                    "STORE_BUSY"
-                } else {
-                    "WORKSPACE_SCHEMA"
+                JobError::Sqlite(error) => JobError::store(match category(&error) {
+                    passing @ ("STORE_BUSY" | "STORE_FULL") => passing,
+                    _ => "WORKSPACE_SCHEMA",
                 }),
                 JobError::Os(_) => JobError::store("WORKSPACE_OBJECT"),
                 other => other,
@@ -2204,6 +2260,7 @@ type Opened = (
     String,
     i64,
     String,
+    FileIdentity,
     IndexMap<String, FileIdentity>,
     StorageProfile,
 );
@@ -2229,7 +2286,8 @@ fn _open(
         let envelope_fd = rustix::fs::openat(
             root_fd,
             ENVELOPE,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            // A FIFO in its place does not wait for a writer.
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::empty(),
         )?;
         _private(
@@ -2284,7 +2342,7 @@ fn _open(
         Mode::empty(),
     )?);
     _private(&rustix::fs::fstat(&*locks)?, FileType::Directory, false)?;
-    let database = stat_at(root_fd.as_fd(), DATABASE)?;
+    let database = identity_of(&stat_at(root_fd.as_fd(), DATABASE)?);
     let connection = connection.insert(_connect(root, budget, busy)?);
     _configure(connection, budget, busy)?;
     if rows(connection, "PRAGMA database_list", 3)?
@@ -2297,10 +2355,10 @@ fn _open(
     }
     _verify_database(connection, &identity, &format)?;
     let after = stat_at(root_fd.as_fd(), DATABASE)?;
-    if identity_of(&after) != identity_of(&database) {
+    if identity_of(&after) != database {
         return Err(JobError::store("WORKSPACE_OBJECT"));
     }
-    Ok((identity, budget, format, found, profile))
+    Ok((identity, budget, format, database, found, profile))
 }
 
 /// py: `_project/project_job_workspace.py:1242`
@@ -2329,7 +2387,7 @@ mod qualified_platforms {
         assert!(
             super::QUALIFIED_X86_64
                 .iter()
-                .all(|(v, _, o)| *v == "3.53.1" && !o.is_empty())
+                .all(|(v, _, o)| *v == "3.53.2" && !o.is_empty())
         );
     }
 

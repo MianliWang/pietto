@@ -77,10 +77,9 @@ def _clone(
 ) -> Path:
     source = runner.ROOT if source is None else source
     repo = tmp_path / name
-    subprocess.run(
-        ("git", "clone", "--quiet", "--no-hardlinks", str(source), str(repo)),
-        check=True,
-    )
+    # Behind a commit Git repacks a repository with many loose objects, while the next clone copies them.
+    command = ("git", "clone", "--quiet", "--no-hardlinks", "--config")
+    subprocess.run((*command, "maintenance.auto=false", source, repo), check=True)
     if candidate:
         for relative in CANDIDATE_FILES:
             destination = repo / relative

@@ -314,12 +314,13 @@ relation once per provider and both reads must have identical bytes.
   and so on in physical order. Use `NOT NULL` exactly where the
   corresponding `bigint` observation requires it. Digests use lowercase
   hexadecimal. Even a whitespace edit to the plan requires fresh approval.
-- Each image and JSON file is limited to 1 MiB and each encoded SQLite
-  row to 16 KiB, including the evidence row. The command refuses
+- Each image and JSON file is limited to 1 MiB and each value read from
+  an image to 16 KiB, including the evidence document. The command refuses
   more than 256 rows per input, 4,096 rows after any join (even before
   filtering or grouping), or 1 MiB of JSON
   output including the newline. An error exits 2 with no rows.
   Check `federation_approval` and `federation_digest` against trusted
-  bytes. Recheck the attestation for `federation_evidence`, the image
-  and schema for `federation_image` or `federation_schema`, and the
-  subset above for `federation_policy` or `federation_operation`.
+  bytes. Recheck the attestation for `federation_evidence`, the image,
+  its number of rows and its schema for `federation_image` or
+  `federation_schema`, and the subset above for `federation_policy` or
+  `federation_operation`.

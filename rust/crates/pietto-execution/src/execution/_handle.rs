@@ -255,8 +255,7 @@ impl Managed {
             closed,
         }))
     }
-    /// `managed.__arrow_c_schema__()` of a stored batch: its binding schema. A DuckDB batch's
-    /// answer is its PyArrow RecordBatch's (the shell asks it); here, the batch's schema.
+    /// `managed.__arrow_c_schema__()`: a stored batch's binding schema, a DuckDB batch's own.
     ///
     /// # Errors
     /// As [`Stored::_check`].

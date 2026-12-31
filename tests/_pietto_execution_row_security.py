@@ -18,6 +18,7 @@ TABLES = (
     "secured_closed",
     "secured_loop",
     "secured_twice",
+    "secured_checked",
     "secured_chosen",
     "secured_below",
     "secured_listed",
@@ -65,10 +66,15 @@ ALTER TABLE public.secured_sliced ENABLE ROW LEVEL SECURITY;
 CREATE VIEW public.secured_by_caller WITH (security_invoker = true) AS SELECT id FROM public.secured;
 CREATE VIEW public.secured_by_force AS SELECT id FROM public.secured_forced;
 CREATE VIEW public.secured_all AS SELECT id FROM public.secured_twice;
+CREATE VIEW public.secured_both WITH (security_invoker = true) AS
+SELECT a.id FROM public.secured_all a JOIN public.secured_twice t ON t.id = a.id;
+CREATE VIEW public.secured_over AS SELECT id FROM public.secured_checked;
 ALTER VIEW public.secured_by_force OWNER TO secured_owner;
 ALTER VIEW public.secured_all OWNER TO secured_owner;
+ALTER VIEW public.secured_over OWNER TO secured_owner;
 ALTER TABLE public.secured_forced FORCE ROW LEVEL SECURITY;
 ALTER TABLE public.secured_twice FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.secured_checked FORCE ROW LEVEL SECURITY;
 GRANT SELECT ON ALL TABLES IN SCHEMA public, secured_away TO secured_past;
 {
     "".join(
@@ -107,6 +113,17 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public, secured_away TO secured_past;
                 "asks",
                 "secured_twice",
                 "TO secured_owner USING (EXISTS (SELECT 1 FROM public.secured_rows))",
+            ),
+            (
+                "again",
+                "secured_checked",
+                f"TO {READER} USING (id IN (SELECT id FROM public.secured_over))",
+            ),
+            (
+                "asks",
+                "secured_checked",
+                "TO secured_owner USING (id < 9)"
+                " WITH CHECK (EXISTS (SELECT 1 FROM public.secured_rows))",
             ),
             (
                 "few",
@@ -154,6 +171,8 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public, secured_away TO secured_past;
             "secured_part",
             "secured_sliced",
             "secured_all",
+            "secured_both",
+            "secured_over",
             *TABLES[:-1],
             *("secured_by_" + of for of in (*VIEWS, "caller", "force")),
         )
@@ -248,6 +267,12 @@ CASES: dict[str, tuple[str, str | None, tuple]] = {
         None,
         ("source_row_security_not_admitted", "public.secured has row security"),
     ),
+    # The contract names a role for the first of two sources over the table alone.
+    "unnamed_beside": (
+        "secured",
+        READER,
+        ("source_row_security_not_admitted", "public.secured has row security"),
+    ),
     "wrong_role": (
         "secured",
         "secured_other",
@@ -307,6 +332,18 @@ CASES: dict[str, tuple[str, str | None, tuple]] = {
         READER,
         ("view_cycle_found", "the policies of public.secured_twice read"),
     ),
+    # PostgreSQL counts a subquery in the WITH CHECK of a policy too.
+    "loop_by_check": (
+        "secured_checked",
+        READER,
+        ("view_cycle_found", "the policies of public.secured_checked read"),
+    ),
+    # The view reads the other one before a policy of the table asks for it.
+    "loop_read_before": (
+        "secured_both",
+        READER,
+        ("view_cycle_found", "the policies of public.secured_twice read"),
+    ),
     "away": (
         "secured_far",
         READER,
@@ -335,13 +372,15 @@ def fixture(variant: str) -> tuple[str, str]:
     )
     source += f'source rows: Row = postgres.table("{relation}")\n'
     body = "    from rows\n    select id\n"
-    if variant == "hidden_parent":
+    if variant in ("hidden_parent", "unnamed_beside"):
         names["parents"] = "secured"
         source += 'source parents: Parent = postgres.table("secured")\n'
         body = (
             "    from rows\n    left join parents on rows.id == parents.id\n"
             "    select id = parents.id\n"
         )
+    if variant == "unnamed_beside":
+        body = body.replace("left", "inner").replace("id = parents.id", "rows.id")
     if variant == "chosen_twice":
         body = (
             "    from rows\n    let again = rows\n    left join again on rows.id == again.id\n"
@@ -356,6 +395,8 @@ def fixture(variant: str) -> tuple[str, str]:
             declared["premises"].append(
                 dict(key="row_security", scope="source", value=role)
             )
+    if variant == "unnamed_beside":
+        contract["sources"][1]["premises"].pop()
     return source + "query result:\n" + body, json.dumps(contract)
 
 

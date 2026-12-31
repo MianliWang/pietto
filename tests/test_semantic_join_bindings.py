@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from _pietto_project_check import _check
+from _pietto_semantic_public import check
 
 
 _BASE = """shape CustomerRow:
@@ -131,3 +132,197 @@ def test_a_select_item_reads_the_join_bindings_by_their_names(
 ) -> None:
     files = {"main.pietto": _project(head, expression)}
     assert _check(tmp_path, capsys, files) == _EXPECTED[head, expression]
+
+
+@pytest.mark.parametrize(
+    ("joins", "refused", "relation"),
+    [
+        (
+            "    inner join {0} on {0}.product_id == orders.id\n",
+            "JOIN binding cannot have the FROM input's name: orders",
+            "orders",
+        ),
+        (
+            "    inner join customers on customers.id == orders.customer_id\n"
+            "    inner join {0} on {0}.id == orders.product_id\n",
+            "Duplicate JOIN binding name: customers",
+            "customers",
+        ),
+    ],
+)
+def test_a_second_read_of_a_relation_names_the_let_that_it_needs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    joins: str,
+    refused: str,
+    relation: str,
+) -> None:
+    """A project finds neither of the two inputs, so it says so at its first JOIN."""
+    way = (
+        f"a second read of a relation needs its own name: write `let other = {relation}` before "
+        "that JOIN, join `other` and read its fields as `other.x`"
+    )
+    # Where that JOIN is right, the way names the other one.
+    named = "before that JOIN, join `other`"
+    if relation != "orders":
+        named = f"before the second JOIN of `{relation}`, join `other` there"
+    text = _BASE + "query q:\n    from orders\n{}    select x = orders.product_id\n"
+
+    repeated = text.format(joins.format(relation))
+    (in_file, *_) = check(repeated)
+    (in_project, *_) = _check(tmp_path, capsys, {"main.pietto": repeated})
+    assert (in_file.code, in_file.message) == ("PIE-S2335", f"{refused}; {way}")
+    assert in_file.suggestion == way
+    assert in_project == (
+        "PIE-S2335",
+        "main.pietto",
+        _QUERY_LINE + 2,
+        5,
+        in_file.message.replace("before that JOIN, join `other`", named),
+    )
+
+    first, last = joins.rsplit("    inner", 1)
+    followed = text.format(
+        f"{first}    let other = {relation}\n    inner{last}".format("other")
+    )
+    assert check(followed) == ()
+    (tmp_path / "followed").mkdir()
+    assert _check(tmp_path / "followed", capsys, {"main.pietto": followed}) == []
+
+
+def _follow(source: str) -> tuple[list[str], str]:
+    """The `let` that each repeated JOIN is told to write, and the source with all of them."""
+    lines, lets = source.splitlines(), []
+    for error in reversed(check(source)):
+        assert error.code == "PIE-S2335" and error.suggestion is not None, error
+        assert "before that JOIN" in error.suggestion
+        _, let, _, name, *_ = error.suggestion.split("`")
+        at = error.located.line - 1
+        repeated = lines[at].split(" on ")[0].split()[-1]
+        lines[at] = lines[at].replace(repeated, name, 2)
+        lines.insert(at, f"    {let}")
+        lets.insert(0, let)
+    return lets, "\n".join(lines) + "\n"
+
+
+_SELF_JOIN = "    inner join orders on orders.id == orders.product_id\n"
+_OF_ORDERS = "    inner join customers on customers.id == orders.customer_id\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "query", "lets"),
+    [
+        ("", "    from orders\n" + _SELF_JOIN, ["let other = orders"]),
+        # A relation or a constant of the file has the name.
+        (
+            'source other: OrderRow = postgres.table("others")\n',
+            "    from orders\n" + _SELF_JOIN,
+            ["let other2 = orders"],
+        ),
+        (
+            "table other:\n    from customers\n    select id\n",
+            "    from orders\n" + _SELF_JOIN,
+            ["let other2 = orders"],
+        ),
+        (
+            "other: Int = 5\n",
+            "    from orders\n" + _SELF_JOIN,
+            ["let other2 = orders"],
+        ),
+        # So has a `let` of the query, for a value, a window or another relation.
+        (
+            "",
+            "    from orders\n" + _SELF_JOIN + "    let other = orders.amount\n",
+            ["let other2 = orders"],
+        ),
+        (
+            "",
+            "    from orders\n"
+            + _SELF_JOIN
+            + "    let other = window(order by orders.id)\n",
+            ["let other2 = orders"],
+        ),
+        (
+            "",
+            "    from orders\n    let other = customers\n"
+            + _SELF_JOIN
+            + "    where any(o.id == orders.customer_id for o in other)\n",
+            ["let other2 = orders"],
+        ),
+        # One of another query does not.
+        (
+            "query apart:\n    from orders\n    let other = amount\n    select id, other\n",
+            "    from orders\n" + _SELF_JOIN,
+            ["let other = orders"],
+        ),
+        # Each repeated input of a query gets a name of its own.
+        (
+            "",
+            "    from orders\n" + 3 * _OF_ORDERS + _SELF_JOIN,
+            ["let other = customers", "let other2 = customers", "let other3 = orders"],
+        ),
+        # The JOINs around a repeated one are right.
+        (
+            "",
+            "    from orders\n    cross join profiles\n"
+            + 2 * _OF_ORDERS
+            + "    cross join returns\n",
+            ["let other = customers"],
+        ),
+    ],
+)
+def test_the_name_of_a_second_read_is_free(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    before: str,
+    query: str,
+    lets: list[str],
+) -> None:
+    source = _BASE + f"{before}query q:\n{query}    select x = orders.product_id\n"
+
+    found, followed = _follow(source)
+
+    assert found == lets
+    assert check(followed) == ()
+    messages = [
+        message
+        for code, *_, message in _check(tmp_path, capsys, {"main.pietto": source})
+        if "needs its own name" in message
+    ]
+    assert messages and all(any(let in text for let in lets) for text in messages)
+
+
+def test_the_name_of_a_second_read_is_no_import(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    files = {
+        "main.pietto": 'from "other.pietto" import source other\n'
+        + _BASE
+        + f"query q:\n    from orders\n{_SELF_JOIN}    select x = orders.product_id\n",
+        "other.pietto": "export source other\nshape Other:\n    id: Int\n"
+        'source other: Other = postgres.table("others")\n',
+    }
+
+    (first, *_) = _check(tmp_path, capsys, files)
+
+    assert "write `let other2 = orders` before that JOIN" in first[4]
+
+
+def test_a_project_names_the_repeated_join_behind_a_right_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first JOIN reads the FROM input, whose name a later one takes."""
+    source = _BASE + (
+        "query q:\n    from orders\n"
+        + _OF_ORDERS
+        + _SELF_JOIN
+        + "    select customers.id\n"
+    )
+
+    (first, *_) = _check(tmp_path, capsys, {"main.pietto": source})
+
+    assert first[2:4] == (_QUERY_LINE + 2, 5)
+    assert first[4].endswith(
+        "write `let other = orders` before the JOIN of `orders`, join `other` there and read "
+        "its fields as `other.x`"
+    )

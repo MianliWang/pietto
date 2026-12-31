@@ -1473,6 +1473,8 @@ def test_data_only_receipt_controls_have_nonempty_positive_denominators(
         "duplicate",
         "stale",
         "pins",
+        "psycopg",
+        "psycopg-binary",
         "libpq_version",
         "libpq_build_version",
         "build",
@@ -1512,6 +1514,8 @@ def test_receipt_corruption_is_rejected_without_any_resource(
         receipt["commit"] = "2" * 40
     elif mutation == "pins":
         receipt["pin"]["platform_digest"] = "sha256:" + "0" * 64
+    elif mutation in ("psycopg", "psycopg-binary"):
+        receipt["drivers"]["versions"][mutation] = "0.0.0"
     elif mutation in ("libpq_version", "libpq_build_version"):
         # Another client release than the reviewed one, 18.7 like the server's.
         receipt["drivers"][mutation] = 180006
@@ -1596,6 +1600,8 @@ def test_receipt_corruption_is_rejected_without_any_resource(
         )
     if mutation == "computed_order":
         assert str(error.value.__cause__) == "result boundary ordered row mismatch"
+    elif mutation in ("psycopg", "psycopg-binary"):
+        assert str(error.value.__cause__) == "wrong actual driver/library identity"
 
 
 @pytest.mark.parametrize("status", ["failure", "cancelled", "skipped", "", None])
@@ -1804,7 +1810,7 @@ def test_test_dependency_group_preserves_runtime_metadata() -> None:
     project = tomllib.loads((facility.ROOT / "pyproject.toml").read_text())
     assert project["project"]["dependencies"] == []
     assert project["dependency-groups"]["target-conformance"] == [
-        "psycopg[binary]==3.3.10",
+        "psycopg[binary]==3.3.11",
         "mysql-connector-python==26.10.0",
     ]
     assert (

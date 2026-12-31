@@ -521,22 +521,6 @@ fn call(name: &str, a: &[Value]) -> Call {
         result.map(|_| None).map_err(failure)
     }
     let rejected = |e: errors::RequestRejected| *e.failure;
-    // A raw exception is written as the dump writes it: ["raised", class, str(error), ...].
-    let relayed = |e: _relay::RelayError| match e {
-        _relay::RelayError::RequestRejected(e) => *e.failure,
-        _relay::RelayError::Raised(e) => Failure {
-            premise: None,
-            column: None,
-            rule: None,
-            explanation: None,
-            code: "raised".to_owned(),
-            category: e.name,
-            detail: Some(e.text),
-            phase: None,
-            sqlstate: None,
-            cause: None,
-        },
-    };
     // Past the request checks the dump's patched `_values` raised `Passed`; here the template's
     // compatibility refuses first (no `supported_compatibility()` is passed).
     fn checked<T, E>(
@@ -619,7 +603,7 @@ fn call(name: &str, a: &[Value]) -> Call {
         ),
         "_sink_target" => out(
             _relay::_sink_target(&a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6]),
-            relayed,
+            rejected,
         ),
         "verified_export" => reached(
             _verified_export::verified_export(
@@ -723,7 +707,7 @@ fn call(name: &str, a: &[Value]) -> Call {
                 &a[16],
                 &[],
             ),
-            relayed,
+            rejected,
         ),
         "retire_generation" => out(
             _retirement::retire_generation(&a[0], &a[1], &a[2], &a[3], &[]),
@@ -826,6 +810,17 @@ fn fields(f: &Failure) -> Vec<Option<String>> {
         f.sqlstate.clone(),
         f.cause.clone(),
     ]
+}
+
+/// Whether the oracle's answer is Python's error for an int that is too large.
+fn overflowed(want: &[Option<String>]) -> bool {
+    want.iter().flatten().any(|word| word == "OverflowError")
+}
+
+/// The job store's own refusal of an argument.
+fn refused(code: &str, word: &str) -> Vec<Option<String>> {
+    let cause = Some("JobStoreError");
+    fields(&errors::failure(code, Some(word), None, None, cause))
 }
 
 /// The job store's profile refusal off the qualified build: 0.2.3's `storage_profile` refuses a
@@ -987,12 +982,31 @@ fn execution_matches_the_oracle() {
                          producer names, or hold inputs that do not compile; or a pin, producer or \
                          compatibility given to recover() is not the one of the query's bundle",
                     )
-                    // V5-3: a new workspace is v8, which keeps the reason of a failed run.
-                    .replace("unqualified or not v7", "unqualified or not v7 or v8")
+                    // The installed code is Pietto's alone.
+                    .replace("Pietto or ANTLR runtime code", "Pietto code")
+                    // V5-3: a new workspace is v8, which keeps the reason of a failed run. What the
+                    // system refuses is no fault of the workspace.
+                    .replace(
+                        "unqualified or not v7",
+                        "unqualified or not v7 or v8, or the system did not open, read or write a file \
+                         of the workspace or of the reference sink, as without permission or with too \
+                         many open files, or did not start a thread",
+                    )
                     // A cancel by another session has the code of the limit.
                     .replace(
                         "at the 10 second statement limit",
                         "at the 10 second statement limit, or another session canceled it",
+                    )
+                    // What the process has loaded counts too.
+                    .replace(
+                        "or the driver or PyArrow cannot be loaded",
+                        "or the driver or PyArrow cannot be loaded; or this process loaded another \
+                         PyArrow or ADBC driver before the pinned one was installed: restart it",
+                    )
+                    .replace(
+                        "or cannot be loaded, or the schema cannot be built",
+                        "or cannot be loaded, or this process loaded another PyArrow before the \
+                         pinned one was installed and must be restarted, or the schema cannot be built",
                     )
                 };
                 assert_eq!(text, recorded(get(&line, "str")), "{at}");
@@ -1296,6 +1310,11 @@ fn execution_matches_the_oracle() {
                         {
                             want[2] = Some("route_dialect_mismatch".to_owned());
                         }
+                        // 0.2.3 raised the OverflowError of a wait past every float, which is now out
+                        // of range as infinity is; these calls name no absolute root.
+                        if overflowed(&want) {
+                            want = refused("PIE-R1009", "internal_workspace_path");
+                        }
                         Ok(Err(want))
                     }
                 };
@@ -1545,21 +1564,7 @@ fn execution_matches_the_oracle() {
                                     format!("{}", t.budget_bytes.unwrap()),
                                 ]
                             })
-                            .map_err(|e| match e {
-                                _relay::RelayError::RequestRejected(e) => *e.failure,
-                                _relay::RelayError::Raised(e) => Failure {
-                                    premise: None,
-                                    column: None,
-                                    rule: None,
-                                    explanation: None,
-                                    code: "raised".to_owned(),
-                                    category: e.name,
-                                    detail: Some(e.text),
-                                    phase: None,
-                                    sqlstate: None,
-                                    cause: None,
-                                },
-                            })
+                            .map_err(|e| *e.failure)
                     }
                     call => panic!("call {call}"),
                 };
@@ -1567,7 +1572,15 @@ fn execution_matches_the_oracle() {
                     Ok(row) => row.into_iter().map(Some).collect(),
                     Err(f) => fields(&f),
                 };
-                let want = expected(get(&line, "out"));
+                let mut want = expected(get(&line, "out"));
+                // 0.2.3 had the OverflowError also of an epoch past SQLite's INTEGER.
+                if overflowed(&want) {
+                    let word = match a.last() {
+                        Some(Value::Int(_)) => "busy_seconds_out_of_range",
+                        _ => "sink_contract_mismatch",
+                    };
+                    want = refused("PIE-R1002", word);
+                }
                 if matches!(want[0].as_deref(), Some("descriptor" | "target")) {
                     made_roots.extend(want[1].clone());
                 }
@@ -1589,9 +1602,14 @@ fn execution_matches_the_oracle() {
                     let op = items(op);
                     let path = format!("{file_dir}/{}", string(&op[1]));
                     match string(&op[0]).as_str() {
+                        // The recording reads a database of one byte, which SQLite takes for an
+                        // empty one and the route refuses. Its case is about the -wal link.
                         "file" => std::fs::File::create(&path)
                             .unwrap()
-                            .set_len(int(&op[2]).try_into().unwrap())
+                            .set_len(match int(&op[2]) {
+                                1 => 2,
+                                size => size.try_into().unwrap(),
+                            })
                             .unwrap(),
                         "dir" => std::fs::create_dir(&path).unwrap(),
                         "symlink" => std::os::unix::fs::symlink(

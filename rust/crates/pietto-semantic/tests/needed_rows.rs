@@ -78,7 +78,7 @@ impl File {
     fn changes(&self, dialect: &str) -> Vec<Change<Relation>> {
         let changes = self.changes_of("q", dialect);
         for item in &changes {
-            assert!(self.holds(item), "{item:?}");
+            assert!(self.holds_on(item, dialect), "{item:?}");
         }
         changes
     }
@@ -106,9 +106,14 @@ impl File {
     }
 
     fn holds(&self, item: &Change<Relation>) -> bool {
+        self.holds_on(item, "postgres")
+    }
+
+    fn holds_on(&self, item: &Change<Relation>, dialect: &str) -> bool {
         let mut program = FileProgram::new(&self.ast, &self.result.model);
         let root = program.relation("q").expect("q");
-        check_needed_rows(&self.ast, &mut program, &root, item)
+        let server = Server::of(dialect).expect("a server with rules");
+        check_needed_rows(&self.ast, &mut program, &root, item, server)
     }
 
     /// Whether the statement of `script`, this one with a change, has `change` where it belongs.
@@ -572,19 +577,19 @@ query q:
             "    select user_id, at, spent = max(amount) window(partition by user_id, at), abs = event_id",
         ));
     }
-    for (test, tests, beside) in [
-        ("daily.at >= 5", 1, 1),
-        ("5 < daily.at <= 9 and daily.user_id != 3", 2, 3),
-        ("(daily.at > 5 or daily.user_id is None)", 1, 1),
-        ("daily.spent == 5", 1, 0),
-        // By way of the equal key of the partner.
-        ("users.user_id in (1, 2)", 2, 1),
+    // A test of a key goes to the equal key of the partner and back, but not to a YEAR of MySQL.
+    for (test, postgres, mysql) in [
+        ("daily.at >= 5", (1, 1), (1, 1)),
+        ("5 < daily.at <= 9 and daily.user_id != 3", (2, 3), (1, 3)),
+        ("(daily.at > 5 or daily.user_id is None)", (1, 1), (1, 1)),
+        ("daily.spent == 5", (1, 0), (1, 0)),
+        ("users.user_id in (1, 2)", (2, 1), (2, 0)),
     ] {
-        let end = match beside {
-            0 => String::new(),
-            beside => format!(" beside {beside}"),
-        };
-        for dialect in ["postgres", "mysql"] {
+        for (dialect, (tests, beside)) in [("postgres", postgres), ("mysql", mysql)] {
+            let end = match beside {
+                0 => String::new(),
+                beside => format!(" beside {beside}"),
+            };
             assert_eq!(
                 found(&daily(test, ""), dialect),
                 [format!(
@@ -614,6 +619,298 @@ query q:
         "abs(daily.at) > 9",
     ] {
         none(&daily(test, ""));
+    }
+}
+
+/// A file does not say which type a column has in the database. A PostgreSQL `char(n)` equals a `varchar`
+/// that passes another `like`, and a MySQL `YEAR` an `INT` that passes another test with a constant. So
+/// there a test stays with its column. PostgreSQL also groups two texts of a `citext` that it tells
+/// apart beside a `text`, so the partner of a text or a time has to be the grouped column itself.
+#[test]
+fn an_equal_column_can_have_another_type() {
+    let over = |groups: &str, kind: &str, reader: &str| {
+        file_of(&format!(
+            r#"shape Item:
+    id: Int
+    code: {kind}
+    size: Int
+    item_key = unique(id)
+    by_code = index(code)
+
+shape Product:
+    code: {kind}
+    name: Text
+    product_key = unique(code)
+
+source items: Item = postgres.table("items")
+source more: Item = postgres.table("more")
+source products: Product = postgres.table("products")
+
+query per_code:
+    from items
+{groups}
+query q:
+{reader}    select per_code.code, per_code.n
+"#
+        ))
+    };
+    let groups = "    group by code\n    select code, n = count()\n";
+    let windows = "    select id, code, n = count() window(partition by code)\n";
+    let joined = |test: &str| {
+        format!(
+            "    from products\n    inner join per_code on per_code.code == products.code\n    where products.name == \"box\" and {test}\n"
+        )
+    };
+    let through = |table: &str| {
+        format!(
+            "    from {table}\n    inner join products on products.code == {table}.code\n    inner join per_code on per_code.code == {table}.code\n    where products.name == \"box\"\n"
+        )
+    };
+    let own = |value: &str| {
+        format!(
+            "    from items\n    inner join per_code on per_code.code == items.code\n    where items.size == 3 and items.code < {value}\n"
+        )
+    };
+    // Whether a test says the same of all equal columns, and whether another table can be the partner.
+    for (kind, value, dialect, alike, partner) in [
+        ("Int", "5", "postgres", true, true),
+        ("Int", "5", "mysql", false, true),
+        ("Text", "\"b\"", "postgres", false, false),
+        ("Text", "\"b\"", "mysql", true, true),
+        ("Date", "\"2024-03-10\"", "postgres", true, true),
+        ("Date", "\"2024-03-10\"", "mysql", true, true),
+        (
+            "Timestamp",
+            "\"2024-03-10 03:30:00\"",
+            "postgres",
+            false,
+            false,
+        ),
+        ("Timestamp", "\"2024-03-10 03:30:00\"", "mysql", true, true),
+    ] {
+        for shape in [groups, windows] {
+            let found = |reader: &str| found_in(&over(shape, kind, reader), dialect);
+            let wanted = |tests: usize, beside: &str| {
+                let found = format!("per_code.code in products.code, partner, {tests}{beside}");
+                if partner { vec![found] } else { Vec::new() }
+            };
+            let title = format!("{kind} {dialect} {shape}");
+            let copies = if alike { " beside 1" } else { "" };
+            let of_groups = joined(&format!("per_code.code < {value}"));
+            let tests = 1 + usize::from(alike);
+            assert_eq!(found(&of_groups), wanted(tests, " beside 1"), "{title}");
+            let of_partner = joined(&format!("products.code < {value}"));
+            assert_eq!(found(&of_partner), wanted(2, copies), "{title}");
+            // `items` is the table of the groups, and `more` another one.
+            for reader in [joined("per_code.n > 1"), through("items"), through("more")] {
+                assert_eq!(found(&reader), wanted(1, ""), "{title} {reader}");
+            }
+            let table = format!("per_code.code in items.code, partner, 2{copies}");
+            assert_eq!(found(&own(value)), [table], "{title}");
+        }
+    }
+    // The check asks the same of what is right on the other server.
+    for (kind, reader, right, wrong) in [
+        ("Int", joined("per_code.code < 5"), "postgres", "mysql"),
+        ("Text", joined("per_code.n > 1"), "mysql", "postgres"),
+        ("Text", through("more"), "mysql", "postgres"),
+        ("Timestamp", joined("per_code.n > 1"), "mysql", "postgres"),
+    ] {
+        let file = over(groups, kind, &reader);
+        let [item] = &file.changes(right)[..] else {
+            panic!("one condition");
+        };
+        assert!(file.holds_on(item, right) && !file.holds_on(item, wrong));
+    }
+}
+
+/// A file can declare an enum column of PostgreSQL as a Text, and `coalesce(kind, "")` fails for it.
+#[test]
+fn a_text_key_that_takes_no_empty_text() {
+    let file = |keys: &str| {
+        file(&format!(
+            r#"query seen:
+    from events
+    select kind, user_id, amount, place = row_number() window(partition by {keys} order by event_id)
+
+query q:
+    from seen
+    where amount == 5
+    select kind, user_id, place
+"#
+        ))
+    };
+    let own = |key: &str| [format!("seen.{key} in events.{key}, own, 1")];
+    let both = file("kind, user_id");
+    assert_eq!(found_in(&both, "postgres"), own("user_id"));
+    assert_eq!(found_in(&both, "mysql"), own("kind"));
+    let text = file("kind");
+    assert_eq!(found_in(&text, "postgres"), [""; 0]);
+    let [item] = &text.changes("mysql")[..] else {
+        panic!("one condition");
+    };
+    assert!(text.holds_on(item, "mysql") && !text.holds_on(item, "postgres"));
+}
+
+/// MySQL computes no group where no row of the partner passes. It reads a key of the groups as the column
+/// of the partner that equals it, merges what stands above the groups into the reader, and takes a test
+/// apart. The groups can fail only where the condition has all that it can ask so.
+#[test]
+fn what_mysql_asks_of_the_partner_first() {
+    let sources = SOURCES
+        .replace(
+            "    active: Bool\n",
+            "    active: Bool\n    low: Decimal(9, 2)\n",
+        )
+        .replace(
+            "    ratio: Float\n",
+            "    ratio: Float\n    price: Decimal(9, 2)\n",
+        );
+    let asks = |totals: &str, above: &str, reader: &str, stays: bool| {
+        let count = |value: &str| {
+            let totals = totals.replace("VALUE", value);
+            let file = file_of(&format!(
+                r#"{sources}query totals:
+    from events
+{totals}
+query spent:
+    from totals
+{above}
+query q:
+{reader}    select spent.user_id, spent.total
+"#
+            ));
+            found_in(&file, "mysql").len()
+        };
+        assert_eq!(count("max(amount)"), 1, "{totals}{above}{reader}");
+        // The sum of an Int can fail for a group.
+        let few = count("sum(amount)");
+        assert_eq!(few, usize::from(stays), "{totals}{above}{reader}");
+    };
+    let groups = |having: &str| {
+        format!(
+            "    group by user_id, kind, at\n    select user_id, kind, at, top = max(price), total = VALUE\n{having}"
+        )
+    };
+    let windows = |qualify: &str| {
+        let over = "window(partition by user_id)";
+        format!(
+            "    select user_id, kind, at, top = max(price) {over}, total = VALUE {over}\n    qualify {qualify}\n"
+        )
+    };
+    let joined = |on: &str, test: &str| {
+        format!(
+            "    from users\n    inner join spent on spent.user_id == users.user_id{on}\n    where users.country == \"NL\"{test}\n"
+        )
+    };
+    let left = |test: &str| joined("", test).replace("inner join", "left join");
+    let any = |test: &str| {
+        format!(
+            "    from spent\n    where any(u.user_id == spent.user_id and u.country == \"NL\"{test} for u in users)\n"
+        )
+    };
+    let all = "    select user_id, kind, at, top, total\n";
+    for (reader, stays) in [
+        (joined("", ""), true),
+        (joined("", " and spent.user_id > 5"), true),
+        (joined("", " and spent.at > 5"), true),
+        (joined("", " and (spent.at > 5 or spent.top > 1)"), true),
+        (joined("", " and spent.total == spent.at"), true),
+        (joined("", " and users.score == users.user_id"), true),
+        (joined(" and spent.at == users.score", ""), true),
+        (
+            joined(
+                " and spent.kind == users.country",
+                " and spent.kind != \"a\"",
+            ),
+            true,
+        ),
+        (left(" and spent.user_id is None"), true),
+        (any(""), true),
+        (any(" and u.score == spent.at"), true),
+        // Two columns of the partner that equal one key.
+        (joined(" and users.score == spent.user_id", ""), false),
+        (joined("", " and users.score == spent.user_id"), false),
+        (
+            joined(
+                " and spent.at == users.score",
+                " and spent.at == spent.user_id",
+            ),
+            false,
+        ),
+        // A test that reads one of them, or a part of which does.
+        (joined("", " and users.score != spent.user_id"), false),
+        (joined("", " and users.score >= spent.at"), false),
+        (
+            joined(
+                "",
+                " and (users.score < spent.user_id or users.score is None)",
+            ),
+            false,
+        ),
+        (
+            joined("", " and not (users.score < 5 or spent.at < 1)"),
+            false,
+        ),
+        (
+            joined(
+                "",
+                " and (users.score > 5 and spent.at > 0 or users.score > 9 and spent.at > 7)",
+            ),
+            false,
+        ),
+        (
+            joined(
+                " and spent.at == users.score",
+                " and spent.at < spent.user_id",
+            ),
+            false,
+        ),
+        (
+            left(" and (spent.user_id != users.score or spent.user_id > 900)"),
+            false,
+        ),
+        (any(" and u.score != spent.user_id"), false),
+        (any(" and not (u.score < 5 or spent.at < 1)"), false),
+        // A value of the groups can be a constant.
+        (joined(" and spent.top == users.low", ""), false),
+        // A file does not take this one over to `score`, which can be a YEAR.
+        (
+            joined(" and spent.at == users.score", " and spent.at > 5"),
+            false,
+        ),
+    ] {
+        asks(&groups(""), all, &reader, stays);
+    }
+    // What tests the groups, or stands between them and the reader.
+    let test = |test: &str| format!("    where {test}\n{all}");
+    let more = |output: &str| all.replace("total\n", &format!("total, {output}\n"));
+    let part = |field: &str| format!("{field} > 5 and top > 1 or {field} > 9 and top > 2");
+    let having = |test: &str| groups(&format!("    having {test}\n"));
+    let second = " and spent.at == users.score";
+    for (totals, above, on, stays) in [
+        (having("top > 5"), all.to_owned(), "", true),
+        (having(&part("user_id")), all.to_owned(), "", false),
+        (windows(&part("at")), all.to_owned(), "", true),
+        (windows("top > 5"), all.to_owned(), second, true),
+        (windows(&part("at")), all.to_owned(), second, false),
+        (groups(""), test("top > 5"), "", true),
+        (groups(""), test(&part("user_id")), "", false),
+        (groups(""), more("big = top > 5"), " and spent.big", true),
+        (
+            groups(""),
+            more("big = user_id > 5"),
+            " and spent.big",
+            false,
+        ),
+        (
+            groups(""),
+            more("least = 100"),
+            " and spent.least == users.score",
+            false,
+        ),
+    ] {
+        asks(&totals, &above, &joined(on, ""), stays);
     }
 }
 

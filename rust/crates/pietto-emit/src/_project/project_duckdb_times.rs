@@ -8,7 +8,7 @@ use pietto_sql::sql::failures::{
     DATE_OUT_OF_RANGE, DURATION_DIVISION_BY_ZERO, DURATION_OVERFLOW, INSTANT_OUT_OF_RANGE,
     TIMESTAMP_OUT_OF_RANGE,
 };
-use pietto_sql::sql::time_zones::{self, Zoned};
+use pietto_sql::sql::time_zones::{self, ZoneCall, Zoned};
 
 use crate::_project::project_duckdb_sql::{_text, CalendarForm, Guard};
 use crate::_project::project_scalar_meaning::{MAX_TIMESTAMP_TICKS, MIN_TIMESTAMP_TICKS};
@@ -128,6 +128,13 @@ pub(super) fn time_form(asked: TimeForm<'_>, fits: bool, guard: Guard) -> Calend
         }
         TimeForm::Local => "make_timestamp(epoch_us(<0>))".to_owned(),
         TimeForm::Instant => "make_timestamptz(epoch_us(<0>))".to_owned(),
+        // Both branches of a known time are one constant. DuckDB decides a comparison with the value by
+        // that alone and never runs the test with the first read. It runs this one, whose branches
+        // differ.
+        TimeForm::Zoned(asked) if guard == Guard::Known && asked.call != ZoneCall::Local => {
+            let instant = time_zones::duckdb(asked);
+            format!("CASE WHEN <0> IS NULL THEN NULL ELSE {instant} END")
+        }
         TimeForm::Zoned(asked) if guarded => time_zones::duckdb(asked),
         TimeForm::Zoned(asked) => time_zones::duckdb(asked.read_again()),
         TimeForm::MovedDate(op) => {
@@ -283,12 +290,34 @@ mod tests {
             },
         ] {
             let nested = spelled(asked, false, Guard::Nested);
+            assert_eq!(spelled(asked, false, Guard::Known), nested);
             let (tested, rest) = nested.split_once(", 0) NOT BETWEEN ").unwrap_or_default();
             let tested = tested.replacen("CASE WHEN xor(", "CASE WHEN ", 1);
             assert_eq!(
                 format!("{tested} NOT BETWEEN {rest}"),
                 spelled(asked, false, Guard::Plain)
             );
+        }
+    }
+
+    #[test]
+    fn a_known_time_is_tested_before_its_instant() {
+        for policy in [None, Some("later"), Some("raise")] {
+            let zoned = |callee, policy, guard| {
+                let zoned = Zoned::new(callee, "Europe/Paris", policy);
+                zoned.map(|asked| spelled(TimeForm::Zoned(asked), false, guard))
+            };
+            let instant = |guard| zoned("instant", policy, guard).unwrap_or_default();
+            let plain = instant(Guard::Plain);
+            assert!(plain.starts_with("CASE WHEN "), "{plain}");
+            assert_eq!(instant(Guard::Nested), plain);
+            assert_eq!(
+                instant(Guard::Known),
+                format!("CASE WHEN a IS NULL THEN NULL ELSE {plain} END")
+            );
+            // The failure of a `local` stands in a branch of its own.
+            let local = |guard| zoned("local", None, guard);
+            assert_eq!(local(Guard::Known), local(Guard::Plain));
         }
     }
 

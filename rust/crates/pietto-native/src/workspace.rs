@@ -47,7 +47,7 @@ fn reply<'py, T>(
 /// A `str` or `os.PathLike` root: `os.fspath(root)` of a path-like (a `str` or `bytes`, or what
 /// it raised) or of a `str` subclass (itself, which the stores refuse by type); any other object
 /// as `value` reads it.
-fn root(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Result<Value, PyErr>> {
+pub(crate) fn root(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Result<Value, PyErr>> {
     let os = py.import("os")?;
     if obj.is_exact_instance_of::<PyString>() {
         return Ok(Ok(Value::Str(crate::_native::py_str(obj.cast()?)?)));

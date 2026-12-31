@@ -19,6 +19,7 @@ use super::common::{
 use super::forge::{self, op, raises_store, verify_store};
 use super::jobs::_project::project_job_store as s;
 use super::jobs::_project::project_job_workspace as w;
+use super::jobs::_project::project_public_jobs as pj;
 use pietto_exec::_project::project_execution::compiled_attempt_outcome;
 use pietto_exec::_project::project_execution_binding_verification::atoms_eq;
 use pietto_exec::_project::project_execution_template::{
@@ -120,6 +121,33 @@ fn test_illegal_or_foreign_bindings_do_not_mutate_the_job() {
         verify_store(&ws).unwrap()["operations"],
         before.operations.len() as i64
     );
+}
+
+/// Two calls with one operation at one moment both find it unused. The later one to record it gets
+/// the job of the other, writes nothing into it and does not claim it, also while the other does.
+#[test]
+fn a_second_call_with_one_operation_leaves_the_job_to_the_first() {
+    let ws = workspace("one-operation");
+    let template = &built("1").template;
+    let binding = bind(template, &a(), &a()).unwrap();
+    let operation = op();
+    let register = || {
+        let (route, isolation) = ("postgres_rows", "stable");
+        pj::register_generation(&ws, template, &binding, route, isolation, &operation, None)
+    };
+    let (first, job, generation) = register().unwrap();
+    assert_eq!(first.observation, "COMMITTED_THIS_CALL");
+    assert!(w::valid_identity(&generation, "gen"));
+    let publisher = s::claim_publisher(&ws, &job, &op()).unwrap();
+    let before = s::job_record(&ws, &job).unwrap();
+    for held in [true, false] {
+        let (second, same, none) = register().unwrap();
+        assert_eq!(second.observation, "PREVIOUSLY_COMMITTED", "{held}");
+        assert_eq!((same, none), (job.clone(), String::new()), "{held}");
+        assert!(same_record(&s::job_record(&ws, &job).unwrap(), &before));
+        publisher.close().unwrap();
+    }
+    verify_store(&ws).unwrap();
 }
 
 /// tests/test_jobs_store.py::test_fresh_trust_inputs_and_separate_compatibility_dimensions

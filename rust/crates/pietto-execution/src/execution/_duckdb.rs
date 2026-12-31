@@ -345,8 +345,9 @@ fn arrow_type(tag: &str, decimal: Option<(i64, i64)>) -> Result<DataType, Box<Ra
     duckdb_result::arrow_type(tag, decimal).map_err(|error| Box::new(Raised::from(&error)))
 }
 
-/// `array.validate(full=True)` of PyArrow for the route's types: a string's offsets are in bounds
-/// and ascending and each valid value is UTF-8; a decimal's valid values fit its precision.
+/// What PyArrow's `validate(full=True)` checks beyond the `validate()` of [`CallerTable::column`],
+/// for the route's types: a string's offsets are in bounds and ascending and each valid value is
+/// UTF-8; a decimal's valid values fit its precision.
 fn _valid(array: &dyn Array) -> bool {
     match array.data_type() {
         DataType::Utf8 => {
@@ -384,14 +385,29 @@ fn _values<T: ArrowPrimitiveType>(column: &[ArrayRef]) -> impl Iterator<Item = T
         .flat_map(|chunk| chunk.iter().flatten())
 }
 
+/// The valid values of a string column's chunks, or of its [`_long`] copy.
+fn _texts(column: &[ArrayRef]) -> impl Iterator<Item = &str> {
+    column.iter().flat_map(|chunk| {
+        let short = chunk.as_string_opt::<i32>().into_iter().flatten();
+        let long = chunk.as_string_opt::<i64>().into_iter().flatten();
+        short.chain(long).flatten()
+    })
+}
+
+/// Whether each chunk is valid data of the type `expected`, which one of another type is not.
+fn _typed(expected: &DataType, column: &[ArrayRef]) -> bool {
+    (column.iter()).all(|chunk| chunk.data_type() == expected && _valid(chunk.as_ref()))
+}
+
 /// py: `execution/_duckdb.py:173`: step 4 of the capture over one selected column (its chunks):
 /// whether each value lies in the field's domain; the caller counts the NULLs.
 pub fn _admitted(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool, Box<Raised>> {
-    // A chunk of another type than its field's is not valid data of that type.
     let expected = arrow_type(&field.tag, field.decimal)?;
-    if !(column.iter()).all(|chunk| *chunk.data_type() == expected && _valid(chunk.as_ref())) {
-        return Ok(false);
-    }
+    Ok(_typed(&expected, column) && _in_domain(field, column)?)
+}
+
+/// Whether each value of a column of [`_typed`] chunks, or of its copy, lies in the field's domain.
+fn _in_domain(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool, Box<Raised>> {
     let within = |(low, high): (i64, i64), mut values: Box<dyn Iterator<Item = i64> + '_>| {
         values.all(|v| low <= v && v <= high)
     };
@@ -408,19 +424,9 @@ pub fn _admitted(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool,
         }
         "Float" => _values::<Float64Type>(column).all(f64::is_finite),
         // A NUL is one code point like any other: it reaches DuckDB and the caller unchanged.
-        "Json" => column.iter().all(|chunk| {
-            chunk
-                .as_string::<i32>()
-                .iter()
-                .flatten()
-                .all(pyvalue::json_read::is_json_text)
-        }),
+        "Json" => _texts(column).all(pyvalue::json_read::is_json_text),
         "Text" => {
-            let longest = (column.iter())
-                .filter_map(|chunk| chunk.as_string_opt::<i32>())
-                .flat_map(|chunk| chunk.iter().flatten())
-                .map(|text| text.chars().count())
-                .max();
+            let longest = _texts(column).map(|text| text.chars().count()).max();
             match (longest, field.max_characters) {
                 (None, _) => true,
                 (Some(longest), Some(max)) => i64::try_from(longest).is_ok_and(|n| n <= max),
@@ -440,7 +446,7 @@ pub fn _admitted(field: &DuckDBSourceField, column: &[ArrayRef]) -> Result<bool,
             (CIVIL_MICROSECONDS[0], CIVIL_MICROSECONDS[1]),
             Box::new(_values::<TimestampMicrosecondType>(column)),
         ),
-        // A Decimal's digits beyond its precision fail the full validation above.
+        // A Decimal's digits beyond its precision fail `_valid`.
         "Decimal" => {
             let (low, high) = field.decimal_bounds;
             low.is_none() && high.is_none()
@@ -475,11 +481,11 @@ pub fn _ranges(arrays: &[ArrayRef]) -> Vec<(usize, usize)> {
 
 /// A `Text`, `Json` or `Bytes` column of more than `most` bytes, which the 32-bit offsets of one
 /// such array do not reach, copied with 64-bit offsets; DuckDB reads the two as one type.
-fn _long(column: &[ArrayRef], most: usize) -> Option<ArrayRef> {
+fn _long(column: &[ArrayRef], most: usize) -> Result<Option<ArrayRef>, Box<Raised>> {
     fn copy<T: ByteArrayType<Offset = i32>, L: ByteArrayType<Offset = i64, Native = T::Native>>(
         column: &[ArrayRef],
         most: usize,
-    ) -> Option<ArrayRef> {
+    ) -> Result<Option<ArrayRef>, Box<Raised>> {
         let chunks: Vec<_> = (column.iter())
             .filter_map(|chunk| chunk.as_bytes_opt::<T>())
             .collect();
@@ -490,19 +496,37 @@ fn _long(column: &[ArrayRef], most: usize) -> Option<ArrayRef> {
             })
             .sum();
         if bytes <= most {
-            return None;
+            return Ok(None);
         }
-        let rows = chunks.iter().map(|chunk| chunk.len()).sum();
+        let rows: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+        // The builder ends the process where there is no memory for its values and offsets, and
+        // panics where there is none for its validity bits, which it takes at the first NULL. So
+        // all of it is asked for first, and by one such copy at a time until the builder has it.
+        // shortcut: whatever else asks can take that memory in between; upgrade once arrow-rs has
+        // a builder that asks. Vectors filled here would cost another check of the whole text.
+        static ASKING: Mutex<()> = Mutex::new(());
+        let mut asking = Some(lock(&ASKING));
+        let mut room = Vec::<u8>::new();
+        (room.try_reserve_exact(bytes + 8 * (rows + 1) + rows.div_ceil(8)))
+            .map_err(|_| execution_error("DUCKDB_ARROW_CAPTURE_COPY"))?;
+        // Read here, or the compiler may leave it out.
+        drop(std::hint::black_box(room));
         let mut copy = GenericByteBuilder::<L>::with_capacity(rows, bytes);
+        if chunks.iter().all(|chunk| chunk.null_count() == 0) {
+            drop(asking.take());
+        }
         for value in chunks.iter().flat_map(|chunk| chunk.iter()) {
             copy.append_option(value);
+            if value.is_none() {
+                drop(asking.take());
+            }
         }
-        Some(Arc::new(copy.finish()))
+        Ok(Some(Arc::new(copy.finish())))
     }
-    match column.first()?.data_type() {
-        DataType::Utf8 => copy::<Utf8Type, LargeUtf8Type>(column, most),
-        DataType::Binary => copy::<BinaryType, LargeBinaryType>(column, most),
-        _ => None,
+    match column.first().map(|chunk| chunk.data_type()) {
+        Some(DataType::Utf8) => copy::<Utf8Type, LargeUtf8Type>(column, most),
+        Some(DataType::Binary) => copy::<BinaryType, LargeBinaryType>(column, most),
+        _ => Ok(None),
     }
 }
 
@@ -511,7 +535,7 @@ fn _long(column: &[ArrayRef], most: usize) -> Option<ArrayRef> {
 pub fn _copy(column: &[ArrayRef], data_type: &DataType) -> Result<ArrayRef, Box<Raised>> {
     let copy = if column.is_empty() {
         new_empty_array(data_type)
-    } else if let Some(copy) = _long(column, i32::MAX as usize) {
+    } else if let Some(copy) = _long(column, i32::MAX as usize)? {
         copy
     } else {
         let chunks: Vec<ArrayData> = column.iter().map(|chunk| chunk.to_data()).collect();
@@ -659,14 +683,8 @@ fn capture_measured(
             .map(|(_, table)| table.as_ref())
             .ok_or_else(|| Box::new(Raised::new(("builtins", "KeyError"), &format!("'{key}'"))))
     };
-    // (source key, column) -> (its table, its index there, its chunks, its type), first seen first.
-    type Selected<'t> = (
-        (&'t str, &'t str),
-        &'t dyn CallerTable,
-        usize,
-        Vec<ArrayRef>,
-        DataType,
-    );
+    // (source key, column) -> (its chunks and their bytes, its type), first seen first.
+    type Selected<'t> = ((&'t str, &'t str), Option<(Vec<ArrayRef>, i64)>, DataType);
     let mut selected: Vec<Selected<'_>> = Vec::new();
     let mut layouts = Vec::with_capacity(sources.len());
     for (place, source) in sources.iter().enumerate() {
@@ -701,7 +719,7 @@ fn capture_measured(
                 .position(|(seen, ..)| *seen == place)
                 .unwrap_or_else(|| {
                     let slot = selected.len();
-                    selected.push((place, input, index, input.chunks(index), expected));
+                    selected.push((place, input.column(index), expected));
                     slot
                 });
             slots.push(slot);
@@ -709,20 +727,23 @@ fn capture_measured(
         layouts.push((source, slots, input.num_rows()));
     }
     let bytes: i128 = (selected.iter())
-        .map(|(_, input, index, ..)| i128::from(input.nbytes(*index)))
+        .filter_map(|(_, column, _)| column.as_ref())
+        .map(|(_, bytes)| i128::from(*bytes))
         .sum();
     if bytes > i128::from(input_bytes) {
         return Ok(Err((("DUCKDB_ARROW_CAPTURE_LIMIT", None), None)));
     }
-    for (place, (source, slots, _)) in layouts.iter().enumerate() {
+    for (place, (source, slots, rows)) in layouts.iter().enumerate() {
         for (field, &slot) in source.fields.iter().zip(slots) {
-            let (_, _, _, chunks, _) = &selected[slot];
-            let nulls: usize = chunks.iter().map(|chunk| chunk.null_count()).sum();
             let refused = |detail, count| {
                 let subject = PremiseSubject::Field(field.column.clone());
                 let premise = broken(&source.key, subject, count);
                 Ok(Err(((detail, Some(Arc::new(premise))), Some(place))))
             };
+            let (_, Some((chunks, _)), expected) = &selected[slot] else {
+                return refused("DUCKDB_ARROW_VALUES", None);
+            };
+            let nulls: usize = chunks.iter().map(|chunk| chunk.null_count()).sum();
             if !measured && !field.nullable && nulls > 0 {
                 return refused("DUCKDB_ARROW_NULL", i64::try_from(nulls).ok());
             }
@@ -730,15 +751,25 @@ fn capture_measured(
             let admitted = if !measured || field.tag == "Json" {
                 _admitted(field, chunks)?
             } else {
-                chunks.iter().all(|chunk| _valid(chunk.as_ref()))
+                _typed(expected, chunks)
             };
             if !admitted {
                 return refused("DUCKDB_ARROW_VALUES", None);
             }
         }
+        // A damaged stream can state -1 rows, which no column read above has.
+        if *rows < 0 {
+            let premise = broken(&source.key, PremiseSubject::Relation, None);
+            let refused = ("DUCKDB_ARROW_VALUES", Some(Arc::new(premise)));
+            return Ok(Err((refused, Some(place))));
+        }
     }
     let copies = (selected.iter())
-        .map(|(_, _, _, chunks, expected)| _copy(chunks, expected))
+        .map(|(_, column, expected)| match column {
+            Some((chunks, _)) => _copy(chunks, expected),
+            // Refused above.
+            None => Err(execution_error("DUCKDB_ARROW_CAPTURE_COPY")),
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut owned = Vec::with_capacity(layouts.len());
     for (source, slots, rows) in layouts {
@@ -1457,7 +1488,7 @@ impl DuckDBAttempt {
                     ..DuckDBSourceField::clone(field)
                 });
                 once(known, (source.key.clone(), asked), premise, || {
-                    if _admitted(field, std::slice::from_ref(column))? {
+                    if _in_domain(field, std::slice::from_ref(column))? {
                         return Ok(());
                     }
                     let subject = PremiseSubject::Field(field.column.clone());
@@ -2207,13 +2238,14 @@ mod tests {
         ];
         let bytes = values.map(|v| v.map(str::as_bytes));
         let byte_chunks: Vec<ArrayRef> = vec![Arc::new(BinaryArray::from(bytes.to_vec()))];
-        assert!(_long(&text_chunks, 8).is_none(), "8 bytes are not above 8");
-        assert!(_long(&byte_chunks, 5).is_none());
+        let long = |column: &[ArrayRef], most| _long(column, most).expect("memory");
+        assert!(long(&text_chunks, 8).is_none(), "8 bytes are not above 8");
+        assert!(long(&byte_chunks, 5).is_none());
         let ints: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![1]))];
-        assert!(_long(&ints, 0).is_none(), "only variable-length columns");
+        assert!(long(&ints, 0).is_none(), "only variable-length columns");
         let long = [
-            _long(&text_chunks, 7).expect("long text"),
-            _long(&byte_chunks, 4).expect("long bytes"),
+            long(&text_chunks, 7).expect("long text"),
+            long(&byte_chunks, 4).expect("long bytes"),
         ];
         let every: Vec<_> = values[1..].iter().chain(&values).copied().collect();
         assert_eq!(long[0].as_string::<i64>(), &LargeStringArray::from(every));
@@ -2242,6 +2274,42 @@ mod tests {
             ]
             .map(|row| row.map(text).to_vec())
         );
+    }
+
+    /// `check()` reads the values that a query relies on from its copies, also from a long one.
+    #[test]
+    fn a_long_copy_keeps_the_domain_of_its_field() {
+        use arrow_array::BinaryArray;
+        let attempt = three_rows(Resources::of(None, 1).unwrap());
+        let holds = |tag: &str, column: ArrayRef| {
+            let field = DuckDBSourceField {
+                number: 0,
+                column: "v".to_owned(),
+                tag: tag.to_owned(),
+                nullable: true,
+                bounds: None,
+                max_characters: (tag == "Text").then_some(2),
+                decimal: None,
+                decimal_bounds: (None, None),
+            };
+            let source = DuckDBSource {
+                key: "t".to_owned(),
+                fields: vec![Arc::new(field)],
+                unique: Vec::new(),
+            };
+            let copy = _long(&[column], 0).expect("memory").expect("a long copy");
+            let schema = Schema::new(vec![Field::new("c0", copy.data_type().clone(), true)]);
+            let capture = [RecordBatch::try_new(Arc::new(schema), vec![copy]).unwrap()];
+            let found = attempt._values(&[Arc::new(source)], &capture, &mut Facts::new());
+            found.is_ok()
+        };
+        let texts = |last| Arc::new(StringArray::from(vec![Some("1"), None, last])) as ArrayRef;
+        assert!(holds("Text", texts(Some("c\u{e9}"))));
+        assert!(!holds("Text", texts(Some("abc"))), "past two characters");
+        assert!(holds("Json", texts(Some("{\"a\": null}"))));
+        assert!(!holds("Json", texts(Some("{"))));
+        let bytes = BinaryArray::from(vec![Some(&b"\xff"[..]), None]);
+        assert!(holds("Bytes", Arc::new(bytes)));
     }
 
     /// Every setting reads back at each value that `resources` may take, and the statement's own

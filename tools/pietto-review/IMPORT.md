@@ -3,7 +3,9 @@
 The [`pietto import`](../../docs/import.md) command in the current checkout
 lists SQL files, compares contracts and compares result files. Before converting
 SQL or a dbt project, check the [platform and file system requirements](../../docs/import.md#try-one-report).
-The separate Linux binary `pietto-import` checks a converted directory for edits.
+The separate Linux binary `pietto-import` checks the directory of a converted report
+for edits. It does not read the review of a T-SQL or dbt conversion or of a draft
+(`review_format`): compare their digests yourself, as with `sha256sum`.
 
 The binary does not connect to a database, execute SQL
 or install anything in the source repository. Build it from the Pietto checkout
@@ -49,7 +51,9 @@ The adapter checks the current Pietto project. It does not compare
 before using the default summary, which deliberately omits their names.
 
 `changed_or_unreadable` compares those local files with hashes in the local
-report. It does not authenticate the report, revisit upstream files or
+report. After a conversion with `--project` the directory holds no `pietto.toml`,
+`main.pietto` or `contract.json`, so it always lists these three.
+It does not authenticate the report, revisit upstream files or
 detect extra files. Keep a trusted copy. For a new snapshot, generate into
 a fresh directory and compare it with your reviewed project so manual edits
 survive.

@@ -284,12 +284,14 @@ beside `bikes-project/pietto.toml`. It maps `members` and `rides` to the
 example PostgreSQL tables. In your project, check the column types and
 ranges against your data before using those
 [contract values](project-package.md#emission-contract-values). Paths to
-contracts are relative to the project root.
+contracts are relative to the project root. Read each statement between the
+lines `sql:` and `end sql`. Without `--format text` the second command prints
+all of them in one long line of JSON.
 
 ```bash
 pietto check --project bikes-project
 pietto emit-sql --project bikes-project --all --dialect postgres \
-    --emission-contract contract.json
+    --emission-contract contract.json --format text
 ```
 
 **Totals beside each ride.** `rides_between` takes two `Date` parameters.
@@ -391,7 +393,7 @@ declares its sources in `models.pietto`.
 ```bash
 pietto check --project bikes-modules
 pietto emit-sql --project bikes-modules --all --dialect postgres \
-    --emission-contract contract.json
+    --emission-contract contract.json --format text
 ```
 
 **`models.pietto`: what other modules may use.** `export (...)` names each

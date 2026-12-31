@@ -926,6 +926,44 @@ def test_an_asof_join_never_pairs_its_inputs_by_their_keys_alone(
     assert all(bag == bags[0] for bag in bags)
 
 
+@pytest.mark.parametrize(("kind", "last"), [("left", "full"), ("inner", "right")])
+def test_an_asof_join_between_an_or_and_a_full_join_searches_its_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str, last: str
+) -> None:
+    """SQLite uses no index for a test behind a `+`. The names of the SQL's own subqueries are no
+    outputs of a SELECT that can compute them, for which a test needs one."""
+    either = (
+        "    inner join label on label.id == sales.id or label.id == sales.product\n"
+    )
+    tail = f"    let late = sales\n    {last} join late on late.id == sales.id\n"
+    body = _SALES.format(kind, tail).replace("    asof", f"{either}    asof")
+    sql, reason = _emit(tmp_path, capsys, body.replace("first", "q"))
+    assert not reason
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.execute("CREATE TABLE sales (id INT, product INT, at TEXT)")
+        database.execute("CREATE TABLE prices (id INT, product INT, since TEXT)")
+        database.execute("CREATE TABLE labels (id INTEGER PRIMARY KEY, name TEXT)")
+        for table in ("sales", "prices"):
+            database.executemany(
+                f"INSERT INTO {table} VALUES (?, 0, ?)",
+                (
+                    (n, f"2024-01-01 {n // 60:02}:{n % 60:02}:00.000000")
+                    for n in range(1, 1_001)
+                ),
+            )
+        database.executemany(
+            "INSERT INTO labels VALUES (?, 'x')", ((n,) for n in range(1, 1_001))
+        )
+        database.execute("CREATE INDEX a ON sales(id)")
+        database.execute("CREATE UNIQUE INDEX b ON prices(product, since)")
+        # Every pair of a sale and a price takes more than 5,000,000 steps.
+        steps = count(1)
+        database.set_progress_handler(lambda: next(steps) > 1_000, 1_000)
+        rows = database.execute(sql).fetchall()
+    # The latest price of a sale has the number of the sale.
+    assert len(rows) == 1_000 and all(row[0] == row[-1] for row in rows)
+
+
 def test_the_keys_and_time_of_an_asof_join_have_names_of_their_own(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1063,6 +1101,18 @@ _YET = "SQLite single-file SQL has no {} yet"
             _YET.format("window lag with `ignore nulls` or `from last`"),
         ),
         ("select n = median(qty)", _YET.format("aggregate median")),
+        *(
+            (
+                f'select x = lpad(Text(qty), {width}, "0")',
+                "SQLite single-file SQL has `lpad` only with a literal width from 0 to 256 "
+                "and a literal fill character",
+            )
+            for width in ("257", "-1", "order_id")
+        ),
+        (
+            "select n = count_distinct(qty, order_id)",
+            _YET.format("aggregate count_distinct of several values"),
+        ),
         ("select n = first(qty, order by order_id)", _YET.format("aggregate first")),
         *(
             (
@@ -1257,6 +1307,35 @@ def test_an_order_by_runs_no_check_for_a_row_that_a_qualify_leaves_out(
             "INSERT INTO items (order_id, qty) VALUES (1, 1), (1, 2), (0, 3);"
         )
         assert connection.execute(sql).fetchall() == [(1, 1), (2, 2)]
+
+
+@pytest.mark.parametrize("kind", ("right", "full"))
+@pytest.mark.parametrize(
+    "test", ("orders.shop is None", "orders.shop is None or orders.shop == 9")
+)
+def test_a_qualify_by_an_output_keeps_the_partners_of_a_join_behind_an_or(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], test: str, kind: str
+) -> None:
+    """SQLite takes the test of a window's key into the SELECT and copies it into each branch of the
+    `or`, where it leaves out the partners."""
+    body = (
+        "query result:\n    from orders\n    let late = orders\n    inner join stock"
+        " on orders.amount == stock.amount or orders.wanted == stock.wanted\n"
+        f"    {kind} join late on late.id == orders.shop\n    select:\n        late.id\n"
+        f"        alone = {test}\n        n = count() window(partition by orders.shop)\n"
+        "    qualify alone and n < 9\n"
+    )
+    sql = _last_sql(tmp_path, capsys, body, sqlite.WANTED_HEADER)
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(
+            "CREATE TABLE orders (id INTEGER, amount INTEGER, wanted INTEGER, shop INTEGER);"
+            "INSERT INTO orders VALUES (1, 10, NULL, 1), (2, NULL, 7, 2), (3, NULL, NULL, 1);"
+            "CREATE TABLE stock (id INTEGER, amount INTEGER, wanted INTEGER, shop INTEGER);"
+            "INSERT INTO stock VALUES (1, 10, NULL, 0), (2, 11, 7, 0);"
+            "CREATE INDEX amounts ON stock (amount);"
+            "CREATE INDEX wants ON stock (wanted);"
+        )
+        assert connection.execute(sql).fetchall() == [(3, 1, 1)], sql
 
 
 @pytest.mark.parametrize("value", ['"x" if v else None', "region if v else None"])
@@ -1494,6 +1573,85 @@ query q:
     )
 
 
+_RATES = """shape Rate:
+    order_id: Int
+    {0}: Int
+    since: Timestamp
+    rate_key = unique(order_id, since)
+
+source rates: Rate = sqlite.table("rates")
+
+"""
+
+
+@pytest.mark.parametrize("name", ["TRUE", "FALSE", "tRUE", "plain"])
+def test_an_output_with_the_name_of_a_truth_value_is_read_by_no_other_select(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """SQLite names such a column of a derived table by its place, as `column1`."""
+    rows = {(1, 2), (0, 3)}
+    for body in (
+        "table few:\n    from items\n    select order_id, {0} = qty\n\n"
+        "query q:\n    from few\n    select order_id, n = {0}\n",
+        "query q:\n    from items\n    select order_id, {0} = qty\n"
+        "    qualify row_number() window(partition by order_id order by qty) == 1\n",
+        "query q:\n    from items\n    group by order_id\n"
+        "    select {0} = order_id, n = sum(qty), r = rank() window(order by order_id)\n",
+        "query few:\n    values(order_id: Int, {0}: Int):\n        1, 2\n        0, 3\n\n"
+        "query q:\n    from few\n    select order_id, {0}\n",
+        # The SQL of these reads the fields of a table through a derived one.
+        f"{_RATES}query q:\n    from items\n    asof left join rates on items.order_id =="
+        " rates.order_id and items.seen >= rates.since\n"
+        "    select items.order_id, v = rates.{0}\n",
+        f"{_RATES}query q:\n    intersect all rates, rates\n",
+    ):
+        sql, reason = _emit(tmp_path, capsys, body.format(name))
+        if name != "plain":
+            assert not sql and reason == (
+                f"SQLite does not keep the column name {name} in a derived table;"
+                " select it under another name, here or in a table that this one reads"
+            )
+            continue
+        assert {row[:2] for row in _rows(sql)} == rows
+    # Nothing reads the outputs of the last SELECT, nor here that of `few`.
+    own = f"    from items\n    select order_id, {name} = qty\n    order by {name}, order_id\n"
+    assert set(_rows(_emit(tmp_path, capsys, f"query q:\n{own}")[0])) == rows
+    for few in (
+        f"query few:\n{own}    limit 9\n",
+        f"query few:\n    values(order_id: Int, {name}: Int):\n        1, 2\n        0, 3\n",
+    ):
+        body = f"{few}\nquery q:\n    from few\n    select order_id\n"
+        assert set(_rows(_emit(tmp_path, capsys, body)[0])) == {(1,), (0,)}
+
+
+def _rows(sql: str, *more: tuple[int, int]) -> list[tuple[Any, ...]]:
+    with closing(sqlite3.connect(":memory:")) as database:
+        rows = [(1, 2), (0, 3), *more]
+        for table, day in (
+            ("items (order_id, qty, seen)", 2),
+            ("rates (order_id, plain, since)", 1),
+        ):
+            database.execute(f"CREATE TABLE {table}")
+            insert = f"INSERT INTO {table[:5]} VALUES (?, ?, '2024-01-0{day}')"
+            database.executemany(insert, rows)
+        return database.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize("name", ["TRUE", "tRUE", "plain"])
+def test_the_tests_of_groups_read_no_output_called_true(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """SQLite reads the word `TRUE` as an output so named."""
+    body = (
+        "query q:\n    from items\n    group by qty\n"
+        f"    select qty, n = count(), {name} = 0\n"
+        "    having count() > 1 and sum(order_id) * 2 > 1\n"
+    )
+    sql, reason = _emit(tmp_path, capsys, body)
+    assert not reason
+    assert sorted(_rows(sql, (5, 2), (6, 4), (7, 6), (8, 6))) == [(2, 2, 0), (6, 2, 0)]
+
+
 @pytest.mark.parametrize(
     ("body", "marked", "expected"),
     [
@@ -1649,7 +1807,7 @@ def test_an_outer_join_with_a_list_matches_no_none(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     body: str,
-    filled: bool,
+    filled: int,
     expected: list[tuple[Any, ...]],
 ) -> None:
     """SQLite 3.53.1 goes on with the list after the row of an order that wants `None`."""
@@ -1657,15 +1815,100 @@ def test_an_outer_join_with_a_list_matches_no_none(
     sqlite.judge_listed(sql, filled, expected)
 
 
-@pytest.mark.parametrize("kind", ("Text", "Bytes"))
+@pytest.mark.parametrize(("kind", "case"), (("Text", 0), ("Bytes", 0), ("Text", -1)))
 def test_an_outer_join_with_a_list_matches_an_empty_value_alone(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str, case: int
 ) -> None:
     """The value that stands for a `None` equals no value of the type."""
-    body, filled, expected = sqlite.LISTED_JOINS[0]
+    body, filled, expected = sqlite.LISTED_JOINS[case]
+    body = body.replace("wanted = 9", 'wanted = "z"')
     header = sqlite.WANTED_HEADER.replace("Int | None", f"{kind} | None")
     sql = _last_sql(tmp_path, capsys, body, header)
     sqlite.judge_listed(sql, filled, expected, kind)
+
+
+@pytest.mark.parametrize("kind", ("right", "full"))
+def test_a_constant_of_a_table_behind_an_or_of_a_file_leaves_a_join_its_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    body = sqlite.CONSTANT_OUTPUT.replace("{kind}", kind)
+    sqlite.judge_constant_output(
+        _last_sql(tmp_path, capsys, body, sqlite.WANTED_HEADER)
+    )
+
+
+@pytest.mark.parametrize("kind", ("right", "full"))
+@pytest.mark.parametrize("form", sqlite.FORGETFUL)
+def test_a_right_or_full_join_behind_an_or_of_a_file_knows_its_partners(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], form: str, kind: str
+) -> None:
+    """SQLite copies such a test into each branch of the `or`, where it leaves out the partners."""
+    body, expected = sqlite.FORGETFUL[form]
+    sql = _last_sql(
+        tmp_path, capsys, body.replace("{kind}", kind), sqlite.WANTED_HEADER
+    )
+    needed = (form, kind) != ("or with a field that is never None", "full")
+    sqlite.judge_forgetful(sql, expected, needed)
+
+
+@pytest.mark.parametrize("case", sqlite.CALLED)
+def test_an_index_on_a_call_over_the_column_of_a_constant_loses_no_row(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    """SQLite 3.53.2 writes the constant into the call, and reads that from the index too early."""
+    expression, body = sqlite.CALLED[case]
+    sql = _last_sql(tmp_path, capsys, body, sqlite.CALLED_HEADER)
+    sqlite.judge_called(sql, expression)
+
+
+@pytest.mark.parametrize("case", sqlite.CARRIED)
+def test_a_constant_beside_plain_tests_alone_keeps_its_plain_form(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    sql = _last_sql(tmp_path, capsys, sqlite.CARRIED[case], sqlite.CALLED_HEADER)
+    assert not sqlite.holds_apart(sql), sql
+
+
+@pytest.mark.parametrize("case", sqlite.APART)
+def test_a_constant_beside_any_calculation_with_its_column_stands_apart(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    sql = _last_sql(tmp_path, capsys, sqlite.APART[case], sqlite.CALLED_HEADER)
+    assert sqlite.holds_apart(sql), sql
+
+
+def test_a_constant_beside_a_joined_column_still_finds_the_rows_of_both(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = sqlite.CARRIED["a join by the column"]
+    sqlite.judge_carried(_last_sql(tmp_path, capsys, body, sqlite.CALLED_HEADER))
+
+
+def test_a_text_beside_a_call_keeps_the_collation_of_its_column(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file compares by that, and finds the rows by an index of it."""
+    _, body = sqlite.CALLED["a join"]
+    sql = _last_sql(tmp_path, capsys, body, sqlite.CALLED_HEADER)
+    assert "= CAST('X' AS TEXT)" in sql and "COLLATE" not in sql, sql
+
+
+def test_a_constant_that_can_fail_waits_for_an_any_beside_a_call(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SQLite runs an `EXISTS` after the tests without a subquery."""
+    body = """\
+query result:
+    from guests
+    cross join staff
+    where not any(m.id == staff.id for m in members)\
+ and staff.age == 9223372036854775807 + 1 and sign(staff.age) == guests.points
+    select a = guests.id, b = staff.id
+"""
+    sql = _last_sql(tmp_path, capsys, body, sqlite.CALLED_HEADER)
+    with closing(sqlite3.connect(":memory:")) as connection:
+        sqlite.add_people(connection)
+        assert connection.execute(sql).fetchall() == []
 
 
 _OF_PROD = "inner join prod on prod.id == sales.prod"
@@ -1767,17 +2010,17 @@ _WITH_PROD = ("from sales", "left join prod on prod.id == sales.prod")
             (),
             "OVER (ORDER BY +`sales`.`id` ASC",
         ),
-        # No later key can break a tie after the two single-row lookups.
+        # The sales drive both lookups, so SQLite can stop in the order of their key.
         (
             ("from sales", _OF_PROD, _OF_TOTALS, _IDS, "order by a, b", "limit 10"),
             (),
-            "ORDER BY `sales`.`id` ASC NULLS LAST LIMIT 10",
+            "ORDER BY `sales`.`id` ASC NULLS LAST, `totals`.`last` ASC NULLS LAST LIMIT 10 + 0",
         ),
         # The groups can drive this lookup. Keep the + for sparse matches.
         (
             ("from sales", _OF_TOTALS, _IDS, "order by a, b", "limit 1000"),
             (),
-            "ORDER BY +`sales`.`id` ASC NULLS LAST LIMIT 1000",
+            "ORDER BY +`sales`.`id` ASC NULLS LAST, `totals`.`last` ASC NULLS LAST LIMIT 1000",
         ),
     ],
 )
@@ -1821,6 +2064,189 @@ def test_a_file_keeps_an_order_that_sqlite_can_use(
 ) -> None:
     page = (*result, "order by a, b", "limit 10")
     assert "+`" not in _shop_sql(tmp_path, capsys, page, joined)
+
+
+@pytest.mark.parametrize(
+    ("body", "rows", "expected"),
+    [
+        # Two sales with one id: the second sort column decides, with one lookup or with two.
+        (
+            """query result:
+    from sales
+    inner join totals on totals.cust == sales.cust
+    select sales.id, totals.last
+    order by sales.id, totals.last
+    limit 1
+""",
+            "INSERT INTO sales VALUES (77, 1, 1), (77, 2, 1);",
+            [(77, 10)],
+        ),
+        (
+            """query result:
+    from sales
+    inner join prod on prod.id == sales.prod
+    inner join totals on totals.cust == sales.cust
+    select sales.id, totals.last
+    order by sales.id desc, totals.last
+    limit 1
+""",
+            "INSERT INTO sales VALUES (77, 1, 1), (77, 2, 1);",
+            [(77, 10)],
+        ),
+        # The same, where no other table decides the order.
+        (
+            """query result:
+    from sales
+    inner join prod on prod.id == sales.prod
+    inner join totals on totals.cust == sales.cust
+    select sales.id, sales.prod, sales.cust, totals.last
+    order by sales.id, sales.prod, sales.cust desc
+    limit 1
+""",
+            "INSERT INTO sales VALUES (77, 1, 1), (77, 2, 1);",
+            [(77, 1, 2, 10)],
+        ),
+        # Two products with one id.
+        (
+            """query result:
+    from sales
+    inner join prod on prod.id == sales.prod
+    inner join totals on totals.cust == sales.cust
+    select sales.id, prod.cat, totals.last
+    order by sales.id, prod.cat desc
+    limit 1
+""",
+            "INSERT INTO sales VALUES (77, 1, 1); INSERT INTO prod VALUES (1, 9);",
+            [(77, 9, 21)],
+        ),
+        # Two refunds with one id make one group.
+        (
+            """query pairs:
+    from prod
+    left join sales on sales.prod == prod.id
+    select sales.id, sales.cust
+
+query largest:
+    from refunds
+    group by id
+    select id, most = max(sale)
+
+query result:
+    from pairs
+    inner join largest on largest.id == pairs.cust
+    select pairs.id, largest.most
+""",
+            "INSERT INTO sales VALUES (77, 1, 1); INSERT INTO refunds VALUES (1, 80, 5);",
+            [(77, 80)],
+        ),
+        # Two sales with the id that the query asks for have two customers.
+        (
+            """query counts:
+    from refunds
+    group by cust
+    select cust, n = count()
+
+query result:
+    from sales
+    inner join prod on prod.id == sales.prod
+    inner join counts on counts.cust == sales.cust
+    where sales.id == 77
+    select sales.cust, counts.n
+""",
+            "INSERT INTO sales VALUES (77, 2, 1), (77, 1, 1);"
+            "INSERT INTO refunds VALUES (3, 4, 1);",
+            [(1, 2), (2, 1)],
+        ),
+    ],
+    ids=[
+        "page",
+        "page of two lookups",
+        "page of its own fields",
+        "page of a table",
+        "extremum",
+        "count",
+    ],
+)
+def test_no_row_of_a_file_depends_on_a_declared_key(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    body: str,
+    rows: str,
+    expected: list[tuple[int, ...]],
+) -> None:
+    """Each shape declares `unique(id)`, and here a table breaks it."""
+    totals = "query totals:\n    from refunds\n    group by cust\n    select cust, last = max(sale)\n\n"
+    sql = _last_sql(tmp_path, capsys, totals + body, sqlite.SHOP_HEADER)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(f"""
+            CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER);
+            CREATE TABLE prod(id INTEGER, cat INTEGER);
+            CREATE TABLE refunds(id INTEGER, sale INTEGER, cust INTEGER);
+            INSERT INTO prod VALUES (1, 5);
+            INSERT INTO refunds VALUES (1, 21, 1), (2, 10, 2);
+            {rows}
+        """)
+        assert sorted(db.execute(sql)) == expected
+        db.executescript("CREATE INDEX by_id ON sales(id); ANALYZE;")
+        assert sorted(db.execute(sql)) == expected
+
+
+@pytest.mark.parametrize(
+    "indexes",
+    [(), ("UNIQUE INDEX", "sales", "prod"), ("INDEX", "sales")],
+    ids=["primary keys", "unique indexes", "a plain index"],
+)
+@pytest.mark.parametrize(
+    ("clauses", "row", "limit"),
+    [
+        ((_IDS, "order by a desc, b", "limit 7"), True, "7 + 0"),
+        (
+            (f"{_IDS}, c = prod.cat", "order by a desc, c, b", "limit 7"),
+            True,
+            "7 + 0",
+        ),
+        (
+            ("where sales.cust > 5", _IDS, "order by a, b", "limit 1"),
+            True,
+            "1 + 0",
+        ),
+        # The sales alone decide the order.
+        ((f"{_IDS}, c = sales.cust", "order by a, c", "limit 7"), False, "7"),
+        (
+            (f"{_IDS}, c = sales.cust, d = sales.prod", "order by a, c, d", "limit 7"),
+            False,
+            "7 + 0",
+        ),
+    ],
+    ids=["two", "three", "the first row of a range", "two own", "three own"],
+)
+def test_a_page_by_a_key_sorts_only_the_rows_that_share_it(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    clauses: tuple[str, ...],
+    row: bool,
+    limit: str,
+    indexes: tuple[str, ...],
+) -> None:
+    """SQLite reads as many sales as the page needs, also where it has to index the products."""
+    page = ("from sales", _OF_PROD, _OF_TOTALS, *clauses)
+    whole, written = _shop_sql(tmp_path, capsys, page, ()).rsplit(" LIMIT ", 1)
+    assert ("CROSS JOIN (SELECT 1) CROSS JOIN `prod`" in whole) == row
+    assert written == limit
+    with closing(sqlite3.connect(":memory:")) as db:
+        sqlite.shop(db, 6000, key=not indexes, indexed=True)
+        for name in indexes[1:]:
+            db.execute(f"CREATE {indexes[0]} i_{name}_id ON {name} (id)")
+        sql = f"{whole} LIMIT {written}"
+        plan = [step[3] for step in db.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        assert "USE TEMP B-TREE FOR ORDER BY" not in plan, plan
+        runs = []
+        for text in (sql, whole):
+            ticks = count()
+            db.set_progress_handler(lambda ticks=ticks: next(ticks) < 0, 100)
+            runs.append((db.execute(text).fetchall(), next(ticks)))
+        (found, few), (every, all_) = runs
+        assert found == every[: int(limit[0])] and 3 * few < all_, (few, all_)
 
 
 def test_a_file_keeps_the_full_order_of_several_groups_per_key(
@@ -2248,6 +2674,9 @@ def test_a_lookup_reads_other_fields_of_the_first_sale(
         assert db.execute(sql).fetchall() == expected
         db.executescript("CREATE INDEX by_sale ON sales(cust, stamp DESC); ANALYZE;")
         assert db.execute(sql).fetchall() == expected
+        # A customer whose only sale has no stamp, which the shape rules out.
+        db.execute("INSERT INTO sales VALUES (9, 4, 1, NULL)")
+        assert db.execute(sql).fetchall() == [*expected, (9, 1, 1)]
         # Only the window order needs this column.
         db.set_authorizer(deny_stamp)
         with pytest.raises(sqlite3.DatabaseError, match="sales.stamp"):
@@ -2260,6 +2689,7 @@ def test_a_lookup_reads_other_fields_of_the_first_sale(
         ("ranked.pos == 2", "id desc", "ranked.prod"),
         ("ranked.pos == 1 or joined.id == 0", "id desc", "ranked.prod"),
         ("ranked.pos == 1", "prod, id", "ranked.prod"),
+        ("ranked.pos == 1", "id desc nulls first", "ranked.prod"),
         ("ranked.pos == 1", "id desc", "7 / ranked.prod"),
     ],
 )
@@ -2671,9 +3101,9 @@ query result:
     select pairs.id, pairs.cat, summary.hi
 """
     sql = _last_sql(tmp_path, capsys, body, header)
-    assert "EXISTS (SELECT 1 FROM `prod`)" in sql
-    assert (" BETWEEN " in sql) == direct
-    assert ("GROUP BY" in sql) != direct
+    bound = "`pairs`.`cust` <= (SELECT MAX(`id`) FROM `summary`)"
+    assert ("EXISTS (SELECT 1 FROM `prod`)" in sql and bound in sql) != direct
+    assert "GROUP BY" in sql
     with closing(sqlite3.connect(":memory:")) as db:
         db.executescript("""
             CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER);
@@ -2692,6 +3122,12 @@ query result:
             else [(1, 20, 5), (3, 20, 5), (5, 90, 1)]
         )
         assert sorted(db.execute(sql)) == expected
+        # The table breaks its key. Both refunds are one group.
+        db.execute("INSERT INTO refunds VALUES (3, 90), (-4, NULL)")
+        repeated = [
+            (i, cat, 90 if direct and i == 5 else hi) for i, cat, hi in expected
+        ]
+        assert sorted(db.execute(sql)) == repeated
         db.execute("DELETE FROM refunds")
         if direct:
             assert db.execute(sql).fetchall() == []
@@ -2712,9 +3148,9 @@ query pairs:
     select sales.cust, n = sales.id * 2, v = sales.frac * sales.frac
 
 query summary:
-    from refunds
-    group by id
-    select id, hi = max(sale)
+    from sales
+    group by prod
+    select id = prod, hi = max(cust)
 
 query result:
     from pairs
@@ -2722,22 +3158,24 @@ query result:
     select pairs.n, pairs.v, summary.hi
 """
     sql = _last_sql(tmp_path, capsys, body, header)
-    assert " BETWEEN (SELECT MIN(" not in sql
+    assert "(SELECT MAX(`id`) FROM `summary`)" not in sql
+    scaled = body.replace("sales.frac * sales.frac", "sales.id * 3")
+    assert "(SELECT MAX(`id`) FROM `summary`)" in _last_sql(
+        tmp_path, capsys, scaled, header
+    )
     with closing(sqlite3.connect(":memory:")) as db:
         db.executescript("""
             CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER, frac REAL);
             CREATE TABLE prod(id INTEGER);
-            CREATE TABLE refunds(id INTEGER, sale INTEGER);
             INSERT INTO sales VALUES (9223372036854775807, 1, 1, 0.0), (2, 1, 2, 1e240);
             INSERT INTO prod VALUES (2), (1);
-            INSERT INTO refunds VALUES (1, 1);
         """)
         with pytest.raises(sqlite3.OperationalError, match="Pietto Float overflow"):
             db.execute(sql).fetchall()
 
 
 @pytest.mark.parametrize("unique", [True, False])
-def test_a_point_can_limit_counts_only_with_a_declared_key(
+def test_a_point_limits_counts_only_with_a_declared_key(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], unique: bool
 ) -> None:
     header = sqlite.SHOP_HEADER.replace("cust: Int", "cust: Int | None")
@@ -2757,7 +3195,8 @@ query result:
     select sales.id, counts.n
 """
     sql = _last_sql(tmp_path, capsys, body, header)
-    assert ("(SELECT `cust` FROM `sales` WHERE `id` = 41)" in sql) == unique
+    chosen = "`cust` IN (SELECT `cust` FROM `sales` WHERE `id` = 41)"
+    assert (chosen in sql) == unique
     with closing(sqlite3.connect(":memory:")) as db:
         db.executescript("""
             CREATE TABLE sales(id INTEGER, cust INTEGER, prod INTEGER);
@@ -2771,9 +3210,9 @@ query result:
         assert db.execute(sql).fetchall() == []
         db.execute("UPDATE sales SET cust = 1")
         assert db.execute(sql).fetchall() == [(41, 2)]
-        if not unique:
-            db.execute("INSERT INTO sales VALUES (41, 2, 9)")
-            assert sorted(db.execute(sql)) == [(41, 1), (41, 2)]
+        # The key only chooses the text. A second sale with the id counts too.
+        db.execute("INSERT INTO sales VALUES (41, 2, 9)")
+        assert sorted(db.execute(sql)) == [(41, 1), (41, 2)]
 
 
 @pytest.mark.parametrize("unique", [True, False])
@@ -2810,8 +3249,7 @@ query result:
             INSERT INTO prod VALUES (1, 11), (2, 22), (4, 44);
             INSERT INTO refunds VALUES (1, 2), (2, 9), (3, 5);
         """)
-        if not unique:
-            db.execute("INSERT INTO refunds VALUES (1, 0)")
+        db.execute("INSERT INTO refunds VALUES (1, 0)")
         assert db.execute(sql).fetchall() == [(12, 1, 11, 2), (14, 1, 11, 2)]
 
 
@@ -2880,6 +3318,65 @@ def _shop_sql(
     artifacts = json.loads(capsys.readouterr().out)["artifacts"]
     (sql,) = (item["sql"] for item in artifacts if item["name"] == "result")
     return " ".join(sql.split())
+
+
+@pytest.mark.parametrize("name", sqlite.UNION_CASES)
+def test_a_full_join_beside_a_union_all_of_a_file_keeps_its_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """SQLite copies a SELECT for each operand of a `union all` that it joins, and the copies lose
+    the rows that a FULL JOIN behind an INNER one keeps."""
+    result, stored, expected = sqlite.UNION_CASES[name]
+    sql = _shop_sql(tmp_path, capsys, result, (), queries=sqlite.UNION_QUERIES)
+    sqlite.judge_union(sql, stored, expected)
+
+
+def test_a_guarded_calculation_over_a_union_all_of_a_file_keeps_its_index(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """SQLite builds one over the `union all` that it computes once, for the CAST of its key."""
+    result, _, _ = sqlite.UNION_CASES["a calculation that the query guards"]
+    sql = _shop_sql(tmp_path, capsys, result, (), queries=sqlite.UNION_QUERIES)
+    assert "`both` AS MATERIALIZED ( SELECT CAST(`id` AS INTEGER) AS `id`" in sql
+    assert sql.count("CAST(`id` AS INTEGER)") == 2 and "CAST(`rates`" not in sql, sql
+
+
+@pytest.mark.parametrize("kind", ["inner", "left"])
+def test_a_full_join_behind_an_asof_join_beside_a_union_all_of_a_file_keeps_its_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """The SQL of an asof JOIN is an INNER JOIN with an `on`, of the `asof left join` too."""
+    queries = sqlite.TAG_QUERIES.format(kind)
+    sql = _shop_sql(tmp_path, capsys, (), (), queries=queries, header=sqlite.TAG_HEADER)
+    sqlite.judge_tags(sql)
+
+
+@pytest.mark.parametrize("name", sqlite.MARKED_CASES)
+def test_a_table_of_a_file_joined_before_a_full_join_keeps_its_filter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    """SQLite writes the table into the JOIN, and an outer JOIN below takes its filter and its
+    calculations where a test makes the FULL JOIN a LEFT one."""
+    result, (_, kept), expected = sqlite.MARKED_CASES[name]
+    sql = _shop_sql(tmp_path, capsys, result, (), queries=sqlite.MARKED_QUERIES)
+    sqlite.judge_marked(sql, kept, expected, name in sqlite.MARKED_ONCE)
+
+
+@pytest.mark.parametrize("name", sqlite.MARKED_LOOKUPS)
+def test_a_query_for_one_row_of_a_table_joined_before_a_full_join_finds_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    result = sqlite.MARKED_LOOKUPS[name]
+    sql = _shop_sql(tmp_path, capsys, result, (), queries=sqlite.MARKED_QUERIES)
+    sqlite.judge_marked_lookup(sql)
+
+
+def test_a_table_of_so_many_joins_before_a_full_join_is_computed_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = sqlite.MARKED_WIDE
+    sql = _shop_sql(tmp_path, capsys, result, (), queries=sqlite.MARKED_QUERIES)
+    sqlite.judge_marked(sql, 1, [(2,), (3,)], once=True)
 
 
 @pytest.mark.parametrize("steps", [2, 6, 9, 12])

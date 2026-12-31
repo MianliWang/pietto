@@ -3797,6 +3797,11 @@ pub struct CompiledDeclarationOccurrence {
 }
 pyvalue::identity_eq!(CompiledDeclarationOccurrence);
 impl CompiledDeclarationOccurrence {
+    /// `ProjectDeclarationOccurrence::is_walk_layer` of a loaded plan.
+    pub fn is_walk_layer(&self) -> bool {
+        self.let_position.is_some()
+            && (self.name).starts_with(pietto_ast::syntax_admission::WALK_PREFIX)
+    }
     /// py: line 3517
     pub fn __post_init__(&self) -> Result<(), CompiledError> {
         let expected = [

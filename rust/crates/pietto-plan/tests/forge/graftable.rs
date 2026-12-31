@@ -220,7 +220,7 @@ graftable! {
     pietto_project_core::_project::model::ProjectModuleRowFieldIdentity { owner, kind, field_position, name }
     pietto_project_core::_project::model::ProjectResolvedType { name, kind, symbol, nested, digits }
     pietto_project_core::_project::module_catalog::ProjectDeclarationOccurrence { identity, module_position, declaration_position, definition, let_position, authored_block, table_function, unnest, unnest_position }
-    pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult { roots, single_match_requests, single_matches, semantic_result, verification, completion, effective_outputs, diagnostics, ok }
+    pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult { roots, single_match_requests, single_matches, semantic_result, verification, completion, effective_outputs, diagnostics, listed, ok }
     pietto_project_core::_project::module_attribution::ProjectModuleOriginPath { owning_module_path, namespace, declaration_kind, local_name, target_occurrence, local_occurrence, import_occurrence, hops }
     pietto_project_core::_project::module_relation_resolution::ProjectResolvedModuleRelationSymbol { owning_module_path, local_name, target_identity, target_occurrence, local_occurrence, imported_binding }
     pietto_project_core::_project::project_completed_semantics::ProjectCompletedOrderFacts { entry, ordering }

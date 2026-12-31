@@ -13,14 +13,17 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
+from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from itertools import count, groupby, pairwise, product
+from operator import ge, gt, le, lt
 from pathlib import Path
 from time import process_time
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -758,10 +761,11 @@ source events: Event = sqlite.table("events")
         (
             'query result:\n    from events\n    where "2024-02-29" <= d < "2024-03-01"'
             ' or ts >= "2024-02-29 23:59:59.5"\n    select:\n        id\n',
-            "SELECT `s0`.`id` AS `id` FROM `main`.`events` AS `s0`"
-            " WHERE (('2024-02-29' COLLATE BINARY <= `s0`.`d`)"
-            " AND (`s0`.`d` COLLATE BINARY < '2024-03-01'))"
-            " OR (`s0`.`ts` COLLATE BINARY >= '2024-02-29 23:59:59.500000')",
+            "SELECT `s0`.`id` AS `id` FROM (SELECT `s0`.`id`,"
+            " `s0`.`d` COLLATE BINARY AS `d`, `s0`.`ts` COLLATE BINARY AS `ts`"
+            " FROM `main`.`events` AS `s0`) AS `s0`"
+            " WHERE (('2024-02-29' <= `s0`.`d`) AND (`s0`.`d` < '2024-03-01'))"
+            " OR (`s0`.`ts` >= '2024-02-29 23:59:59.500000')",
         ),
         (
             'query result:\n    from events\n    where d in ("2024-02-29", "1000-01-01")'
@@ -809,6 +813,48 @@ def test_civil_values_compare_group_and_order_by_their_fixed_width_text(
     contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
     status, document = emit(tmp_path, body, contract, CIVIL_HEADER)
     assert (status, document["sql"]) == ("VERIFIED", sql), document
+
+
+@pytest.mark.parametrize("flag", (True, False))
+def test_guarded_or_preserves_the_subjects_of_its_operators(
+    tmp_path: Path, flag: bool
+) -> None:
+    test = (
+        "(id == 1 and tn > ts) or (k == 2 and tn > ts)"
+        " or (id == 3 and k == 4 and tn > ts)"
+    )
+    tables = f"""
+table late:
+    from events
+    select id, k, tn = ts, ts = ts + hours(1)
+table later:
+    from late
+    select id, k, tn, ts = ts + hours(1)
+table flagged:
+    from later
+    select id, own = {test}
+"""
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    rows = "flagged\n    where own" if flag else f"later\n    where {test}"
+    body = f"query result:\n    from {rows}\n    select id\n"
+    status, document = emit(tmp_path, body, contract, CIVIL_HEADER + tables)
+    assert status == "VERIFIED", document
+    sql = document["sql"].encode()
+
+    def subjects(operator: bytes) -> list[int]:
+        return [
+            token["subject"]["position"]
+            for token in document["ranges"]
+            if token["role"] == "operator"
+            and sql[token["start"] : token["end"]] == operator
+        ]
+
+    # Guards repeat earlier arms, keeping the same subjects on their copies.
+    arms = subjects(b" AND ")
+    chain = subjects(b" OR ")
+    assert len(arms) > len(set(arms)) == test.count(" and ")
+    assert len(set(chain)) == test.count(" or ")
+    assert set(arms).isdisjoint(chain)
 
 
 @pytest.mark.parametrize("field", ("d", "ts"))
@@ -1116,6 +1162,49 @@ def test_distinct_compares_outputs_of_every_kind(
     assert _groups(document["sql"], COMPUTED_ROWS) == expected
 
 
+@pytest.mark.parametrize(
+    ("flag", "key", "expected"),
+    [
+        # SQLite reads `+x AND 0` as the number of a column.
+        ("c.id > 1 and False", "1", [(0, 1), (0, 5), (0, None)]),
+        ("c.id > 1 and orders.ok and debug", "1", [(0, 1), (0, 5), (0, None)]),
+        # A key that is no such number keeps its `+`.
+        (
+            "c.id > 1 and orders.ok",
+            "+(`s1`.`id` > 1) AND `s0`.`ok`",
+            [(0, 1), (1, 5), (0, None), (None, None)],
+        ),
+        (
+            "False and c.id > 1",
+            "+0 AND (`s1`.`id` > 1)",
+            [(0, 1), (0, 5), (0, None)],
+        ),
+        (
+            "c.id > 1 or False",
+            "+(`s1`.`id` > 1) OR 0",
+            [(0, 1), (1, 5), (None, None)],
+        ),
+    ],
+)
+def test_distinct_orders_by_a_flag_that_is_always_false(
+    tmp_path: Path, flag: str, key: str, expected: list[tuple[Any, ...]]
+) -> None:
+    body = (
+        "query result:\n    from orders\n    let c = customers\n"
+        "    left join c on orders.id == c.id\n"
+        f"    select distinct flag = {flag}, cid = c.id\n    order by cid, flag\n"
+        "\ndebug: Bool = False\n"
+    )
+    status, document = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER
+    )
+    assert status == "VERIFIED", details(document)
+    assert document["sql"].endswith(
+        f" ORDER BY `s1`.`id` ASC NULLS LAST, {key} ASC NULLS LAST"
+    )
+    assert _groups(document["sql"], COMPUTED_ROWS, customers=(1, 5)) == expected
+
+
 def test_one_query_holds_every_clause(tmp_path: Path) -> None:
     """Each clause reads what the ones before it return, so the SQL has a SELECT for each step
     that SQL cannot write in the same one."""
@@ -1284,6 +1373,18 @@ def test_a_branch_guard_numbers_parameters_by_first_sql_read(tmp_path: Path) -> 
     assert _groups(document["sql"], rows, (0, 17)) == [(1, 17, 0), (2, 17, 20)]
 
 
+def test_a_branch_guard_lists_a_count_of_its_test_once(tmp_path: Path) -> None:
+    body = (
+        "query result(start: Int):\n    from orders\n    let share = 100 / amount\n"
+        '    select id, x = share if substr(note, start, 1) == "a" else 0\n'
+    )
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED", details(document)
+    assert len(document["parameter_uses"]) == 2
+    counts = [check["parameters"] for check in document["binding_obligations"]]
+    assert counts == [[0]]
+
+
 def test_a_branch_guard_that_can_fail_waits_for_its_filter(tmp_path: Path) -> None:
     chain = "".join(f"    let v{i + 1} = v{i} + v{i} - v{i}\n" for i in range(6))
     body = (
@@ -1327,6 +1428,36 @@ def test_a_branch_guard_over_a_filtered_or_nested_read(
     rows = [(1, 0, "hide", 0, 1.0), (2, 5, "x", 1, 0.5)]
     expected = [(2, 20)] if where == "where orders.amount != 0" else [(1, 0), (2, 20)]
     assert _groups(document["sql"], rows) == expected
+
+
+def test_a_branch_guard_takes_the_place_of_an_any_that_nobody_reads(
+    tmp_path: Path,
+) -> None:
+    """It knows the texts of its own input, not those of the input that had the place."""
+    body = """query result:
+    from fees
+    select id, own = None if any(o.note == fees.note or o.id == fees.amount for o in orders) else fee
+    order by id
+
+table fees:
+    from orders
+    select:
+        id
+        amount
+        note
+        fee = amount * 1000
+        known = any(c.id == orders.id for c in customers)
+"""
+    status, document = emit(
+        tmp_path, body, sqlite.joined_contract(), sqlite.JOINED_HEADER
+    )
+    assert status == "VERIFIED", details(document)
+    read = (
+        "(SELECT `s1`.`id`, `s1`.`note` COLLATE BINARY AS `note` FROM `main`.`orders`"
+    )
+    assert document["sql"].count(read) == 2, document["sql"]
+    rows = [(1, 5, None, 0, 1.0), (2, 1, None, 1, 0.5), (3, 7, "x", 1, 0.5)]
+    assert _groups(document["sql"], rows) == [(1, 5000), (2, None), (3, None)]
 
 
 def test_a_branch_guard_does_not_give_lpad_a_computed_argument(tmp_path: Path) -> None:
@@ -1686,7 +1817,7 @@ def _contract(change: str) -> dict[str, Any]:
     elif change == "protocol":
         environment[2]["value"] = "postgres_extended"
     elif change == "release":
-        document["target"]["release"] = "3.45.0"
+        document["target"]["release"] = "3.53.1"
     elif change == "identifier_case":
         environment.append(
             {"key": "identifier_case", "scope": "statement", "value": "quoted_exact"}
@@ -1722,7 +1853,12 @@ def test_contract_refusals(
     tmp_path: Path, change: str, expected: list[tuple[str, str]]
 ) -> None:
     status, document = emit(tmp_path, FILTERED, _contract(change))
-    assert (status, details(document)) == ("BLOCKED", expected)
+    assert status == "BLOCKED" and "sql" not in document
+    assert details(document) == expected
+    if change == "release":
+        assert document["blockers"][0]["suggestion"] == (
+            'the reviewed sqlite release is "3.53.2"'
+        )
 
 
 @pytest.mark.parametrize(
@@ -1790,10 +1926,11 @@ HAVING_SQL = (
     "SELECT `s0`.`note` AS `note`, `s0`.`ok` AS `ok`, COUNT(*) AS `amount`,"
     " COUNT(DISTINCT `s0`.`note` COLLATE BINARY) AS `d`,"
     " AVG(CAST(`s0`.`amount` AS REAL)) AS `a`, SUM(`s0`.`id`) AS `s`"
-    " FROM `main`.`orders` AS `s0` WHERE `s0`.`amount` > ?1"
+    " FROM (SELECT `s0`.`id`, `s0`.`amount`, `s0`.`note` COLLATE BINARY AS `note`,"
+    " `s0`.`ok` FROM `main`.`orders` AS `s0`) AS `s0` WHERE `s0`.`amount` > ?1"
     " GROUP BY `s0`.`note` COLLATE BINARY, `s0`.`ok`"
     " HAVING ((COUNT(*) > ?1) AND (`s0`.`ok` = 1))"
-    " OR (((`s0`.`note` COLLATE BINARY < ?2)"
+    " OR (((`s0`.`note` < ?2)"
     " AND (AVG(CAST(`s0`.`amount` AS REAL)) > 1.5)) AND (SUM(`s0`.`id`) >= 0))"
     " ORDER BY COUNT(DISTINCT `s0`.`note` COLLATE BINARY) DESC NULLS LAST,"
     " AVG(CAST(`s0`.`amount` AS REAL)) ASC NULLS LAST,"
@@ -2718,18 +2855,55 @@ def test_the_tests_that_no_groups_take_stand_in_two_parts(tmp_path: Path) -> Non
     assert found == [
         (
             False,
-            "(`s0`.`c2` <> 0) AND CASE WHEN ((u) > 't') IS NOT TRUE THEN 0"
-            " WHEN (`s0`.`c3` > ?1) IS NOT TRUE THEN 0"
-            " WHEN (`s0`.`c2` <> ?2) IS NOT TRUE THEN 0 ELSE (d) > 3 END",
+            "(`s0`.`c2` <> 0) AND CASE WHEN NOT COALESCE((u) > 't', 0) THEN 0"
+            " WHEN NOT COALESCE(`s0`.`c3` > ?1, 0) THEN 0"
+            " WHEN NOT COALESCE(`s0`.`c2` <> ?2, 0) THEN 0 ELSE (d) > 3 END",
         ),
         (True, "(d) > ?1"),
         (
             False,
-            "CASE WHEN (`s0`.`c0` IN (1, ?1)) IS NOT TRUE THEN 0"
+            "CASE WHEN NOT COALESCE(`s0`.`c0` IN (1, ?1), 0) THEN 0"
             " ELSE `s0`.`c3` > ?2 END",
         ),
         (True, "(d) > 3"),
     ]
+
+
+@pytest.mark.parametrize("rules", ["v2", "off"])
+@pytest.mark.parametrize("name", ["zero", "TRUE"])
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "    group by note\n    select note, n = count(), {} = 0\n"
+            "    having count() > 1 and sum(amount) * 2 > 1\n",
+            [("b", 3, 0)],
+        ),
+        # Only the table has a column of the name.
+        (
+            "    group by amount\n    select amount, each = 100 / amount, n = count()\n"
+            "    having n > 1 and each > 1\n",
+            [(7, 14, 2)],
+        ),
+    ],
+)
+def test_the_tests_of_groups_read_no_column_and_no_result_called_true(
+    tmp_path: Path, body: str, expected: list[Any], name: str, rules: str
+) -> None:
+    """SQLite reads the word `TRUE` as a result or a column so named, in any case."""
+    body = f"query result:\n    from orders\n{body.format(name)}"
+    status, document = emit(tmp_path, body, rewrite_rules=rules)
+    assert status == "VERIFIED", details(document)
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.execute(
+            "CREATE TABLE orders (id INTEGER, amount INTEGER, note TEXT, ok INTEGER,"
+            f" price REAL, `{name.lower()}` INTEGER DEFAULT 0)"
+        )
+        database.executemany(
+            "INSERT INTO orders (id, amount, note, ok, price) VALUES (?, ?, ?, ?, ?)",
+            COMPUTED_ROWS,
+        )
+        assert database.execute(document["sql"]).fetchall() == expected
 
 
 def test_having_reads_a_computed_output(tmp_path: Path) -> None:
@@ -3333,16 +3507,16 @@ query days:
             "    from trips\n    cross join stops\n    where any(t.day == trips.day"
             ' and t.day == stops.day and t.day == "2000-03-05" for t in trips)\n'
             "    select a = trips.id, b = stops.id\n",
-            "WHERE (((`s2`.`day` COLLATE BINARY = `s0`.`day`)"
-            " AND (`s2`.`day` COLLATE BINARY = (+`s0`.`day`)))",
+            "WHERE (((`s0`.`day` COLLATE BINARY = `s2`.`day`)"
+            " AND ((+`s0`.`day`) COLLATE BINARY = `s2`.`day`))",
         ),
         (
             "    from trips\n    let t = trips\n    cross join stops\n    cross join t\n"
             "    where t.day == trips.day and t.day == stops.day"
             ' and t.day == "2000-03-05"\n'
             "    select a = trips.id, b = stops.id\n",
-            "(`s2`.`day` COLLATE BINARY = `s1`.`day`)"
-            " AND (`s2`.`day` COLLATE BINARY = (+`s1`.`day`))",
+            "(`s1`.`day` COLLATE BINARY = `s2`.`day`)"
+            " AND ((+`s1`.`day`) COLLATE BINARY = `s2`.`day`)",
         ),
         # SQLite chooses the first one.
         (
@@ -3396,6 +3570,1559 @@ def test_sqlite_finds_a_date_by_an_index_whatever_the_type_of_its_column(
     assert len(found[0]) in (0, 1, 495, 500)
     # One pass for each row of the other table takes more than 700,000 steps.
     assert max(work) < 200, work
+
+
+RIDE_FIELDS = (
+    ("id", "Int", False),
+    ("n", "Int", False),
+    ("t", "Text", True),
+    ("day", "Date", False),
+    ("at", "Timestamp", False),
+    ("ins", "Instant", False),
+)
+RIDE_HEADER = """shape Ride:
+    id: Int
+    n: Int
+    t: Text | None
+    day: Date
+    at: Timestamp
+    ins: Instant
+    ride_key = unique(id)
+source rides: Ride = sqlite.table("rides")
+source stops: Ride = sqlite.table("stops")
+source legs: Ride = sqlite.table("legs")
+"""
+
+
+class Ride(NamedTuple):
+    id: int
+    n: int
+    t: str | None
+    day: str
+    at: str
+    ins: str
+
+
+Rides = list[Ride]
+Rows = Callable[[Rides, Rides, Rides], Iterable[tuple[Any, ...]]]
+
+
+def _rides(size: int) -> dict[str, Rides]:
+    """The rows of each table. Only case or a trailing space tells four texts apart, which are equal
+    in a NOCASE or an RTRIM column, and four times fall on one day."""
+    tables: dict[str, Rides] = {"rides": [], "stops": [], "legs": []}
+    for shift, rows in enumerate(tables.values()):
+        for i in range(1, size + 1):
+            group, place = divmod(i + shift, 4)
+            text = (f"k{group}", f"K{group}", f"k{group} ", f"K{group} ")[place]
+            day = (date(2000, 1, 1) + timedelta(group)).isoformat()
+            at = f"{day} 0{place}:00:00.000000"
+            n = (i - 12) * 7 % size + 5 + shift * size // 2
+            rows.append(Ride(i, n, text if i % 10 else None, day, at, at))
+    return tables
+
+
+def _fill(
+    connection: sqlite3.Connection, size: int, collation: str, index: str | None
+) -> None:
+    """Create the tables. Their texts and times have this collation, and an index of each column has
+    that of `index`: an empty one leaves it the column's own, and None makes no index."""
+    kept = f"TEXT COLLATE {collation}"
+    for name, rows in _rides(size).items():
+        connection.execute(
+            f"CREATE TABLE {name} (id INTEGER PRIMARY KEY, n INTEGER, t {kept},"
+            f" day {kept}, at {kept}, ins {kept})"
+        )
+        connection.executemany(f"INSERT INTO {name} VALUES (?, ?, ?, ?, ?, ?)", rows)
+        for column in () if index is None else Ride._fields[1:]:
+            connection.execute(
+                f"CREATE INDEX {name}_{column} ON {name}({column}{index})"
+            )
+
+
+def _ride_sql(tmp_path: Path, clauses: str) -> str:
+    entries = [sqlite.source_entry(name, RIDE_FIELDS) for name in _rides(0)]
+    body = f"query result:\n    from {clauses}\n"
+    status, document = emit(tmp_path, body, sqlite.contract(*entries), RIDE_HEADER)
+    assert status == "VERIFIED", document
+    return document["sql"]
+
+
+def _judge_rides(sql: str, rows: Rows, *, ordered: bool = False) -> None:
+    """`sql` compares bytes, whatever collation the columns and their indexes have."""
+    expected = list(rows(*_rides(40).values()))
+    assert expected
+    for collation, index in product(
+        ("BINARY", "NOCASE", "RTRIM"), (None, "", " COLLATE BINARY")
+    ):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            _fill(connection, 40, collation, index)
+            found = connection.execute(sql).fetchall()
+        assert Counter(found) == Counter(expected), (collation, index, sql)
+        assert not ordered or found == expected, sql
+
+
+def _ride_plans(sql: str) -> Iterable[tuple[list[str], list[int]]]:
+    """The plan of `sql` over tables whose indexes serve it, and its work at two sizes."""
+    for collation, index in (("BINARY", ""), ("NOCASE", " COLLATE BINARY")):
+        plan, work = [], []
+        for size in (200, 800):
+            with closing(sqlite3.connect(":memory:")) as connection:
+                _fill(connection, size, collation, index)
+                steps = connection.execute(f"EXPLAIN QUERY PLAN {sql}")
+                plan = [step[3] for step in steps]
+                ticks = count()
+                connection.set_progress_handler(lambda: next(ticks) < 0, 100)
+                connection.execute(sql).fetchall()
+                work.append(next(ticks))
+        yield plan, work
+
+
+def _k9(ride: Ride) -> bool:
+    return ride.t == "k9" or ride.n == 5
+
+
+def _twice(ride: Ride) -> bool:
+    return ride.t == "k9" and ride.n * 2 > 20 or ride.t == "K9 "
+
+
+def _same(ride: Ride, stop: Ride) -> bool:
+    return ride.t is not None and ride.t == stop.t
+
+
+def _either(ride: Ride, stop: Ride) -> bool:
+    return _same(ride, stop) or ride.n == stop.n
+
+
+def _lower(ride: Ride) -> str | None:
+    return None if ride.t is None else ride.t.lower()
+
+
+def _few(stops: Rides) -> set[str | None]:
+    return {stop.t for stop in stops[:5]}
+
+
+def _late(stops: Rides) -> Rides:
+    return [stop for stop in stops if stop.t == "k9" or stop.n > 40]
+
+
+def _left(
+    rides: Rides, stops: Rides, test: Callable[[Ride, Ride], bool] = _either
+) -> list[tuple[int, int | None]]:
+    """The ids of a LEFT JOIN, which are also the places of the rows."""
+    return [
+        (ride.id, found)
+        for ride in rides
+        for found in [stop.id for stop in stops if test(ride, stop)] or [None]
+    ]
+
+
+def _checked(branches: int) -> str:
+    """The first branch of the `or` takes a row for which the check of the second one fails."""
+    tests = [f't == "{t}" and big == 0' for t in ("k3", *map(str, range(2, branches)))]
+    return (
+        f"low\n    where n == 5 or {' or '.join(tests)}\n    select id\n\n"
+        "table low:\n    from rides\n    select id, n, t, big = n * 4611686018427387904"
+    )
+
+
+BRANCHES: dict[str, Callable[[Ride], bool]] = {
+    't == "k9" or n == 5': _k9,
+    't == "k9" or t == "K9 "': lambda ride: ride.t in ("k9", "K9 "),
+    't == "k9" or t is None': lambda ride: ride.t in ("k9", None),
+    't == "k9" or day == "2000-01-02"': lambda ride: (
+        ride.t == "k9" or ride.day == "2000-01-02"
+    ),
+    'at == "2000-01-10 01:00:00" or n == 5': lambda ride: (
+        ride.at == "2000-01-10 01:00:00.000000" or ride.n == 5
+    ),
+    'n == 5 or ins == instant("2000-01-10 01:00:00", "UTC")': lambda ride: (
+        ride.ins == "2000-01-10 01:00:00.000000" or ride.n == 5
+    ),
+    '"k9" <= t <= "k9 " or n == 5': lambda ride: (
+        "k9" <= (ride.t or "") <= "k9 " or ride.n == 5
+    ),
+    't < "K1" or n == 5': lambda ride: (ride.t or "k") < "K1" or ride.n == 5,
+    't in ("k9", "K8") or n == 5': lambda ride: ride.t in ("k9", "K8") or ride.n == 5,
+    't like "k9%" or t == "K9"': lambda ride: (
+        (ride.t or "").startswith("k9") or ride.t == "K9"
+    ),
+    'same_value(t, "k9") or n == 5': _k9,
+    '(t == "k9" or n == 5) and day > "2000-01-05"': lambda ride: (
+        _k9(ride) and ride.day > "2000-01-05"
+    ),
+    '"k9" == t or n == 5': _k9,
+    'same_value("k9", t) or n == 5': _k9,
+    '"k9" <= t <= lower(t) or n == 5': lambda ride: (
+        ride.t is not None and "k9" <= ride.t <= ride.t.lower() or ride.n == 5
+    ),
+    'lower(t) <= t <= "k1" or n == 5': lambda ride: (
+        ride.t is not None and ride.t.lower() <= ride.t <= "k1" or ride.n == 5
+    ),
+    'day <= "2000-01-05" <= date_of(at) or n == 5': lambda ride: (
+        ride.day <= "2000-01-05" <= ride.at[:10] or ride.n == 5
+    ),
+    'nullif(t, "K9") == "k9" and n > 5 or n == 5': _k9,
+    "Text(5) == t or n == 5": lambda ride: ride.n == 5,
+    't == "k9" and months_between(date_of(at), day) == 0 or n == 5': _k9,
+    # Nine branches, none with a check.
+    " or ".join(f'day == "2000-01-{day:02}"' for day in range(1, 10)): lambda ride: (
+        "2000-01-01" <= ride.day <= "2000-01-09"
+    ),
+}
+K9 = 'rides\n    where t == "k9" or n == 5\n'
+TWICE = 't == "k9" and {0} > 20 or t == "K9 "'
+ON = "{0}.t == rides.t or {0}.n == rides.n"
+PAIR = "\n    select a = rides.id, b = stops.id"
+FEW = "\n\ntable few:\n    from stops\n    where id < 6\n    select t"
+LATE = (
+    '\n\ntable late:\n    from stops\n    where t == "k9" or n > 40\n'
+    "    select id, t, low = lower(t)"
+)
+OF_BOTH = "rides\n    inner join legs on legs.id == rides.id\n    left join "
+
+
+def _either_text(rides: Rides, stops: Rides, legs: Rides) -> list[tuple[int, Any]]:
+    """The rows of a LEFT JOIN of the stops with the text of the ride or of its leg."""
+    texts = [{ride.t, leg.t} - {None} for ride, leg in zip(rides, legs)]
+    return _left(rides, stops, lambda ride, stop: stop.t in texts[ride.id - 1])
+
+
+INPUT = r"(FROM|JOIN) \(SELECT "  # around a table or a relation
+# SQLite makes a list of two equalities of one column, and compares it by the collation of that.
+ONE_TEXT: dict[str, tuple[str, Rows]] = {
+    "a left join of a table that shows one text twice": (
+        f"{OF_BOTH}near on near.t == rides.t or legs.t == near.name\n"
+        "    select a = rides.id, b = near.id\n\n"
+        "table near:\n    from stops\n    select id, t, name = t",
+        _either_text,
+    ),
+    "a left join by one text twice in a branch": (
+        f"{OF_BOTH}stops on stops.n > 40"
+        f" and (stops.t == rides.t or stops.t == legs.t) or stops.id == rides.n{PAIR}",
+        lambda rides, stops, legs: _left(
+            rides,
+            stops,
+            lambda ride, stop: (
+                stop.n > 40
+                and stop.t is not None
+                and stop.t in (ride.t, legs[ride.id - 1].t)
+                or stop.id == ride.n
+            ),
+        ),
+    ),
+}
+EITHER: dict[str, tuple[str, Rows]] = {
+    **ONE_TEXT,
+    **{
+        test: (
+            f"rides\n    where {test}\n    select id",
+            lambda rides, stops, legs, kept=kept: [
+                (ride.id,) for ride in rides if kept(ride)
+            ],
+        )
+        for test, kept in BRANCHES.items()
+    },
+    "eight with a check": (_checked(8), lambda rides, stops, legs: [(12,)]),
+    "a check by a name": (
+        f"rides\n    let twice = n * 2\n    where {TWICE.format('twice')}\n    select id",
+        lambda rides, stops, legs: [(ride.id,) for ride in rides if _twice(ride)],
+    ),
+    "a column of a table": (
+        "marked\n    where own\n    select id\n\n"
+        'table marked:\n    from rides\n    select id, own = t == "k9" or n == 5',
+        lambda rides, stops, legs: [(ride.id,) for ride in rides if _k9(ride)],
+    ),
+    "count": (
+        f"{K9}    select c = count()",
+        lambda rides, stops, legs: [(sum(map(_k9, rides)),)],
+    ),
+    "groups": (
+        f"{K9}    group by t\n    select t, c = count()",
+        lambda rides, stops, legs: Counter(r.t for r in rides if _k9(r)).items(),
+    ),
+    "a window": (
+        f"{K9}    select id, place = row_number() window(order by id desc)",
+        lambda rides, stops, legs: [
+            (ride.id, place)
+            for place, ride in enumerate(filter(_k9, reversed(rides)), 1)
+        ],
+    ),
+    "the next page": (
+        'rides\n    where t > "K9" or t == "K9" and id > 36\n    select t, id\n'
+        "    order by t, id\n    limit 5",
+        lambda rides, stops, legs: sorted(
+            (r.t, r.id) for r in rides if r.t and (r.t, r.id) > ("K9", 36)
+        )[:5],
+    ),
+    "an inner join": (
+        f"rides\n    inner join stops on {ON.format('stops')}{PAIR}",
+        lambda rides, stops, legs: [pair for pair in _left(rides, stops) if pair[1]],
+    ),
+    "an inner join by a computed text": (
+        "rides\n    inner join stops on stops.t == lower(rides.t)"
+        f" or stops.n == rides.n{PAIR}",
+        lambda rides, stops, legs: [
+            pair
+            for pair in _left(
+                rides,
+                stops,
+                lambda ride, stop: (
+                    ride.t is not None and ride.t.lower() == stop.t or ride.n == stop.n
+                ),
+            )
+            if pair[1]
+        ],
+    ),
+    "a left join": (
+        f"rides\n    left join stops on {ON.format('stops')}{PAIR}",
+        lambda rides, stops, legs: _left(rides, stops),
+    ),
+    **{
+        f"a left join by a range with {sign}": (
+            f"rides\n    left join stops on stops.t {sign} rides.t and stops.day == rides.day"
+            f" or stops.n == rides.n{PAIR}",
+            lambda rides, stops, legs, holds=holds: _left(
+                rides,
+                stops,
+                lambda ride, stop: (
+                    stop.day == ride.day
+                    and stop.t is not None
+                    and ride.t is not None
+                    and holds(stop.t, ride.t)
+                    or stop.n == ride.n
+                ),
+            ),
+        )
+        for sign, holds in {"<": lt, "<=": le, ">": gt, ">=": ge}.items()
+    },
+    # Two rows without a text have the same value, so the `where` leaves those of `rides` out.
+    "a left join by the same value": (
+        "rides\n    left join stops on same_value(stops.t, rides.t) or stops.n == rides.n\n"
+        f"    where rides.t is not None{PAIR}",
+        lambda rides, stops, legs: _left([ride for ride in rides if ride.t], stops),
+    ),
+    "a left join by one text twice, not as a list": (
+        "rides\n    left join stops on same_value(rides.day, stops.day) and stops.id > 3"
+        f" or rides.t <= stops.t <= rides.t or stops.t == rides.t{PAIR}",
+        lambda rides, stops, legs: _left(
+            rides,
+            stops,
+            lambda ride, stop: (
+                ride.day == stop.day and stop.id > 3 or _same(ride, stop)
+            ),
+        ),
+    ),
+    "a left join by a pattern": (
+        f'rides\n    left join stops on stops.t like "k9 %" or stops.t == rides.t{PAIR}',
+        lambda rides, stops, legs: _left(
+            rides, stops, lambda ride, stop: stop.t == "k9 " or _same(ride, stop)
+        ),
+    ),
+    "two left joins": (
+        f"rides\n    left join stops on {ON.format('stops')}\n"
+        f"    left join legs on {ON.format('legs')}{PAIR}, c = legs.id",
+        lambda rides, stops, legs: [
+            (ride, stop, leg)
+            for ride, stop in _left(rides, stops)
+            for _, leg in _left(rides[ride - 1 : ride], legs)
+        ],
+    ),
+    # No index serves the list, and a COLLATE in the `or` would leave none for its branches.
+    "a left join by an or beside a list": (
+        "rides\n    left join stops on (rides.t == stops.t or stops.id == rides.n)"
+        f" and len(stops.t) in (2, 3){PAIR}",
+        lambda rides, stops, legs: _left(
+            rides,
+            [stop for stop in stops if len(stop.t or "") in (2, 3)],
+            lambda ride, stop: _same(ride, stop) or stop.id == ride.n,
+        ),
+    ),
+    "a left join by two texts beside a list": (
+        "rides\n    left join stops on (stops.t == rides.t or stops.at == rides.at)"
+        f" and len(stops.t) in (2, 3){PAIR}",
+        lambda rides, stops, legs: _left(
+            rides,
+            [stop for stop in stops if len(stop.t or "") in (2, 3)],
+            lambda ride, stop: _same(ride, stop) or stop.at == ride.at,
+        ),
+    ),
+    # The SQL compares COALESCE(rides.t, x''), which has no collation, with a NOCASE column.
+    "a left join by a text beside an or and a list": (
+        "rides\n    left join stops on rides.t == stops.t"
+        f" and (stops.day == rides.day or stops.n == 25) and len(stops.t) in (2, 3){PAIR}",
+        lambda rides, stops, legs: _left(
+            rides,
+            [stop for stop in stops if len(stop.t or "") in (2, 3)],
+            lambda ride, stop: (
+                _same(ride, stop) and (stop.day == ride.day or stop.n == 25)
+            ),
+        ),
+    ),
+    "a left join beside a list": (
+        "rides\n    left join stops on rides.t == stops.t and stops.n in (25, 26, 58)\n"
+        f'    where rides.t == "k9" or rides.n == 5{PAIR}',
+        lambda rides, stops, legs: _left(
+            [ride for ride in rides if _k9(ride)],
+            [stop for stop in stops if stop.n in (25, 26, 58)],
+            _same,
+        ),
+    ),
+    "a left join by one text twice that the where makes an inner one": (
+        "rides\n    inner join legs on legs.id == rides.id\n"
+        "    left join stops on stops.t == rides.t or stops.t == legs.t\n"
+        f"    where stops.n > 0{PAIR}",
+        lambda rides, stops, legs: [
+            (ride.id, stop.id)
+            for ride, leg in zip(rides, legs)
+            for stop in stops
+            if stop.t is not None and stop.t in (ride.t, leg.t)
+        ],
+    ),
+    "an equality beside an or of the other input": (
+        "rides\n    cross join stops\n    where rides.t == stops.t"
+        f' and (stops.t == "k9" or stops.n == 25){PAIR}',
+        lambda rides, stops, legs: [
+            (ride.id, stop.id)
+            for ride, stop in product(rides, stops)
+            if _same(ride, stop) and (stop.t == "k9" or stop.n == 25)
+        ],
+    ),
+    "a left join that the where makes an inner one": (
+        "rides\n    left join stops on stops.id == rides.id\n"
+        f'    where stops.t == "k9" or stops.n == 25{PAIR}',
+        lambda rides, stops, legs: [
+            (stop.id, stop.id) for stop in stops if stop.t == "k9" or stop.n == 25
+        ],
+    ),
+    # SQLite itself makes no INNER JOIN of this one, and would find no row of `stops` by its text.
+    "a left join of which only Pietto proves that": (
+        "rides\n    left join stops on stops.t == rides.t\n"
+        f'    where stops.t == "k9" or stops.n == 25 and stops.day is not None{PAIR}',
+        lambda rides, stops, legs: [
+            (a, b)
+            for a, b in _left(rides, stops, _same)
+            if b and (stops[b - 1].t == "k9" or stops[b - 1].n == 25)
+        ],
+    ),
+    "a text in a table": (
+        f"rides\n    where t in few or n == 5\n    select id{FEW}",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if ride.t and ride.t in _few(stops) or ride.n == 5
+        ],
+    ),
+    "a branch with an any": (
+        "rides\n    where n < 7 and any(l.t == rides.t for l in legs)"
+        ' or t == "k9"\n    select id',
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if ride.t == "k9" or ride.n < 7 and any(_same(ride, leg) for leg in legs)
+        ],
+    ),
+    "an inner join by a computed text first": (
+        "rides\n    inner join stops on lower(rides.t) == stops.t"
+        f" or stops.n == rides.n{PAIR}",
+        lambda rides, stops, legs: [
+            pair
+            for pair in _left(
+                rides,
+                stops,
+                lambda ride, stop: (
+                    ride.t is not None and ride.t.lower() == stop.t or ride.n == stop.n
+                ),
+            )
+            if pair[1]
+        ],
+    ),
+    "a left join by a text of the right side first": (
+        "rides\n    left join stops on stops.t == rides.t\n"
+        f'    where rides.t == "k9" or rides.n == 5{PAIR}',
+        lambda rides, stops, legs: _left(
+            [ride for ride in rides if _k9(ride)], stops, _same
+        ),
+    ),
+    "a distinct table joined left": (
+        "rides\n    left join late on late.t == rides.t\n"
+        "    select a = rides.id, b = late.t\n\n"
+        'table late:\n    from stops\n    where t == "k9" or n == 45\n'
+        "    select distinct t",
+        lambda rides, stops, legs: [
+            (ride.id, ride.t if ride.t in texts else None)
+            for texts in [{stop.t for stop in stops if stop.t == "k9" or stop.n == 45}]
+            for ride in rides
+        ],
+    ),
+    "a joined table joined left": (
+        "rides\n    left join late on late.t == rides.t\n"
+        "    select a = rides.id, b = late.id\n\n"
+        "table late:\n    from stops\n    inner join legs on legs.id == stops.id\n"
+        '    where stops.t == "k9" or stops.n > 40\n    select stops.id, stops.t',
+        lambda rides, stops, legs: _left(rides, _late(stops), _same),
+    ),
+    "a distinct reader": (
+        "rides\n    left join late on late.id == rides.id\n"
+        f"    select distinct a = rides.id, b = late.low{LATE}",
+        lambda rides, stops, legs: [
+            (ride.id, _lower(stop) if stop in _late(stops) else None)
+            for ride, stop in zip(rides, stops)
+        ],
+    ),
+    "a flag of a joined reader": (
+        "flagged\n    inner join stops on stops.id == flagged.id\n"
+        "    where flagged.own\n    select a = flagged.id, b = stops.id\n\n"
+        'table flagged:\n    from rides\n    select id, own = t == "k9" or n == 5',
+        lambda rides, stops, legs: [(ride.id, ride.id) for ride in rides if _k9(ride)],
+    ),
+    "any beside a constant": (
+        f'rides\n    where any(s.day == "2000-01-06" and ({ON.format("s")})'
+        " for s in stops)\n    select id",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if any(stop.day == "2000-01-06" and _either(ride, stop) for stop in stops)
+        ],
+    ),
+    "any beside a test of its own field": (
+        f"rides\n    where any(s.t == lower(s.t) and ({ON.format('s')})"
+        " for s in stops)\n    select id",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if any(
+                stop.t is not None and stop.t == stop.t.lower() and _either(ride, stop)
+                for stop in stops
+            )
+        ],
+    ),
+    "not any beside a key": (
+        "rides\n    where not any(s.id == rides.id and"
+        " (s.t == rides.t or s.day > rides.day) for s in stops)\n    select id",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride, stop in zip(rides, stops)
+            if not (_same(ride, stop) or ride.day < stop.day)
+        ],
+    ),
+    "any beside a range": (
+        f"rides\n    where any(({ON.format('s')}) and s.id > 3 for s in stops)\n    select id",
+        lambda rides, stops, legs: {(a,) for a, b in _left(rides, stops[3:]) if b},
+    ),
+    "any": (
+        f"rides\n    where any({ON.format('s')} for s in stops)\n    select id",
+        lambda rides, stops, legs: {(a,) for a, b in _left(rides, stops) if b},
+    ),
+    "not any": (
+        f"rides\n    where not any({ON.format('s')} for s in stops)\n    select id",
+        lambda rides, stops, legs: [(a,) for a, b in _left(rides, stops) if b is None],
+    ),
+    "any behind a test": (
+        f"rides\n    where n > 9 and any({ON.format('s')} for s in stops)\n    select id",
+        lambda rides, stops, legs: {
+            (a,) for a, b in _left(rides, stops) if b and rides[a - 1].n > 9
+        },
+    ),
+    # The table computes the fee behind a copy of the test.
+    "any before a value that can fail": (
+        "fees\n    select id, own = None if"
+        " any(s.t == fees.t or s.n == fees.n for s in stops) else fee\n\n"
+        "table fees:\n    from rides\n    select id, n, t, fee = n * 1000",
+        lambda rides, stops, legs: [
+            (
+                ride.id,
+                None if any(_either(ride, stop) for stop in stops) else ride.n * 1000,
+            )
+            for ride in rides
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("form", EITHER)
+def test_an_or_over_texts_or_times_finds_the_rows_of_each_branch_by_an_index(
+    tmp_path: Path, form: str
+) -> None:
+    """SQLite 3.53.2 looks for none in an `or` in which it sees a COLLATE."""
+    clauses, rows = EITHER[form]
+    sql = _ride_sql(tmp_path, clauses)
+    assert re.search(INPUT, sql), sql
+    _judge_rides(sql, rows, ordered="limit" in clauses)
+    for plan, work in _ride_plans(sql):
+        # Only of a JOIN and of an `any` it reads a table whole, the first one, and what it stored.
+        scans = [step for step in plan if step.startswith("SCAN ") and "(" not in step]
+        stored = [step for step in plan if step.startswith("MATERIALIZE")]
+        assert len(scans) <= ("stops" in clauses) + len(stored), plan
+        assert work[1] < 7 * work[0] + 100, (work, plan)
+
+
+OF_A_FULL_JOIN = "an any in a table of a full join"
+# The clauses, a step of the plan, and the rows.
+KEPT: dict[str, tuple[str, str, Rows]] = {
+    # SQLite would compute the SELECT around `stops` by itself.
+    "a right join": (
+        f"rides\n    right join stops on {ON.format('stops')}{PAIR}",
+        "SCAN s1",
+        lambda rides, stops, legs: [(a, b) for b, a in _left(stops, rides)],
+    ),
+    "a full join": (
+        f"rides\n    full join stops on {ON.format('stops')}{PAIR}",
+        "SCAN s1",
+        lambda rides, stops, legs: [
+            *_left(rides, stops),
+            *((a, b) for b, a in _left(stops, rides) if a is None),
+        ],
+    ),
+    "distinct over a left join": (
+        "rides\n    left join stops on stops.id == rides.id\n"
+        '    where stops.t == "k9" or rides.n == 5\n    select distinct rides.n',
+        "SEARCH s1 USING INTEGER PRIMARY KEY",
+        lambda rides, stops, legs: [
+            (ride.n,)
+            for ride, stop in zip(rides, stops)
+            if stop.t == "k9" or ride.n == 5
+        ],
+    ),
+    # Through one it would find no row of `stops` by the text.
+    "a left join by the text": (
+        "rides\n    left join stops on stops.t == rides.t\n"
+        f'    where stops.t == "k9" or rides.n == 5{PAIR}',
+        "INDEX stops_t (t=?)",
+        lambda rides, stops, legs: [
+            (a, b)
+            for a, b in _left(rides, stops, _same)
+            if b and stops[b - 1].t == "k9" or rides[a - 1].n == 5
+        ],
+    ),
+    "a left join of a table by its text": (
+        "rides\n    left join late on late.t == rides.t\n"
+        "    select a = rides.id, b = late.id\n\n"
+        'table late:\n    from stops\n    where t == "k9" or n > 40\n    select id, t',
+        "INDEX stops_t (t=?)",
+        lambda rides, stops, legs: _left(
+            rides, [stop for stop in stops if stop.t == "k9" or stop.n > 40], _same
+        ),
+    ),
+    "a left join by a list of texts": (
+        f"{OF_BOTH}stops on stops.t in (rides.t, legs.t) or stops.n == 25{PAIR}",
+        "SCAN s2",
+        lambda rides, stops, legs: _left(
+            rides,
+            stops,
+            lambda ride, stop: (
+                stop.t is not None
+                and stop.t in (ride.t, legs[ride.id - 1].t)
+                or stop.n == 25
+            ),
+        ),
+    ),
+    # It finds the row of the `any` by the other test.
+    "any beside a key": (
+        "rides\n    where any(s.id == rides.id and"
+        " (s.t == rides.t or s.day > rides.day) for s in stops)\n    select id",
+        "SEARCH s1 EXISTS USING INTEGER PRIMARY KEY",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride, stop in zip(rides, stops)
+            if _same(ride, stop) or ride.day < stop.day
+        ],
+    ),
+    # A GLOB compares bytes, and the SQL names no collation.
+    "a pattern": (
+        'rides\n    where t like "k9%" or n == 5\n    select id',
+        "INDEX rides_t (t>? AND t<?)",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if (ride.t or "").startswith("k9") or ride.n == 5
+        ],
+    ),
+    "a branch without an index": (
+        'rides\n    where t == "k9" or t != "K3" and n - 5 == 0\n    select id',
+        "SCAN s0",
+        lambda rides, stops, legs: [(ride.id,) for ride in rides if _k9(ride)],
+    ),
+    "a branch of two columns": (
+        'rides\n    where t == "k9" or n == id\n    select id',
+        "SCAN s0",
+        lambda rides, stops, legs: [
+            (ride.id,) for ride in rides if ride.t == "k9" or ride.n == ride.id
+        ],
+    ),
+    "a check behind a test": (
+        f"rides\n    where {TWICE.format('n * 2')}\n    select id",
+        "SCAN s0",
+        lambda rides, stops, legs: [(ride.id,) for ride in rides if _twice(ride)],
+    ),
+    "a check in a later branch": (
+        'rides\n    where t == "K9 " or n * 2 > 20 and t == "k9"\n    select id',
+        "SCAN s0",
+        lambda rides, stops, legs: [(ride.id,) for ride in rides if _twice(ride)],
+    ),
+    # Found by its index, a later branch would run its check for the row that the first one takes.
+    "nine with a check": (_checked(9), "SCAN s0", lambda rides, stops, legs: [(12,)]),
+    "a not in": (
+        'rides\n    where t not in ("k9", "K8") or n == 5\n    select id',
+        "SCAN s0",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if ride.t is not None and ride.t not in ("k9", "K8") or ride.n == 5
+        ],
+    ),
+    "a list with a field of the input": (
+        'rides\n    where t in (lower(t), "K9") or n == 5\n    select id',
+        "SCAN s0",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if ride.t is not None and ride.t in (ride.t.lower(), "K9") or ride.n == 5
+        ],
+    ),
+    "a text not in a table": (
+        f"rides\n    where t not in few or n == 5\n    select id{FEW}",
+        "SCAN s0",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if ride.t is not None and ride.t not in _few(stops) or ride.n == 5
+        ],
+    ),
+    # No index finds the rows of one input by a test of the other.
+    "a branch for each input": (
+        "rides\n    inner join stops on stops.id == rides.id\n"
+        f'    where rides.t == "k9" or stops.n == 25{PAIR}',
+        "SCAN s",
+        lambda rides, stops, legs: [
+            (ride.id, stop.id)
+            for ride, stop in zip(rides, stops)
+            if ride.t == "k9" or stop.n == 25
+        ],
+    ),
+    "a left join by a computed text": (
+        "rides\n    left join stops on stops.t == lower(rides.t)"
+        f" or stops.n == rides.n{PAIR}",
+        "SCAN s1",
+        lambda rides, stops, legs: _left(
+            rides,
+            stops,
+            lambda ride, stop: (
+                ride.t is not None and stop.t == ride.t.lower() or ride.n == stop.n
+            ),
+        ),
+    ),
+    "a left join by a computed text of the right side": (
+        'rides\n    left join stops on rides.t == coalesce(nullif(stops.t, "K9"), "k9")'
+        f" or stops.n == rides.n{PAIR}",
+        "SCAN s1",
+        lambda rides, stops, legs: _left(
+            rides,
+            stops,
+            lambda ride, stop: (
+                ride.t == ("k9" if stop.t in (None, "K9") else stop.t)
+                or ride.n == stop.n
+            ),
+        ),
+    ),
+    "a left join by a text of an earlier one": (
+        "rides\n    left join stops on stops.t == rides.t\n"
+        "    left join legs on legs.t == stops.t or legs.n == rides.n"
+        f"{PAIR}, c = legs.id",
+        "SCAN s2",
+        lambda rides, stops, legs: [
+            (a, b, c)
+            for a, b in _left(rides, stops, _same)
+            for c in [
+                leg.id
+                for leg in legs
+                if b and _same(stops[b - 1], leg) or leg.n == rides[a - 1].n
+            ]
+            or [None]
+        ],
+    ),
+}
+# The same, where a subquery stands around another input.
+BESIDE: dict[str, tuple[str, str, Rows]] = {
+    "a range of a computed text": (
+        "rides\n    left join stops on stops.t == rides.t\n"
+        '    where "a" <= lower(rides.t) <= stops.t and rides.n > 5 or rides.n == 5'
+        f"{PAIR}",
+        "s0",
+        lambda rides, stops, legs: [
+            (a, b)
+            for a, b in _left(rides, stops, _same)
+            if b
+            and "a" <= (_lower(rides[a - 1]) or "") <= (stops[b - 1].t or "")
+            and rides[a - 1].n > 5
+            or rides[a - 1].n == 5
+        ],
+    ),
+    # A test that can fail keeps the SQL from testing the rows of `rides` beside the `or` too.
+    "a text of the right side of a left join by a key": (
+        "rides\n    left join stops on stops.id == rides.id\n"
+        '    where (rides.t == "k9" and stops.t != "k9" or rides.n == 5)'
+        f" and 10 / rides.id >= 0{PAIR}",
+        "MULTI-INDEX OR",
+        lambda rides, stops, legs: [
+            (ride.id, stop.id)
+            for ride, stop in zip(rides, stops)
+            if ride.t == "k9" and stop.t not in (None, "k9") or ride.n == 5
+        ],
+    ),
+    # Its SQL reads the rows of a SELECT DISTINCT.
+    "count_distinct of two fields over a left join": (
+        "rides\n    left join stops on stops.id == rides.id\n"
+        '    where stops.t == "k9" or rides.n > 20\n'
+        "    select c = count_distinct(rides.t, rides.day)",
+        "SEARCH s1 USING INTEGER PRIMARY KEY",
+        lambda rides, stops, legs: [
+            (
+                len(
+                    {
+                        (ride.t, ride.day)
+                        for ride, stop in zip(rides, stops)
+                        if (stop.t == "k9" or ride.n > 20) and ride.t is not None
+                    }
+                ),
+            )
+        ],
+    ),
+    # A row of it can be missing beside a row of a later input too.
+    "a table before a right join": (
+        "rides\n    inner join late on late.t == rides.t\n"
+        "    right join legs on legs.id == late.id\n"
+        f"    select a = rides.id, b = late.id, c = legs.id{LATE}",
+        "INDEX stops_t (t=?)",
+        lambda rides, stops, legs: [
+            (a, b, leg.id)
+            for leg in legs
+            for a, b in [
+                pair for pair in _left(rides, _late(stops), _same) if pair[1] == leg.id
+            ]
+            or [(None, None)]
+        ],
+    ),
+    "a table of a full join that is a left one": (
+        "rides\n    full join late on late.t == rides.t\n    where rides.id > 0\n"
+        f"    select a = rides.id, b = late.id{LATE}",
+        "INDEX stops_t (t=?)",
+        lambda rides, stops, legs: _left(rides, _late(stops), _same),
+    ),
+    OF_A_FULL_JOIN: (
+        "rides\n    full join seen on seen.id == rides.id\n"
+        "    select a = rides.id, b = seen.id\n\n"
+        "table seen:\n    from stops\n"
+        "    where any(l.t == stops.t or l.n == stops.n for l in legs)\n    select id",
+        "INDEX legs_t (t=?)",
+        lambda rides, stops, legs: [
+            (
+                ride.id,
+                ride.id if any(_either(stop, leg) for leg in legs) else None,
+            )
+            for ride, stop in zip(rides, stops)
+        ],
+    ),
+    "a table of a table joined left": (
+        "rides\n    left join later on later.t == rides.t\n"
+        f"    select a = rides.id, b = later.id{LATE}\n\n"
+        "table later:\n    from late\n    where low is not None\n    select id, t, low",
+        "INDEX stops_t (t=?)",
+        lambda rides, stops, legs: _left(rides, _late(stops), _same),
+    ),
+}
+
+
+@pytest.mark.parametrize("form", (*KEPT, *BESIDE))
+def test_an_or_keeps_its_collation_where_a_select_around_an_input_serves_no_index(
+    tmp_path: Path, form: str
+) -> None:
+    clauses, step, rows = (KEPT | BESIDE)[form]
+    sql = _ride_sql(tmp_path, clauses)
+    assert form in BESIDE or not re.search(INPUT, sql), sql
+    reviewed = sqlite3.sqlite_version == sqlite.QUALIFIED_SQLITE_BUILD.release
+    if form == "nine with a check" and not reviewed:
+        return  # SQLite 3.53.1 finds the rows of each branch by its index and runs its check.
+    _judge_rides(sql, rows)
+    if form.startswith("a left join by a") and not reviewed:
+        return  # Here too it finds the rows of each branch by its index.
+    for plan, _work in _ride_plans(sql):
+        assert any(step in found for found in plan), plan
+        # SQLite stores the rows of a table that a FULL JOIN reads behind a filter.
+        stored = any("MATERIALIZE" in found for found in plan)
+        assert stored == (form == OF_A_FULL_JOIN), plan
+
+
+@pytest.mark.parametrize("form", ONE_TEXT)
+def test_an_or_over_one_text_needs_a_test_that_is_no_equality(
+    tmp_path: Path, form: str
+) -> None:
+    clauses, rows = ONE_TEXT[form]
+    sql = _ride_sql(tmp_path, clauses)
+    assert sql.count(" AND 1)") == 1, sql
+    if sqlite3.sqlite_version == sqlite.QUALIFIED_SQLITE_BUILD.release:
+        with closing(sqlite3.connect(":memory:")) as connection:
+            _fill(connection, 40, "NOCASE", "")
+            listed = connection.execute(sql.replace(" AND 1)", ")")).fetchall()
+        assert Counter(listed) != Counter(rows(*_rides(40).values())), (
+            "SQLite needs none"
+        )
+
+
+@pytest.mark.parametrize(
+    "test",
+    (
+        "stops.t == rides.t or stops.t == legs.t",
+        "rides.t == stops.t or (stops.t == legs.t or stops.t == rides.t)",
+    ),
+)
+def test_a_left_join_by_an_or_over_one_text_compares_a_list_by_its_bytes(
+    tmp_path: Path, test: str
+) -> None:
+    sql = _ride_sql(tmp_path, f"{OF_BOTH}stops on {test}{PAIR}")
+    assert "ON `s2`.`t` COLLATE BINARY IN (`s0`.`t`, `s1`.`t`" in sql, sql
+    _judge_rides(sql, _either_text)
+    for plan, work in _ride_plans(sql):
+        assert any("INDEX stops_t (t=?) LEFT-JOIN" in step for step in plan), plan
+        assert work[1] < 7 * work[0] + 100, (work, plan)
+
+
+def test_a_left_join_by_an_or_over_one_text_keeps_a_check_from_the_row_of_an_earlier_part(
+    tmp_path: Path,
+) -> None:
+    """SQLite computes each value of a list that it finds rows by. 5,000,000 days leave the range of a
+    date."""
+    clauses = (
+        "moved\n    left join stops on stops.n == moved.n"
+        " and (stops.day == moved.day or stops.day == moved.later)\n"
+        "    select a = moved.id, b = stops.id\n\n"
+        "table moved:\n    from rides\n    select id, n, day, later = day + days(n * 1000000)"
+    )
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _fill(connection, 1, "BINARY", None)
+        connection.execute("CREATE INDEX of_both ON stops (n, day)")
+        assert connection.execute(_ride_sql(tmp_path, clauses)).fetchall() == [(1, 1)]
+
+
+@pytest.mark.parametrize("keys", ("shop, amount COLLATE BINARY", "amount, shop"))
+@pytest.mark.parametrize("shop", ("== orders.shop", "== 1", "in (1, 2)"))
+def test_an_index_of_two_fields_serves_a_left_join_by_an_or_over_one_text(
+    tmp_path: Path, shop: str, keys: str
+) -> None:
+    """Without statistics SQLite takes no index of both for the branches of an `or`."""
+    on = f"stock.shop {shop} and (stock.amount == orders.wanted or stock.amount == orders.amount)"
+    body = f"query result:\n    from orders\n    left join stock on {on}\n"
+    body += "    select first = orders.id, second = stock.id\n"
+    header = sqlite.WANTED_HEADER.replace("Int | None", "Text | None")
+    sources = (sqlite.wanted_source(name, "Text") for name in ("orders", "stock"))
+    status, emitted = emit(tmp_path, body, sqlite.contract(*sources), header)
+    assert status == "VERIFIED", emitted
+    collation = "NOCASE" if "BINARY" in keys else "BINARY"
+    with closing(sqlite3.connect(":memory:")) as connection:
+        for name in ("orders", "stock"):
+            connection.execute(
+                f"CREATE TABLE {name} (id INTEGER, amount TEXT COLLATE {collation},"
+                " wanted TEXT, shop INTEGER)"
+            )
+            connection.executemany(
+                f"INSERT INTO {name} VALUES (?, ?, ?, 1)",
+                ((n, f"n{n}", f"N{n + 1}" if n % 2 else None) for n in range(1500)),
+            )
+        connection.execute(f"CREATE INDEX of_both ON stock ({keys})")
+        connection.execute("CREATE INDEX of_shop ON stock (shop)")
+        # A pass over the stock of the shop for each order takes more than 9,000,000 steps.
+        ticks = count()
+        connection.set_progress_handler(lambda: next(ticks) > 500, 1000)
+        rows = connection.execute(emitted["sql"]).fetchall()
+    assert sorted(rows) == [(n, n) for n in range(1500)], emitted["sql"]
+
+
+def test_a_text_beside_an_or_and_a_list_compares_with_a_number_by_its_bytes(
+    tmp_path: Path,
+) -> None:
+    """A CAST gives the collation of its column, which an INTEGER can have too, and a COALESCE none."""
+    on = (
+        "orders.wanted == Text(stock.id) and stock.shop in (1, 2)"
+        " and (stock.amount == orders.amount or stock.shop == 2)"
+    )
+    body = f"query result:\n    from orders\n    left join stock on {on}\n"
+    body += "    select first = orders.id, second = stock.id\n"
+    header = sqlite.WANTED_HEADER.replace("Int | None", "Text | None")
+    sources = (sqlite.wanted_source(name, "Text") for name in ("orders", "stock"))
+    status, emitted = emit(tmp_path, body, sqlite.contract(*sources), header)
+    assert status == "VERIFIED", emitted
+    with closing(sqlite3.connect(":memory:")) as connection:
+        for name in ("orders", "stock"):
+            connection.execute(
+                f"CREATE TABLE {name}"
+                " (id INTEGER COLLATE RTRIM, amount TEXT, wanted TEXT, shop INTEGER)"
+            )
+        connection.execute(
+            "INSERT INTO orders VALUES (1, 'a', '3 ', 1), (2, 'a', '3', 1)"
+        )
+        connection.execute("INSERT INTO stock VALUES (3, 'a', NULL, 1)")
+        rows = connection.execute(emitted["sql"]).fetchall()
+    assert sorted(rows) == [(1, None), (2, 3)], emitted["sql"]
+
+
+@pytest.mark.parametrize("last", ("", " and stock.shop in (1, 2)"))
+def test_an_or_compares_two_columns_of_a_view_that_are_one_by_their_bytes(
+    tmp_path: Path, last: str
+) -> None:
+    """Nor does it match a `None`, by which SQLite would find rows in a list beside another one."""
+    on = f"(orders.wanted == stock.amount or orders.amount == stock.wanted){last}"
+    body = f"query result:\n    from orders\n    left join stock on {on}\n"
+    body += "    select first = orders.id, second = stock.id\n"
+    header = sqlite.WANTED_HEADER.replace("Int | None", "Text | None")
+    sources = (sqlite.wanted_source(name, "Text") for name in ("orders", "stock"))
+    status, emitted = emit(tmp_path, body, sqlite.contract(*sources), header)
+    assert status == "VERIFIED", emitted
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(
+            "CREATE TABLE orders (id INT, amount TEXT, wanted TEXT, shop INT);"
+            "CREATE TABLE kept (id INT, label TEXT COLLATE NOCASE, shop INT);"
+            "CREATE VIEW stock AS SELECT id, label AS amount, label AS wanted, shop FROM kept;"
+            "CREATE INDEX labels ON kept (label, shop);"
+            "INSERT INTO orders VALUES (1, 'q', 'q', 1), (2, NULL, NULL, 1), (3, 'a', 'b', 1);"
+            "INSERT INTO kept VALUES (1, NULL, 2), (2, 'A', 1), (3, 'b', 2), (4, 'a', 1);"
+        )
+        rows = connection.execute(emitted["sql"]).fetchall()
+    assert sorted(rows, key=repr) == [(1, None), (2, None), (3, 3), (3, 4)]
+
+
+@pytest.mark.parametrize(
+    "form",
+    (
+        't == "k9" or n == 5',
+        '(t == "k9" or n == 5) and day > "2000-01-05"',
+        "groups",
+        "an inner join",
+        "a left join",
+        "any",
+    ),
+)
+def test_an_or_compares_a_text_whose_collation_the_connection_lacks(
+    tmp_path: Path, form: str
+) -> None:
+    """The SQL names BINARY, so SQLite asks for no other, but for a text of the right side of a
+    LEFT JOIN, which only the other side compares by its bytes."""
+    clauses, rows = EITHER[form]
+    sql = _ride_sql(tmp_path, clauses)
+    with closing(sqlite3.connect(tmp_path / "rides.db")) as connection:
+        connection.create_collation("own", lambda a, b: (a > b) - (a < b))
+        _fill(connection, 40, "own", " COLLATE BINARY")
+        connection.commit()
+    with closing(sqlite3.connect(tmp_path / "rides.db")) as connection:
+        if form == "a left join":
+            with pytest.raises(sqlite3.OperationalError, match="collation sequence"):
+                connection.execute(sql)
+            return
+        found = connection.execute(sql).fetchall()
+    assert Counter(found) == Counter(rows(*_rides(40).values()))
+
+
+# The clauses and their rows.
+BESIDE_AN_OR: dict[str, tuple[str, Rows]] = {
+    # SQLite derives no other `==` from one that shows a COLLATE.
+    "a day of three inputs": (
+        "rides\n    cross join legs\n    cross join stops\n"
+        "    where rides.day == stops.day and legs.day == stops.day"
+        ' and stops.day == "2000-01-05" and (stops.t == "k4" or stops.n > 3)\n'
+        "    select a = rides.id, b = stops.id, c = legs.id",
+        lambda rides, stops, legs: product(
+            (ride.id for ride in rides if ride.day == "2000-01-05"),
+            (stop.id for stop in stops if stop.day == "2000-01-05"),
+            (leg.id for leg in legs if leg.day == "2000-01-05"),
+        ),
+    ),
+    "a text on the left of a join": (
+        "rides\n    inner join stops on rides.t == stops.t\n"
+        f'    where rides.day == "2000-01-05" or rides.n == 5{PAIR}',
+        lambda rides, stops, legs: [
+            pair
+            for pair in _left(
+                [ride for ride in rides if ride.day == "2000-01-05" or ride.n == 5],
+                stops,
+                _same,
+            )
+            if pair[1]
+        ],
+    ),
+    "a text on the left of a left join": (
+        "rides\n    left join stops on rides.t == stops.t\n"
+        f'    where rides.day == "2000-01-05" or rides.n == 5{PAIR}',
+        lambda rides, stops, legs: _left(
+            [ride for ride in rides if ride.day == "2000-01-05" or ride.n == 5],
+            stops,
+            _same,
+        ),
+    ),
+    "a range between two inputs": (
+        "rides\n    inner join stops on rides.day <= stops.day <= rides.day\n"
+        f'    where rides.t == "k9" or rides.n == 5{PAIR}',
+        lambda rides, stops, legs: [
+            (ride.id, stop.id)
+            for ride in rides
+            if _k9(ride)
+            for stop in stops
+            if ride.day == stop.day
+        ],
+    ),
+    "a computed text in a table": (
+        f"rides\n    where lower(t) in few and n > 5 or n == 5\n    select id{FEW}",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if _lower(ride) in _few(stops) and ride.n > 5 or ride.n == 5
+        ],
+    ),
+    "a computed text not in a table": (
+        "rides\n    where trim(t) not in few and n > 9 or n == 5\n    select id"
+        "\n\ntable few:\n    from stops\n    where 0 < id < 9\n    select t",
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if ride.t is not None
+            and ride.t.strip(" ") not in {stop.t for stop in stops[:8]}
+            and ride.n > 9
+            or ride.n == 5
+        ],
+    ),
+    "a constant in a table": (
+        f'rides\n    where "K0" in few and n > 38 or t == "k9"\n    select id{FEW}',
+        lambda rides, stops, legs: [
+            (ride.id,)
+            for ride in rides
+            if "K0" in _few(stops) and ride.n > 38 or ride.t == "k9"
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("form", "lacks"),
+    [
+        (form, lacks)
+        for form, (clauses, _rows) in BESIDE_AN_OR.items()
+        for lacks in (False, True)
+        # SQLite asks for the collation of each text that a relation passes on.
+        if not (lacks and "table few" in clauses)
+    ],
+)
+def test_a_comparison_beside_an_or_compares_by_bytes_and_asks_for_no_collation(
+    tmp_path: Path, form: str, lacks: bool
+) -> None:
+    clauses, rows = BESIDE_AN_OR[form]
+    sql = _ride_sql(tmp_path, clauses)
+    if not lacks:
+        _judge_rides(sql, rows)
+        return
+    with closing(sqlite3.connect(tmp_path / "rides.db")) as connection:
+        connection.create_collation("own", lambda a, b: (a > b) - (a < b))
+        _fill(connection, 40, "own", " COLLATE BINARY")
+        connection.commit()
+    with closing(sqlite3.connect(tmp_path / "rides.db")) as connection:
+        found = connection.execute(sql).fetchall()
+    assert Counter(found) == Counter(rows(*_rides(40).values()))
+
+
+# The tests of two inputs with a constant beside one of the keys, and the first side of each `==`.
+KEYS = {
+    "stops first": "stops.t == rides.t and stops.day == rides.day",
+    "rides first": "rides.t == stops.t and rides.day == stops.day",
+}
+
+
+@pytest.mark.parametrize("either", ("", ' and (stops.n > 3 or stops.t == "K1")'))
+@pytest.mark.parametrize("keys", KEYS)
+@pytest.mark.parametrize("constant", ("rides", "stops"))
+def test_a_constant_beside_one_of_two_join_keys_leaves_the_other_its_index(
+    tmp_path: Path, constant: str, keys: str, either: str
+) -> None:
+    """Three of four rows have the constant, and four rows of each table a day. Without the counts of
+    ANALYZE SQLite 3.53.2 takes the index of the text where it counts the constant twice."""
+    test = f'{constant}.t == "k1"{either}'
+    clauses = f"rides\n    inner join stops on {KEYS[keys]}\n    where {test}{PAIR}"
+    _grows_with_the_rows(_ride_sql(tmp_path, clauses))
+
+
+@pytest.mark.parametrize("keys", KEYS)
+@pytest.mark.parametrize(
+    "form",
+    (
+        'cross join stops\n    where {} and rides.t == "k1" and stops.t == "k1"' + PAIR,
+        'where t == "k1" and not any({} and stops.t == "k1" for stops in stops)\n'
+        "    select id",
+        'where t == "k1"\n'
+        '    select id, b = any({} and stops.t == "k1" for stops in stops)',
+    ),
+    ids=("both keys", "not any", "an output"),
+)
+def test_a_constant_on_both_inputs_leaves_the_other_key_its_index(
+    tmp_path: Path, form: str, keys: str
+) -> None:
+    _grows_with_the_rows(_ride_sql(tmp_path, f"rides\n    {form.format(KEYS[keys])}"))
+
+
+def test_a_check_in_an_output_leaves_a_constant_of_the_query_its_index(
+    tmp_path: Path,
+) -> None:
+    """SQLite carries no constant from the `where` into the output, so the check cannot fail by it."""
+    late = "any(v.day + days(1) > rides.day and v.id == rides.id for v in legs)"
+    clauses = (
+        "rides\n    cross join stops\n    where stops.day == rides.day"
+        ' and stops.day == "2000-01-05"\n'
+        f"    select a = rides.id, b = stops.id, late = {late}"
+    )
+    _grows_with_the_rows(_ride_sql(tmp_path, clauses))
+
+
+def _grows_with_the_rows(sql: str) -> None:
+    """Whether four times as many rows cost `sql` about four times the work."""
+    work = []
+    for size in (400, 1600):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            _fill(connection, size, "BINARY", "")
+            for name in ("rides", "stops"):
+                connection.execute(f"UPDATE {name} SET t = 'k1' WHERE id % 4")
+            ticks = count()
+            connection.set_progress_handler(lambda: next(ticks) < 0, 100)
+            connection.execute(sql).fetchall()
+        work.append(next(ticks))
+    assert work[1] < 7 * work[0] + 100, (work, sql)
+
+
+def test_an_or_of_an_any_reads_no_column_of_the_query_around_it(tmp_path: Path) -> None:
+    """A name that `stops` lacks is an error, though the `rides` around it have it."""
+    sql = _ride_sql(tmp_path, EITHER["any"][0])
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _fill(connection, 40, "BINARY", None)
+        connection.execute("ALTER TABLE stops RENAME COLUMN n TO other")
+        with pytest.raises(sqlite3.OperationalError, match=r"no such column: s1\.n"):
+            connection.execute(sql).fetchall()
+
+
+# A constant of each type, and the value that the tables hold.
+CONSTANTS = {
+    "t": ('"k9"', "k9"),
+    "day": ('"2000-01-10"', "2000-01-10"),
+    "at": ('"2000-01-10 01:00:00"', "2000-01-10 01:00:00.000000"),
+    "ins": ('instant("2000-01-10 01:00:00", "UTC")', "2000-01-10 01:00:00.000000"),
+}
+# The second input, the clauses, and the rows by the ids of the rides and of the stops with the value.
+REACHED: dict[str, tuple[str, str, Callable[[list[int], list[int]], Any]]] = {
+    "rows": ("stops", f"cross join stops\n    where {{test}}{PAIR}", product),
+    "order by": (
+        "stops",
+        f"cross join stops\n    where {{test}}{PAIR}\n    order by a, b",
+        product,
+    ),
+    "count": (
+        "stops",
+        "cross join stops\n    where {test}\n    select c = count()",
+        lambda rides, stops: [(len(rides) * len(stops),)],
+    ),
+    "groups": (
+        "totals",
+        "cross join totals\n    where {test}\n    select a = rides.id, b = totals.c\n\n"
+        "table totals:\n    from stops\n    group by {field}\n"
+        "    select {field}, c = count()",
+        lambda rides, stops: [(ride, len(stops)) for ride in rides],
+    ),
+    "any": (
+        "s",
+        "where any({test} for s in stops)\n    select id",
+        lambda rides, stops: [(ride,) for ride in rides],
+    ),
+}
+
+
+@pytest.mark.parametrize("first", (False, True))
+@pytest.mark.parametrize("reader", REACHED)
+@pytest.mark.parametrize("field", CONSTANTS)
+def test_a_constant_beside_a_joined_text_or_time_finds_the_rows_of_both(
+    tmp_path: Path, field: str, reader: str, first: bool
+) -> None:
+    """SQLite 3.53.2 carries none to the other input from an `=` with the COLLATE before it."""
+    value, stored = CONSTANTS[field]
+    other, clauses, rows = REACHED[reader]
+    column = f"{other}.{field}"
+    constant = f"{value} == {column}" if first else f"{column} == {value}"
+    test = f"{column} == rides.{field} and {constant}"
+    sql = _ride_sql(tmp_path, f"rides\n    {clauses.format(test=test, field=field)}")
+
+    def ids(table: Rides) -> list[int]:
+        return [row.id for row in table if getattr(row, field) == stored]
+
+    _judge_rides(
+        sql,
+        lambda rides, stops, legs: rows(ids(rides), ids(stops)),
+        ordered="order by" in clauses,
+    )
+    for plan, work in _ride_plans(sql):
+        assert not any(step.startswith("SCAN ") for step in plan), plan
+        assert work[1] <= work[0] + 1, (work, plan)
+
+
+def test_a_constant_beside_a_computed_key_loses_no_row_by_two_indexes(
+    tmp_path: Path,
+) -> None:
+    """SQLite writes the `==` into both branches of the `or`, but no test in which it sees a subquery,
+    and it sees none behind a COLLATE."""
+    clauses = (
+        "rides\n    cross join marked\n    where marked.mark == rides.t"
+        ' and marked.mark == "k9" and (marked.n == 40 or marked.id == 9)\n'
+        "    select a = rides.id, b = marked.id\n\n"
+        "table marked:\n    from stops\n"
+        '    select id, n, mark = "k9" if any(l.t == stops.t for l in legs) else "K9"'
+    )
+    sql = _ride_sql(tmp_path, clauses)
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _fill(connection, 40, "BINARY", None)
+        for index in ("n", "n, t"):
+            connection.execute(f"CREATE INDEX [{index}] ON stops ({index})")
+            rows = connection.execute(sql).fetchall()
+            assert sorted(rows) == [(36, 9), (36, 37)], (index, sql)
+
+
+def test_an_or_past_the_limit_with_its_subqueries_has_the_plain_text(
+    tmp_path: Path,
+) -> None:
+    body = (
+        'query result:\n    from events\n    where t == "a" or k == 1\n    select id\n'
+    )
+    plain = (
+        "SELECT `s0`.`id` AS `id` FROM `main`.`events` AS `s0`"
+        " WHERE (`s0`.`t` COLLATE BINARY = 'a') OR (`s0`.`k` = 1)"
+    )
+
+    def emitted(limit: int | None) -> tuple[str, dict[str, Any]]:
+        contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+        if limit is not None:
+            entry = sqlite.statement("resource_limits", {"sql_bytes": limit})
+            contract["environment"].append(entry)
+        return emit(tmp_path / str(limit), body, contract, CIVIL_HEADER)
+
+    whole = emitted(None)[1]["sql"]
+    assert re.search(INPUT, whole), whole
+    for limit, sql in (
+        (len(whole), whole),
+        (len(whole) - 1, plain),
+        (len(plain), plain),
+    ):
+        status, document = emitted(limit)
+        assert (status, document["sql"]) == ("VERIFIED", sql), document
+    status, document = emitted(len(plain) - 1)
+    assert status == "BLOCKED"
+    assert details(document) == [("PIE-B1007", "sql_byte_limit_exceeded")]
+
+
+OVERFLOWS = "({}id - 4) * 9223372036854775807 < 1"
+CHECK = OVERFLOWS.format("one.")
+LOOKUP = "other.x == one.x and other.x == {value}"
+ANY = "any(e.x == one.x and e.x == other.x and e.x == {value} for e in events)"
+BIG = "select id, d, t, big = (id - 4) * 9223372036854775807"
+WIDE = "(one.x >= {low} or one.k == 1) and (other.x >= {low} or other.k == 1)"
+IN_AN_ANY = f"any(e.id == one.id and {OVERFLOWS.format('e.')} for e in events)"
+
+
+@pytest.mark.parametrize("field", ("d", "t"))
+@pytest.mark.parametrize(
+    ("clauses", "one", "earlier"),
+    [
+        (f"where {LOOKUP}", None, None),
+        (f"where {CHECK} and {LOOKUP}", None, True),
+        (f"where {LOOKUP.replace(' and ', f' and {CHECK} and ')}", None, True),
+        (f"where {CHECK} and {ANY}", None, True),
+        (f"where {LOOKUP}", f"where {OVERFLOWS.format('')}\n    select id, d, t", True),
+        (f"where one.big < 1 and {LOOKUP}", BIG, True),
+        (f"where {LOOKUP} and {CHECK}", None, False),
+        (f"where {ANY} and {CHECK}", None, False),
+        (f"where {LOOKUP} and one.big < 1", BIG, False),
+        # SQLite runs the parts of a `where` before those of an `on`.
+        (
+            f"let e = events\n    inner join e on {CHECK} and e.id == one.id\n"
+            f"    where {LOOKUP}",
+            None,
+            False,
+        ),
+        # An `or` gives both columns the collation, so that no equality needs it.
+        (
+            f"where {LOOKUP.replace(' and ', f' and {CHECK} and ')} and {WIDE}",
+            None,
+            True,
+        ),
+        (f"where {LOOKUP} and {CHECK} and {WIDE}", None, False),
+        (
+            f"where {LOOKUP.replace(' and ', f' and {IN_AN_ANY} and ')}",
+            None,
+            True,
+        ),
+        (
+            f"where {LOOKUP} and {WIDE}",
+            f"where {OVERFLOWS.format('')}\n    select id, k, d, t",
+            True,
+        ),
+    ],
+    ids=(
+        "none",
+        "before",
+        "between",
+        "before_any",
+        "in_a_table",
+        "in_its_column",
+        "behind",
+        "behind_any",
+        "behind_in_a_column",
+        "in_an_on",
+        "between_beside_an_or",
+        "behind_beside_an_or",
+        "in_an_any",
+        "in_a_table_beside_an_or",
+    ),
+)
+def test_a_constant_lookup_never_skips_an_earlier_check(
+    tmp_path: Path, field: str, clauses: str, one: str | None, earlier: bool | None
+) -> None:
+    """Finding the rows of `one` by the constant would skip the one that overflows."""
+    value, low = {"d": ("2000-03-05", "1999-01-01"), "t": ("k", "a")}[field]
+    first = "few" if one else "events"
+    clauses = clauses.replace("one.", f"{first}.").replace(".x", f".{field}")
+    clauses = clauses.format(value=json.dumps(value), low=json.dumps(low))
+    body = (
+        f"query result:\n    from {first}\n    let other = events\n    cross join other\n"
+        f"    {clauses}\n    select a = {first}.id, b = other.id\n"
+    )
+    if one:
+        body += f"\ntable few:\n    from events\n    {one}\n"
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    status, document = emit(tmp_path, body, contract, CIVIL_HEADER)
+    assert status == "VERIFIED", document
+    sql = document["sql"]
+    # Only so does the constant of `other` find no row of `one`.
+    assert (f"`{field}` COLLATE BINARY = '{value}'" in sql) is bool(earlier), sql
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _looked_up(connection)
+        if not earlier:
+            rows = product((4, 5) if earlier is None else (4,), (4, 5))
+            assert sorted(connection.execute(sql)) == list(rows)
+        elif sqlite3.sqlite_version == sqlite.QUALIFIED_SQLITE_BUILD.release:
+            with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+                connection.execute(sql).fetchall()
+
+
+def _looked_up(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE events(id INTEGER PRIMARY KEY, k INTEGER,"
+        " d DATE COLLATE NOCASE, ts TEXT, t TEXT COLLATE NOCASE)"
+    )
+    connection.execute("CREATE INDEX by_date ON events(d COLLATE BINARY)")
+    connection.execute("CREATE INDEX by_text ON events(t COLLATE BINARY)")
+    connection.executemany(
+        "INSERT INTO events(id, d, t) VALUES (?, ?, ?)",
+        [
+            (1, "2000-03-04", "K"),
+            (2, None, None),
+            (4, "2000-03-05", "k"),
+            (5, "2000-03-05", "k"),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "test", ("in kept", "== scalar one.v", 'in ("k", scalar one.v)')
+)
+def test_a_lookup_by_the_rows_of_a_relation_never_skips_an_earlier_check(
+    tmp_path: Path, test: str
+) -> None:
+    """Such a value finds rows as a constant does."""
+    wide = '(events.t >= "a" or events.k == 1) and (other.t >= "a" or other.k == 1)'
+    body = (
+        "query result:\n    from events\n    let other = events\n    cross join other\n"
+        f"    where other.t == events.t and {OVERFLOWS.format('events.')}"
+        f" and other.t {test} and {wide}\n    select a = events.id, b = other.id\n\n"
+        "table kept:\n    from events\n    where id == 4\n    select t\n\n"
+        "query one:\n    from events\n    where id == 4\n    select v = first(t, order by id)\n"
+    )
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    status, document = emit(tmp_path, body, contract, CIVIL_HEADER)
+    assert status == "VERIFIED", document
+    with closing(sqlite3.connect(":memory:")) as connection:
+        _looked_up(connection)
+        if sqlite3.sqlite_version == sqlite.QUALIFIED_SQLITE_BUILD.release:
+            with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+                connection.execute(document["sql"]).fetchall()
+
+
+LAST_DAY = 'any(e.d == "9999-12-31" and e.d + days(1) > {} for e in events)'
+
+
+@pytest.mark.parametrize(
+    ("clauses", "rows"),
+    (
+        ('where d == "9999-12-31" and d + days(1) > "2000-01-01"\n    select id', []),
+        (
+            "let other = events\n    cross join other\n    where other.d == events.d"
+            ' and other.d == "9999-12-31" and other.d + days(1) > "2000-01-01"\n'
+            "    select events.id",
+            [],
+        ),
+        (f"select id, b = {LAST_DAY.format('events.d')}", [(1, 0)]),
+        (
+            f"let b = {LAST_DAY.format('events.d')}\n    where b or id == 1\n    select id",
+            [(1,)],
+        ),
+        (
+            f"select id, b = any(o.id == events.id and {LAST_DAY.format('o.d')}"
+            " for o in events)",
+            [(1, 0)],
+        ),
+        (
+            f"let b = {LAST_DAY.format('events.d')}\n    group by b\n"
+            "    select b, n = count()",
+            [(0, 1)],
+        ),
+    ),
+    ids=("alone", "joined", "an_output", "a_let", "an_any_in_an_any", "a_key"),
+)
+def test_a_constant_runs_no_check_of_its_column_before_a_row(
+    tmp_path: Path, clauses: str, rows: list[tuple[int, ...]]
+) -> None:
+    """SQLite writes a constant beside a bare column into each test of the column, and runs one that
+    then reads no other before any row."""
+    body = f"query result:\n    from events\n    {clauses}\n"
+    contract = sqlite.contract(sqlite.source_entry("events", CIVIL_FIELDS))
+    status, document = emit(tmp_path, body, contract, CIVIL_HEADER)
+    assert status == "VERIFIED", document
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY, k INTEGER, d TEXT, ts TEXT, t TEXT)"
+        )
+        connection.execute("INSERT INTO events(id, d) VALUES (1, '2000-01-01')")
+        assert connection.execute(document["sql"]).fetchall() == rows
+
+
+@pytest.mark.parametrize("name", ("true", "False"))
+def test_an_or_reads_a_column_whose_name_sqlite_changes_in_a_subquery(
+    tmp_path: Path, name: str
+) -> None:
+    entry = sqlite.source_entry("events", CIVIL_FIELDS)
+    [field] = [field for field in entry["fields"] if field["name"] == "t"]
+    field["column"] = name
+    body = (
+        'query result:\n    from events\n    where t == "a" or k == 1\n    select id\n'
+    )
+    status, document = emit(tmp_path, body, sqlite.contract(entry), CIVIL_HEADER)
+    assert status == "VERIFIED", document
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE events(id INTEGER PRIMARY KEY, k INTEGER, d TEXT, ts TEXT,"
+            f' "{name}" TEXT COLLATE NOCASE)'
+        )
+        connection.execute("INSERT INTO events(id, k) VALUES (1, 1), (2, 2)")
+        connection.execute(f'INSERT INTO events(id, "{name}") VALUES (3, ?)', ("a",))
+        connection.execute(f'INSERT INTO events(id, "{name}") VALUES (4, ?)', ("A",))
+        assert sorted(connection.execute(document["sql"])) == [(1,), (3,)]
 
 
 @pytest.mark.parametrize("same_first", (True, False))
@@ -4501,6 +6228,65 @@ def test_a_relation_that_two_reads_share_keeps_the_order_of_all_its_rows(
     sqlite.grows_as_the_rows(sql)
 
 
+@pytest.mark.parametrize("name", sqlite.UNION_CASES)
+def test_a_full_join_beside_a_union_all_keeps_its_rows(
+    tmp_path: Path, name: str
+) -> None:
+    """SQLite copies a SELECT for each operand of a `union all` that it joins, and the copies lose
+    the rows that a FULL JOIN behind an INNER one keeps."""
+    result, stored, expected = sqlite.UNION_CASES[name]
+    sql = _shop_sql(tmp_path, sqlite.shop_body(result, ()) + sqlite.UNION_QUERIES)
+    sqlite.judge_union(sql, stored, expected)
+
+
+@pytest.mark.parametrize("kind", ["inner", "left"])
+def test_a_full_join_behind_an_asof_join_beside_a_union_all_keeps_its_rows(
+    tmp_path: Path, kind: str
+) -> None:
+    """The SQL of an asof JOIN is an INNER JOIN with an `on`, of the `asof left join` too."""
+    entries = (sqlite.source_entry(*table) for table in sqlite.TAG_TABLES.items())
+    body = sqlite.TAG_QUERIES.format(kind)
+    status, document = emit(
+        tmp_path, body, sqlite.contract(*entries), sqlite.TAG_HEADER
+    )
+    assert status == "VERIFIED", document
+    sqlite.judge_tags(document["sql"])
+
+
+@pytest.mark.parametrize("name", sqlite.MARKED_CASES)
+def test_a_relation_joined_before_a_full_join_keeps_its_filter(
+    tmp_path: Path, name: str
+) -> None:
+    """SQLite writes the relation into the JOIN, and an outer JOIN below takes its filter and its
+    calculations where a test makes the FULL JOIN a LEFT one."""
+    result, (kept, _), expected = sqlite.MARKED_CASES[name]
+    sql = _shop_sql(tmp_path, sqlite.shop_body(result, ()) + sqlite.MARKED_QUERIES)
+    sqlite.judge_marked(sql, kept, expected, name in sqlite.MARKED_ONCE)
+
+
+@pytest.mark.parametrize("name", sqlite.MARKED_LOOKUPS)
+def test_a_query_for_one_row_of_a_relation_joined_before_a_full_join_finds_it(
+    tmp_path: Path, name: str
+) -> None:
+    body = sqlite.shop_body(sqlite.MARKED_LOOKUPS[name], ())
+    sqlite.judge_marked_lookup(_shop_sql(tmp_path, body + sqlite.MARKED_QUERIES))
+
+
+def test_a_relation_of_so_many_joins_before_a_full_join_is_computed_once(
+    tmp_path: Path,
+) -> None:
+    body = sqlite.shop_body(sqlite.MARKED_WIDE, ()) + sqlite.MARKED_QUERIES
+    sqlite.judge_marked(_shop_sql(tmp_path, body), 1, [(2,), (3,)], once=True)
+
+
+def test_a_distinct_over_such_a_join_needs_no_row_more(tmp_path: Path) -> None:
+    """SQLite writes no relation into a DISTINCT with a FULL JOIN."""
+    *joins, _ = sqlite.MARKED_CASES["a filter"][0]
+    result = (*joins, "select distinct dear.cat")
+    sql = _shop_sql(tmp_path, sqlite.shop_body(result, ()) + sqlite.MARKED_QUERIES)
+    sqlite.judge_marked(sql, 0, [(9,)])
+
+
 TOTALS = "inner join totals on totals.cust == sales.cust"
 RETURNED = "inner join refunds on refunds.cust == sales.cust"
 OF_TOTALS = "select a = sales.id, b = totals.last"
@@ -5094,6 +6880,40 @@ query items:
     assert _groups(sql, [(1, 1, None, 1, 0.0), (2, 2, "b", 1, 0.0)]) == rows
 
 
+def test_a_page_reads_a_table_with_a_limit_in_the_order_of_the_table(
+    tmp_path: Path,
+) -> None:
+    """SQLite takes the rows as they come only where both orders have the same words."""
+    body = """query result:
+    from newest
+    where amount > 1
+    select id, amount
+    order by id
+    limit 3
+
+table newest:
+    from orders
+    select id, amount
+    order by id
+    limit 100
+"""
+    status, result = emit(tmp_path, body)
+    assert status == "VERIFIED", details(result)
+    sql = result["sql"]
+    assert sql.count(" ASC NULLS LAST LIMIT") == 2, sql
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INTEGER)"
+        )
+        connection.executemany(
+            "INSERT INTO orders VALUES (?, ?)", ((n, n) for n in range(200))
+        )
+        plan = [step[3] for step in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        rows = connection.execute(sql).fetchall()
+    assert not any("ORDER BY" in step for step in plan), plan
+    assert rows == [(2, 2), (3, 3), (4, 4)]
+
+
 @pytest.mark.parametrize(
     ("join", "where", "order", "rows"),
     [
@@ -5269,10 +7089,10 @@ def test_a_distinct_in_order_keeps_the_rows_with_none(
 
 @pytest.mark.parametrize(
     ("body", "filled", "expected"),
-    [*sqlite.LISTED_JOINS, sqlite.LISTED_FULL_JOIN],
+    [*sqlite.LISTED_JOINS, *sqlite.LISTED_IN_PROJECTS],
 )
 def test_an_outer_join_with_a_list_matches_no_none(
-    tmp_path: Path, body: str, filled: bool, expected: list[tuple[Any, ...]]
+    tmp_path: Path, body: str, filled: int, expected: list[tuple[Any, ...]]
 ) -> None:
     """SQLite 3.53.1 goes on with the list after the row of an order that wants `None`."""
     document = sqlite.contract(*map(sqlite.wanted_source, ("orders", "stock")))
@@ -5281,12 +7101,235 @@ def test_an_outer_join_with_a_list_matches_no_none(
     sqlite.judge_listed(emitted["sql"], filled, expected)
 
 
-@pytest.mark.parametrize("kind", ("Text", "Bytes"))
-def test_an_outer_join_with_a_list_matches_an_empty_value_alone(
+@pytest.mark.parametrize("kind", ("right", "full"))
+def test_a_constant_of_a_table_behind_an_or_leaves_a_join_its_index(
     tmp_path: Path, kind: str
 ) -> None:
+    document = sqlite.contract(*map(sqlite.wanted_source, ("orders", "stock")))
+    body = sqlite.CONSTANT_OUTPUT.replace("{kind}", kind)
+    tables, name, query = body.partition("query result")
+    header = f"{sqlite.WANTED_HEADER}\n{tables}"
+    status, emitted = emit(tmp_path, name + query, document, header)
+    assert status == "VERIFIED", emitted
+    sqlite.judge_constant_output(emitted["sql"])
+
+
+@pytest.mark.parametrize("kind", ("right", "full"))
+@pytest.mark.parametrize("form", (*sqlite.FORGETFUL, "where by a parameter"))
+def test_a_right_or_full_join_behind_an_or_knows_its_partners(
+    tmp_path: Path, form: str, kind: str
+) -> None:
+    """SQLite copies such a test into each branch of the `or`, where it leaves out the partners."""
+    if form == "where by a parameter":
+        body, expected = sqlite.FORGETFUL["where"]
+        body = body.replace("orders.shop is None", "same_value(orders.shop, p)")
+        body = body.replace("result:", "result(p: Int | None):")
+    else:
+        body, expected = sqlite.FORGETFUL[form]
+    document = sqlite.contract(*map(sqlite.wanted_source, ("orders", "stock")))
+    tables, name, query = body.replace("{kind}", kind).partition("query result")
+    header = f"{sqlite.WANTED_HEADER}\n{tables}"
+    status, emitted = emit(tmp_path, name + query, document, header)
+    assert status == "VERIFIED", emitted
+    needed = (form, kind) != ("or with a field that is never None", "full")
+    sqlite.judge_forgetful(emitted["sql"], expected, needed)
+
+
+def _called_sql(tmp_path: Path, body: str) -> str:
+    """The SQL of the last query of `body` over the tables of `sqlite.CALLED`."""
+    entries = [
+        sqlite.source_entry(table, sqlite.CALLED_FIELDS)
+        for table in sqlite.CALLED_TABLES
+    ]
+    if "source days" in body:
+        entries.append(sqlite.source_entry("days", (("born", "Date", True),)))
+    tables, name, query = body.partition("query result")
+    header = f"{sqlite.CALLED_HEADER}\n{tables}"
+    status, emitted = emit(tmp_path, name + query, sqlite.contract(*entries), header)
+    assert status == "VERIFIED", emitted
+    return emitted["sql"]
+
+
+@pytest.mark.parametrize("case", sqlite.CALLED_IN_PROJECTS)
+def test_an_index_on_a_call_over_the_column_of_a_constant_loses_no_row(
+    tmp_path: Path, case: str
+) -> None:
+    """SQLite 3.53.2 writes the constant into the call, and reads that from the index too early."""
+    expression, body = sqlite.CALLED_IN_PROJECTS[case]
+    given = {"a parameter": ("X",), "a parameter, by a number": (5,)}.get(case, ())
+    sqlite.judge_called(_called_sql(tmp_path, body), expression, given)
+
+
+@pytest.mark.parametrize("case", sqlite.CARRIED_IN_PROJECTS)
+def test_a_constant_beside_plain_tests_alone_keeps_its_plain_form(
+    tmp_path: Path, case: str
+) -> None:
+    sql = _called_sql(tmp_path, sqlite.CARRIED_IN_PROJECTS[case])
+    assert not sqlite.holds_apart(sql), sql
+
+
+@pytest.mark.parametrize("case", sqlite.APART_IN_PROJECTS)
+def test_a_constant_beside_any_calculation_with_its_column_stands_apart(
+    tmp_path: Path, case: str
+) -> None:
+    sql = _called_sql(tmp_path, sqlite.APART_IN_PROJECTS[case])
+    assert sqlite.holds_apart(sql), sql
+
+
+@pytest.mark.parametrize("storage", ["integer", "text", "real"])
+@pytest.mark.parametrize(
+    "call", ("shown.price * 2 == orders.price", "shown.price / orders.qty > 1.00")
+)
+def test_a_constant_beside_a_calculation_of_decimals_stands_apart(
+    tmp_path: Path, storage: str, call: str
+) -> None:
+    header = (
+        f"{sqlite.MONEY_HEADER}\ntable shown:\n    from orders\n    select id, price\n"
+    )
+    body = (
+        "query result:\n    from orders\n    cross join shown\n"
+        f"    where shown.price == 1.50 and {call}\n"
+        "    select a = orders.id, b = shown.id\n"
+    )
+    status, emitted = emit(tmp_path, body, sqlite.money_contract(storage), header)
+    assert status == "VERIFIED", emitted
+    assert sqlite.holds_apart(emitted["sql"]), emitted["sql"]
+
+
+def test_a_constant_beside_a_joined_column_still_finds_the_rows_of_both(
+    tmp_path: Path,
+) -> None:
+    sqlite.judge_carried(_called_sql(tmp_path, sqlite.CARRIED["a join by the column"]))
+
+
+def test_a_constant_beside_a_joined_day_reaches_two_tables_with_groups(
+    tmp_path: Path,
+) -> None:
+    """The SQL has a `+` before a day of such a table, but no index holds that."""
+    sql = _called_sql(
+        tmp_path,
+        "table firsts:\n    from guests\n    group by born\n    select born, n = count()\n\n"
+        "table seconds:\n    from staff\n    group by born\n    select born, n = count()\n\n"
+        "query result:\n    from firsts\n    inner join seconds on seconds.born == firsts.born\n"
+        '    where firsts.born == "2000-03-05"\n    select a = firsts.n, b = seconds.n\n',
+    )
+    with closing(sqlite3.connect(":memory:")) as connection:
+        sqlite.add_people(connection)
+        for table in ("guests", "staff"):
+            connection.execute(f"CREATE INDEX {table}_born ON {table} (born)")
+        plan = [row[3] for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    assert sum("(born=?)" in step for step in plan) == 2, plan
+
+
+@pytest.mark.parametrize("last", ("stock.id in (3,)", "stock.id == 3"))
+def test_a_none_after_an_outer_join_with_a_list_stays_one(
+    tmp_path: Path, last: str
+) -> None:
+    """No later query takes the value for a `None` that the `on` had no need of."""
+    body = (
+        "query result:\n    from joined\n    select first = id, second = amount == wanted\n\n"
+        "table joined:\n    from orders\n    left join stock on stock.shop in (1, 2)"
+        f" and stock.id == orders.id + 1 and {last}\n"
+        "    select distinct id = orders.id, amount = orders.amount,"
+        " wanted = orders.wanted, other = stock.id\n"
+    )
+    document = sqlite.contract(*map(sqlite.wanted_source, ("orders", "stock")))
+    status, emitted = emit(tmp_path, body, document, sqlite.WANTED_HEADER)
+    assert status == "VERIFIED", emitted
+    with closing(sqlite3.connect(":memory:")) as connection:
+        for table in ("orders", "stock"):
+            connection.execute(
+                f"CREATE TABLE {table} (id INTEGER, amount INTEGER, wanted INTEGER, shop INTEGER)"
+            )
+            connection.executemany(
+                f"INSERT INTO {table} VALUES (?, ?, ?, ?)",
+                [(1, None, 9, 1), (2, None, None, 2), (3, 4, 4, 2)],
+            )
+        rows = connection.execute(emitted["sql"]).fetchall()
+    assert sorted(rows) == [(1, None), (2, None), (3, 1)], emitted["sql"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    (
+        (
+            "query result:\n    from orders\n    {join}"
+            "    select orders.id, x = orders.id not in (orders.low, orders.high)\n",
+            [(1, None), (2, 0), (3, None), (4, 1)],
+        ),
+        (
+            "query result(p: Int | None):\n    from orders\n    {join}"
+            "    select orders.id, x = orders.id in (2, p)\n",
+            [(1, None), (2, 1), (3, None), (4, None)],
+        ),
+        (
+            "query result:\n    from orders\n    {join}"
+            "    select orders.id, x = orders.id not in highs\n\n"
+            "table highs:\n    from orders\n    select high\n",
+            [(1, None), (2, 0), (3, None), (4, None)],
+        ),
+        (
+            "query result(p: Int | None):\n    from orders\n    left join late on "
+            "late.order_id == orders.id and late.id not in (9, p) or late.id == orders.amount\n"
+            "    select orders.id, x = late.id\n",
+            [(1, None), (2, None), (3, None), (4, None)],
+        ),
+        # The last test of the `on` is one of a constant behind a check.
+        (
+            "query result:\n    from joined\n    inner join orders on orders.id == joined.id\n"
+            "    select joined.id, x = joined.high == orders.amount\n\n"
+            "table joined:\n    from orders\n    left join late on 10 / orders.amount >= 0"
+            " and late.id in (orders.low, orders.high) and late.order_id < 9 and late.order_id == 3\n"
+            "    select orders.id, orders.high\n",
+            [(1, None), (2, 0), (3, None), (4, 0)],
+        ),
+    ),
+    ids=("columns", "parameter", "relation", "within an or", "after the on"),
+)
+def test_a_list_beside_an_outer_join_with_an_or_keeps_its_none(
+    tmp_path: Path, body: str, expected: list[tuple[Any, ...]]
+) -> None:
+    """The value that stands for a `None` in an `on` changes no other test of the statement."""
+    join = "left join late on late.order_id == orders.id or late.id == orders.amount\n"
+    body = body.replace("{join}", join) + (
+        '\ntable late:\n    from visits\n    where kind == "web" or note == "b"\n'
+        "    select id, order_id\n"
+    )
+    orders = (("id", "Int", False), ("amount", "Int", False), ("low", "Int", True))
+    orders += (("high", "Int", True),)
+    visits = (("id", "Int", False), ("order_id", "Int", True), ("kind", "Text", True))
+    visits += (("note", "Text", True),)
+    header = "".join(
+        f"shape {name.title()}:\n"
+        + "".join(f"    {n}: {t}{' | None' * null}\n" for n, t, null in fields)
+        + f'\nsource {name}: {name.title()} = sqlite.table("{name}")\n\n'
+        for name, fields in (("orders", orders), ("visits", visits))
+    )
+    document = sqlite.contract(
+        sqlite.source_entry("orders", orders), sqlite.source_entry("visits", visits)
+    )
+    status, emitted = emit(tmp_path, body, document, header)
+    assert status == "VERIFIED", emitted
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INT, low INT, high INT);"
+            "CREATE TABLE visits (id INTEGER PRIMARY KEY, order_id INT, kind TEXT, note TEXT);"
+            "INSERT INTO orders VALUES (1, 10, 7, NULL), (2, 20, 2, 5), (3, 30, NULL, NULL),"
+            " (4, 40, 1, 2);"
+            "INSERT INTO visits VALUES (1, 1, 'web', 'a'), (2, 3, 'shop', 'b'),"
+            " (3, 4, 'call', 'c'), (4, NULL, 'web', 'd');"
+        )
+        rows = connection.execute(emitted["sql"], [None] * ("(p:" in body)).fetchall()
+    assert sorted(rows) == expected
+
+
+@pytest.mark.parametrize("kind", ("Text", "Bytes"))
+@pytest.mark.parametrize("case", (0, 5), ids=("a list", "an or"))
+def test_an_outer_join_with_a_list_matches_an_empty_value_alone(
+    tmp_path: Path, case: int, kind: str
+) -> None:
     """The value that stands for a `None` equals no value of the type."""
-    body, filled, expected = sqlite.LISTED_JOINS[0]
+    body, filled, expected = sqlite.LISTED_JOINS[case]
     header = sqlite.WANTED_HEADER.replace("Int | None", f"{kind} | None")
     sources = (sqlite.wanted_source(name, kind) for name in ("orders", "stock"))
     status, emitted = emit(tmp_path, body, sqlite.contract(*sources), header)
@@ -5294,7 +7337,7 @@ def test_an_outer_join_with_a_list_matches_an_empty_value_alone(
     sqlite.judge_listed(emitted["sql"], filled, expected, kind)
 
 
-FEW = {
+SMALL = {
     "literal rows": "table few:\n    values(id: Int, cust: Int):\n        3, 3\n        5, 5\n",
     "a limit": "query few:\n    from sales\n    select id, cust\n    order by id\n    limit 3\n",
     "one row": "query few:\n    from sales\n    select id = max(id), cust = max(cust)\n",
@@ -5302,7 +7345,7 @@ FEW = {
 }
 
 
-@pytest.mark.parametrize("few", FEW)
+@pytest.mark.parametrize("few", SMALL)
 @pytest.mark.parametrize(
     "operation", ("union all", "union distinct", "except distinct", "except all")
 )
@@ -5311,7 +7354,7 @@ def test_a_small_operand_leaves_a_set_its_index(
 ) -> None:
     """SQLite knows no type of a literal column, and expects as many rows of an EXCEPT as of its
     last SELECT."""
-    operands = "query every:\n    from sales\n    select id, cust\n\n" + FEW[few]
+    operands = "query every:\n    from sales\n    select id, cust\n\n" + SMALL[few]
     operands += f"\ntable both:\n    {operation} every, few\n\n"
     operands += (
         "query later:\n    from both\n    where cust > 2\n    select id, cust\n\n"
@@ -5911,6 +7954,21 @@ def test_a_scalar_read_needs_a_query_of_at_most_one_row(
         "aggregate it without group by or give it an order by a unique key and limit 1"
     )
     assert way in blocker["suggestion"]
+
+
+def test_a_scalar_alone_in_a_list_is_none_where_its_query_has_no_row(
+    tmp_path: Path,
+) -> None:
+    """SQLite would read the rows of the subquery, and pass each `id` for want of one."""
+    body = (
+        "query some:\n    from orders\n    where id == 99\n    select id, amount\n"
+        "    order by id\n    limit 1\n\n"
+        "query result:\n    from orders\n    where id not in (scalar some.amount,)\n"
+        "    select id\n"
+    )
+    status, document = emit(tmp_path, body, sqlite.contract())
+    assert status == "VERIFIED", document
+    assert _groups(document["sql"], COMPUTED_ROWS) == []
 
 
 def test_in_reads_a_join_of_one_column(tmp_path: Path) -> None:
@@ -6623,14 +8681,17 @@ def test_the_default_of_a_window_is_one_of_its_values(
     assert ("TYPEOF" in document["sql"]) is checked
 
 
-def test_a_decimal_default_of_a_float_window_is_a_float(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("default", "sql"), [("1.5", "1.5"), ("-0.0", "(-1.0 * 0.0)")])
+def test_a_decimal_default_of_a_float_window_is_a_float(
+    tmp_path: Path, default: str, sql: str
+) -> None:
     status, document = emit(
         tmp_path,
         "query result:\n    from orders\n"
-        "    select x = lag(price, 1, 1.5) window(order by id)\n",
+        f"    select x = lag(price, 1, {default}) window(order by id)\n",
     )
     assert status == "VERIFIED", details(document)
-    assert "LAG(`s0`.`price`, 1, 1.5) OVER (" in document["sql"]
+    assert f"LAG(`s0`.`price`, 1, {sql}) OVER (" in document["sql"]
 
 
 @pytest.mark.parametrize(
@@ -6802,6 +8863,33 @@ def test_first_last_and_tuples_stand_as_the_suggestion_says(
     assert status == ("VERIFIED" if admitted else "BLOCKED")
     if not admitted:
         assert details(document) == [("PIE-B1003", "aggregate_not_admitted")]
+
+
+@pytest.mark.parametrize(
+    ("having", "outputs", "ranks", "expected"),
+    [
+        ("f > 3", "n = count()", 1, [(2,)]),
+        ("f > 3", "note", 1, [(None,), ("b",)]),
+        ("l < 5", "note, f", 2, [("a", 3), ("b", 7)]),
+        ("after > 4 and m > 5", "n = count()", 1, [(1,)]),
+        # No rank where the `having` tests none, and none for a pick that it does not test.
+        ("m > 3", "n = count()", 0, [(2,)]),
+    ],
+)
+def test_a_having_tests_a_pick_that_no_reader_needs(
+    tmp_path: Path, having: str, outputs: str, ranks: int, expected: list[Any]
+) -> None:
+    body = (
+        f"query result:\n    from picked\n    select {outputs}\n\n"
+        "table picked:\n    from orders\n    group by note\n    select:\n        note\n"
+        "        f = first(amount, order by id)\n        l = last(amount, order by id)\n"
+        "        after = first(amount, order by id) + 1\n        m = max(amount)\n"
+        f"    having {having}\n"
+    )
+    status, document = emit(tmp_path, body)
+    assert status == "VERIFIED", details(document)
+    assert document["sql"].count("ROW_NUMBER()") == ranks
+    assert _groups(document["sql"], COMPUTED_ROWS) == expected
 
 
 BY_NOTE = (
@@ -8213,6 +10301,53 @@ def test_asof_joins_emit_their_sql(
     assert ranges[-1]["end"] == len(sql.encode("utf-8"))
 
 
+@pytest.mark.parametrize("rules", ["v2", "off"])
+@pytest.mark.parametrize("name", ["TRUE", "false", "kept"])
+def test_a_column_called_true_is_read_through_a_derived_table(
+    tmp_path: Path, name: str, rules: str
+) -> None:
+    """SQLite names such a column of a derived table by its place, as `column1`."""
+    prices = asof_contract()
+    columns = {field["name"]: field for field in prices["sources"][1]["fields"]}
+    columns["region"]["column"] = name
+    columns["id"]["column"] = f"{name}_"
+    root = tmp_path / "asof"
+    root.mkdir()
+    body = f"{ASOF_KEYS}        p.region\n"
+    status, document = emit(root, body, prices, ASOF_HEADER, rewrite_rules=rules)
+    assert status == "VERIFIED", details(document)
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.execute("CREATE TABLE orders (id, product, region, ordered_at, code)")
+        database.execute(
+            f"CREATE TABLE prices (`{name}_`, product, `{name}`, valid_from, code)"
+        )
+        days = [f"2024-01-0{day} 00:00:00.000000" for day in range(1, 5)]
+        orders = [(1, "a", 5, days[1]), (2, "a", 5, days[0]), (3, "b", 6, days[3])]
+        database.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, NULL)", orders)
+        priced = [(10, "a", 5, days[1]), (11, "b", 6, days[2]), (12, "b", 7, days[2])]
+        database.executemany("INSERT INTO prices VALUES (?, ?, ?, ?, x'')", priced)
+        rows = sorted(database.execute(document["sql"]))
+        assert rows == [(1, 10, 5), (2, None, None), (3, 11, 6)]
+
+    ranked = sqlite.contract()
+    ranked["sources"][0]["fields"][2]["column"] = name
+    body = (
+        'query result:\n    from orders\n    where note != "c"\n    group by note\n'
+        "    select note, f = first(amount, order by id), m = max(amount)\n"
+        '    having note > ""\n    order by note\n'
+    )
+    status, document = emit(tmp_path, body, ranked, rewrite_rules=rules)
+    assert status == "VERIFIED", details(document)
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.execute(f"CREATE TABLE orders (id, amount, `{name}`, ok, price)")
+        rows = [*COMPUTED_ROWS, (0, 9, "c", 1, 1.0)]
+        database.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", rows)
+        assert database.execute(document["sql"]).fetchall() == [
+            ("a", 3, 3),
+            ("b", 7, 7),
+        ]
+
+
 @pytest.mark.parametrize("key", ["product", "region"])
 def test_an_asof_join_compares_text_and_times_by_their_bytes(
     tmp_path: Path, key: str
@@ -8691,11 +10826,26 @@ def test_an_asof_join_matches_no_uuid_key(tmp_path: Path) -> None:
         "BLOCKED",
         [("PIE-B1003", "join_condition_not_admitted")],
     )
-    assert document["blockers"][0]["suggestion"] == (
+    suggestion = document["blockers"][0]["suggestion"]
+    assert suggestion == (
         "use cross join without on, or test the inputs that are joined so far in on. An"
-        " asof join compares fields of one type (Int, Text, Bool, Float, Date,"
-        " Timestamp or Instant)"
+        " asof join compares fields of one type (Int, Text, Bool, Date, Timestamp or"
+        " Instant)"
     )
+    # A field of each type that it names is a key.
+    for kind in re.findall(r"[A-Z]\w+", suggestion.rpartition("(")[2]):
+        entries = (
+            sqlite.source_entry(name, (*fields, ("code", kind, optional)))
+            for name, fields, optional in (
+                ("orders", _ORDER_FIELDS[:-1], True),
+                ("prices", _PRICE_FIELDS[:-1], False),
+            )
+        )
+        header = ASOF_HEADER.replace("code: UUID", f"code: {kind}")
+        status, document = emit(
+            tmp_path / kind, body, sqlite.contract(*entries), header
+        )
+        assert status == "VERIFIED", (kind, document)
 
 
 def asof_tables(*indexes: str, rows: int = 0) -> sqlite3.Connection:
@@ -9707,6 +11857,29 @@ def test_a_total_compares_with_a_constant_of_more_places(
     assert sorted(key for key, _ in rows) == keys
 
 
+@pytest.mark.parametrize(
+    ("test", "found"),
+    [
+        ("sum(rate) > -FAR", 1),
+        ("sum(rate) <= -FAR", 0),
+        ("sum(rate) < FAR", 1),
+        ("sum(rate) >= FAR", 0),
+    ],
+)
+def test_a_total_beside_a_literal_past_128_bits_keeps_the_sign(
+    tmp_path: Path, test: str, found: int
+) -> None:
+    """The units of 10^37 with their decimal places pass the 128 bits in which the compiler holds
+    them."""
+    shown = test.replace("FAR", "1" + "0" * 37 + ".0")
+    clauses = (
+        "    group by:\n        qty\n    select:\n        qty\n"
+        f"        held = {shown}\n"
+    )
+    rows = _money_run(tmp_path / "p", clauses, "integer")
+    assert {held for _, held in rows} == {found}
+
+
 def test_a_constant_past_the_least_int_is_not_that_int(tmp_path: Path) -> None:
     """Binary64 rounds the units of the constant to -2^63, which are those of `Decimal(id)`."""
     before = "PAST: Decimal(19, 0) = 9223372036854775809\n\n"
@@ -9715,6 +11888,71 @@ def test_a_constant_past_the_least_int_is_not_that_int(tmp_path: Path) -> None:
     for name, operator, found in (("a", "==", []), ("b", ">", [(INT_MIN,)])):
         text = clauses.replace("COMPARED", operator)
         assert _money_run(tmp_path / name, text, "integer", rows, before) == found
+
+
+@pytest.mark.parametrize("storage", ["integer", "text", "real"])
+@pytest.mark.parametrize(
+    ("condition", "ids"),
+    [
+        # Beside a quotient, 9999999999.99 / 7 = 1428571428.57 at its twelve places.
+        ("price / 7 < {1428571428.57000000001}", [1, 2, 3, 4, 5]),
+        ("price / 7 >= {1428571428.56999999999}", [4]),
+        ("price / 7 > -{92233720.36854775808}", [1, 2, 3, 4, 5]),
+        ("price / 7 == {1428571428.57000000001}", []),
+        ("price / 7 in ({1428571428.57000000001}, {1428571428.57})", [4]),
+        ("{0.5} <= price / 7 <= {1428571428.56999999999}", [1, 2, 5]),
+        # Beside units and another constant.
+        ("price < {92233720368547758.08}", [1, 2, 3, 4, 5]),
+        ("price <= {9999999999.98999999999}", [1, 2, 3, 5]),
+        ("price > -{92233720368547758.08}", [1, 2, 3, 4, 5]),
+        ("id != {9223372036854775808}", [1, 2, 3, 4, 5]),
+        ("{92233720368547758.08} > {92233720368547758.07}", [1, 2, 3, 4, 5]),
+    ],
+)
+def test_a_decimal_constant_past_64_bits_compares_by_its_value(
+    tmp_path: Path, storage: str, condition: str, ids: list[int]
+) -> None:
+    condition = re.sub(r"\{(.*?)\}", r'Decimal("\1")', condition)
+    clauses = f"    where {condition}\n    select:\n        id\n    order by id\n"
+    assert _money_run(tmp_path / "p", clauses, storage) == [(i,) for i in ids]
+
+
+@pytest.mark.parametrize(
+    ("constant", "ids"),
+    [
+        ("LEAST", [1]),
+        ('Decimal("9.985", 4, 3)', [1]),
+        ('-Decimal("-9.985", 4, 3)', [1]),
+        ('Decimal("9.985000000001", 13, 12)', [1]),
+        ('Decimal("9.985")', [1]),
+        # A whole number needs no units that signed 64 bits hold.
+        ('Decimal("99999999999999999999", 20, 0)', [1, 2, 4, 5]),
+    ],
+)
+def test_a_decimal_constant_beside_a_float_becomes_a_real_once(
+    tmp_path: Path, constant: str, ids: list[int]
+) -> None:
+    clauses = f"    where 0 < Float(price) < {constant}\n    select id\n"
+    before = "LEAST: Decimal = 9.985\n\n"
+    rows = _money_run(tmp_path / "p", clauses, "integer", before=before)
+    assert rows == [(i,) for i in ids]
+
+
+@pytest.mark.parametrize(
+    ("value", "blocker"),
+    [
+        ("1428571428.57000000001", ("PIE-B1003", "expression_not_admitted")),
+        ("0.1234567890123456789", ("PIE-B1002", "decimal_scale_limit_exceeded")),
+    ],
+)
+def test_a_decimal_constant_that_sqlite_does_not_hold_is_refused_beside_a_float(
+    tmp_path: Path, value: str, blocker: tuple[str, str]
+) -> None:
+    header = f"LEAST: Decimal = {value}\n\n" + sqlite.MONEY_HEADER
+    for name, constant in (("a", "LEAST"), ("b", f'Decimal("{value}")')):
+        body = f"query result:\n    from orders\n    where Float(price) < {constant}\n    select id\n"
+        status, document = emit(tmp_path / name, body, sqlite.money_contract(), header)
+        assert (status, details(document)) == ("BLOCKED", [blocker])
 
 
 def test_a_having_test_takes_a_literal_with_more_places(tmp_path: Path) -> None:
@@ -10827,6 +13065,11 @@ def test_a_long_list_compiles_in_linear_time(
             "expression_not_admitted",
         ),
         ("price + 99999999999999999999", "PIE-B1003", "expression_not_admitted"),
+        (
+            'price + Decimal("92233720368547758.08")',
+            "PIE-B1003",
+            "expression_not_admitted",
+        ),
         ("price + d", "PIE-B1003", "parameter_not_admitted"),
     ],
 )

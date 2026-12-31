@@ -405,6 +405,7 @@ impl Reader<'_> {
         let id = nodes.nth(index).ok_or_else(missing)?;
         let mut node = ast.get(id).clone();
         let read = self.measures.last_mut().ok_or_else(missing)?;
+        read.part = Some(index);
         read.calls.retain(|item| item.span == node.span);
         if read.calls.is_empty() {
             return Err(missing());

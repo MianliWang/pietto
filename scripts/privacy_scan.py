@@ -75,6 +75,7 @@ ALLOWED = frozenset(
         # Upstream licence texts that name their authors (the native wheels' notices): byte
         # copies whose SHA-256 LICENSES/SOURCES.md records, and the generated crate list
         # (scripts/gen_native_notices.py --check).
+        "LICENSES/CPython-3.13.13-pysqlite-notice.txt",
         "LICENSES/DuckDB-2.0.1/pdqsort-LICENSE",
         "LICENSES/DuckDB-2.0.1/thrift-LICENSE",
         "LICENSES/DuckDB-2.0.1/vergesort-LICENSE",

@@ -201,6 +201,16 @@ _PLACES = {
         "    having busy is None or rows > 3\n    order by rows desc\n",
         [(False, False, 4), (None, None, 3)],
     ),
+    # `max(a, b)` and `min(a, b)` compare two values of each row that a group is tested for.
+    "larger_of_two": (
+        "    from orders\n    group by k\n    select:\n        k\n"
+        "        some = any(max(o.n, o.m) == 5 for o in group)\n"
+        "        each = all(min(o.id, 7) < 7 for o in group)\n"
+        "        small = sum(1 for o in group if max(o.n, 3) == 3)\n"
+        "        low = sum(1 for o in group if min(o.n, o.m) < 3)\n"
+        "    order by k\n",
+        [(1, True, True, 1, 2), (2, False, False, 0, 1), (3, False, False, 0, 0)],
+    ),
     # Only a constant is read: the rows are those of the aggregates and groups beside it.
     "a_constant_of_all_rows": (
         "    let totals:\n        from orders\n        select:\n            level = 2\n"

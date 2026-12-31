@@ -127,6 +127,7 @@ even if the upstream files have moved. This command only reads files.
 | `action_unpublished` | The destination and staging directory are absent. Review the current inputs before trying again. |
 | `action_staged` | Another invocation or an interruption left a private `.pietto-action-…` directory. Stop and inspect it locally. The tool never adopts it or removes an unrelated directory. |
 | `action_verify_required` during apply | Publication happened but the parent sync failed. Verify before taking any further action. |
+| `output_unavailable` | The command could not write its answer, as on a full disk. After apply the project can be published. Verify before taking any further action. |
 | `action_stale`, `output_changed` or a read failure | Preserve the files. Recheck the approved digest, location and contents before choosing a fresh destination. |
 
 A successful verification covers local bytes only. Freshness of upstream

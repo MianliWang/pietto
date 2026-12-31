@@ -734,6 +734,7 @@ fn unknown_selected_fields(
     }
     let bindings =
         rel!(ast, definition, let_clause).map_or(&[][..], |clause| &ast.get(clause).bindings);
+    let owner = group_by_derived(definition);
     let (mut outputs, mut errors) = (HashSet::new(), Vec::new());
     for item in rel!(ast, definition, select_items) {
         let expression = ast.get(*item).expression;
@@ -750,15 +751,11 @@ fn unknown_selected_fields(
         // A repeated output name is PIE-S2305 alone.
         if outputs.insert(semantic_group_by::_projection_output_name(ast, *item))
             && !is_let
-            && semantic_group_by::_resolve_input_field(
-                ast,
-                &group_by_derived(definition),
-                expression,
-                &schema,
-            )
-            .is_none()
+            && semantic_group_by::_resolve_input_field(ast, &owner, expression, &schema).is_none()
         {
-            errors.push(semantic_group_by::unknown_read(ast, &field, "", &schema));
+            errors.push(semantic_group_by::unknown_read(
+                ast, &owner, &field, "", &schema,
+            ));
         }
     }
     errors

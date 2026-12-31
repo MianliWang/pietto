@@ -163,6 +163,26 @@ fn proposal_matches_the_manual_conversion_and_recovery_checks_the_exact_output()
 }
 
 #[test]
+fn an_answer_that_cannot_be_written_is_a_failure_and_the_project_can_be_verified() {
+    let w = Workspace::new("full");
+    let preview = w.invoke(&PLAN, None);
+    let sha = preview["sha256"].as_str().unwrap();
+    let full = || fs::File::options().write(true).open("/dev/full").unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pietto-import"));
+        command.current_dir(&w.0).args(args);
+        command
+    };
+    let out = run(&apply(sha)).stdout(full()).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.stderr, b"{\"error\":\"output_unavailable\"}\n");
+    let verify = ["verify-postgres", PLAN[5], sha];
+    assert_eq!(w.invoke(&verify, None)["operation"], "verified_files");
+    let silent = run(&["other"]).stderr(full()).output().unwrap();
+    assert_eq!(silent.status.code(), Some(2), "{silent:?}");
+}
+
+#[test]
 fn review_binds_each_cte_reference_and_distinguishes_defaults_from_explicit_ordering() {
     let w = Workspace::new("outline");
     let sql = r#"-- Keep source spelling and comments in original.sql
@@ -368,6 +388,36 @@ fn approval_is_bound_to_the_explicit_target_and_single_report() {
         assert_eq!(block["inputs"][0]["name"], table);
         assert_eq!(block["where"], format!("{column} >= -2"));
         assert_eq!(block["order_by"], json!([]));
+    }
+}
+
+#[test]
+fn a_byte_order_mark_stays_in_the_original_alone() {
+    let w = Workspace::new("marked");
+    let plain = w.invoke(&PLAN, None);
+    let marked = format!("\u{feff}{SQL}");
+    fs::write(w.0.join(PLAN[1]), &marked).unwrap();
+    let preview = w.invoke(&PLAN, None);
+    assert_eq!(preview["files"]["original.sql"], marked);
+    for file in ["main.pietto", "generated.sql"] {
+        assert_eq!(preview["files"][file], plain["files"][file]);
+    }
+    let review = ["review-plan", PLAN[1], "postgres"];
+    assert_eq!(w.invoke(&review, None)["sql_sha256"], digest(&marked));
+}
+
+#[test]
+fn a_query_takes_no_more_parameters_than_the_compiler() {
+    let w = Workspace::new("many");
+    for (count, error) in [(64, None), (65, Some("sql_parameters"))] {
+        let tests: Vec<_> = (1..=count).map(|i| format!("qty >= ${i}")).collect();
+        let sql = format!("SELECT qty FROM app.lines WHERE {}", tests.join(" AND "));
+        fs::write(w.0.join(PLAN[1]), sql).unwrap();
+        let types = vec!["int8"; count].join(",");
+        w.invoke(
+            &[&PLAN[..], &["--parameter-types", types.as_str()]].concat(),
+            error,
+        );
     }
 }
 

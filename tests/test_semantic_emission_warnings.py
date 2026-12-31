@@ -270,6 +270,130 @@ def test_full_join_reads_a_relationship_call_as_its_body() -> None:
     ] == [("PIE-S2385", 17, 24, _message(_FULL_FORM))]
 
 
+_FULL_KEYS = "this FULL JOIN condition is not `==` between fields of its two sides"
+_WAREHOUSES = ("snowflake", "bigquery", "trino", "redshift")
+
+
+# A warehouse joins by `==` on fields of any type. Redshift takes nothing beside it,
+# the others any test beside one such equality.
+@pytest.mark.parametrize("dialect", _WAREHOUSES)
+@pytest.mark.parametrize(
+    ("condition", "column", "refused"),
+    (
+        ("rows.text == other.text and rows.id == other.id", None, ()),
+        ("rows.text == other.text and other.value > 3", 52, ("redshift",)),
+        ("Tagged(rows, other)", 24, ("redshift",)),
+        ("rows.id < other.id", 24, _WAREHOUSES),
+        ("rows.id == other.id or other.value == 3", 24, _WAREHOUSES),
+        ("same_value(rows.text, other.text)", 24, _WAREHOUSES),
+    ),
+)
+def test_a_full_join_of_warehouse_tables_warns_where_their_sql_refuses_it(
+    tmp_path: Path,
+    dialect: str,
+    condition: str,
+    column: int | None,
+    refused: tuple[str, ...],
+) -> None:
+    source = (
+        _PREFIX.replace("postgres.", f"{dialect}.")
+        + "relationship Tagged(a: Row, b: Row):\n    a.id == b.id and b.value > 3\n"
+        + f"query q:\n    from rows\n    let other = rows\n    full join other on {condition}\n"
+        + "    select id = rows.id\n"
+    )
+
+    assert [
+        (item.code, item.located.line, item.located.column, item.message)
+        for item in _analyze(source)
+    ] == (
+        [("PIE-S2385", 13, column, _message(_FULL_KEYS))] if dialect in refused else []
+    )
+    result = emit_sql(tmp_path, source, dialect)
+    codes = re.findall(rb"PIE-\w+", result.err)
+    assert (result.code, codes) == (
+        (1, [b"PIE-S2385", b"PIE-B1000"]) if dialect in refused else (0, [])
+    )
+
+
+_CODES = "    let codes:\n        values(id: Int):\n            1\n"
+_FROM_CODES = _CODES + "    from codes\n"
+
+
+# Literal rows take the rule of the first table that a JOIN reads.
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "sqlite", *_WAREHOUSES))
+@pytest.mark.parametrize(
+    ("body", "redshift"),
+    (
+        (
+            _FROM_CODES
+            + "    full join rows on codes.id == rows.id and rows.value > 3\n",
+            False,
+        ),
+        ("    from step\n    full join rows on step.text == rows.text\n", True),
+        (
+            _CODES
+            + "    from step\n    full join codes on step.id == codes.id and codes.id > 3\n",
+            False,
+        ),
+    ),
+    ids=("a JOIN", "a JOIN of an earlier relation", "literal rows on both sides"),
+)
+def test_a_full_join_from_literal_rows_warns_by_the_table_that_it_reads(
+    tmp_path: Path, dialect: str, body: str, redshift: bool
+) -> None:
+    source = (
+        _PREFIX.replace("postgres.", f"{dialect}.")
+        + f"table step:\n{_FROM_CODES}    inner join rows on codes.id == rows.id\n"
+        + "    select id = rows.id, text = rows.text\n"
+        + f"query q:\n{body}    select n = 1\n"
+    )
+    result = emit_sql(tmp_path, source, dialect)
+    codes = re.findall(rb"PIE-\w+", result.err)
+    takes = redshift if dialect == "redshift" else dialect in _WAREHOUSES
+    assert (result.code, codes) == (
+        (0, []) if takes else (1, [b"PIE-S2385", b"PIE-B1000"])
+    )
+
+
+def test_a_full_join_of_literal_rows_alone_warns_where_every_dialect_refuses_it(
+    tmp_path: Path,
+) -> None:
+    dialects = ("postgres", "mysql", "sqlite", *_WAREHOUSES)
+    for condition, takes, detail in (
+        (
+            "codes.id == more.id and more.id > 3",
+            ("snowflake", "bigquery", "trino"),
+            None,
+        ),
+        ("same_value(codes.id, more.id)", ("postgres", "mysql", "sqlite"), None),
+        ("codes.id < more.id", (), _FULL_FORM),
+    ):
+        source = (
+            f"query q:\n{_CODES}{_CODES.replace('codes', 'more')}    from codes\n"
+            f"    full join more on {condition}\n    select id = codes.id\n"
+        )
+        assert [item.message for item in _analyze(source)] == (
+            [_message(detail)] if detail else []
+        )
+        made = [item for item in dialects if not emit_sql(tmp_path, source, item).code]
+        assert tuple(made) == takes
+
+
+def test_an_expression_over_literal_rows_warns_by_the_table_that_a_join_reads() -> None:
+    """MySQL takes a `substr` index beyond 32 bits, PostgreSQL does not."""
+    body = (
+        f"query q:\n{_FROM_CODES}    inner join rows on codes.id == rows.id\n"
+        "    select part = substr(rows.text, 3000000000, 2)\n"
+    )
+    for dialect in ("postgres", "mysql"):
+        source = _PREFIX.replace("postgres.", f"{dialect}.") + body
+        refused = dialect == "postgres"
+        assert [item.code for item in _analyze(source)] == ["PIE-S2385"] * refused
+        assert [item.code for item in emission(source, dialect)] == (
+            ["PIE-B1000"] * refused
+        )
+
+
 _NULLS = """shape Row:
     id: Int
     text: Text
@@ -520,6 +644,60 @@ def test_qualify_reads_of_null_values_warn_where_postgresql_refuses(
             assert len(sql(source, "mysql")) == 1
 
 
+# SQLite has integers of 64 bits and types no value.
+@pytest.mark.parametrize(
+    "value",
+    (
+        "substr(text, 3000000000, 2)",
+        "ntile(3000000000) window(order by id)",
+        "lag(id, 3000000000) window(order by id)",
+        "lead(id, 3000000000, 0) window(order by id)",
+        "nth_value(id, 3000000000) window(order by id)",
+        "coalesce(coalesce(None, None), id)",
+        "nullif(id, coalesce(None, None))",
+        "id if id > 1 else coalesce(None, None)",
+        "id in (coalesce(None, None), 2)",
+    ),
+)
+def test_a_sqlite_file_takes_expressions_that_postgresql_refuses(value: str) -> None:
+    source = _PREFIX + f"query q:\n    from rows\n    select value = {value}\n"
+    for dialect in ("postgres", "sqlite"):
+        text = source.replace("postgres.", f"{dialect}.")
+        refused = dialect == "postgres"
+        assert [item.code for item in _analyze(text)] == ["PIE-S2385"] * refused
+        assert [item.code for item in emission(text, dialect)] == (
+            ["PIE-B1000"] * refused
+        )
+
+
+@pytest.mark.parametrize("dialect", ("sqlite", *_WAREHOUSES))
+@pytest.mark.parametrize(
+    "value",
+    ('lpad(text, 3000000000, "0")', "None + None", "abs(coalesce(None, None))"),
+)
+def test_another_target_warns_without_a_rule_of_postgresql(
+    dialect: str, value: str
+) -> None:
+    source = _PREFIX.replace("postgres.", f"{dialect}.") + (
+        f"query q:\n    from rows\n    select value = {value}\n"
+    )
+    assert [(item.code, item.message) for item in _analyze(source)] == [
+        ("PIE-S2385", _message("its target has no SQL for this expression"))
+    ]
+    assert [item.code for item in emission(source, dialect)] == ["PIE-B1000"]
+
+
+def test_each_relation_of_a_file_has_the_reason_of_its_own_target() -> None:
+    source = _PREFIX + 'source others: Row = sqlite.table("others")\n'
+    for name, read in (("p", "rows"), ("q", "others"), ("r", "rows")):
+        source += f"query {name}:\n    from {read}\n    select value = None + None\n"
+    postgres = "PostgreSQL cannot type operator + when every operand is None"
+    other = "its target has no SQL for this expression"
+    assert [item.message for item in _analyze(source)] == [
+        _message(reason) for reason in (postgres, other, postgres)
+    ]
+
+
 # A statement defines each relation it reads as a CTE, which takes the place
 # of a table named without a schema in the CTEs after it and the main SELECT.
 @pytest.mark.parametrize(
@@ -554,6 +732,31 @@ def test_a_cte_that_would_hide_a_table_read_warns(table: str, warned: bool) -> N
         ]
         if warned
         else []
+    )
+
+
+# SQLite's SQL gives such a CTE another name, and a warehouse's SQL numbers its own.
+@pytest.mark.parametrize(
+    "read", ("    from listed\n", _FROM_CODES), ids=("a table", "literal rows")
+)
+@pytest.mark.parametrize("dialect", ("postgres", "sqlite", *_WAREHOUSES))
+def test_only_sql_that_keeps_the_name_of_a_relation_can_hide_a_table(
+    tmp_path: Path, dialect: str, read: str
+) -> None:
+    if "codes" in read:
+        read += "    inner join listed on codes.id == listed.id\n"
+    source = (
+        "shape Row:\n    id: Int\n"
+        f'source raw: Row = {dialect}.table("raw")\n'
+        f'source listed: Row = {dialect}.table("items")\n'
+        "table items:\n    from raw\n    select:\n        id\n"
+        f"query reader:\n{read}    inner join items on items.id == listed.id\n"
+        "    select:\n        id = listed.id\n"
+    )
+    result = emit_sql(tmp_path, source, dialect)
+    codes = re.findall(rb"PIE-\w+", result.err)
+    assert (result.code, codes) == (
+        (1, [b"PIE-S2385", b"PIE-B1000"]) if dialect == "postgres" else (0, [])
     )
 
 

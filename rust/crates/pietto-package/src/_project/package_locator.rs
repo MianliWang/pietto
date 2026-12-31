@@ -60,7 +60,7 @@ pub fn _locate_root_package(
             .path
             .split('/')
             .fold(canonical_path, |path, part| {
-                pyvalue::path::joinpath(&path, &pyvalue::PyStr::from(part))
+                pyvalue::path::joinpath(path, &pyvalue::PyStr::from(part))
                     .expect("manifest text encodes")
             });
     }

@@ -1395,7 +1395,10 @@ fn scalar_call_realization(
         if postgres && value.origins.len() > 1 {
             return Err(("PIE-B1005", "text_case_collation_conflict"));
         }
-        return _text_result(family, value, nullable, value.domain.get("max_characters"))
+        let longer = (max_characters(value).filter(|_| grows_in_case(family, value)))
+            .map(|most| wide_value(most.saturating_mul(3)));
+        let most = longer.as_ref().or(value.domain.get("max_characters"));
+        return _text_result(family, value, nullable, most)
             .filter(|_| checked_text(max_characters(value).or(value.proven_most)))
             // MySQL's LOWER and UPPER read their argument under the binary COLLATE.
             .map(|result| {

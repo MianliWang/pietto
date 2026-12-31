@@ -110,6 +110,21 @@ def test_adbc_refuses_a_verify_that_is_no_mode(query):
         ), value
 
 
+def test_adbc_refuses_a_premise_without_pg_catalog_before_it_connects(query):
+    """As on postgres_rows: `execute` refuses it, so no attempt begins."""
+    for route in ("postgres_adbc", "postgres_rows"):
+        premise = execution.PostgresDeploymentPremise(("fixture",))
+        with pytest.raises(execution.RequestRejected) as refused:
+            execution.execute(query, route=route, access=ACCESS, premise=premise)
+        assert (refused.value.code, refused.value.detail) == (
+            "PIE-R1002",
+            "premise_scope_mismatch",
+        ), route
+        handle = execution.execute(query, route=route, access=ACCESS, premise=PREMISE)
+        assert handle.outcome.end == "NOT_STARTED", route
+        handle.close()
+
+
 def test_adbc_bridge_does_not_reimport_after_a_legitimate_arrow_consumer(query):
     pyarrow = pytest.importorskip("pyarrow")
 
@@ -163,6 +178,22 @@ def _install(site, name, version, *, recorded=True):
     (info / "RECORD").write_text(record if recorded else "")
 
 
+def _attempt(directory, site, before=""):
+    """How an attempt ends in a process of its own that finds `site` first. The text
+    `before` runs first."""
+    project = api.write_example(directory)
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", before + ATTEMPT_CHILD]
+        + [str(LIBRARY), str(site), str(project)],
+        capture_output=True,
+        text=True,
+        cwd=directory,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
 @pytest.mark.parametrize("case", ["no manager", "another", "shadow", "driver shadow"])
 def test_no_adbc_package_is_imported_and_no_manager_is_checked(tmp_path, case):
     """RG-PL150-5-ADBC (PL.150 (5)): the driver manager is compiled in, so an
@@ -178,18 +209,38 @@ def test_no_adbc_package_is_imported_and_no_manager_is_checked(tmp_path, case):
     if case != "no manager":
         version = "9.9.9" if case == "another" else "1.13.0"
         _install(site, manager, version, recorded=case != "shadow")
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", ATTEMPT_CHILD, str(LIBRARY), str(site)]
-        + [str(api.write_example(tmp_path / "example"))],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == (
+    assert _attempt(tmp_path / "example", site) == (
         ["PIE-R2002", "driver_profile_mismatch"]
         if case == "driver shadow"
         else ["PIE-R2004", None]
     )
     assert not list(site.rglob("*.imported"))
+
+
+# A loaded library is a mapping of its file. The stub of `_install` cannot load.
+LOADED = r"""
+import mmap, os, shutil, sys
+package = os.path.join(sys.argv[2], "adbc_driver_postgresql")
+with open(os.path.join(package, "libadbc_driver_postgresql.so"), "rb") as file:
+    loaded = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+"""
+# pip moves the old package aside, writes the new one and then removes the old one.
+INSTALLED_AGAIN = r"""
+os.rename(package, package + "~")
+shutil.copytree(package + "~", package)
+shutil.rmtree(package + "~")
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Pietto reads /proc/self/maps")
+def test_a_driver_library_loaded_before_an_upgrade_is_the_version_refusal(tmp_path):
+    """The loader gives a library that the process has loaded for the path of the one
+    that an upgrade in this process installed, so the attempt loads neither."""
+    pytest.importorskip("pyarrow", reason="the route checks it before the library")
+    site = tmp_path / "site"
+    _install(site, "adbc-driver-postgresql", "1.13.0")
+    assert _attempt(tmp_path / "loaded", site, LOADED) == ["PIE-R2004", None]
+    assert _attempt(tmp_path / "upgraded", site, LOADED + INSTALLED_AGAIN) == [
+        "PIE-R2002",
+        "driver_profile_mismatch",
+    ]

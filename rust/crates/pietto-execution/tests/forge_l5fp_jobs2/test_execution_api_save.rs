@@ -8,7 +8,7 @@ use pietto_exec::_project::project_execution::RowSecurity;
 use pietto_execution::execution::_errors::{ExecutionError, Failure, RequestRejected};
 use pietto_execution::execution::_handle::execute;
 use pietto_execution::execution::_r2::save_recoverable;
-use pietto_execution::execution::_relay::{RelayError, relay_live};
+use pietto_execution::execution::_relay::relay_live;
 use pietto_execution::execution::_saved::save;
 use pietto_execution::py::Value;
 
@@ -141,11 +141,7 @@ fn generation(
             parameters,
             supported(),
         )
-        .map(|_| ())
-        .map_err(|error| match error {
-            RelayError::RequestRejected(rejected) => rejected,
-            RelayError::Raised(raised) => panic!("not a RequestRejected: {raised:?}"),
-        }),
+        .map(|_| ()),
         other => panic!("{other}"),
     }
 }
@@ -351,6 +347,50 @@ fn test_recoverable_pages_charge_the_parameter_limit_before_any_workspace() {
             reaches_workspace(recovered);
         }
     }
+}
+
+/// A run that has ended keeps its reply where the workspace cannot be read again after it.
+#[test]
+fn a_save_outlives_a_workspace_that_cannot_be_read_after_it() {
+    use pietto_execution::execution::_saved::{_bundled, _ran};
+    use pietto_execution::py::Instance;
+    use pietto_jobs::_project::project_job_runtime::UnitState;
+    let query = example("table", "active_items", "");
+    let Value::Object(Instance::CompiledQuery(compiled)) = &query else {
+        unreachable!("compile_query gives a CompiledQuery")
+    };
+    let [job, generation] = ["job", "gen"].map(|kind| format!("{kind}-{}", "1".repeat(32)));
+    let ended = UnitState {
+        handle: "admission".to_owned(),
+        mode: "CAPTURE".to_owned(),
+        job: job.clone(),
+        generation: generation.clone(),
+        state: "TERMINAL".to_owned(),
+        activity: None,
+        limiting: None,
+        terminal: Some("COMPLETED".to_owned()),
+        failure: None,
+        reason: None,
+        cancel: (false, None),
+        durable_cancel: "NOT_REQUESTED".to_owned(),
+        settlement: "RELEASED".to_owned(),
+        counters: Vec::new(),
+        events: Vec::new(),
+    };
+    let reply = _ran(
+        &not_opened('5'),
+        &op(),
+        _bundled(compiled),
+        job,
+        generation.clone(),
+        Ok((ended, None)),
+    )
+    .expect("a reply");
+    assert_eq!(reply.terminal, "COMPLETED");
+    assert_eq!(
+        (&reply.generation, &reply.operation),
+        (&Some(generation), &None)
+    );
 }
 
 /// The contract of the example project without its sources (`contract["sources"] = []`).
@@ -1461,6 +1501,102 @@ fn a_further_run_of_a_job_says_what_execute_raises() {
             assert_eq!(run(next, &s(&job)), job);
         }
     }
+}
+
+/// One save stores at most half of what a small budget has beyond 4 MiB. It keeps the blocks before
+/// and names the limit. A saved read joins blocks to at most 8 MiB: past that it says so, and the
+/// same reader goes on with fewer rows.
+#[test]
+fn the_size_limits_of_a_save_and_of_a_saved_read_have_words() {
+    use super::test_execution_api_live_relay::{access_to, control};
+    use pietto_execution::execution::_inspection::inspect_job;
+    use pietto_execution::execution::_query::export_bundle;
+    use pietto_execution::execution::_saved_read::{new_consumer_identity, open_saved_read};
+    use pietto_execution::execution::_workspace::create_workspace;
+    use pietto_execution::py::{Instance, SavedBatchOrSavedReadEnd};
+    let directory = super::forge::scratch("save-size");
+    if !super::forge::qualified(&directory) {
+        return;
+    }
+    let query = example_with("table", "active_items", "", |contract| {
+        contract.replace("\"max_characters\": 64", "\"max_characters\": 4000")
+    });
+    let database = format!("l5fp_jobs2_save_size_{}", std::process::id());
+    let label = "x".repeat(4000);
+    let block = vec![(2, label.as_str()); 250];
+    control(&database, &[&block[..]; 9]);
+    let saved = |name: &str, mib: i64| {
+        let root = directory.join(name);
+        let root = s(root.to_str().expect("UTF-8"));
+        let created = create_workspace(&root, &int(mib << 20)).expect("create_workspace");
+        let workspace = Value::Object(Instance::WorkspaceRef(created));
+        let reply = save(
+            &workspace,
+            &query,
+            &op(),
+            &s("postgres_rows"),
+            &access_to(&database),
+            &premise(),
+            &limits(),
+            &s("stable"),
+            &Value::None,
+            &Value::None,
+            &Value::None,
+            supported(),
+        )
+        .expect("a reply");
+        let job = reply.job.clone().expect("a job");
+        let observed = inspect_job(&workspace, &s(&job)).expect("inspect_job");
+        (workspace, job, reply, observed.generations[0].clone())
+    };
+    let (_, _, reply, generation) = saved("small", 8);
+    assert_eq!(
+        (reply.terminal.as_str(), generation.frontier),
+        ("FAILED", 500)
+    );
+    let failure = reply.failure.as_ref().expect("a failure");
+    assert_eq!(
+        (failure.code.as_str(), failure.detail.as_deref()),
+        ("PIE-R1009", Some("saved_size_limit_exceeded"))
+    );
+    let (workspace, job, reply, generation) = saved("large", 64);
+    assert_eq!(
+        (reply.terminal.as_str(), generation.frontier),
+        ("COMPLETED", 2250)
+    );
+    let bundle = export_bundle(&query).expect("export_bundle");
+    let reader = open_saved_read(
+        &workspace,
+        &s(&job),
+        &s(&generation.identity),
+        &s(generation.checkpoint.as_deref().expect("a checkpoint")),
+        &s(&new_consumer_identity()),
+        &op(),
+        &op(),
+        &s(&bundle.pin),
+        &s(&bundle.producer),
+        &s(&bundle.compatibility),
+        &Value::Tuple(vec![]),
+        &s("complete_capture"),
+        &int(generation.frontier),
+        &s("size"),
+        &s("postgres_rows"),
+        &int(4096),
+        &int(60),
+        &Value::None,
+        supported(),
+    )
+    .expect("open_saved_read");
+    assert_eq!(
+        refusal(reader.next(&int(2250), &op()).map(|_| ())),
+        ("PIE-R1009".to_owned(), "batch_limit_exceeded".to_owned())
+    );
+    let SavedBatchOrSavedReadEnd::SavedBatch(batch) = reader.next(&int(2000), &op()).expect("next")
+    else {
+        panic!("rows are left")
+    };
+    assert_eq!((batch.start, batch.stop), (0, 2000));
+    reader.close().expect("close");
 }
 
 /// A save into a workspace without room for a run says so at once, and does not reach its source.

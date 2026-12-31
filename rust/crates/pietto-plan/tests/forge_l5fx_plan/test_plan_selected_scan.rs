@@ -27,6 +27,7 @@ use pietto_plan::_project::project_sql_plan_expressions::ProjectSQLExpression;
 use pietto_plan::_project::project_sql_plan_portable::{
     ProjectSQLPlanPortable, build_project_sql_plan_portable, verify_project_sql_plan_portable,
 };
+use pietto_project_core::_project::model::ProjectRowFieldNullability as Nullability;
 use pyvalue::PyStr;
 
 use crate::forge::{self, PRESERVE, Roots};
@@ -680,41 +681,24 @@ query result:
         evaluate_project_query_block_ir_document(&widened).status,
         ProjectQueryBlockIRPureStatus::InvalidValue
     );
-    let (plan, product) = portable(&roots);
-    assert_eq!(plan.set_columns.len(), 3);
-    let document = &product.document;
-    let lookup = |record: &Record, name: &str| {
-        let Data::Ref(reference) = &field(record, name).data else {
-            panic!("expected a reference")
-        };
-        document
-            .records
-            .iter()
-            .enumerate()
-            .find(|(_, r)| r.r#ref == *reference)
-            .expect("record")
-    };
-    let column = document
-        .records
-        .iter()
-        .filter(|r| kind(r, "project_sql_set_column"))
-        .nth(2)
-        .expect("distance");
-    let (_, occurrence) = lookup(column, "field");
-    let (index, record) = lookup(occurrence, "evidence");
-    assert!(matches!(&field(record, "name").data, Data::Text(t) if t.as_str() == Some("distance")));
     // The minimum is nullable. The internal distance used as a recursion
     // guard must never be widened to that result type.
-    let nullable = Value {
-        tag: Tag::Enum,
-        data: Data::Text("nullable".into()),
+    let plan = roots.plan(PRESERVE);
+    assert!(verify(&roots, &plan));
+    let [.., vertex, _, distance] = plan.set_columns.as_slice() else {
+        panic!("the columns of the walk with distances")
     };
-    let changed = with_field(record, "nullability", &nullable);
-    let damaged = with_record(document, index, changed);
-    assert_ne!(
-        evaluate_project_sql_plan_document(&damaged).status,
-        Status::Ok
+    assert_eq!(distance.source.nullability, Nullability::NonNull);
+    assert_eq!(vertex.source.nullability, Nullability::Nullable);
+    let last = plan.set_columns.len() - 1;
+    let widened = graft!(
+        plan,
+        set_columns = forge::with_entry(&plan.set_columns, last, |column| graft_arc!(
+            column,
+            source = vertex.source.clone()
+        ))
     );
+    assert!(!verify(&roots, &Arc::new(widened)));
 }
 
 /// tests/test_plan_selected_scan.py::test_predicate_plan_observation_refuses_call_and_binding_damage

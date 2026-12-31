@@ -94,6 +94,10 @@ fn duckdb_table_laws_match_the_oracle() {
                     (Value::Str(_), Ok(got)) if detail == "set_column_storage_mismatch" => {
                         got == "The database keeps the columns at this place in types that it does not join, such as json beside jsonb, or two enum types. Read one of them from a view that converts it, and describe that view in the contract."
                     }
+                    // The dump had the way of a form for an aggregate that the target lacks.
+                    (Value::Str(_), Ok(got)) if detail == "aggregate_function_not_admitted" => {
+                        got == "This target has no rule for this aggregate function: use one that the language page lists for it, or emit the query for another target."
+                    }
                     // The dump includes shared JOIN advice from before MySQL FULL lowering.
                     (Value::Str(want), Ok(got))
                         if want.as_str() == Some("Use the documented JOIN kind and direct equality domain for this target, or keep this JOIN in check/plan. Arbitrary ON expressions and MySQL FULL JOIN are not admitted.") =>

@@ -7,6 +7,7 @@ use crate::convert::Source;
 use crate::inventory::outline;
 use crate::json::{array, count, get, is, object, string};
 use crate::map::{Certificate, Converted, Key};
+use crate::parse::unmarked;
 
 /// What the importer read and wrote.
 pub struct Conversion<'a> {
@@ -174,7 +175,10 @@ pub fn review(c: &Conversion<'_>, candidate: &Converted, artifact: &Value, sql: 
         ("server_version", string("unverified")),
         ("source", object(read)),
         // The outline knows fewer forms than the rule table, whose certificates cover every one.
-        ("outline", outline(c.sql, c.dialect).unwrap_or(Value::Null)),
+        (
+            "outline",
+            outline(unmarked(c.sql), c.dialect).unwrap_or(Value::Null),
+        ),
         ("target", get(artifact, "target").clone()),
         ("query", string(c.query)),
         ("project", c.project.clone().unwrap_or(Value::Null)),

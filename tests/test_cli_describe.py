@@ -270,6 +270,249 @@ def test_the_text_form_prints_the_same_tree(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("project", [False, True])
+def test_a_rounded_average_has_the_type_of_its_column(
+    tmp_path: Path, project: bool
+) -> None:
+    """A query rounds the exact average once, whatever the name through which a measure reads it."""
+
+    models = """TAX: Decimal(3, 2) = 0.06
+
+model orders:
+    lines = lineitem on LineOrder(lines, orders)
+    mean = avg(o_totalprice)
+    cents = round(mean, 2)
+    taxed = round(-(avg(o_totalprice) * TAX), 2)
+    beside = round(mean * coalesce(max(o_totalprice), 1), 2)
+    less = round(mean, 2) - 1
+    tested = round(mean, 2) if count() > 1 else None
+    of_lines = round(lines.mean_price * 0.9, 3)
+    of_a_quotient = round(lines.per_line * 100, 1)
+    two = round(mean / lines.mean_price, 2)
+    own_two = round(mean / avg(o_totalprice), 2)
+
+model lineitem:
+    mean_price = avg(l_extendedprice)
+    per_line = sum(l_extendedprice) / count()
+"""
+    text = SHAPES + SOURCES + RELATIONSHIPS + models
+    if project:
+        run = _describe(tmp_path, {"main.pietto": text})
+    else:
+        cli.source(tmp_path, text)
+        run = cli.run("describe", "main.pietto", "--format", "json", cwd=tmp_path)
+    assert run.code == 0, run.out
+    members = _members(run.json["models"][0])
+    names = ("mean", "cents", "taxed", "beside", "less", "tested", "of_lines")
+    assert {name: members[name]["type"] for name in names} == {
+        "mean": "Decimal(25, 12)",
+        "cents": "Decimal(15, 2)",
+        "taxed": "Decimal(17, 2)",
+        "beside": "Decimal(29, 2)",
+        "less": "Decimal(16, 2)",
+        "tested": "Decimal(15, 2)",
+        "of_lines": "Decimal(17, 3)",
+    }
+    # Only a second average is rounded before the `round` reads it.
+    lines = text.split("\n")
+    warned = [
+        (item["code"], lines[item["location"]["line"] - 1].split()[0])
+        for item in run.json["diagnostics"]
+    ]
+    assert warned == [("PIE-S2115", "two"), ("PIE-S2115", "own_two")]
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_a_measure_is_told_of_a_second_rounding_as_its_query_is(
+    tmp_path: Path, project: bool
+) -> None:
+    """`max` gives a quotient as it is rounded already, whether a dimension or a table computes it.
+    An average and a sum take the values as they are."""
+
+    measures = {
+        "of_a_dimension": "round(lines.mean_price * max(third), 2)",
+        "of_a_field": "round(lines.mean_price * max(share), 2)",
+        "of_a_measure": "round(lines.mean_price * top_share, 2)",
+        "of_a_choice": "round(lines.mean_price * coalesce(min(share), 1), 2)",
+        "of_a_path": "round(lines.mean_price * lines.top_part, 2)",
+        "of_a_sum": "round(lines.mean_price * sum(share), 2)",
+        "of_an_average": "round(avg(share) * 100, 2)",
+        "of_cents": "round(lines.mean_price * max(cents), 2)",
+    }
+    models = """table priced:
+    from orders
+    select o_orderkey, amount = o_totalprice, share = o_totalprice / 3, cents = round(o_totalprice / 3, 2)
+
+model priced:
+    lines = lineitem on lines.l_orderkey == priced.o_orderkey
+    third = amount / 3
+    top_share = max(share)
+"""
+    models += "".join(f"    {name} = {value}\n" for name, value in measures.items())
+    models += """
+model lineitem:
+    part = l_extendedprice / 3
+    mean_price = avg(l_extendedprice)
+    top_part = max(part)
+"""
+    for name in measures:
+        models += (
+            f"\nquery q_{name}:\n    from priced\n    select:\n        r = {name}\n"
+        )
+    text = SHAPES + SOURCES + RELATIONSHIPS + models
+    if project:
+        run = _describe(tmp_path, {"main.pietto": text})
+    else:
+        cli.source(tmp_path, text)
+        run = cli.run("describe", "main.pietto", "--format", "json", cwd=tmp_path)
+    assert run.code == 0, run.out
+    lines = text.split("\n")
+    told: dict[str, list[str]] = {"model": [], "queries": []}
+    for item in run.json["diagnostics"]:
+        assert item["code"] == "PIE-S2115"
+        name, _, value = lines[item["location"]["line"] - 1].strip().partition(" = ")
+        if name == "r":
+            told["queries"].append(value)
+        else:
+            told["model"].append(name)
+    twice = ["of_a_dimension", "of_a_field", "of_a_measure", "of_a_choice", "of_a_path"]
+    assert told == {"model": twice, "queries": twice}
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_a_table_of_written_rows_is_a_table(tmp_path: Path, project: bool) -> None:
+    text = """table states:
+    values(id: Int, name: Text):
+        1, "open"
+        2, "paid"
+
+model states:
+    twin = states on twin.id == states.id
+    state_count = count()
+"""
+    if project:
+        run = _describe(tmp_path, {"main.pietto": text})
+        shown = cli.run("describe", "--project", ".", cwd=tmp_path)
+    else:
+        cli.source(tmp_path, text)
+        run = cli.run("describe", "main.pietto", "--format", "json", cwd=tmp_path)
+        shown = cli.run("describe", "main.pietto", cwd=tmp_path)
+    module = "main.pietto" if project else None
+    table = {"module": module, "kind": "table", "name": "states"}
+    [model] = run.json["models"]
+    members = _members(model)
+    assert (model["relation"], members["twin"]["target"]) == (table, table)
+    assert members["state_count"]["grain"]["relation"] == table
+    assert "model states: table states" in shown.text
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_source_keys_keep_declaration_order_and_query_keys_are_derived(
+    tmp_path: Path, project: bool
+) -> None:
+    text = """shape Event:
+    id: Int
+    seq: Int
+    ref: Int | None
+    optional = unique(ref)
+    pair = unique(seq, id)
+    identity = unique(id)
+
+source events: Event = postgres.table("events")
+
+query copies:
+    from events
+    select:
+        id
+        seq
+
+model events:
+    n = count()
+
+model copies:
+    original = events on original.id == copies.id and original.seq == copies.seq
+    n = count()
+"""
+    if project:
+        run = _describe(tmp_path, {"main.pietto": text})
+    else:
+        cli.source(tmp_path, text)
+        run = cli.run("describe", "main.pietto", "--format", "json", cwd=tmp_path)
+    assert run.code == 0, run.out
+    events, copies = run.json["models"]
+    pair = {"name": "pair", "fields": ["seq", "id"]}
+    assert events["keys"] == [
+        {"name": "optional", "fields": ["ref"], "strict": False},
+        pair | {"strict": True},
+        {"name": "identity", "fields": ["id"], "strict": True},
+    ]
+    assert _members(events)["n"]["grain"]["key"] == pair
+    derived = {"name": None, "fields": ["id"]}
+    assert copies["keys"] == [derived | {"strict": True}]
+    members = _members(copies)
+    assert members["n"]["grain"]["key"] == derived
+    assert members["original"]["proof"] == pair
+    assert members["original"]["reverse_proof"] == derived
+
+
+def test_a_path_tries_only_the_keys_that_its_condition_names(tmp_path: Path) -> None:
+    """The last of four hundred keys. A proof for each of them took fifty times as long."""
+
+    own = "    own = unique(id)\n"
+    others = "".join(
+        f"    k{n} = unique(id, a{n // 20}, b{n % 20})\n" for n in range(400)
+    )
+    fields = "".join(f"    {name}{n}: Int\n" for name in "ab" for n in range(20))
+
+    def spent(keys: str) -> float:
+        cli.source(
+            tmp_path,
+            f"shape Row:\n    id: Int\n{fields}{keys}\n"
+            'source rows: Row = postgres.table("rows")\n\n'
+            "model rows:\n    same = rows on same.id == rows.id\n",
+        )
+        start = time.process_time()
+        run = cli.run("describe", "main.pietto", "--format", "json", cwd=tmp_path)
+        took = time.process_time() - start
+        [rows] = run.json["models"]
+        same, key = _members(rows)["same"], {"name": "own", "fields": ["id"]}
+        assert (same["proof"], same["reverse_proof"]) == (key, key)
+        return took
+
+    spent(own)
+    # Windows counts this clock in steps of 1/64 s, so one run can read as 0.
+    first = max(1 / 64, *(spent(own + others) for _ in range(3)))
+    assert spent(others + own) < 10 * first
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_a_copy_under_a_condition_fills_the_key_that_it_copies(
+    tmp_path: Path, project: bool
+) -> None:
+    text = (
+        SHAPES
+        + SOURCES
+        + """table kept:
+    from orders
+    select:
+        o_orderkey
+        dear = o_orderkey if o_totalprice > 100 else None
+
+model lineitem:
+    order = kept on order.dear == lineitem.l_orderkey
+"""
+    )
+    if project:
+        run = _describe(tmp_path, {"main.pietto": text})
+    else:
+        cli.source(tmp_path, text)
+        run = cli.run("describe", "main.pietto", "--format", "json", cwd=tmp_path)
+    assert run.code == 0, run.out
+    [lines] = run.json["models"]
+    order = _members(lines)["order"]
+    assert order["proof"] == {"name": None, "fields": ["o_orderkey"]}
+
+
 def test_a_query_has_the_keys_that_the_check_derives(tmp_path: Path) -> None:
     grouped = """query per_customer:
     from orders
@@ -455,6 +698,50 @@ def test_an_error_in_any_module_lists_its_diagnostics_and_no_model(
     assert text.err == cli.run("check", "--project", ".", cwd=tmp_path).err
 
 
+# The first members of a chain, and one more, which reads the one before it twice.
+CHAINS = {
+    "dimension": ("    d0 = o_custkey\n", "    d{n} = d{m} + d{m}\n"),
+    "measure": ("    d0 = sum(o_custkey)\n", "    d{n} = d{m} + d{m}\n"),
+    "over a path": (
+        "    up = orders on orders.o_custkey == up.o_orderkey\n    d0 = o_custkey\n",
+        "    d{n} = up.d{m} + up.d{m}\n",
+    ),
+    "path": (
+        "".join(
+            f"    {p}0 = orders on orders.o_custkey == {p}0.o_orderkey\n" for p in "pr"
+        ),
+        "".join(
+            f"    {p}{{n}} = orders on p{{m}}.o_custkey == {p}{{n}}.o_orderkey"
+            f" and r{{m}}.o_custkey == {p}{{n}}.o_orderkey\n"
+            for p in "pr"
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", [*CHAINS, "check"])
+def test_a_member_is_not_walked_again_at_each_read(tmp_path: Path, kind: str) -> None:
+    """The check refuses these models at once. A walk over their text that followed each read
+    would take twice as long for each member more."""
+
+    first, more = CHAINS.get(kind, CHAINS["dimension"])
+
+    def spent(members: int) -> float:
+        text = 'from "base.pietto" import source orders\n\nmodel orders:\n' + first
+        text += "".join(more.format(n=n, m=n - 1) for n in range(1, members))
+        if kind == "check":
+            text += f"\ncheck deep:\n    from orders\n    ensure d{members - 1} > 0\n"
+        start = time.process_time()
+        run = _describe(tmp_path, {"base.pietto": BASE, "main.pietto": text})
+        took = time.process_time() - start
+        assert (run.code, run.json["models"]) == (1, [])
+        return took
+
+    spent(11)
+    # Windows counts this clock in steps of 1/64 s, so one run can read as 0.
+    assert spent(20) < 10 * max(1 / 64, spent(11))
+
+
 def test_a_file_error_is_the_one_that_check_reports(tmp_path: Path) -> None:
     cli.source(tmp_path, "query q:\n    from nowhere\n    select:\n        x\n")
     run = cli.run("describe", "main.pietto", "--format", "json", cwd=tmp_path)
@@ -471,6 +758,26 @@ def test_an_unreadable_input_exits_2(tmp_path: Path) -> None:
     run = cli.run("describe", "--project", ".", "--format", "json", cwd=tmp_path)
     check = cli.run("check", "--project", ".", "--format", "json", cwd=tmp_path)
     assert (run.code, run.json["cli_errors"]) == (2, check.json["cli_errors"])
+
+
+def test_a_name_that_a_project_cannot_use_is_its_only_error(tmp_path: Path) -> None:
+    """The check stops there, and names no error of another module."""
+
+    (tmp_path / "x.pietto").mkdir()
+    caller = (
+        'from "x.pietto" import def half\n'
+        "def quarter(n: Int) -> Int: return half(half(n))\n"
+    )
+    files = {"broken.pietto": "table t: from\n", "caller.pietto": caller}
+    run = _describe(tmp_path, files)
+    check = cli.run("check", "--project", ".", "--format", "json", cwd=tmp_path)
+    assert (run.code, run.json["cli_errors"]) == (2, check.json["cli_errors"])
+    assert [error["path"] for error in check.json["cli_errors"]] == ["x.pietto"]
+    assert run.json["diagnostics"] == check.json["diagnostics"] == []
+    said = cli.run("check", "--project", ".", cwd=tmp_path)
+    listed = ("migrate", "--since", "0.2.9", "--list", "--project", ".")
+    for command in (("describe", "--project", "."), listed):
+        assert cli.run(*command, cwd=tmp_path) == said
 
 
 def test_a_directory_in_place_of_a_file_names_the_project_form(tmp_path: Path) -> None:
@@ -596,7 +903,8 @@ def test_the_arguments_of_types_cost_no_parse(tmp_path: Path) -> None:
         text += "\nmodel rows:\n    n = count()\n"
         (tmp_path / "main.pietto").write_text(text)
         start = time.process_time()
-        assert cli.run("describe", "main.pietto", cwd=tmp_path).code == 0
+        for _ in range(5):  # some clocks step by 1/64 s
+            assert cli.run("describe", "main.pietto", cwd=tmp_path).code == 0
         return time.process_time() - start
 
     spent("Text")

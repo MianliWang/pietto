@@ -255,11 +255,6 @@ impl CheckedFiniteReader {
         self._rows
     }
 
-    /// py: line 249
-    pub fn batch_count(&self) -> i64 {
-        self._observations.len() as i64
-    }
-
     /// py: line 253
     pub fn charge(&self) -> i64 {
         self._charge

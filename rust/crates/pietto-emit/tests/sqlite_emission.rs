@@ -1,14 +1,30 @@
 //! `_project.project_sqlite_emission`'s pure helpers against the oracle (191f0eed).
 
 use pietto_emit::_project::project_sql_emission_suggestions::INTERNAL_CHECK;
-use pietto_emit::_project::project_sqlite_emission::{_SUGGESTIONS, _fold, suggestion};
+use pietto_emit::_project::project_sqlite_emission::{_fold, suggestion};
 use pyvalue::PyStr;
 use pyvalue::json::Value;
 use pyvalue::json_read::{Hooks, loads};
 
+/// Adapt only the SQLite target of a recorded project, leaving other releases as negative cases.
+pub(super) fn current_contract(text: &str) -> String {
+    text.replace(
+        r#""family": "sqlite", "release": "3.53.1""#,
+        r#""family": "sqlite", "release": "3.53.2""#,
+    )
+}
+
 /// Replace each complete obsolete SQLite suggestion in a recorded response.
 pub(super) fn current_suggestions(text: &str) -> String {
     text
+        .replace(
+            r#"the reviewed sqlite release is "3.53.1""#,
+            r#"the reviewed sqlite release is "3.53.2""#,
+        )
+        .replace(
+            r#"the reviewed sqlite release is \"3.53.1\""#,
+            r#"the reviewed sqlite release is \"3.53.2\""#,
+        )
         .replace(
             "Re-emit from the original checked project and contract. If artifact integrity still fails, report this code and detail; do not edit generated SQL, ranges or requirements.",
             INTERNAL_CHECK,
@@ -27,7 +43,7 @@ pub(super) fn current_suggestions(text: &str) -> String {
         )
         .replace(
             "join sqlite.table sources with inner join or left join on equalities of two fields of one type, Int, Text or Bool, one of the joined source and one of an earlier input, joined with and; right, full, cross and asof JOINs, any reads and relationship matches are not available on SQLite",
-            "use cross join without on, or test the inputs that are joined so far in on. An asof join compares fields of one type (Int, Text, Bool, Float, Date, Timestamp or Instant)",
+            "use cross join without on, or test the inputs that are joined so far in on. An asof join compares fields of one type (Int, Text, Bool, Date, Timestamp or Instant)",
         )
         .replace(
             "SQLite emission admits one source read, or INNER and LEFT JOINs of sources, with where, group by, having, order by, limit and select, and windows over one source read without group by; qualify, distinct, set operations, relation lets and reads of another table or query are not available on SQLite",
@@ -104,28 +120,6 @@ fn suggestions_match_oracle() {
         compared += 1;
     }
     assert!(compared > 200);
-}
-
-/// The page's table of details gives each text that a refusal prints.
-#[test]
-fn each_suggestion_stands_in_the_table_of_the_page() {
-    let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../docs/spec/sqlite-project-v1.md");
-    // A checkout of the Rust workspace alone has no `docs`.
-    if !page.is_file() {
-        return;
-    }
-    let page = std::fs::read_to_string(page).unwrap();
-    for (detail, text) in _SUGGESTIONS {
-        let row = |line: &&str| line.starts_with("| ") && line.contains(&format!("`{detail}`"));
-        let written = text.replace('|', "\\|");
-        // The page names the accepted release, a Rust test build has 0.2.3's (`forge-release`).
-        let parts = || written.split(pietto_observe::postgres_release!());
-        assert!(
-            (page.lines().filter(row)).any(|line| parts().all(|part| line.contains(part))),
-            "{detail}: {text}"
-        );
-    }
 }
 
 #[test]

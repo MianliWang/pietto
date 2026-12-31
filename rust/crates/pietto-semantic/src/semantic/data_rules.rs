@@ -4,10 +4,14 @@
 //! A check is analysed as the queries that hold it ([`hidden_queries`]), in a copy of its script:
 //! - `check NAME`, its body. Where the body does not group, the condition filters these rows as a
 //!   further WHERE, or as a QUALIFY where it reads a window output, each other output it reads
-//!   replaced by a copy of the value the output selects.
+//!   replaced by a copy of the value the output selects. In the test of an `any(...)` the copy reads
+//!   the names that a row could hide through further `let`s of the body.
 //! - `check NAME ensure`, where the body groups (a `group by`, or an aggregate in its select or
 //!   condition): the groups of `check NAME`, which also selects each aggregate, group test and
-//!   group key the condition reads, filtered by the condition, which reads those by name.
+//!   group key the condition reads, filtered by the condition, which reads those by name. Where the
+//!   body selects a window that the condition does not read: the body's input filtered by the
+//!   condition. The window has the rows that violate the check too, so `check NAME` keeps the body's
+//!   own filter, and has the condition as an output.
 //! - `check NAME probe`, the body's input with the tests the analysis adds, where it adds one: where
 //!   the condition reads an output that is not a field read, an `INPUT.NAME is None` for each input
 //!   shows whether that input has a field NAME, which makes the read ambiguous; an `is None` of each
@@ -33,37 +37,41 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AstNode, BinaryExpr, BlockRelationDef, CallExpr, CheckDef, CheckRuleDef,
-    Definition, DottedNameExpr, EnumDef, Expr, FieldDef, FromClause, Id, IsNullExpr, LiteralExpr,
-    LiteralValue, ModuleDeclarationKind, ModuleStatement, NameExpr, NameOrDotted, NodeId,
-    Nullability, QualifyClause, QueryDef, RelationBody, RelationshipTemplate, Script, SelectBody,
-    SelectFrom, SelectItem, ShapeDef, ShapeItem, SourceDef, Span, TypeDef, TypeExpr, UnaryExpr,
-    WhereClause,
+    Definition, DottedNameExpr, EnumDef, Expr, FieldDef, FromClause, Id, IsNullExpr, LetBinding,
+    LetClause, LiteralExpr, LiteralValue, ModuleDeclarationKind, ModuleStatement, NameExpr,
+    NameOrDotted, NodeId, Nullability, QualifyClause, QueryDef, RelationBody, RelationshipTemplate,
+    Script, SelectBody, SelectFrom, SelectItem, ShapeDef, ShapeItem, SourceDef, Span, TypeDef,
+    TypeExpr, UnaryExpr, WhereClause,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
 use crate::py::TableDefOrQueryDef;
 use crate::semantic::aggregates::{
-    child_expressions, contains_semantic_aggregate, expressions_below, is_semantic_aggregate_call,
+    aggregates_rows, child_expressions, expressions_below, is_semantic_aggregate_call,
 };
 use crate::semantic::expressions::{
     _span_location, Diags, order_output_ambiguity_diagnostic, with_way, without_hint,
 };
 use crate::semantic::generators::GROUP_SOURCE;
+use crate::semantic::group_by::{_let_value, no_key_hint};
 use crate::semantic::grouping_sets::is_flag;
 use crate::semantic::inline_functions::{
-    _children, _expands, _measure, _rebuild, _total_diagnostic, _tree_nodes,
+    _expands, _measure, _rebuild, _total_diagnostic, _tree_nodes,
 };
-use crate::semantic::member_reads::{inputs_of, is_total};
+use crate::semantic::joins::{_diagnostic, _or_names, ambiguous_field};
+use crate::semantic::member_reads::{inputs_of, is_total, reads_a_relation};
 use crate::semantic::model::{
     EffectiveNullability, ResolvedType, RowSchema, SemanticModel, TypeKind,
 };
 use crate::semantic::model_members::{HiddenModels, Reached, read_models};
 use crate::semantic::models::file_module;
+use crate::semantic::modern_inputs::_lexical_any_scopes;
 use crate::semantic::null_warnings::not_in_message;
 use crate::semantic::source_connectors::is_values;
+use crate::semantic::totalled_keys::parts_of;
 use crate::semantic::window_stages::windows_in;
 
 /// PIE-S2808: a check that is not valid as a check (its condition is not Bool or reads a name
@@ -76,6 +84,9 @@ const VALUE: &str = "ensure value";
 /// The output that holds a condition which another query tests. It stands beside the outputs of its
 /// body, one of which may be [`VALUE`].
 const TEST: &str = "ensure test";
+/// The prefix of each `let` that an output's value reads in the test of an `any(...)`
+/// (`ensure row N`).
+const ROW: &str = "ensure row";
 /// The prefix of each group key a grouped condition reads (`ensure key N`).
 const KEY: &str = "ensure key";
 /// The bytes that PostgreSQL keeps of an output's name, the fewest that a target keeps.
@@ -131,6 +142,11 @@ const AFTER_THE_WINDOW: [(&str, &str, &str); 5] = [
 /// The query that holds check `name`'s body; its other queries add ` ensure` and ` probe`.
 fn body_query(name: &str) -> String {
     format!("check {name}")
+}
+
+/// Whether the relation `name` holds the body of a check.
+pub(super) fn is_check_body(name: &str) -> bool {
+    name.starts_with("check ")
 }
 
 /// The private read of a group key or aggregate in `ensure`. Neither spelling is a source name.
@@ -302,9 +318,13 @@ pub fn hidden_queries(
             )));
             continue;
         }
+        let mut nested = false;
         for &item in &ast.get(node.body).select_items {
             let item = ast.get(item);
             if matches!(item.expression, Expr::CollectRelationExpr(_)) {
+                let reads = name_reads(ast, node.ensure);
+                let name = output_name(ast, item);
+                nested |= (reads.iter()).any(|&read| Some(&ast.get(read).name) == name.as_ref());
                 diagnostics.push(Arc::new(crate::py::diagnostic(
                     &item.span,
                     CHECK_INVALID,
@@ -317,6 +337,10 @@ pub fn hidden_queries(
                     None,
                 )));
             }
+        }
+        // The condition would hold a copy of the nested relation, which only a SELECT item reads.
+        if nested {
+            continue;
         }
         match check_queries(ast, &node, &mut diagnostics, expanded, reached) {
             Ok((queries, site)) => {
@@ -395,14 +419,13 @@ fn check_queries(
     let mut site = CheckSite::new(check, &ensure);
     let mut next = after(&ensure);
     let mut copies = 0;
-    let bound = bound_names(ast, check.ensure);
     let mut queries = Vec::new();
     if groups(ast, &body, check.ensure, reached, &mut site) {
         let condition = grouped_condition(
             ast,
             check,
             &mut body,
-            &bound,
+            reached,
             &mut next,
             &mut copies,
             &mut site,
@@ -421,7 +444,6 @@ fn check_queries(
             ast,
             check,
             &mut body,
-            &bound,
             &mut next,
             &mut copies,
             &mut site,
@@ -498,14 +520,71 @@ fn tested_paths(
         .collect()
 }
 
+/// What each `let` of `body` names.
+fn let_values(ast: &Ast, body: &SelectBody) -> IndexMap<String, Expr> {
+    let naming = body.naming_declarations.iter().map(|&own| ast.get(own));
+    let naming = naming.map(|own| (own.name.clone(), own.expression));
+    let bindings = (body.let_clause.iter()).flat_map(|&clause| &ast.get(clause).bindings);
+    let bindings = bindings.map(|&own| ast.get(own));
+    naming
+        .chain(bindings.map(|own| (own.name.clone(), own.expression)))
+        .collect()
+}
+
 /// The names of the `let`s of `body`.
 fn let_names(ast: &Ast, body: &SelectBody) -> Vec<String> {
-    let naming = body.naming_declarations.iter();
-    let naming = naming.map(|&declaration| ast.get(declaration).name.clone());
-    let bindings = (body.let_clause.iter()).flat_map(|&clause| &ast.get(clause).bindings);
-    naming
-        .chain(bindings.map(|&binding| ast.get(binding).name.clone()))
-        .collect()
+    let_values(ast, body).into_keys().collect()
+}
+
+/// The [`let_names`] that are values: a `let` can also name an input, whose name a field may have too.
+fn value_names(ast: &Ast, body: &SelectBody) -> Vec<String> {
+    let (inputs, _) = inputs_of(ast, body);
+    let mut names = let_names(ast, body);
+    names.retain(|name| !inputs.contains_key(name));
+    names
+}
+
+/// The first read of a measure below `value`, but of the names `hidden`.
+fn measure_in<'a>(
+    ast: &'a Ast,
+    body: &SelectBody,
+    reached: ModelNames<'_>,
+    value: Expr,
+    hidden: &[String],
+) -> Option<(&'a [String], Expr)> {
+    expressions_below(ast, value).find_map(|part| {
+        let parts = match part {
+            Expr::NameExpr(id) if !hidden.contains(&ast.get(id).name) => {
+                std::slice::from_ref(&ast.get(id).name)
+            }
+            Expr::DottedNameExpr(id) => ast.get(id).parts.as_slice(),
+            _ => return None,
+        };
+        (reached_from(ast, body, reached, parts) == Some(Reached::Measure)).then_some((parts, part))
+    })
+}
+
+/// Whether a call of a check stands for the rows of a group: an aggregate, or a `max(a, b)` or
+/// `min(a, b)` of a measure, which only an output reads. No other `max(a, b)` makes a body group.
+fn of_a_group(
+    ast: &Ast,
+    body: &SelectBody,
+    reached: ModelNames<'_>,
+    call: Expr,
+    hidden: &[String],
+) -> bool {
+    aggregates_rows(ast, call)
+        || is_semantic_aggregate_call(ast, call)
+            && measure_in(ast, body, reached, call, hidden).is_some()
+}
+
+/// Whether an output of `body` has such a call. A flag, as `grouping(k)`, is none.
+fn selects_of_a_group(ast: &Ast, body: &SelectBody, reached: ModelNames<'_>) -> bool {
+    let hidden = let_names(ast, body);
+    let outputs = body.select_items.iter().map(|&item| ast.get(item));
+    outputs
+        .flat_map(|output| expressions_below(ast, output.expression))
+        .any(|part| !is_flag(ast, part) && of_a_group(ast, body, reached, part, &hidden))
 }
 
 /// Whether a check groups, and where its condition alone makes it group.
@@ -517,52 +596,31 @@ fn groups(
     site: &mut CheckSite,
 ) -> bool {
     if body.group_by_clause.is_some()
-        || body
-            .select_items
-            .iter()
-            .any(|&item| contains_semantic_aggregate(ast, ast.get(item).expression))
-        || !group_reads(ast, ensure).is_empty()
+        || selects_of_a_group(ast, body, reached)
+        || !group_reads(ast, body, reached, ensure, false).is_empty()
     {
         return true;
     }
-    let measure = |value: Expr, hidden: &[String]| {
-        expressions_below(ast, value).find_map(|part| {
-            let parts = match part {
-                Expr::NameExpr(id) if !hidden.contains(&ast.get(id).name) => {
-                    std::slice::from_ref(&ast.get(id).name)
-                }
-                Expr::DottedNameExpr(id) => ast.get(id).parts.as_slice(),
-                _ => return None,
-            };
-            (reached_from(ast, body, reached, parts) == Some(Reached::Measure))
-                .then_some((parts, part))
-        })
-    };
     let mut hidden = let_names(ast, body);
     let mut items = body.select_items.iter().map(|&item| ast.get(item));
-    if items.any(|item| measure(item.expression, &hidden).is_some()) {
+    if items.any(|item| measure_in(ast, body, reached, item.expression, &hidden).is_some()) {
         return true;
     }
     hidden.extend(output_names(ast, body));
-    site.measure = measure(ensure, &hidden)
+    site.measure = measure_in(ast, body, reached, ensure, &hidden)
         .map(|(parts, part)| (parts.join("."), crate::py::span(ast, part.raw()).clone()));
     site.measure.is_some()
 }
 
 /// The nodes that [`ungrouped_reads`] adds to the condition of `check`: a copy takes the place of
 /// each read of an output.
-fn copied_nodes(
-    ast: &Ast,
-    check: &CheckRuleDef,
-    body: &SelectBody,
-    bound: &BTreeSet<String>,
-) -> i64 {
-    let reads = name_reads(ast, check.ensure, bound);
+fn copied_nodes(ast: &Ast, check: &CheckRuleDef, body: &SelectBody) -> i64 {
+    let reads = name_reads(ast, check.ensure);
     let mut seen = HashSet::new();
     let mut nodes = 0_i64;
     for &item in &body.select_items {
         let item = ast.get(item);
-        let Some(name) = output_name(ast, item).filter(|name| !bound.contains(name)) else {
+        let Some(name) = output_name(ast, item) else {
             continue;
         };
         let read = (reads.iter())
@@ -583,31 +641,31 @@ fn holds_window(ast: &Ast, output: Expr) -> bool {
 
 /// The condition of a check whose body does not group, over the rows of its body: each output it
 /// reads, but a window output, replaced by a copy of its value (`site.window` and `site.copied`
-/// say which), and the outputs it reads that an input field may also name.
+/// say which), and the outputs it reads that an input field may also name. `body` gains the `let`s
+/// that such a copy reads ([`beside_rows`]).
 fn ungrouped_reads(
     ast: &mut Ast,
     check: &CheckRuleDef,
-    body: &SelectBody,
-    bound: &BTreeSet<String>,
+    body: &mut SelectBody,
     copies: &mut u32,
     site: &mut CheckSite,
 ) -> (Expr, Vec<Probed>) {
-    // The outputs the condition may read, but a field read under its own name (`itself`): that
-    // reads the field.
-    let (mut outputs, mut itself): (Vec<(String, Expr, bool)>, Vec<String>) =
-        (Vec::new(), Vec::new());
+    // The outputs the condition may read, but for each that selects a field under its own name
+    // (`itself`): outside the test of an `any(...)` that name reads the field.
+    let mut outputs: Vec<(String, Expr, bool)> = Vec::new();
+    let mut itself: Vec<(String, Expr)> = Vec::new();
     for &item in &body.select_items {
         let item = ast.get(item);
-        let Some(name) = output_name(ast, item).filter(|name| !bound.contains(name)) else {
+        let Some(name) = output_name(ast, item) else {
             continue;
         };
         if matches!(item.expression, Expr::NameExpr(id) if ast.get(id).name == name) {
-            itself.push(name);
+            itself.push((name, item.expression));
         } else {
             outputs.push((name, item.expression, holds_window(ast, item.expression)));
         }
     }
-    let reads = name_reads(ast, check.ensure, bound);
+    let reads = name_reads(ast, check.ensure);
     site.window = outputs.iter().find_map(|(name, _, window)| {
         (*window && reads.iter().any(|&read| ast.get(read).name == *name)).then(|| name.clone())
     });
@@ -633,32 +691,119 @@ fn ungrouped_reads(
         probed.push((name.clone(), reads, field));
     }
     // A QUALIFY refuses a name that is both an input field and an output, even an output that
-    // selects that very field: such a read of the FROM input's field is written as one. A let's
-    // name is no input field, and a QUALIFY reads it.
-    let input = (windowed && body.join_clauses.is_empty()).then(|| from_binding(ast, body));
-    let lets = let_names(ast, body);
+    // selects that very field, and the row of an `any(...)` may have a field of that name: such a
+    // read of the FROM input's field is written as one. A let's name is no input field, and both
+    // read it.
+    let input = (body.join_clauses.is_empty()).then(|| from_binding(ast, body));
+    let (inputs, _) = inputs_of(ast, body);
+    let lets = value_names(ast, body);
+    let names: HashMap<Expr, Vec<Id<AnyExpr>>> =
+        outer_names(ast, check.ensure).into_iter().collect();
+    let mut hidden = IndexSet::new();
     let mut copied = Vec::new();
     let condition = replace(ast, check.ensure, &mut |ast, node| {
-        let read = ast.get(ast.cast::<NameExpr>(node)?).clone();
-        if let Some(input) = &input
-            && itself.contains(&read.name)
-            && !lets.contains(&read.name)
+        let read = ast.cast::<NameExpr>(node)?;
+        let tests = names.get(&Expr::NameExpr(read))?;
+        let NameExpr { span, name } = ast.get(read).clone();
+        let itself = (itself.iter()).find(|(own, _)| *own == name && !lets.contains(own));
+        if itself.is_some()
+            && let Some(input) = &input
+            && (windowed || !tests.is_empty())
+            && !is_a_row(ast, tests, input)
         {
-            return Some(
-                ast.push(DottedNameExpr {
-                    span: read.span,
-                    parts: vec![input.clone(), read.name],
-                })
-                .raw(),
-            );
+            let parts = vec![input.clone(), name];
+            let read = ast.push(DottedNameExpr { span, parts }).raw();
+            ast.note_written(read, node);
+            return Some(read);
         }
-        let (_, expression, _) =
-            (outputs.iter()).find(|(output, _, window)| *output == read.name && !window)?;
-        copied.push(crate::py::span(ast, expression.raw()).clone());
-        Some(copy(ast, *expression, copies).raw())
+        let value = match itself {
+            Some((_, field)) => (!tests.is_empty()).then_some(*field)?,
+            None => {
+                let mut outputs = outputs.iter().filter(|(_, _, window)| !window);
+                outputs.find(|(output, ..)| *output == name)?.1
+            }
+        };
+        copied.push(crate::py::span(ast, value.raw()).clone());
+        let value = beside_rows(ast, value, tests, &inputs, &lets, &mut hidden);
+        Some(copy(ast, value, copies).raw())
     });
     site.copied = copied;
+    if !hidden.is_empty() {
+        let mut clause = match body.let_clause {
+            Some(clause) => ast.get(clause).clone(),
+            None => LetClause {
+                span: site.ensure.clone(),
+                bindings: Vec::new(),
+            },
+        };
+        for (position, part) in hidden.into_iter().enumerate() {
+            // A `let` stands before what reads it, here where no authored node does.
+            let mut span = point(crate::py::span(ast, part.raw()), 0);
+            span.column = span.column.saturating_sub(1);
+            span.end_column = span.column;
+            let expression = copy(ast, part, copies);
+            clause.bindings.push(ast.push(LetBinding {
+                span,
+                name: format!("{ROW} {}", position + 1),
+                expression,
+            }));
+        }
+        body.let_clause = Some(ast.push(clause));
+    }
     (condition, probed)
+}
+
+/// `value`, which an output selects, as a condition reads it in `tests`. There the name of a row hides
+/// the input or the path that `value` reads by it, and a field of a row makes a bare name ambiguous.
+/// So `hidden` gains each part of `value` with such a name, for a `let` of the query (`ensure row N`),
+/// which reads the query's own input wherever its name stands. No `let` holds a row, so a call that
+/// takes the row of one of the `inputs`, as a relationship does, is one part.
+fn beside_rows(
+    ast: &mut Ast,
+    value: Expr,
+    tests: &[Id<AnyExpr>],
+    inputs: &IndexMap<String, String>,
+    lets: &[String],
+    hidden: &mut IndexSet<Expr>,
+) -> Expr {
+    if tests.is_empty() {
+        return value;
+    }
+    let hides = |name: Expr| match parts_of(ast, name) {
+        Some([name]) => !lets.contains(name) || is_a_row(ast, tests, name),
+        Some([first, ..]) => is_a_row(ast, tests, first),
+        _ => false,
+    };
+    let takes_a_row = |call: Id<CallExpr>| {
+        let mut names = (ast.get(call).arguments.iter()).filter_map(|&name| parts_of(ast, name));
+        names.any(|name| matches!(name, [name] if inputs.contains_key(name)))
+    };
+    let mut parts = HashSet::new();
+    let mut pending = vec![value];
+    while let Some(part) = pending.pop() {
+        let relation = match part {
+            Expr::AnyExpr(id) => ast.get(id).relation_name.split('.').next(),
+            _ => None,
+        };
+        let whole = matches!(part, Expr::CallExpr(call) if takes_a_row(call));
+        if relation.is_none() && !whole && parts_of(ast, part).is_none() {
+            pending.extend(child_expressions(ast, part));
+        } else if relation.is_some_and(|first| is_a_row(ast, tests, first))
+            || (outer_names(ast, part).into_iter()).any(|(name, _)| hides(name))
+        {
+            parts.insert(part);
+        }
+    }
+    replace(ast, value, &mut |ast, node| {
+        let part = Expr::of(ast, node).filter(|part| parts.contains(part))?;
+        let (position, _) = hidden.insert_full(part);
+        let read = ast.push(NameExpr {
+            span: crate::py::span(ast, node).clone(),
+            name: format!("{ROW} {}", position + 1),
+        });
+        ast.note_written(read.raw(), node);
+        Some(read.raw())
+    })
 }
 
 /// Where the body does not group, its WHERE (its QUALIFY where the condition reads a window
@@ -669,17 +814,16 @@ fn ungrouped_condition(
     ast: &mut Ast,
     check: &CheckRuleDef,
     body: &mut SelectBody,
-    bound: &BTreeSet<String>,
     next: &mut dyn FnMut() -> Span,
     copies: &mut u32,
     site: &mut CheckSite,
     expanded: &Cell<i64>,
-) -> Result<Option<Definition>, Arc<Diagnostic>> {
-    if !_expands(expanded, copied_nodes(ast, check, body, bound)) {
+) -> Result<Vec<Definition>, Arc<Diagnostic>> {
+    if !_expands(expanded, copied_nodes(ast, check, body)) {
         let subject = body_query(&check.name);
         return Err(_total_diagnostic(ast, &subject, site.ensure.clone()));
     }
-    let (condition, probed) = ungrouped_reads(ast, check, body, bound, copies, site);
+    let (condition, probed) = ungrouped_reads(ast, check, body, copies, site);
     let windowed = site.window.is_some();
     site.test = crate::py::span(ast, condition.raw()).clone();
     // A select item that reads a nested relation field gives a check no relation row: its
@@ -716,6 +860,7 @@ fn ungrouped_condition(
     }
     // The condition stands alone, or beside the body's own WHERE, which the probe query then
     // tests alone: `WHERE and CONDITION` is refused for either one.
+    let own_clause = body.where_clause;
     let mut own_where = None;
     if windowed {
         body.qualify_clause = Some(ast.push(QualifyClause {
@@ -739,18 +884,82 @@ fn ungrouped_condition(
             expression: condition,
         }));
     }
-    if probed.is_empty() && carried.is_empty() && own_where.is_none() {
-        return Ok(None);
+    let mut queries = Vec::new();
+    // A window that the condition does not read has the rows that violate the check too.
+    if !windowed
+        && (body.select_items.iter()).any(|&item| holds_window(ast, ast.get(item).expression))
+        && let Some(filter) = std::mem::replace(&mut body.where_clause, own_clause)
+    {
+        let filter = copy_id(ast, filter, copies);
+        queries.push(over_input(ast, check, body, "ensure", filter, next, copies));
+        select_test(ast, body, &site.ensure, condition);
     }
-    Ok(Some(probe_query(
-        ast, check, body, &probed, carried, own_where, next, copies, site,
-    )))
+    if !probed.is_empty() || !carried.is_empty() || own_where.is_some() {
+        queries.push(probe_query(
+            ast, check, body, &probed, carried, own_where, next, copies, site,
+        ));
+    }
+    Ok(queries)
 }
 
-/// The body's input (its FROM, JOINs, filters and lets, copied) filtered by a balanced `or` of an
-/// `INPUT.NAME is None` for each input and each output in `probed`, which an input without the
-/// field refuses, the `carried` tests, and a read of a field no input has, which shows that these
-/// tests were analysed; beside a copy of the body's own WHERE, as `WHERE and TESTS`.
+/// The query `check NAME PART` of the input of `body`, copied: its FROM, JOINs, filters and lets,
+/// filtered by `filter`.
+fn over_input(
+    ast: &mut Ast,
+    check: &CheckRuleDef,
+    body: &SelectBody,
+    part: &str,
+    filter: Id<WhereClause>,
+    next: &mut dyn FnMut() -> Span,
+    copies: &mut u32,
+) -> Definition {
+    let mut query = body.clone();
+    query.from_clause = match body.from_clause {
+        SelectFrom::FromClause(id) => SelectFrom::FromClause(copy_id(ast, id, copies)),
+        SelectFrom::TableFunctionFromClause(id) => {
+            SelectFrom::TableFunctionFromClause(copy_id(ast, id, copies))
+        }
+    };
+    query.join_clauses = body
+        .join_clauses
+        .iter()
+        .map(|&join| {
+            // An asof JOIN takes only tests written in its own `on`, which the body's has.
+            let mut join = ast.get(join).clone();
+            join.asof = false;
+            let join = ast.push(join);
+            copy_id(ast, join, copies)
+        })
+        .collect();
+    query.join_filters = body
+        .join_filters
+        .iter()
+        .map(|&filter| copy_id(ast, filter, copies))
+        .collect();
+    query.naming_declarations = body
+        .naming_declarations
+        .iter()
+        .map(|&declaration| copy_id(ast, declaration, copies))
+        .collect();
+    query.let_clause = body.let_clause.map(|clause| copy_id(ast, clause, copies));
+    query.where_clause = Some(filter);
+    query.group_by_clause = None;
+    query.satisfying_clause = None;
+    query.qualify_clause = None;
+    query.order_by_clause = None;
+    query.limit_clause = None;
+    query.distinct_clause = None;
+    query.named_windows = Vec::new();
+    let at = next();
+    query.select_items = vec![marker(ast, at)];
+    let name = format!("{} {part}", body_query(&check.name));
+    relation(ast, &check.span, name, query)
+}
+
+/// The body's input ([`over_input`]) filtered by a balanced `or` of an `INPUT.NAME is None` for each
+/// input and each output in `probed`, which an input without the field refuses, the `carried` tests,
+/// and a read of a field no input has, which shows that these tests were analysed; beside a copy of
+/// the body's own WHERE, as `WHERE and TESTS`.
 #[allow(clippy::too_many_arguments)] // the parts of one check's queries
 fn probe_query(
     ast: &mut Ast,
@@ -770,35 +979,6 @@ fn probe_query(
             .iter()
             .map(|&join| ast.get(join).target_binding_name.clone()),
     );
-    let mut probe = body.clone();
-    probe.from_clause = match body.from_clause {
-        SelectFrom::FromClause(id) => SelectFrom::FromClause(copy_id(ast, id, copies)),
-        SelectFrom::TableFunctionFromClause(id) => {
-            SelectFrom::TableFunctionFromClause(copy_id(ast, id, copies))
-        }
-    };
-    probe.join_clauses = body
-        .join_clauses
-        .iter()
-        .map(|&join| {
-            // An asof JOIN takes only tests written in its own `on`, which the body's has.
-            let mut join = ast.get(join).clone();
-            join.asof = false;
-            let join = ast.push(join);
-            copy_id(ast, join, copies)
-        })
-        .collect();
-    probe.join_filters = body
-        .join_filters
-        .iter()
-        .map(|&filter| copy_id(ast, filter, copies))
-        .collect();
-    probe.naming_declarations = body
-        .naming_declarations
-        .iter()
-        .map(|&declaration| copy_id(ast, declaration, copies))
-        .collect();
-    probe.let_clause = body.let_clause.map(|clause| copy_id(ast, clause, copies));
     let mut is_none = |ast: &mut Ast, input: &str, field: &str| {
         let at = next();
         let read = ast.push(DottedNameExpr {
@@ -815,6 +995,8 @@ fn probe_query(
     let (analysed, first) = is_none(ast, &from, NO_FIELD);
     let span = analysed.clone();
     site.analysed = Some(analysed);
+    let rows: HashMap<Expr, Vec<Id<AnyExpr>>> =
+        outer_names(ast, check.ensure).into_iter().collect();
     let mut tests = vec![first];
     for (name, reads, field) in probed {
         let mut found = Vec::new();
@@ -825,9 +1007,12 @@ fn probe_query(
             let ambiguous = if field.as_ref() == Some(&qualified) {
                 Vec::new()
             } else {
-                reads
-                    .iter()
-                    .map(|&read| order_output_ambiguity_diagnostic(ast, read, &qualified, true))
+                (reads.iter())
+                    .map(|&read| {
+                        let tests = rows.get(&Expr::NameExpr(read));
+                        let readable = tests.is_none_or(|tests| !is_a_row(ast, tests, input));
+                        order_output_ambiguity_diagnostic(ast, read, &qualified, readable)
+                    })
                     .collect()
             };
             found.push((at, ambiguous));
@@ -843,22 +1028,8 @@ fn probe_query(
         expression = and(ast, own, expression, &at);
         site.filter = Some((at, own_span));
     }
-    probe.where_clause = Some(ast.push(WhereClause { span, expression }));
-    probe.group_by_clause = None;
-    probe.satisfying_clause = None;
-    probe.qualify_clause = None;
-    probe.order_by_clause = None;
-    probe.limit_clause = None;
-    probe.distinct_clause = None;
-    probe.named_windows = Vec::new();
-    let at = next();
-    probe.select_items = vec![marker(ast, at)];
-    relation(
-        ast,
-        &check.span,
-        format!("{} probe", body_query(&check.name)),
-        probe,
-    )
+    let filter = ast.push(WhereClause { span, expression });
+    over_input(ast, check, body, "probe", filter, next, copies)
 }
 
 /// Where the body groups, the condition over its groups: each aggregate and group test it reads,
@@ -868,29 +1039,13 @@ fn grouped_condition(
     ast: &mut Ast,
     check: &CheckRuleDef,
     body: &mut SelectBody,
-    bound: &BTreeSet<String>,
+    reached: ModelNames<'_>,
     next: &mut dyn FnMut() -> Span,
     copies: &mut u32,
     site: &mut CheckSite,
     diagnostics: &mut Diags,
 ) -> Expr {
-    let keys: Vec<NameOrDotted> = body
-        .group_by_clause
-        .map(|clause| {
-            ast.get(clause)
-                .items
-                .iter()
-                .map(|&item| ast.get(item).key)
-                .collect()
-        })
-        .unwrap_or_default();
-    let key_parts: Vec<Vec<String>> = keys
-        .iter()
-        .map(|&key| match key {
-            NameOrDotted::NameExpr(id) => vec![ast.get(id).name.clone()],
-            NameOrDotted::DottedNameExpr(id) => ast.get(id).parts.clone(),
-        })
-        .collect();
+    let keys = group_keys(ast, body);
     let input = from_binding(ast, body);
     let outputs: Vec<(String, Expr)> = body
         .select_items
@@ -901,7 +1056,8 @@ fn grouped_condition(
         })
         .collect();
     let mut aggregates: Vec<(NodeId, String, Span)> = Vec::new();
-    for (position, aggregate) in group_reads(ast, check.ensure).into_iter().enumerate() {
+    let reads = group_reads(ast, body, reached, check.ensure, true);
+    for (position, aggregate) in reads.into_iter().enumerate() {
         let name = format!("{VALUE} {}", position + 1);
         let span = crate::py::span(ast, aggregate.raw()).clone();
         body.select_items.push(ast.push(SelectItem {
@@ -923,45 +1079,58 @@ fn grouped_condition(
         let (_, name, _) = aggregates.iter().find(|(raw, _, _)| *raw == node)?;
         read(ast, node, name.clone())
     });
-    // The reads of a group key, as a name or `INPUT.KEY`; a name that another output also has
-    // is ambiguous, as in an ORDER BY.
-    let reads_key = |key: &[String], read: &[String]| match read {
-        [name] => key.last() == Some(name),
-        [owner, name] => read == key || (key.len() == 1 && *owner == input && key[0] == *name),
-        _ => false,
-    };
+    // The reads of a group key ([`keys_read`]). A name that another output also has is ambiguous, as
+    // in an ORDER BY, and so is one of several keys, unless an output of that name selects one.
     let mut key_reads: Vec<(NodeId, usize)> = Vec::new();
-    for node in _tree_nodes(ast, condition.raw()) {
-        let (read, name) = match Expr::of(ast, node) {
-            Some(Expr::NameExpr(id)) if !bound.contains(&ast.get(id).name) => {
-                (vec![ast.get(id).name.clone()], Some(id))
-            }
-            Some(Expr::DottedNameExpr(id)) => (ast.get(id).parts.clone(), None),
-            _ => continue,
+    // The reads of an output, or of the value of a `let`, which no group has, in the test of an
+    // `any(...)`, whose row may have a field of its name.
+    let mut tested: HashSet<NodeId> = HashSet::new();
+    let lets = value_names(ast, body);
+    for (read, tests) in outer_names(ast, condition) {
+        let node = read.raw();
+        let name = ast.cast::<NameExpr>(node);
+        let Some(read) = parts_of(ast, read).map(<[String]>::to_vec) else {
+            continue;
         };
-        let Some(index) = key_parts.iter().position(|key| reads_key(key, &read)) else {
+        let mut names = outputs.iter().map(|(output, _)| output).chain(&lets);
+        if !tests.is_empty() && names.any(|name| read == [name.as_str()]) {
+            tested.insert(node);
+        }
+        let found = keys_read(ast, body, &keys, &read);
+        let Some(mut index) = found.first().copied() else {
             continue;
         };
         if let Some(name) = name {
-            let other = outputs.iter().find(|(output, expression)| {
-                *output == read[0]
-                    && !match *expression {
-                        Expr::NameExpr(id) => ast.get(id).name == read[0],
-                        Expr::DottedNameExpr(id) => {
-                            reads_key(&key_parts[index], &ast.get(id).parts)
-                        }
-                        _ => false,
-                    }
-            });
-            if other.is_some() {
-                let qualified = match key_parts[index].as_slice() {
+            let mut named = outputs.iter().filter(|(output, _)| *output == read[0]);
+            let selected = |key: &&usize| {
+                named.clone().all(|(_, value)| {
+                    parts_of(ast, *value)
+                        .is_some_and(|parts| keys_read(ast, body, &keys, parts).contains(key))
+                })
+            };
+            let Some(&key) = found.iter().find(selected) else {
+                let qualified = match keys[index].name() {
                     [field] => format!("{input}.{field}"),
                     parts => parts.join("."),
                 };
+                let first = qualified.split('.').next().unwrap_or_default();
+                let readable = !is_a_row(ast, &tests, first);
                 diagnostics.push(order_output_ambiguity_diagnostic(
-                    ast, name, &qualified, true,
+                    ast, name, &qualified, readable,
                 ));
                 continue;
+            };
+            index = key;
+            if found.len() > 1 && named.next().is_none() {
+                let names = || found.iter().map(|&key| keys[key].name());
+                let whole: Vec<String> = names().map(|name| name.join(".")).collect();
+                let mut ways = _or_names(&whole);
+                let mut first = names().map(|name| &name[0]);
+                if let Some(row) = first.find(|name| is_a_row(ast, &tests, name)) {
+                    ways += &format!(", and give the row {row} another name");
+                }
+                let message = ambiguous_field(ast, name, &ways);
+                diagnostics.push(_diagnostic(&ast.get(name).span, "PIE-S2335", &message));
             }
         }
         key_reads.push((node, index));
@@ -972,10 +1141,7 @@ fn grouped_condition(
             continue;
         }
         selected.push(index);
-        let key = match keys[index] {
-            NameOrDotted::NameExpr(id) => Expr::NameExpr(id),
-            NameOrDotted::DottedNameExpr(id) => Expr::DottedNameExpr(id),
-        };
+        let key = keys[index].written;
         let span = crate::py::span(ast, key.raw()).clone();
         let expression = copy(ast, key, copies);
         body.select_items.push(ast.push(SelectItem {
@@ -985,15 +1151,20 @@ fn grouped_condition(
         }));
     }
     let condition = replace(ast, condition, &mut |ast, node| {
-        let (_, index) = key_reads.iter().find(|(raw, _)| *raw == node)?;
-        read(ast, node, format!("{KEY} {}", index + 1))
+        if let Some((_, index)) = key_reads.iter().find(|(raw, _)| *raw == node) {
+            return read(ast, node, format!("{KEY} {}", index + 1));
+        }
+        let output = ast
+            .cast::<NameExpr>(node)
+            .filter(|_| tested.contains(&node))?;
+        let NameExpr { span, name } = ast.get(output).clone();
+        let parts = vec![body_query(&check.name), name];
+        let column = ast.push(DottedNameExpr { span, parts }).raw();
+        ast.note_written(column, node);
+        Some(column)
     });
     // A grouped query outputs an aggregate: one that counts the rows where nothing else does.
-    if !body
-        .select_items
-        .iter()
-        .any(|&item| contains_semantic_aggregate(ast, ast.get(item).expression))
-    {
+    if !selects_of_a_group(ast, body, reached) {
         let at = next();
         let callee = ast.push(NameExpr {
             span: at.clone(),
@@ -1013,7 +1184,7 @@ fn grouped_condition(
         }));
     }
     site.groups = Some(Groups {
-        keys: key_parts.iter().map(|parts| parts.join(".")).collect(),
+        keys: keys.iter().map(|key| key.name().join(".")).collect(),
         outputs: outputs.into_iter().map(|(name, _)| name).collect(),
         aggregates: aggregates.into_iter().map(|(_, _, span)| span).collect(),
         paths: Vec::new(),
@@ -1200,17 +1371,30 @@ fn copy_id<T: AstNode>(ast: &mut Ast, id: Id<T>, copies: &mut u32) -> Id<T> {
     ast.cast::<T>(copied).unwrap_or(id)
 }
 
-/// The outermost aggregates, totals and group tests (`any(... for o in group)`) below `expression`, in
-/// source order: a window or another `any(...)` holds none, since a window does not group and
-/// an `any(...)` tests a row.
-fn group_reads(ast: &Ast, expression: Expr) -> Vec<Expr> {
+/// The outermost calls [`of_a_group`], totals and group tests (`any(... for o in group)`) below
+/// `ensure`, the condition over `body`, in source order: a window or another `any(...)` holds none,
+/// since a window does not group and an `any(...)` tests a row. Where the body groups (`grouped`),
+/// each `max(a, b)` or `min(a, b)` that an output can hold is one too: an output also reads the
+/// `let` of a number, and computes the pair once. Any other pair is the conditional that it means.
+fn group_reads(
+    ast: &Ast,
+    body: &SelectBody,
+    reached: ModelNames<'_>,
+    ensure: Expr,
+    grouped: bool,
+) -> Vec<Expr> {
+    let mut hidden = let_names(ast, body);
+    hidden.extend(output_names(ast, body));
     let mut found = Vec::new();
-    let mut pending = vec![expression];
+    let mut pending = vec![ensure];
     while let Some(expression) = pending.pop() {
         let test =
             matches!(expression, Expr::AnyExpr(id) if ast.get(id).relation_name == GROUP_SOURCE);
-        let grouped = is_flag(ast, expression) || is_total(ast, expression.raw());
-        if test || grouped || is_semantic_aggregate_call(ast, expression) {
+        let flag = is_flag(ast, expression) || is_total(ast, expression.raw());
+        let pair = grouped
+            && is_semantic_aggregate_call(ast, expression)
+            && fits_an_output(ast, body, expression);
+        if test || flag || pair || of_a_group(ast, body, reached, expression, &hidden) {
             found.push(expression);
             continue;
         }
@@ -1219,31 +1403,158 @@ fn group_reads(ast: &Ast, expression: Expr) -> Vec<Expr> {
     found
 }
 
-/// The names that an `any(...)` or a generator below `expression` binds.
-fn bound_names(ast: &Ast, expression: Expr) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut pending = vec![expression.raw()];
-    while let Some(node) = pending.pop() {
-        match ast.node(node) {
-            pietto_ast::ast_nodes::Node::AnyExpr(any) => {
-                names.insert(any.binding_name.clone());
-            }
-            pietto_ast::ast_nodes::Node::GeneratorExpr(generator) => {
-                names.insert(generator.binding_name.clone());
-            }
-            _ => {}
-        }
-        pending.extend(_children(ast, node));
-    }
-    names
+/// Whether an output of `body`, which groups, can hold `value`: it reads no other relation, and the
+/// condition reads none of its names as an output or a group key that is no field of that name.
+fn fits_an_output(ast: &Ast, body: &SelectBody, value: Expr) -> bool {
+    let (inputs, _) = inputs_of(ast, body);
+    let keys = group_keys(ast, body);
+    let reads_other = |read: Id<NameExpr>| {
+        let name = &ast.get(read).name;
+        let is_field = |parts: &[String]| match parts {
+            [field] => field == name,
+            [owner, field] => field == name && inputs.contains_key(owner),
+            _ => false,
+        };
+        let read = keys_read(ast, body, &keys, std::slice::from_ref(name));
+        let mut outputs = body.select_items.iter().map(|&item| ast.get(item));
+        !read.iter().all(|&key| is_field(keys[key].name()))
+            || outputs.any(|output| {
+                output_name(ast, output).as_ref() == Some(name)
+                    && !parts_of(ast, output.expression).is_some_and(is_field)
+            })
+    };
+    let nodes = _tree_nodes(ast, value.raw());
+    // An aggregate reads the rows of the group, where each name is a field.
+    let of_rows: HashSet<NodeId> = (nodes.iter())
+        .filter(|&&node| Expr::of(ast, node).is_some_and(|part| aggregates_rows(ast, part)))
+        .flat_map(|&node| _tree_nodes(ast, node))
+        .collect();
+    let mut reads = name_reads(ast, value).into_iter();
+    !reads.any(|read| !of_rows.contains(&read.raw()) && reads_other(read))
+        && !nodes.into_iter().any(|node| reads_a_relation(ast, node))
 }
 
-/// The reads of a bare name below `expression`, in source order, but of those a generator binds.
-fn name_reads(ast: &Ast, expression: Expr, bound: &BTreeSet<String>) -> Vec<Id<NameExpr>> {
-    _tree_nodes(ast, expression.raw())
-        .into_iter()
-        .filter_map(|node| ast.cast::<NameExpr>(node))
-        .filter(|&name| !bound.contains(&ast.get(name).name))
+/// A key of a GROUP BY.
+struct GroupKey {
+    /// Where it first stands.
+    written: Expr,
+    /// Each way in which it is written, the one that names its input first.
+    ways: Vec<Vec<String>>,
+}
+
+impl GroupKey {
+    fn name(&self) -> &[String] {
+        &self.ways[0]
+    }
+}
+
+/// The GROUP BY keys of `body`. Several grouping sets can list one key, each with or without the name
+/// of its input before it.
+fn group_keys(ast: &Ast, body: &SelectBody) -> Vec<GroupKey> {
+    let (inputs, _) = inputs_of(ast, body);
+    let mut keys: Vec<GroupKey> = Vec::new();
+    for &item in (body.group_by_clause.iter()).flat_map(|&clause| &ast.get(clause).items) {
+        let (written, way) = match ast.get(item).key {
+            NameOrDotted::NameExpr(id) => (Expr::NameExpr(id), vec![ast.get(id).name.clone()]),
+            NameOrDotted::DottedNameExpr(id) => {
+                (Expr::DottedNameExpr(id), ast.get(id).parts.clone())
+            }
+        };
+        match (keys.iter_mut()).find(|key| one_field(key.name(), &way, &inputs)) {
+            Some(key) if key.ways.contains(&way) => {}
+            Some(key) => {
+                key.ways.push(way);
+                key.ways.sort_by_key(|way| std::cmp::Reverse(way.len()));
+            }
+            None => keys.push(GroupKey {
+                written,
+                ways: vec![way],
+            }),
+        }
+    }
+    keys
+}
+
+/// The places in `keys`, the [`group_keys`] of `body`, of those that a condition over its groups reads
+/// as `read`: the key written so, each with or without the name of the FROM input before it. A name
+/// alone, which beside a JOIN may be a field of any input, else reads each key that ends in it, unless
+/// a `let` gives it another value.
+fn keys_read(ast: &Ast, body: &SelectBody, keys: &[GroupKey], read: &[String]) -> Vec<usize> {
+    fn bare<'a>(parts: &'a [String], input: &str) -> &'a [String] {
+        match parts {
+            [owner, rest @ ..] if owner == input && !rest.is_empty() => rest,
+            _ => parts,
+        }
+    }
+    let input = from_binding(ast, body);
+    let of_any_input =
+        |key: &[String]| read.len() == 1 && key.len() > 1 && !body.join_clauses.is_empty();
+    let places = |reads: &dyn Fn(&[String]) -> bool| -> Vec<usize> {
+        let read = |key: &usize| keys[*key].ways.iter().any(|way| reads(way));
+        (0..keys.len()).filter(read).collect()
+    };
+    let written = places(&|key| bare(key, &input) == bare(read, &input) && !of_any_input(key));
+    let [name] = read else {
+        return written;
+    };
+    if !written.is_empty() {
+        return written;
+    }
+    let mut last = places(&|key| key.last() == Some(name));
+    let (inputs, _) = inputs_of(ast, body);
+    // A `let` can also name an input, which is no value.
+    if !last.is_empty()
+        && !inputs.contains_key(name)
+        && let Some(value) = _let_value(ast, name, &let_values(ast, body))
+    {
+        let value = parts_of(ast, value);
+        last.retain(|&key| value.is_some_and(|value| one_field(value, keys[key].name(), &inputs)));
+    }
+    last
+}
+
+/// Whether `one` and `other` read one field: a path with no input before it is of the only input that
+/// has it (PIE-S2905).
+fn one_field(one: &[String], other: &[String], inputs: &IndexMap<String, String>) -> bool {
+    let ((own, one), (input, other)) = (of_input(one, inputs), of_input(other, inputs));
+    one == other && (own.is_none() || input.is_none() || own == input)
+}
+
+/// The input of `inputs` that `parts` starts with, and the names behind it. A name alone is a field.
+fn of_input<'a>(
+    parts: &'a [String],
+    inputs: &IndexMap<String, String>,
+) -> (Option<&'a String>, &'a [String]) {
+    match parts {
+        [input, path @ ..] if !path.is_empty() && inputs.contains_key(input) => (Some(input), path),
+        _ => (None, parts),
+    }
+}
+
+/// The names below `expression`, in source order, but those of a row: what an `any(...)` binds hides any
+/// other of that name in its parentheses, and nowhere else. Each with the tests around it.
+fn outer_names(ast: &Ast, expression: Expr) -> Vec<(Expr, Vec<Id<AnyExpr>>)> {
+    (_lexical_any_scopes(ast, expression.raw(), None).into_iter())
+        .filter_map(|(node, tests)| Some((Expr::of(ast, node)?, tests)))
+        .filter(|(name, tests)| {
+            (parts_of(ast, *name).and_then(<[String]>::first))
+                .is_some_and(|first| !is_a_row(ast, tests, first))
+        })
+        .collect()
+}
+
+/// Whether one of `tests` binds its row as `name`.
+fn is_a_row(ast: &Ast, tests: &[Id<AnyExpr>], name: &str) -> bool {
+    (tests.iter()).any(|&test| ast.get(test).binding_name == name)
+}
+
+/// The bare names among the [`outer_names`] of `expression`.
+fn name_reads(ast: &Ast, expression: Expr) -> Vec<Id<NameExpr>> {
+    (outer_names(ast, expression).into_iter())
+        .filter_map(|(name, _)| match name {
+            Expr::NameExpr(id) => Some(id),
+            _ => None,
+        })
         .collect()
 }
 
@@ -1402,8 +1713,10 @@ pub fn check_diagnostics(
                         "Expected Bool expression in where clause",
                         None,
                     ));
-                    let way = diagnostic.suggestion.as_ref();
-                    let way = way.and_then(|way| Some(way.as_str()?.to_owned()));
+                    // The way at an operator ends in the name of its operand.
+                    let way = (diagnostic.suggestion.as_ref()).and_then(|way| way.as_str());
+                    let way = way.and_then(|way| way.split(" for `").next());
+                    let way = way.map(str::to_owned);
                     kept.push(with_way(refusal, way));
                 } else if let Some((_, item, field)) = site
                     .carried
@@ -1454,7 +1767,7 @@ pub fn check_diagnostics(
             if let Some(groups) = &site.groups
                 && inside(&site.ensure, location)
                 && !groups.aggregates.iter().any(|span| inside(span, location))
-                && let Some((read, place)) = outside_the_groups(groups, diagnostic)
+                && let Some((read, place)) = outside_the_groups(site, groups, diagnostic)
             {
                 kept.push(outside_group_read(site, groups, diagnostic, read, place));
                 continue;
@@ -1555,12 +1868,18 @@ fn outside_group_read(
 
 /// The field that `diagnostic` does not find beside `groups`, or the path, whose own place this gives.
 fn outside_the_groups<'d>(
+    site: &CheckSite,
     groups: &'d Groups,
     diagnostic: &'d Diagnostic,
 ) -> Option<(&'d str, Option<&'d Span>)> {
     if diagnostic.code == UNKNOWN_FIELD {
         let message = diagnostic.message.as_str()?;
-        let read = message.strip_prefix("Unknown field: ")?;
+        let read = message.strip_prefix("Unknown field: ").or_else(|| {
+            // A `let`, which the test of an `any(...)` reads of the groups.
+            let read = message.strip_prefix("Unknown or unavailable field in ANY predicate: ")?;
+            read.strip_prefix(body_query(&site.name).as_str())?
+                .strip_prefix('.')
+        })?;
         return Some((read.split(';').next().unwrap_or(read).trim(), None));
     }
     let mut paths = groups
@@ -1595,6 +1914,19 @@ fn renamed(site: &CheckSite, diagnostic: &Arc<Diagnostic>) -> Option<Arc<Diagnos
     let Some(message) = diagnostic.message.as_str() else {
         return Some(Arc::clone(diagnostic));
     };
+    // Subtotals refuse a `let` in a `max(a, b)` as an unknown field.
+    let read = (message.strip_prefix("Unknown field: ")).and_then(|read| read.split_once("; "));
+    if let Some((name, _)) = read.filter(|(name, hint)| *hint == no_key_hint(name))
+        && inside(&site.ensure, &diagnostic.location)
+    {
+        let hint = format!("add {name} to `group by`");
+        return Some(Arc::new(Diagnostic {
+            code: "PIE-S2318".to_owned(),
+            message: format!("Grouped projection is not a GROUP BY key: {name}; {hint}").into(),
+            suggestion: Some(hint.into()),
+            ..(**diagnostic).clone()
+        }));
+    }
     let mut renamed = message.replace(&format!("{check} ensure"), &check);
     if let Some(groups) = &site.groups {
         let key = |name: &str| {
@@ -1666,6 +1998,13 @@ pub(crate) fn zero_width(location: &SourceLocation) -> bool {
     location.end_line == Some(location.line) && location.end_column == Some(location.column)
 }
 
+/// Whether `diagnostic` is an error of what an author wrote. The probe query of a check always has
+/// one of its own, which must not keep a later step of the analysis from the rest of the program.
+#[must_use]
+pub fn written_error(diagnostic: &Arc<Diagnostic>) -> bool {
+    diagnostic.severity == Severity::Error && !zero_width(&diagnostic.location)
+}
+
 /// Whether `location` is a node that the analysis of `site` added after its condition.
 fn added(site: &CheckSite, location: &SourceLocation) -> bool {
     same_path(&site.ensure, location)
@@ -1720,6 +2059,8 @@ pub trait RuleFacts {
     fn fields(&self, name: &str) -> Vec<String>;
     /// Whether two sources' fields, each `(SOURCE, FIELD)`, have one type.
     fn same_type(&self, ast: &Ast, one: (&str, &str), other: (&str, &str)) -> bool;
+    /// The source that the module declares or imports as `name`.
+    fn source_of(&self, name: &str) -> Option<Id<SourceDef>>;
     /// The relationship that the module declares or imports as `name`.
     fn relationship(&self, ast: &Ast, name: &str) -> Option<Id<RelationshipTemplate>>;
     /// The models that the module can read, and its place among their modules.
@@ -1816,6 +2157,13 @@ impl RuleFacts for FileFacts<'_> {
             .is_some_and(|found| Some(found) == self.type_of(ast, other))
     }
 
+    fn source_of(&self, name: &str) -> Option<Id<SourceDef>> {
+        match self.model.relation_symbols.get(name)? {
+            Definition::SourceDef(source) => Some(*source),
+            _ => None,
+        }
+    }
+
     fn relationship(&self, ast: &Ast, name: &str) -> Option<Id<RelationshipTemplate>> {
         relationship(ast, self.script, name)
     }
@@ -1880,6 +2228,9 @@ pub struct Coverage {
     pub fields: Vec<(String, String)>,
     /// The child fields whose None the condition allows, in the order it tests them.
     pub guarded: Vec<String>,
+    /// Whether the shape of `parent` declares a `unique(...)` over some of these fields of it, as
+    /// [`data_rules`] finds: then a row has at most one match. It chooses between two right texts.
+    pub keyed: bool,
 }
 
 /// The name of the rule that `field` of `source` is never None.
@@ -2008,7 +2359,14 @@ pub fn data_rules(
         }
     }
     for check in checks(ast, parsed) {
-        let coverage = coverage(ast, &|name| facts.relationship(ast, name), check);
+        let mut coverage = coverage(ast, &|name| facts.relationship(ast, name), check);
+        if let Some(states) = &mut coverage {
+            let parent = facts.source_of(&states.parent);
+            let shape = parent.and_then(|parent| facts.shape(ast, parent));
+            let keys = shape.map_or_else(Vec::new, |shape| ast.get(shape).uniques());
+            let equal = |name: &String| states.fields.iter().any(|(_, of)| of == name);
+            states.keyed = (keys.into_iter()).any(|key| ast.get(key).field_names.iter().all(equal));
+        }
         let node = ast.get(check);
         let body = ast.get(node.body);
         let subject = match body.from_clause {
@@ -2134,6 +2492,7 @@ pub fn coverage(
         parent: any.relation_name.clone(),
         fields,
         guarded,
+        keyed: false,
     })
 }
 
@@ -2237,8 +2596,9 @@ pub struct ViolationQueries {
 /// With `staged`, a condition on rows is an output of one query and the test of another, which
 /// more targets write than the test in a query's own `where`, after a JOIN above all. A lone
 /// `any(...)` over an input without a JOIN needs none. A body that groups, or that selects a window
-/// output which the condition does not read, has the two queries in any case. With `counted`, each
-/// rule has the query of its count too.
+/// output which the condition does not read, has the two queries in any case, and so has one whose
+/// condition holds a `max(a, b)` or a `min(a, b)`. With `counted`, each rule has the query of its count
+/// too.
 ///
 /// A query holds each field of its source, so the queries of a file grow with its rules times its
 /// fields: the rules are taken in order until the queries hold more than `nodes` nodes, and at
@@ -2558,7 +2918,6 @@ fn violating_rows(
     let ensure = crate::py::span(ast, check.ensure.raw()).clone();
     let mut site = CheckSite::new(check, &ensure);
     let mut next = after(&ensure);
-    let bound = bound_names(ast, check.ensure);
     let rows = body_query(&check.name);
     let selected = !body.select_items.is_empty();
     // An output with no name, which only a body that does not group may have, has one here, which
@@ -2581,7 +2940,7 @@ fn violating_rows(
             ast,
             check,
             &mut body,
-            &bound,
+            reached,
             &mut next,
             copies,
             &mut site,
@@ -2593,20 +2952,20 @@ fn violating_rows(
         }
         (outputs, condition)
     } else {
-        let (condition, _) = ungrouped_reads(ast, check, &body, &bound, copies, &mut site);
+        let (condition, _) = ungrouped_reads(ast, check, &mut body, copies, &mut site);
         let stands = matches!(condition, Expr::AnyExpr(_)) && body.join_clauses.is_empty();
         // A WHERE would take rows from the windows, whose values the violating rows show: the body
         // selects the condition beside them.
+        // So it does with a pair. In a WHERE SQLite would compute its values for each row of the table first,
+        // also for one that the body's own WHERE or an `or` of the condition leaves out.
+        let pair = |call| is_semantic_aggregate_call(ast, call) && !aggregates_rows(ast, call);
+        let staged = staged || expressions_below(ast, condition).any(pair);
         if site.window.is_none() && (windows || staged && !stands) {
             if !selected {
                 body.select_items = input_outputs(ast, facts, &body, &mut next);
             }
             let outputs = output_names(ast, &body);
-            body.select_items.push(ast.push(SelectItem {
-                span: around(ast, &ensure, condition),
-                alias: Some(TEST.to_owned()),
-                expression: condition,
-            }));
+            select_test(ast, &mut body, &ensure, condition);
             let read = ast.push(NameExpr {
                 span: next(),
                 name: TEST.to_owned(),
@@ -2657,6 +3016,16 @@ fn violating_rows(
     queries.insert(0, relation(ast, &check.span, rows.clone(), body));
     let body = Some(rows);
     (queries, Violations { body, ..violations })
+}
+
+/// Adds the condition of the check at `ensure` to the outputs of its `body`.
+fn select_test(ast: &mut Ast, body: &mut SelectBody, ensure: &Span, condition: Expr) {
+    let span = around(ast, ensure, condition);
+    body.select_items.push(ast.push(SelectItem {
+        span,
+        alias: Some(TEST.to_owned()),
+        expression: condition,
+    }));
 }
 
 /// `ensure` widened to hold each `any()` of `expression`, as a clause that the parser reads holds
@@ -2826,39 +3195,28 @@ fn unnamed(position: usize) -> String {
 }
 
 /// The outputs of a grouped body with no `select`: its group keys, each named as the field it
-/// reads, or as written where two keys read fields of one name in any case ([`qualified_name`]).
+/// reads, or as written where two keys read fields of one name in any case ([`qualified_name`]) or
+/// a condition does not read the key by that name ([`keys_read`]).
 /// A key written as a name alone keeps it, as `select k` does: a `let` refuses an output that
 /// takes its name for another value (PIE-S2329).
 fn key_outputs(ast: &mut Ast, body: &SelectBody, copies: &mut u32) -> Vec<Id<SelectItem>> {
-    let Some(clause) = body.group_by_clause else {
-        return Vec::new();
-    };
-    let keys: Vec<(Expr, Vec<String>)> = ast
-        .get(clause)
-        .items
-        .iter()
-        .map(|&item| match ast.get(item).key {
-            NameOrDotted::NameExpr(id) => (Expr::NameExpr(id), vec![ast.get(id).name.clone()]),
-            NameOrDotted::DottedNameExpr(id) => {
-                (Expr::DottedNameExpr(id), ast.get(id).parts.clone())
-            }
-        })
-        .collect();
-    let last = |parts: &[String]| parts.last().map(|name| name.to_lowercase());
-    keys.iter()
-        .enumerate()
-        .map(|(position, (key, parts))| {
-            let alone = keys
-                .iter()
-                .filter(|(_, other)| last(other) == last(parts))
-                .count()
-                == 1;
-            let alias = match parts.as_slice() {
+    let keys = group_keys(ast, body);
+    let last = |key: &GroupKey| key.name().last().map(|name| name.to_lowercase());
+    (keys.iter().enumerate())
+        .map(|(position, key)| {
+            let alone = keys.iter().filter(|other| last(other) == last(key)).count() == 1;
+            let parts = key.name();
+            let alias = match parts {
                 [_] => None,
-                [.., name] if alone => Some(name.clone()),
+                [.., name]
+                    if alone
+                        && !keys_read(ast, body, &keys, std::slice::from_ref(name)).is_empty() =>
+                {
+                    Some(name.clone())
+                }
                 _ => Some(qualified_name(parts.join("."), position)),
             };
-            let expression = copy(ast, *key, copies);
+            let expression = copy(ast, key.written, copies);
             let span = crate::py::span(ast, expression.raw()).clone();
             ast.push(SelectItem {
                 span,

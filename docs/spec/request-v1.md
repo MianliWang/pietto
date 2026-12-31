@@ -168,6 +168,8 @@ query request:
 - A request reads one model, its paths and the built-in functions. It cannot import a `def`, a constant or
   a second model: define what it needs as a member of the model.
 - A project that has a file `$request.pietto` cannot take a request (`project_path`).
+- `emit-sql --kind check` lists the [facts that a statement relies on](../language.md#the-rules-that-a-query-relies-on)
+  and takes no `--request`. To see them for a request, write it as a query of a module.
 
 ## The result
 
@@ -189,7 +191,9 @@ of syntax no further item is read. A document that is no request is `INPUT_REJEC
 - malformed JSON, a member that the format has not or that stands twice, a value of the wrong type, an item that is empty, stands
   on several lines or holds several items, a computed dimension without a name, `having` without a dimension or
   a measure, `measures` that aggregate nothing, and a measure in `dimensions` alone: the message ends with the line and
-  the column;
+  the column. An error of the query comes before the last two and is `BLOCKED` with its own code. Beside `dimensions`, a field
+  in `measures` that is none of them is PIE-S2318. A measure under a new name in `dimensions`, as `x = order_total`, is
+  PIE-S2308, or PIE-S2909 if it takes a [total](../language.md#totals-and-shares);
 - a document that lacks a member, is no UTF-8, nests deeper than 128 levels, holds a number of more than 4,300 digits,
   or is larger than it or its query may be, and a file or standard input that cannot be read: the message has
   no place.

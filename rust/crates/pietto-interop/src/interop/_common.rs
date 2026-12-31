@@ -143,7 +143,8 @@ pub trait Host {
     /// Matplotlib, `Some(false)` (every Axes object has already imported `matplotlib.axes`);
     /// else `None`, no Axes exists.
     fn axes(&mut self) -> Result<Option<bool>, Self::Error>;
-    /// The library call of one function, then its post-conversion checks.
+    /// The library call of one function, then its post-conversion checks. For every library but
+    /// Polars it is an `ImportError` where the process imported PyArrow before NumPy was installed.
     fn convert(
         &mut self,
         name: &str,

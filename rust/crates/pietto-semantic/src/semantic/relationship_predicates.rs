@@ -28,7 +28,7 @@ use pyvalue::json::{self, DumpsOptions};
 use crate::_builtin_shadows::{ShadowScope, copy_imported, imported_node};
 use crate::py::{ShapeDefOrRowSchema, SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
 use crate::semantic::aggregates::contains_semantic_aggregate;
-use crate::semantic::expressions::infer_row_expression;
+use crate::semantic::expressions::{infer_row_expression, written_name};
 use crate::semantic::inline_functions::{_children, _rebuild, _tree_nodes, OccurrenceObserver};
 use crate::semantic::model::{
     EffectiveNullability, RelationshipArgumentInfo, RelationshipCallInfo, RelationshipTemplateInfo,
@@ -414,7 +414,10 @@ pub fn unchecked_relationship(name: &str) -> String {
 ///
 /// `scope` is the `_builtin_shadows` state Python keeps in context
 /// variables. `occurrence_observer` sees the outer rebuild and every
-/// template body copy, as Python's does.
+/// template body copy, as Python's does. The copied nodes are numbered after
+/// `last_occurrence`, the greatest of a script that imports relationships: a
+/// copy of a call, as an added query of a check and a `def` hold one, is no
+/// node of an imported body.
 pub fn bind_relationship_expression(
     ast: &mut Ast,
     scope: &ShadowScope,
@@ -430,6 +433,7 @@ pub fn bind_relationship_expression(
     scalar_argument_available: Option<&dyn Fn(&Ast, Id<NameExpr>) -> bool>,
     occurrence_observer: Option<OccurrenceObserver<'_>>,
     first_ordinal: i64,
+    last_occurrence: u32,
     type_expansions: Option<&IndexMap<Id<TypeExpr>, Arc<ResolvedType>>>,
     type_nullability: Option<&IndexMap<Id<TypeExpr>, EffectiveNullability>>,
 ) -> (
@@ -463,7 +467,7 @@ pub fn bind_relationship_expression(
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
     let mut uses: Vec<Arc<RelationshipCallInfo>> = Vec::new();
     let mut failures: Vec<Arc<RelationshipCallFailure>> = Vec::new();
-    let occurrences = Cell::new(0u32);
+    let occurrences = Cell::new(last_occurrence);
     let mut mandatory_calls: HashSet<NodeId> = HashSet::new();
     if matches!(
         ast.kind(context),
@@ -638,6 +642,14 @@ pub fn bind_relationship_expression(
                 )
             })
             .collect();
+        // An `any(...)` before a later JOIN has a binder of the compiler's.
+        let written: HashMap<String, String> = (bound.iter())
+            .filter_map(|binding| {
+                let name = aliases.get(&ast.get(binding.parameter).name)?;
+                let written = written_name(ast, binding.argument)?;
+                (written != *name).then(|| (name.clone(), written))
+            })
+            .collect();
         let call_span = ast.get(call).span.clone();
         let foreign_template = foreign.contains(&Arc::as_ptr(&template));
         let mut substitute = |ast: &mut Ast, before: NodeId, after: NodeId| -> NodeId {
@@ -650,7 +662,16 @@ pub fn bind_relationship_expression(
                 occurrence: occurrences.get(),
                 ..call_span.clone()
             };
-            copy_body(ast, scope, before, after, span, &aliases, foreign_template)
+            let copy = copy_body(ast, scope, before, after, span, &aliases, foreign_template);
+            if let Some(read) = ast.cast::<DottedNameExpr>(copy)
+                && let Some(binder) = written.get(&ast.get(read).parts[0])
+            {
+                let mut read = ast.get(read).clone();
+                read.parts[0].clone_from(binder);
+                let read = ast.push(read).raw();
+                ast.note_written(copy, read);
+            }
+            copy
         };
         let mut inner_observer = observe;
         let expanded = _rebuild(

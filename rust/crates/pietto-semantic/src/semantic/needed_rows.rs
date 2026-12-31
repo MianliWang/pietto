@@ -31,11 +31,12 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::{
     AnyExpr, Ast, AuthoredJoinKind, CallExpr, Definition, Expr, FromClause, GroupByClause, Id,
     JoinClause, JoinFilterClause, LetClause, LimitClause, LiteralValue, NameOrDotted,
-    NamedWindowDeclaration, Node, NodeId, NodeKind, OrderByClause, SelectItem, ShapeDef, SourceDef,
-    WhereClause, WindowExpr,
+    NamedWindowDeclaration, Node, NodeId, NodeKind, OrderByClause, QualifyClause, SelectItem,
+    ShapeDef, SourceDef, WhereClause, WindowExpr,
 };
 
 pub use self::changed::check_changed;
+use self::check::{apart, names};
 pub use self::check::{check_needed_rows, only_adds};
 pub use self::edit::{At, OWN_KEY, PARTNER_KEY, with_added};
 pub use self::once::{
@@ -45,12 +46,13 @@ use self::own::{holds_each, never_fails_early};
 pub use self::shared::Shared;
 use crate::py::{SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
 use crate::semantic::aggregates::{
-    callee_name, contains_semantic_aggregate, is_semantic_aggregate_call,
+    aggregates_rows, callee_name, contains_semantic_aggregate, is_semantic_aggregate_call,
 };
 use crate::semantic::expressions::decimal_constant_type;
 use crate::semantic::grouping_sets::keys_of_every_set;
 use crate::semantic::inline_functions::_tree_nodes;
 use crate::semantic::join_fanout::{_and_tree, _output_name};
+use crate::semantic::model_members::is_hidden_query;
 use crate::semantic::set_operations::operand_names;
 use crate::semantic::source_connectors::is_values;
 use crate::semantic::total_order::once::{Body, Relations};
@@ -71,6 +73,11 @@ pub trait Program: Relations {
     fn leaves_out(&self) -> bool;
     /// The shape of the table `source`.
     fn shape(&self, source: Id<SourceDef>) -> Option<Id<ShapeDef>>;
+    /// Whether two columns of the type `kind` can be equal although a test holds of one alone. The
+    /// contract of a project says what type each column has in the database. A file does not.
+    fn mixes(&self, _kind: &str, _server: Server) -> bool {
+        false
+    }
 }
 
 /// What the choice of a rule asks of the server.
@@ -832,7 +839,7 @@ impl<'a, R: Clone + Eq + std::hash::Hash> Block<'a, R> {
     /// condition of the block compares with one by `==`.
     fn shows(&self, read: &R, columns: &BTreeSet<String>) -> HashSet<Field> {
         let inputs = self.inputs.iter().enumerate();
-        let mut shown: HashSet<Field> = (inputs.filter(|(_, (_, input, _))| input == read))
+        let shown: HashSet<Field> = (inputs.filter(|(_, (_, input, _))| input == read))
             .flat_map(|(place, _)| columns.iter().map(move |column| (place, column.clone())))
             .collect();
         let filters = self.filters().into_iter();
@@ -844,17 +851,7 @@ impl<'a, R: Clone + Eq + std::hash::Hash> Block<'a, R> {
             pairs.extend(on.filter_map(|(test, scope)| self.equality(test, scope)));
             pairs.extend(join.equal.iter().cloned());
         }
-        loop {
-            let before = shown.len();
-            for (left, right) in &pairs {
-                if shown.contains(left) || shown.contains(right) {
-                    shown.extend([left.clone(), right.clone()]);
-                }
-            }
-            if shown.len() == before {
-                return shown;
-            }
-        }
+        tied(shown, &pairs)
     }
 
     /// Whether the first key of ORDER BY that has more than one value may be one of `fields`.
@@ -891,6 +888,21 @@ impl<'a, R: Clone + Eq + std::hash::Hash> Block<'a, R> {
                 })
             })
             .collect()
+    }
+}
+
+/// The `fields` and those that the pairs of equal ones tie to them.
+fn tied(mut fields: HashSet<Field>, equal: &[(Field, Field)]) -> HashSet<Field> {
+    loop {
+        let before = fields.len();
+        for (left, right) in equal {
+            if fields.contains(left) || fields.contains(right) {
+                fields.extend([left.clone(), right.clone()]);
+            }
+        }
+        if fields.len() == before {
+            return fields;
+        }
     }
 }
 
@@ -1567,6 +1579,60 @@ fn base<P: Program>(ast: &Ast, program: &mut P, relation: &P::Id) -> Option<P::I
     None
 }
 
+/// The column of a source that the field `name` of `relation` shows as it is.
+fn column<P: Program>(
+    ast: &Ast,
+    program: &mut P,
+    relation: &P::Id,
+    name: &str,
+) -> Option<(P::Id, String)> {
+    let mut found = (relation.clone(), name.to_owned());
+    let mut seen = HashSet::new();
+    while seen.insert(found.0.clone()) {
+        if table(ast, program, &found.0).is_some() {
+            return Some(found);
+        }
+        let block = Block::of(ast, program, &found.0)?;
+        let (place, name) = block.field(block.output(&found.1)?, Scope::Row)?;
+        found = (block.input(place)?.clone(), name);
+    }
+    None
+}
+
+/// Whether `test` says of the field on which it is to stand what it says of its own. Another one is equal
+/// to that, which is not enough where columns of two types can be ([`Program::mixes`]).
+fn carries_over<P: Program>(
+    program: &P,
+    server: Server,
+    block: &Block<'_, P::Id>,
+    test: &Test,
+) -> bool {
+    let kind = test.by.first().and_then(|field| block.type_of(field));
+    kind.is_none_or(|kind| !program.mixes(kind, server))
+}
+
+/// Whether the condition can compare the ends of `path` where the reader compares each field with the
+/// next. Equal whole numbers are one value in each type of column. For another type of which two
+/// columns can differ ([`Program::mixes`]) all fields have to show one column. PostgreSQL puts the `a`
+/// and the `A` of a `citext` into one group and tells them apart beside a `text`. And it repeats the
+/// row of an `EXISTS` for two times without a zone that equal one with a zone, as they do where the
+/// clocks change.
+fn compares_ends<P: Program>(
+    ast: &Ast,
+    program: &mut P,
+    server: Server,
+    block: &Block<'_, P::Id>,
+    path: &[Field],
+) -> bool {
+    let kind = path.first().and_then(|field| block.type_of(field));
+    if kind.is_none_or(|kind| kind == "Int" || !program.mixes(kind, server)) {
+        return true;
+    }
+    let mut columns = (path.iter()).map(|(at, name)| column(ast, program, block.input(*at)?, name));
+    let first = columns.next().flatten();
+    first.is_some() && columns.all(|column| column == first)
+}
+
 /// The source `relation`, if it is one with stored rows.
 fn table<P: Program>(ast: &Ast, program: &P, relation: &P::Id) -> Option<Id<SourceDef>> {
     let source = ast.cast::<SourceDef>(program.node(relation))?;
@@ -1619,7 +1685,7 @@ pub fn needed_rows<P: Program>(
     }
     // One that fails its check goes alone.
     changes.retain(|change| {
-        let sound = check_needed_rows(ast, program, root, change);
+        let sound = check_needed_rows(ast, program, root, change, server);
         debug_assert!(sound, "an added condition fails its check");
         sound
     });
@@ -1655,9 +1721,9 @@ fn narrowed<P: Program>(
     {
         return None;
     }
-    let (field, form, table, key, tests) = by_partner(ast, program, &x, &read, server)
-        .or_else(|| by_own_rows(ast, program, &x, &read, &keys))?;
-    let beside = match &form {
+    let (field, form, table, key, mut tests) = by_partner(ast, program, &x, &read, server)
+        .or_else(|| by_own_rows(ast, program, &x, &read, &keys, server))?;
+    let mut beside = match &form {
         Form::Partner { .. } | Form::Transfer { .. } => read.beside(program, &x)?,
         // They stand among its tests.
         Form::Own { .. } => Vec::new(),
@@ -1675,21 +1741,26 @@ fn narrowed<P: Program>(
     {
         return None;
     }
+    let path = match &form {
+        Form::Partner { path } | Form::Transfer { path } => path.as_slice(),
+        Form::Own { .. } => &[],
+    };
+    let moves = |test: &Test| carries_over(program, server, &read.block, test);
+    tests.retain(moves);
+    beside.retain(moves);
     // A server that does not stream computes all of X or nothing, which is what an input without rows
     // beside it leaves. So the few groups may fail where it can compute no group that the authored
     // plan does not: beside no other input, and none of the partner's rows passes the condition alone.
-    let partner = match &form {
-        Form::Partner { path } | Form::Transfer { path } => path.last().map(|(at, _)| *at),
-        Form::Own { .. } => None,
+    // A test of the one key stands below the groups too.
+    let takes = |test: Expr| {
+        let below = |own: &Test| fields(&own.value).all(|name| name == field);
+        tests.iter().any(|own| own.written == test)
+            || beside.iter().any(|own| own.written == test && below(own))
     };
-    let stands = |(test, scope): &(Expr, Scope)| {
-        let fields = read.block.fields_of(*test, *scope);
-        !fields.iter().all(|(at, _)| Some(*at) == partner)
-            || tests.iter().any(|own| own.written == *test)
-    };
+    let partner = path.last().map(|(at, _)| *at);
     let alone = !server.streams
-        && read.held.tests.iter().all(stands)
-        && is_alone(ast, program, graph, reader, usize::from(partner.is_some()));
+        && is_alone(ast, program, graph, reader, usize::from(partner.is_some()))
+        && partner.is_none_or(|partner| asks_no_more(ast, program, &x, &read, partner, &takes));
     let groups = if alone { x.chain.as_slice() } else { &[] };
     if !never_fails_early(ast, program, graph, groups) {
         return None;
@@ -1705,6 +1776,102 @@ fn narrowed<P: Program>(
         tests,
         beside,
     })
+}
+
+/// Whether MySQL can ask nothing of the `partner` before it computes X but what the condition `takes`.
+/// It reads a column of X as the one of the partner that equals it, and asks a part of a test where the
+/// rest reads other rows. So only fields that X hands on may equal columns of the partner, each one of
+/// them, and any other test that reads such a field or the partner has to be one that the condition takes.
+fn asks_no_more<P: Program>(
+    ast: &Ast,
+    program: &mut P,
+    x: &Narrowed<P::Id>,
+    read: &Reader<'_, P::Id>,
+    partner: usize,
+    takes: &dyn Fn(Expr) -> bool,
+) -> bool {
+    let Reader {
+        block, place, held, ..
+    } = read;
+    let of_x = |(one, other): &(Field, Field)| one.0 == *place || other.0 == *place;
+    let mut equal = held.equal.clone();
+    equal.retain(of_x);
+    let columns = equal.iter().flat_map(|(one, other)| [one, other]);
+    let columns = columns.filter(|(at, _)| *at == partner).cloned().collect();
+    let same = tied(columns, &equal);
+    equal.retain(|(one, _)| same.contains(one));
+    // X's fields by the names of those of its input.
+    let field = |(at, name): &Field| {
+        let own = at == place;
+        Some((*at, if own { x.shown(name)? } else { name.clone() }))
+    };
+    let equal = (equal.iter()).map(|(one, other)| Some((field(one)?, field(other)?)));
+    let Some(equal) = equal.collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let single = equal.iter().all(|(one, _)| {
+        let same = tied(HashSet::from([one.clone()]), &equal);
+        same.iter().filter(|(at, _)| *at == partner).count() == 1
+    });
+    let fields = equal.into_iter().flat_map(|(one, other)| [one, other]);
+    let fields = fields.filter(|(at, _)| at == place).map(|(_, name)| name);
+    let above = read_above(ast, program, x, fields.collect());
+    let Some(above) = above.filter(|_| single) else {
+        return false;
+    };
+    let asked = |(at, name): &Field| *at == partner || at == place && above.contains(name);
+    let any = block.inputs.get(partner).and_then(|(_, _, any)| *any);
+    (block.filters().iter().chain(&held.tests)).all(|(test, scope)| {
+        // It asks for the rows that a LEFT JOIN fills, whose key equals none.
+        let unmatched = matches!(*test, Expr::IsNullExpr(id)
+            if !ast.get(id).negated && block.field(ast.get(id).value, *scope).is_some());
+        takes(*test)
+            || unmatched && !held.tests.contains(&(*test, *scope))
+            || any.is_some_and(|any| *test == Expr::AnyExpr(any))
+            || (block.equality(*test, *scope)).is_some_and(|pair| of_x(&pair))
+            || apart(block, *test, *scope, &asked)
+    })
+}
+
+/// The outputs of the first relation of `x` that are computed from one of the `fields` of its input;
+/// none where a test above the groups reads one. MySQL merges a relation without groups or windows
+/// into its reader, and a project tests and computes in such a one above each group.
+fn read_above<P: Program>(
+    ast: &Ast,
+    program: &mut P,
+    x: &Narrowed<P::Id>,
+    mut fields: HashSet<String>,
+) -> Option<HashSet<String>> {
+    for (step, relation) in x.chain.iter().rev().enumerate() {
+        let block = Block::of(ast, program, relation)?;
+        // What an aggregate or a window gives is no field.
+        let reads = |value: Expr| {
+            block.any_part(value, &|part| match part {
+                Expr::NameExpr(_) | Expr::DottedNameExpr(_) => {
+                    let field = block.field(part, Scope::Row);
+                    Some(field.is_some_and(|(_, name)| fields.contains(&name)))
+                }
+                _ => aggregates_rows(ast, part).then_some(false),
+            })
+        };
+        let outputs: HashSet<String> = (block.clauses.select.iter())
+            .filter(|item| reads(ast.get(**item).expression))
+            .filter_map(|item| Some(_output_name(ast, *item)?.to_owned()))
+            .collect();
+        // A test of groups or windows can name an output.
+        let shown = |name: &Expr| matches!(name, Expr::NameExpr(id) if outputs.contains(&ast.get(*id).name));
+        let nodes = _tree_nodes(ast, block.definition.raw()).into_iter();
+        let qualify = nodes.filter_map(|node| ast.cast::<QualifyClause>(node));
+        let filters = block.filters().into_iter().filter(|_| step > 0);
+        let mut tests = (filters.map(|(test, _)| test))
+            .chain(block.clauses.having)
+            .chain(qualify.map(|clause| ast.get(clause).expression));
+        if tests.any(|test| reads(test) || names(ast, test.raw(), true).iter().any(shown)) {
+            return None;
+        }
+        fields = outputs;
+    }
+    Some(fields)
 }
 
 /// Whether the statement JOINs nothing but `joined` tables in `reader`, which takes X, and tests none
@@ -2082,7 +2249,9 @@ fn by_partner<P: Program>(
             let Some(partner) = block.input(at).filter(|_| at != *place).cloned() else {
                 continue;
             };
-            if table(ast, program, &partner).is_none() {
+            if table(ast, program, &partner).is_none()
+                || !compares_ends(ast, program, server, block, &path)
+            {
                 continue;
             }
             let tests = reader.tests(program, relation, at);
@@ -2121,8 +2290,11 @@ fn by_partner<P: Program>(
             if !known || !few || server.looks_up && !worth_lookup(ast, program, x, field) {
                 continue;
             }
+            // A table that only the path of another module's model leads to has a name that no
+            // script can write.
             let Some(table) = block
                 .name_of(at)
+                .filter(|name| !is_hidden_query(name))
                 .filter(|name| program.named(relation, name).as_ref() == Some(&partner))
             else {
                 continue;
@@ -2154,19 +2326,10 @@ fn worth_lookup<P: Program>(ast: &Ast, program: &mut P, x: &Narrowed<P::Id>, fie
     {
         return false;
     }
-    let mut relation = x.input.clone();
-    let mut field = field.to_owned();
     // By way of the plain filters between the two.
-    while relation != *base {
-        let Some(block) = Block::of(ast, program, &relation) else {
-            return false;
-        };
-        let shown = (block.output(&field)).and_then(|value| block.field(value, Scope::Row));
-        let (Some(input), Some((_, name))) = (block.input(0), shown) else {
-            return false;
-        };
-        (relation, field) = (input.clone(), name);
-    }
+    let Some((_, field)) = column(ast, program, &x.input, field) else {
+        return false;
+    };
     let keys = program.fields(base);
     let mut keys = keys
         .iter()
@@ -2188,6 +2351,7 @@ fn by_own_rows<P: Program>(
     x: &Narrowed<P::Id>,
     reader: &Reader<'_, P::Id>,
     keys: &Keys,
+    server: Server,
 ) -> Option<Found> {
     let relation = x.chain.last()?;
     // Of a key with one value it would read the others too: no index answers `coalesce`.
@@ -2220,7 +2384,8 @@ fn by_own_rows<P: Program>(
     let (field, none) = (x.keys.iter()).find_map(|field| {
         let none = match own.type_of(&(0, field.clone()))? {
             "Int" => LiteralValue::Int(0.into()),
-            "Text" => LiteralValue::Str("".into()),
+            // A file can declare an enum column of PostgreSQL as a Text, and that takes no `""`.
+            "Text" if !program.mixes("Text", server) => LiteralValue::Str("".into()),
             "Bool" => LiteralValue::Bool(false),
             _ => return None,
         };
@@ -2409,5 +2574,16 @@ impl Program for FileProgram<'_> {
 
     fn shape(&self, source: Id<SourceDef>) -> Option<Id<ShapeDef>> {
         self.rows.shape(source)
+    }
+
+    /// PostgreSQL finds a `char(n)` equal to a `varchar` that passes another `like`, a text to one under a
+    /// collation with another order, and a time with a zone to two without one. MySQL compares texts by
+    /// their bytes, but takes the 1 of `>= 1` beside a `YEAR` for 2001.
+    fn mixes(&self, kind: &str, server: Server) -> bool {
+        if server.streams {
+            matches!(kind, "Text" | "Timestamp")
+        } else {
+            kind == "Int"
+        }
     }
 }

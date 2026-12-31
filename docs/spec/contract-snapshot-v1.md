@@ -40,14 +40,16 @@ SQLite: attached databases), each once, written in the query as the target's
 string literal. A name the target cannot hold, empty or with NUL, is a usage
 error.
 
-| Target | Run it with | Measured |
+| Target measured | Run it with | Measured |
 |---|---|---|
 | PostgreSQL 18.6 | `PGCLIENTENCODING=UTF8 psql -X -At -v ON_ERROR_STOP=1 -f snapshot.sql > catalog.json` | 27 relations, 55 KB, 150 ms |
 | MySQL 8.4.12 | `mysql --default-character-set=utf8mb4 -N -B -r < snapshot.sql > catalog.json` | 11 relations, 27 KB, 153 ms |
 | DuckDB 2.0.1 | `duckdb -readonly -noheader -list FILE.duckdb < snapshot.sql > catalog.json` | 11 relations, 10 KB, 23 ms through the Python API |
 | SQLite 3.53.1 | `sqlite3 -readonly FILE.sqlite < snapshot.sql > catalog.json` | 16 relations, 11 KB, 1.5 ms through the Python API |
 
-The PostgreSQL query is one text for PostgreSQL 15 to 18. A contract accepts
+Use the [current release for each contract](../project-package.md#emission-contract-values),
+including SQLite 3.53.2 for a SQLite project.
+The PostgreSQL query is one text for PostgreSQL 15 to 18. A PostgreSQL contract accepts
 18.7 alone, so `draft` and `check` list a snapshot of another release as
 `server_version_mismatch`, and the execution routes refuse that server.
 
@@ -55,6 +57,26 @@ The PostgreSQL query is one text for PostgreSQL 15 to 18. A contract accepts
 `mysql` convert the result to the client's character set, so their lines ask
 for UTF-8: in another character set a name outside it fails the query or
 becomes `?`, and a snapshot that is not UTF-8 is refused.
+
+Run the query with an ordinary account, not as a superuser. On PostgreSQL every role
+that can connect reads the same snapshot as a superuser, and on MySQL an account with
+`SELECT` on the databases reads the same one as `root`. Nothing that another role has
+created runs with the query, whatever the `search_path` of the session is:
+
+- The PostgreSQL text names the schema `pg_catalog` at each function, operator, type and
+  relation. This was measured on PostgreSQL 14 to 19.
+- MySQL calls its own function where a stored one has the same name.
+- The DuckDB text names `system.main`, and the SQLite text `temp`, before each function
+  that a macro or a view of the file could replace.
+
+The text that an earlier release printed does not name them all, so print the query again.
+
+SQLite keeps a view whose table, column or function is gone. The snapshot has it with no
+columns, and the same goes for each view that SQLite lists after it. `draft` and `check`
+report these views (`source_column_unrepresentable`) and go on with all other relations.
+Drop or repair the view whose `SELECT * FROM NAME` fails, and take the snapshot again.
+Beside a virtual table whose module your SQLite lacks, or in an attached file with a name
+that a file before it has too, such a view can still fail the whole query with SQLite's error.
 
 ## The snapshot
 
@@ -102,6 +124,10 @@ computes when SQLite states no type, `BLOB` or `NUM`. Declare its field yourself
 A snapshot of PostgreSQL states the columns and the kind of a view and of a materialized view,
 and not what a view calls: the routes name
 [a view that they do not read](../execution.md#postgresql-views) when the query runs.
+Nor does a clean `check` of a MySQL contract say that `mysql_rows` reads all of it. The route
+refuses a table that is not InnoDB, which a snapshot does not state, and a query that
+[reads](../execution.md#mysql-sources) a `VIRTUAL` generated column or a `TINYBLOB`, `MEDIUMBLOB`
+or `LONGBLOB` column. `check` reports none of these.
 
 ## Other inputs
 
@@ -488,7 +514,9 @@ or SQLite with other collations for one text column: a draft takes none, but
   columns no input has, a column that is named again by its place is followed
   no further. The file holds statements of the target's dialect, apart by
   `;`; anything but a SELECT, and a construct that is not followed, refuses
-  the draft with `draft_input_not_admitted`. The limits are 1 MiB a file,
+  the draft with `draft_input_not_admitted`. So does a carriage return within a
+  `--` comment on DuckDB, which ends the comment there: save the file with LF or
+  CRLF line ends. The limits are 1 MiB a file,
   10,000,000 output columns over all files and, a statement, 10,000 tokens,
   128 joins, and in one FROM 128 with its commas, 50 nested levels and 100,000
   output columns, to which NATURAL and USING add each pair of columns that they
@@ -499,8 +527,12 @@ or SQLite with other collations for one text column: a draft takes none, but
   contract that would exceed 1 MiB that way, which nothing
   reads, is written on one line instead, and refused if it still exceeds it.
   `--write` also refuses a contract that changed since it was read and a path
-  that leaves the project root. It lists the paths it wrote in `written`;
-  without `--write` nothing is written.
+  that leaves the project root. Of two drafts that write one contract at the same
+  moment, the second is refused. Windows, and a file system without locks, cannot
+  tell: run them one after the other there. Do not lock the contract yourself, as in
+  `flock contract.json pietto contract draft ...`: the draft is then refused too. Lock
+  another file, since each draft replaces the contract. The command lists the paths it wrote
+  in `written`; without `--write` nothing is written.
 
 ### Names of a new module
 
@@ -631,6 +663,7 @@ review shape; the text format prints one line per finding, which ends with the
 | `server_version_mismatch` | a PostgreSQL or MySQL server of another release than the contract names |
 | `source_relation_missing` | no relation of the entry, or a DuckDB key in two schemas (the relations named on the key's first such finding only) |
 | `source_object_mismatch`, `source_columns_mismatch` | a SQLite relation that `sqlite_file` does not read; the entry's fields are not checked |
+| `source_column_unrepresentable` | no columns of a SQLite view, since SQLite cannot compile it or [another view](#the-catalog-query); the entry's fields are not checked |
 | `source_column_missing` | no column of a field (`related`, on the document's first such finding of each relation only: the relation's columns that an entry with a missing column does not map, in ordinal order); it never guesses a rename |
 | `source_column_type_mismatch` | a column type the contract's storage does not describe |
 | `source_enum_labels_mismatch` | an enum column with other labels than the entry's, or with another order of them |

@@ -169,7 +169,7 @@ def test_a_sqlite_build_refusal_names_the_measured_build_not_a_driver():
     the code keeps its explanation."""
     text = str(errors.failure("PIE-R2002", "engine_build_mismatch"))
     assert text.startswith("PIE-R2002 DRIVER_PROFILE: the SQLite built into this")
-    assert "SQLite 3.53.1 compiled by gcc-14.2.1 20250110" in text
+    assert "SQLite 3.53.2 compiled by gcc-14.2.1 20250110" in text
     assert "the driver and PyArrow are not involved" in text
     assert text.endswith("(detail=engine_build_mismatch)")
     other = str(errors.failure("PIE-R2002", "pyarrow_version_mismatch"))
@@ -178,6 +178,13 @@ def test_a_sqlite_build_refusal_names_the_measured_build_not_a_driver():
         + errors.CODES["PIE-R2002"][1]
         + " (detail=pyarrow_version_mismatch)"
     )
+
+
+def test_a_refusal_of_the_code_names_pietto_alone():
+    """The wheel ships and needs no other runtime."""
+    text = str(errors.failure("PIE-R1005", "accepted_compatibility_mismatch"))
+    assert text.startswith("PIE-R1005 CODE_IDENTITY: the installed Pietto code is not ")
+    assert "ANTLR" not in text
 
 
 def test_access_never_shows_or_duplicates_the_password():
@@ -201,6 +208,55 @@ def test_access_never_shows_or_duplicates_the_password():
     # Round-trips only the value object built here; limits hold no credential.
     limits = execution.ExecutionLimits(seconds=5)
     assert pickle.loads(pickle.dumps(limits)) == limits
+
+
+def test_a_public_error_or_warning_is_the_same_after_a_copy_and_a_pickle(tmp_path):
+    """A process pool sends what a call raised as a pickle: one that cannot be read back
+    breaks the pool, or its caller waits forever."""
+    project = api.write_example(tmp_path / "project")
+    arguments: dict[str, Any] = {
+        "module": "main.pietto",
+        "kind": "table",
+        "dialect": "postgres",
+        "emission_contract": "contract.json",
+    }
+    with pytest.raises(execution.CompileRejected) as refused:
+        execution.compile_query(project, name="absent", **arguments)
+    handle = execution.execute(
+        execution.compile_query(project, name="active_items", **arguments),
+        route="postgres_rows",
+        access=execution.PostgresAccess(HOST, 5432, "app", "reader", PASSWORD),
+        premise=execution.PostgresDeploymentPremise(schemas=("fixture", "pg_catalog")),
+    )
+    outcome = handle.outcome
+    failure = errors.failure("PIE-R3002", phase="fetch", sqlstate="57014")
+    warning = execution.UnclosedHandleWarning(outcome)
+    for value in (
+        refused.value,
+        execution.RequestRejected(failure),
+        execution.AttemptFailed(failure, attempt=outcome.attempt, outcome=outcome),
+        execution.HandleMisuse(failure),
+        warning,
+    ):
+        value.add_note("a note of the caller")
+        for duplicate in (
+            copy.copy(value),
+            copy.deepcopy(value),
+            pickle.loads(pickle.dumps(value)),
+        ):
+            assert type(duplicate) is type(value) and duplicate is not value
+            assert (str(duplicate), duplicate.args, vars(duplicate)) == (
+                str(value),
+                value.args,
+                vars(value),
+            )
+    assert (refused.value.status, warning.outcome) == ("INPUT_REJECTED", outcome)
+    # pytest-xdist builds a warning again from its args, and only a TypeError tells it to
+    # show the text instead. The handle itself stays in its process.
+    with pytest.raises(TypeError):
+        execution.UnclosedHandleWarning(*warning.args)
+    with pytest.raises(TypeError):
+        pickle.dumps(handle)
 
 
 def _refused_call(cls, arguments, keywords):
@@ -290,7 +346,10 @@ def test_the_text_of_a_failure_names_its_place_and_its_repr_does_not(
             "read it once, in a query of its own, and read that query twice, or join it",
         ),
         ("source_relation_conflict", "REFRESH ... CONCURRENTLY leaves readable"),
-        ("source_resource_limit_exceeded", "128 relations, 64 levels"),
+        (
+            "source_resource_limit_exceeded",
+            "8 MiB of catalog rows, or 128 roles in 64 levels, which are the reader, each owner",
+        ),
         (
             "source_row_security_not_admitted",
             '{"key":"row_security","scope":"source","value":"ROLE"} to the source\'s "premises"',

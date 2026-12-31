@@ -590,7 +590,11 @@ def test_a_snapshot_of_another_target_is_an_input_error(tmp_path: Path):
 
 @pytest.mark.parametrize(
     ("dialect", "old", "now"),
-    [("postgres", "18.6", "18.7"), ("mysql", "8.4.12", "8.4.13")],
+    [
+        ("postgres", "18.6", "18.7"),
+        ("mysql", "8.4.12", "8.4.13"),
+        ("sqlite", "3.53.1", "3.53.2"),
+    ],
 )
 def test_a_contract_of_a_replaced_release_is_an_input_error(
     tmp_path: Path, dialect: str, old: str, now: str
@@ -670,6 +674,31 @@ def test_a_parent_of_inheritance_children_proves_less(tmp_path: Path):
         ("source_null_unproven", "parent", "a"),
         ("source_key_unproven", "parent", None),
     ]
+
+
+@pytest.mark.parametrize("data_type", ["tinyblob", "mediumblob", "longblob"])
+def test_my_blob_describes_each_blob_type(tmp_path: Path, data_type: str):
+    """`mysql_rows` reads a BLOB alone, but the SQL holds for another client with the other three."""
+    shapes = (
+        "shape E:\n    id: Int\n    bl: Bytes | None\n\n"
+        'source edge: E = mysql.table("extra.edge")\n'
+    )
+    root = cli.project(tmp_path, {"main.pietto": shapes})
+
+    def other(document: dict) -> None:
+        columns = contract.relation(document, "extra", "edge")["columns"]
+        next(c for c in columns if c["name"] == "bl").update(
+            type=data_type, data_type=data_type
+        )
+
+    blob = contract.write_snapshot(tmp_path, "mysql", name="blob.json")
+    assert contract.draft(root, "mysql", "--from", blob, "--write").code == 0
+    assert contract.check(root, blob).code == 0
+    changed = contract.write_snapshot(tmp_path, "mysql", other)
+    assert contract.check(root, changed).code == 0
+    run = contract.draft(root, "mysql", "--from", changed, "--replace", "edge")
+    (entry,) = run.json["contract"]["sources"]
+    assert [field["name"] for field in entry["fields"]] == ["id", "bl"]
 
 
 def test_a_duckdb_key_in_several_schemas_is_named_once(tmp_path: Path):

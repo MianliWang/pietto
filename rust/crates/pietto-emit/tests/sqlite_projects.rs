@@ -107,7 +107,11 @@ fn materialize(record: &Value, root: &Path) -> Vec<String> {
         let Key::Str(name) = name else { panic!("name") };
         let file = root.join(name.as_str().expect("UTF-8"));
         std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
-        std::fs::write(&file, s(text)).expect("file");
+        let mut content = s(text);
+        if file.ends_with("contract.json") {
+            content = super::sqlite_emission::current_contract(&content);
+        }
+        std::fs::write(&file, content).expect("file");
     }
     let at = root.to_str().expect("UTF-8 root");
     let Value::Array(argv) = get(record, "argv") else {
@@ -175,8 +179,15 @@ fn replay(var: &str, fixture: &str) -> usize {
             panic!("exit")
         };
         let mut expected_stdout = s(get(outcome, "stdout"));
+        let mut expected_stderr = s(get(outcome, "stderr"));
         if fixture == "sqlite_projects" {
-            expected_stdout = super::sqlite_emission::current_suggestions(&expected_stdout);
+            expected_stdout = super::sqlite_emission::current_suggestions(&expected_stdout)
+                .replace(
+                    r#""family":"sqlite","release":"3.53.1""#,
+                    r#""family":"sqlite","release":"3.53.2""#,
+                )
+                .replace("target: sqlite 3.53.1\n", "target: sqlite 3.53.2\n");
+            expected_stderr = super::sqlite_emission::current_suggestions(&expected_stderr);
         } else if expected_stdout.contains("count requires a direct field argument") {
             expected_stdout = expected_stdout.replace(
                 "Aggregate function count requires a direct field argument; expression arguments are not supported yet\",\"severity\":\"error\",\"suggestion\":null",
@@ -191,7 +202,7 @@ fn replay(var: &str, fixture: &str) -> usize {
         let expected = (
             exit.decimal_unlimited().parse::<i64>().expect("exit"),
             expected_stdout,
-            s(get(outcome, "stderr")),
+            expected_stderr,
             matches!(get(outcome, "written"), Value::Bool(true)),
         );
         let actual = (
@@ -356,7 +367,7 @@ fn admitted_projection(source: &str) -> Option<Projection> {
         }
         "result:\n    from orders\n    let c = customers\n    inner join c on orders.id == c.id or orders.note == c.name\n    select:\n        orders.id\n" => {
             Some((
-                "SELECT `s0`.`id` AS `id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`customers` AS `s1` ON (`s0`.`id` = `s1`.`id`) OR (`s0`.`note` COLLATE BINARY = `s1`.`name`)",
+                "SELECT `s0`.`id` AS `id` FROM (SELECT `s0`.`id`, `s0`.`note` COLLATE BINARY AS `note` FROM `main`.`orders` AS `s0`) AS `s0` INNER JOIN (SELECT `s1`.`id`, `s1`.`name` COLLATE BINARY AS `name` FROM `main`.`customers` AS `s1`) AS `s1` ON (`s0`.`id` = `s1`.`id`) OR (`s0`.`note` = `s1`.`name`)",
                 &[("id", "Int")],
             ))
         }

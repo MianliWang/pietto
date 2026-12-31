@@ -49,7 +49,8 @@ use crate::_project::project_execution_binding_verification::{State, use_tag};
 use crate::_project::project_execution_interrupt::watch;
 use crate::_project::project_execution_postgres::{OwnerError, result_value, uuid4_hex};
 use crate::_project::project_execution_postgres_adbc_context::{
-    ADBCGuardContext, GuardSources, admit_sources, guard_context, native_context,
+    ADBCGuardContext, GuardSources, admit_sources, check_context, context_row, guard_context,
+    native_context,
 };
 use crate::_project::project_execution_postgres_adbc_native::{
     CONTEXT_SQL, JIT_OFF_SQL, NativeReply, NativeStatement, connect, failure, read_control,
@@ -101,7 +102,12 @@ pub struct AdbcState {
     active: Option<(&'static str, Arc<CancelHandle>)>,
     /// The owned connection's cancel handle, once it is registered.
     connection: Option<Arc<CancelHandle>>,
+    /// A cancel waits in the driver ([`AdbcControl::send`]).
+    sending: bool,
 }
+
+/// How long a cancel is waited for. The driver's own waits for the server without a limit.
+const ANSWER: Duration = Duration::from_secs(2);
 
 /// The control lane's face of an ADBC attempt: the deadline timer and a caller's `cancel()`.
 #[derive(Debug)]
@@ -126,6 +132,7 @@ impl AdbcControl {
                 control_events: Vec::new(),
                 active: None,
                 connection: None,
+                sending: false,
             }),
             cancel: AtomicBool::new(false),
         }
@@ -157,7 +164,7 @@ impl AdbcControl {
     }
 
     /// py: line 636
-    pub fn cancel(&self, deadline: bool) -> CancelSignal {
+    pub fn cancel(self: &Arc<Self>, deadline: bool) -> CancelSignal {
         let mut s = self.lock();
         if s.terminal.is_some() || s.closed || s.finalizing {
             return CancelSignal {
@@ -178,35 +185,72 @@ impl AdbcControl {
                 late: s.closed,
             };
         };
-        // Pinned adbc.h explicitly permits concurrent StatementCancel; close is serialized by
-        // this gate, unlike query/reader calls.
-        match handle
-            .cancel()
-            .map_err(super::project_execution_postgres_adbc_native::adbc_error)
-        {
-            Ok(()) => {
-                s.cancel_sent = true;
-                (s.control_events).push(("native_cancel_returned", Fact::Str(purpose.to_owned())));
-            }
-            Err(error) => {
-                let failed = failure(&error, "cancel");
-                s.cleanup_errors.push(failed);
-            }
-        }
+        let observed = s.cancel_observed;
+        self.send(s, handle, Some(purpose));
         CancelSignal {
             requested: true,
-            sent: s.cancel_sent,
-            observed: s.cancel_observed,
+            sent: self.lock().cancel_sent,
+            observed,
             late: false,
         }
     }
 
-    /// The cancel once more, while the attempt still waits for a statement.
-    fn cancel_again(&self) {
+    /// The driver's cancel, which waits until the server answers it or its own connection ends:
+    /// on a thread of its own, so that neither the caller nor the gate waits with it. Pinned adbc.h
+    /// explicitly permits it beside the attempt's statement. [`PostgresADBCExecution::_finish`]
+    /// sends and closes nothing before it has returned, so it reaches no statement of the
+    /// attempt's own end. `purpose` is None for a repeated one, whose result nobody records.
+    fn send(
+        self: &Arc<Self>,
+        mut s: MutexGuard<'_, AdbcState>,
+        handle: Arc<CancelHandle>,
+        purpose: Option<&'static str>,
+    ) {
+        s.sending = true;
+        drop(s);
+        let (control, (returned, wait)) = (Arc::clone(self), mpsc::channel::<()>());
+        let sent = std::thread::Builder::new()
+            .name("pietto-adbc-cancel".to_owned())
+            .spawn(move || {
+                let sent = handle.cancel();
+                let sent = sent.map_err(super::project_execution_postgres_adbc_native::adbc_error);
+                control.sent(sent, purpose);
+                // Past ANSWER nobody waits for it, and the thread that repeats a cancel may have
+                // ended: the server can have got nothing.
+                if returned.send(()).is_err() {
+                    control.cancel_again();
+                }
+            });
+        match sent {
+            Ok(_) => drop(wait.recv_timeout(ANSWER)),
+            Err(_) => {
+                let error = Raised::new("RuntimeError", "can't start new thread");
+                self.sent(Err(error.into()), purpose);
+            }
+        }
+    }
+
+    /// The driver's cancel has returned.
+    fn sent(&self, sent: Result<(), OwnerError>, purpose: Option<&'static str>) {
+        let mut s = self.lock();
+        s.sending = false;
+        let Some(purpose) = purpose else { return };
+        match sent {
+            Ok(()) => {
+                s.cancel_sent = true;
+                (s.control_events).push(("native_cancel_returned", Fact::Str(purpose.to_owned())));
+            }
+            Err(error) => s.cleanup_errors.push(failure(&error, "cancel")),
+        }
+    }
+
+    /// The cancel once more, while the attempt still waits for a statement: never after its end has
+    /// begun, which can give up waiting for a cancel and be tried again.
+    fn cancel_again(self: &Arc<Self>) {
         let s = self.lock();
-        if let Some((_, handle)) = s.active.as_ref().filter(|_| !s.closed && !s.finalizing) {
-            // The first cancel recorded its failure.
-            let _ = handle.cancel();
+        let waits = !s.retired && !s.sending;
+        if let Some((_, handle)) = s.active.clone().filter(|_| waits) {
+            self.send(s, handle, None);
         }
     }
 }
@@ -214,7 +258,6 @@ impl AdbcControl {
 /// The deadline timer (`threading.Timer(seconds, self._deadline)`).
 #[derive(Debug)]
 struct Timer {
-    name: String,
     stop: Option<mpsc::Sender<()>>,
     handle: JoinHandle<()>,
     /// Disconnects when the thread ends (see [`PostgresADBCExecution::take_timer`]).
@@ -732,7 +775,6 @@ impl PostgresADBCExecution {
             })
             .map_err(|_| Raised::new("RuntimeError", "can't start new thread"))?;
         self._timer = Some(Timer {
-            name: name.clone(),
             stop: Some(stop),
             handle,
             ended: Some(ended),
@@ -749,9 +791,11 @@ impl PostgresADBCExecution {
         read_control(self, &begin, &[], &[], 0, false)?;
         self.set_transaction("OPEN");
         let locked = lock_sources(self, &begin)?;
-        let (context, native) = native_context(self)?;
+        let (context, native) = context_row(self)?;
         self._context_native = Some(native);
+        // Before its check: the end of a refused attempt rolls back the transaction that it names.
         self._initial_context = Some(context.clone());
+        check_context(self, &context)?;
         self.session_id = match &context[6] {
             Native::Int(n) => crate::_project::project_execution_postgres::int(n),
             _ => None,
@@ -1024,13 +1068,14 @@ impl PostgresADBCExecution {
             .ok_or_else(|| exec("POSTGRES_ADBC_STATEMENT_OWNER"))
     }
 
-    /// `statement.fetch(count)` on the submission.
+    /// `statement.fetch(count)` on the submission, each value as `Batch::stored_row` gives it:
+    /// the check of the result names the column of a date that Python's type does not hold.
     fn fetch(&mut self, count: usize) -> Result<Vec<Vec<Native>>, OwnerError> {
         let mut statement = self
             ._statement
             .take()
             .ok_or_else(|| exec("POSTGRES_ADBC_STATEMENT_OWNER"))?;
-        let rows = statement.fetch(self, count);
+        let rows = statement.fetch_stored(self, count);
         self._statement = Some(statement);
         rows
     }
@@ -1380,9 +1425,9 @@ impl PostgresADBCExecution {
     }
 
     /// py: line 676
-    /// Release everything in order: the deadline timer, guards, enumeration, statements, the
-    /// transaction (COMMIT after a complete delivery, else ROLLBACK, after the context is read
-    /// back unchanged), connection, database.
+    /// Release everything in order: the deadline timer and a cancel under way, guards,
+    /// enumeration, statements, the transaction (COMMIT after a complete delivery, else ROLLBACK,
+    /// after the context is read back unchanged), connection, database.
     pub fn _finish(&mut self, commit: bool) {
         {
             let mut s = self.control.lock();
@@ -1400,10 +1445,11 @@ impl PostgresADBCExecution {
         if let Some(timer) = self._timer.as_mut() {
             timer.stop.take();
             let waited = Instant::now();
-            while !timer.handle.is_finished() && waited.elapsed() < Duration::from_secs(12) {
+            let joined = || timer.handle.is_finished() && !self.control.lock().sending;
+            while !joined() && waited.elapsed() < Duration::from_secs(12) {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            if !timer.handle.is_finished() {
+            if !joined() {
                 let mut s = self.control.lock();
                 s.cleanup_errors
                     .push(ExecutionFailure::ExecutionFailureBase(Arc::new(
@@ -1445,21 +1491,9 @@ impl PostgresADBCExecution {
                     };
                     self._check_connection(false)?;
                     let (_, contexts, _) = read_control(self, CONTEXT_SQL, &[], &[], 1, true)?;
-                    let same = match &contexts[..] {
-                        [row] if row.len() == 19 => {
-                            let a: Vec<PyValue> = row
-                                .iter()
-                                .map(super::project_execution_postgres_adbc_native::py_value)
-                                .collect();
-                            let b: Vec<PyValue> = initial
-                                .iter()
-                                .map(super::project_execution_postgres_adbc_native::py_value)
-                                .collect();
-                            atoms_equal(&a, &b)?
-                        }
-                        _ => false,
-                    };
-                    if !same {
+                    // As they were read: a session that is refused can send types that the driver
+                    // does not know.
+                    if !matches!(&contexts[..], [row] if row == initial) {
                         return Err(exec("POSTGRES_ADBC_TRANSACTION_CHANGED"));
                     }
                     self._check_connection(false)?;
@@ -1553,12 +1587,6 @@ impl PostgresADBCExecution {
             cancel_observed: control.cancel_observed,
             notes: Vec::new(),
         }
-    }
-
-    /// The deadline timer's thread name (`_timer.name`).
-    #[must_use]
-    pub fn timer_name(&self) -> Option<&str> {
-        self._timer.as_ref().map(|t| t.name.as_str())
     }
 
     /// A receiver that disconnects when the deadline timer's thread ends, once: the shell's

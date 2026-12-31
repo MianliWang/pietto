@@ -4808,7 +4808,7 @@ it and is then refused with the PIE-B1000 of that limit.
 A defect repair under PL.150: released versions write such statements too.
 MySQL 8.4.12 and 8.4.13.1 lose groups of
 `SELECT a, MAX(b) FROM t WHERE COALESCE(b <= 5, FALSE) GROUP BY a`, of
-`SELECT DISTINCT a FROM t WHERE c IN (1, 2) AND (c = 1 OR a = 1)` and of
+`SELECT DISTINCT a FROM t WHERE c IN (1, 2) AND (c = 2 OR a = 1)` and of
 COUNT(DISTINCT a) there, at default settings and without an error, once an index
 on `(a, b)` or on `(a, c)` serves them.
 
@@ -4860,6 +4860,14 @@ on `(a, b)` or on `(a, c)` serves them.
 - Not repaired: a session that sets that variable lower than 8 MiB can lose groups of
   `where x <= 5` too. The page tells users to keep the default. A hint that lifts the
   limit would change every grouped statement.
+- **A `min` or `max` without `group by` beside an equality of a `Text`** (2026-12-31).
+  In a project each such equality of a table's own column counts, also under an `or`
+  and in tables that a JOIN links, as it does in a single file. Not taken: to leave
+  out an `or` whose other side MySQL cannot drop, and tables that an `inner join`
+  links by columns without a constant. Both need a list of what MySQL knows before it
+  reads a row, and the list lacked `x is None` over a NOT NULL column,
+  `same_value(x, 1)` and `not flag`. Where MySQL looks nothing up, the `COALESCE`
+  changed no plan in 15 queries.
 
 ## MySQL comparisons of an `Any` and with a number near zero, and distinct counts of one value, 2026-12-23
 
@@ -6851,6 +6859,18 @@ compatibility page that a rewrite comes only behind an option that a caller enab
   among which they choose: `coalesce(p.cap, 1.5)` of a `Decimal(38, 0)` is a cast to 38 digits with one decimal
   place, which fails for 10^37. A `range` frame with an offset counts as what can fail on both servers, though only MySQL
   adds it to the key. The price: a statement with a wide `Decimal` beside one of more places has the authored SQL again.
+- A single file does not say which type a column has in the database, and equal values of two types can pass
+  different tests (2026-12-30). So a MySQL file takes no test of an `Int` to the column that an equality ties to
+  it. On PostgreSQL the equality itself can say too little: a `citext` groups two texts that it tells apart
+  beside a `text`, and two times without a zone can equal one with a zone. So a PostgreSQL file takes the keys
+  of no other table by a `Text` or a `Timestamp`, only those of the grouped table by the grouped column itself.
+  The price: such a statement has the authored SQL and its time, also where both columns are a `text`. And a
+  PostgreSQL file no longer picks the partitions of a window with a `Text` key by the window's own rows, since
+  `coalesce(key, "")` fails for an enum column. A project keeps all of it, for its contract names the types.
+- On MySQL the groups may hold a value that can fail only where the added condition has all that MySQL can ask
+  of the partner's rows first (2026-12-30). MySQL reads a field of the groups as the partner's column that
+  equals it, asks a part of a test where the rest reads other rows, and merges what stands above the groups into
+  the reader. Else the statement stays as authored.
 - A declared key may choose between two forms that are both right. A false declaration costs time,
   never a row (P88-2 stands).
 - What was built first is rule K, with the step that later rules share: it reads the checked
@@ -7678,6 +7698,14 @@ The contract check stays in force.
   `utf8mb4_0900_bin`, MySQL can then compare the values under the column's actual collation.
 - A single file has no contract. [Its text comparisons](#how-a-mysql-file-compares-two-texts-2026-12-25)
   still enforce byte equality regardless of the columns' collations.
+- **Two constants of one column** (2026-12-31). MySQL puts the constant of `s = 'OPEN'` in the place of
+  `s` in the other tests of the condition. An equality in an AND below an OR has lost its `COLLATE` by
+  then, so the collation of the column compares the two constants. Where another equality of the
+  statement has a text that some collation holds equal, such a test is
+  `s = 'Open' AND COALESCE(s = 'Open')` in a single file, whose column can have any type, and
+  `s IN ('Open', NULL)` in a project. Both keep the range of an index. Not taken: the `COLLATE` at the
+  column. It is right too, but no index serves it: 23 ms in place of 0.6 ms over 200,000 rows. An
+  equality alone in an OR and one beside no OR keep their text.
 
 ## Models: what a declaration means, 2026-12-21
 
@@ -7889,6 +7917,11 @@ Q3 of the comparison sheet v2, as above, for projects, the only form that DuckDB
   statistics. To keep the guards of a condition in the second read too would double the
   text with each condition inside a condition, and would trust the statistics of every
   other function. The calendar calls share the rule.
+- DuckDB computes a value that reads no column before the query runs, an `xor` around it
+  too (2026-12-30). The `instant` of such a time in a named zone then has one constant in
+  all its branches, and DuckDB decides what reads it without the test. So it stands behind
+  `CASE WHEN ts IS NULL THEN NULL ELSE ... END`, whose branches differ. Every other
+  statement keeps its text.
 - A `where` stands in the stage of the first `let` that can fail and that it does not read.
   DuckDB does not move a condition that can fail itself, which any that calculates can,
   below a stage: the `let` failed for rows that the `where` removes. This holds for each
@@ -7926,6 +7959,15 @@ Q3 of the comparison sheet v2, as above.
   since no index serves the `CASE`. An `or` that stands alone tests the branches before a check
   that comes in with a column again in that check's own branch, whose index stays. Not taken: a `+` before the `or`, since SQLite then runs
   both operands of it, with the checks in them; `AS MATERIALIZED`, for the reasons above.
+- A later read of a moved time has no check and is NULL past 9999. Beside it, or beside a
+  value that can be NULL, SQLite would skip an operand with a subquery and the checks in it.
+  So `months_between`, `add_months`, a difference and `w + ts` name their operands there too
+  (2026-12-30). An operation that writes each value once, such as a difference of two dates or
+  proved `Int` arithmetic, has `(l IS NULL) + (r IS NULL)` before it instead, also in a single
+  file. A check that comes in with a column of another relation counts too, beside a value that
+  can be NULL. Not taken: the same for a comparison and `concat`, since an index could then no
+  longer serve a comparison. The [page](spec/sqlite-project-v1.md#calendar-calls) says what they
+  leave out.
 - `sum` adds the high and the low halves of its values, as an unproved sum of an `Int` does,
   so that only a total outside the range fails, with `duration_overflow`.
 - An operation with a literal `None`, such as `ts - None`, stays refused, as for an `Int`.
@@ -7972,6 +8014,17 @@ Owner, 2026-12-24, on decision sheet v8: "全部按推荐" ("all as recommended"
   would stop the common ones over a JSON path or a product of `DECIMAL`s, whose rows are right; or
   to write `Float` sums in a form that MySQL cannot match, which would take the index from the
   columns that hold the value and leave the views of others as they are.
+- Added on 2026-12-31: MySQL also looks into a `CAST`, a `COLLATE` or both around the whole
+  expression of such a column or index, and reads it in place of what stands in them; `DATE(x)` is
+  a `CAST` to it. So it counts as read too where the type or the collation does not hold that value,
+  as in `DATE(COALESCE(shipped, ordered))`, which `0.2.9` admitted with the wrong rows. A `CAST` of
+  one column alone, or around another `CAST`, does not count: MySQL does not look into these. For
+  a statement the rule still asks which columns it names, not whether it computes the value. A
+  view that has such a column only within the whole expression does not count, since the column of
+  the index stands there as it should, unless the value depends on a session: a `CHAR` without a
+  `COLLATE`, a `TIMESTAMP` or `FROM_UNIXTIME`. Left as known limitations: a view with the `CAST`
+  of the index in other digits, and one that groups or orders by the text of a JSON path beside an
+  index on a `CAST` of that path.
 - Replaces: the check of every column of every source on both PostgreSQL routes, and the refusal of
   each MySQL table with a `VIRTUAL` generated column.
 
@@ -8877,6 +8930,13 @@ Question 15 of the comparison sheet v2 (2026-12-21), as above, for PostgreSQL.
 - **Windows, `qualify` and `limit` stand over the joined groups** (sheet v3): they read plain rows there.
 - What the analysis says of a query is what it says of the one SELECT that the author wrote. The other queries
   add errors alone.
+- **A `round` of an average has one value in every plan**, in `select` and in windows (2026-12-30). The part of the
+  average computes the whole `round`, or gives its sum and its count, as a total does. So no measure beside it changes
+  a digit there. MySQL refuses the `round` where it has no digits for the exact value, as for the product of an
+  average and a `sum` of `Decimal(15, 2)` values. Of two fractions in one `round` each rounds first, whichever queries
+  compute them. What one SELECT rounds first stays so: a `having` or `qualify` that computes the `round` itself,
+  outside a query with a total, and a single file over several grouping sets, whose parts compute nothing with their
+  aggregates.
 
 ### The same on DuckDB, 2026-12-25
 
@@ -9257,6 +9317,9 @@ without a policy: the lead, 2026-12-25.
 - For a role without `SELECT` on the whole table the snapshot comes before the lock. A policy that was
   changed or dropped in between ends the attempt; one that was added cannot be found, and the page says
   so. Not taken: refusing such a role.
+- The role that the contract names for a source holds for its registration too (`save_recoverable`,
+  `recover`): the same connection reads both in one transaction (2026-12-30). Not taken: a premise of its
+  own for the registration, for which a contract has no place.
 
 ## Lists hold computed values and the rows of a JOIN, 2026-12-25
 
@@ -9667,10 +9730,11 @@ the file hashes.
   written joins and local relations in source order. Preserve the
   distinction between an unavailable fact and an empty collection.
 * For [table distances](language.md#vertices-from-tables), every reachable
-  vertex has a shortest path with no repeated edge. Count distinct
-  endpoint pairs in the same statement to bound expansion. Keep walk
-  bounds outside the set of replaceable values. Limit SQL rewrites to
-  verified cases and use explicit statistics for cost choices.
+  vertex has a shortest path that visits no vertex twice. Count the
+  reached vertices in the same statement to bound expansion, and no edge
+  that no seed reaches. Keep walk bounds outside the set of replaceable
+  values. Limit SQL rewrites to verified cases and use explicit
+  statistics for cost choices.
 * Describe [model](models.md) contributions and recomputation per output.
   A ratio of totals needs both totals. A rounded floating sum may depend
   on grouping. Preserve fixed report grain in dbt and Cube. Limit
@@ -9679,3 +9743,92 @@ the file hashes.
 * Compile [warehouse SQL](spec/warehouse-sql-v1.md) offline. Bind each
   synthetic SQLite input to the approved [federation plan](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join).
   The caller remains responsible for the consistency of the snapshots.
+
+## SQLite target and compiler dependencies, 2026-12-30
+
+- The owner approved replacing SQLite 3.53.1 with 3.53.2 in 0.2.10
+  subject to fresh qualification. Keep the exact release, source id
+  and compile options for the file route and the job store. Require
+  authors to update old emission contracts. Preserve historical inputs
+  for comparison and check the changed target fields separately.
+- Qualify emitted SQL on CPython 3.13.13 with a separately built shared
+  library from the locked amalgamation. Use the release image's compiler
+  and check all 46 options. The previously used interpreter embeds 3.53.1.
+- SQLite 3.53.2 finds no row by an index through an `OR` that shows a
+  COLLATE. Compare every text and time by its bytes as before. Where an
+  `or` needs an index, let a subquery in FROM bring the BINARY collation.
+  Do not drop the collation, raise a limit or pin an optimizer setting
+  for speed. State in the [SQLite page](spec/sqlite-project-v1.md) which
+  queries stay slower than on 3.53.1.
+- Under PL.120 (11) the lead admits the compiler's new reach to
+  `rand_core` 0.10.1 (MIT or Apache-2.0) through `getrandom` 0.4.4.
+  The crate was already in the wheel. It has no dependencies, build
+  script, sockets or file or process access. Remove the unused compiler
+  admissions for `wasip2` and `wit-bindgen`. The minimum age stays 14 days.
+
+## Offline SQL Server migration, 2026-12-30
+
+- The owner asked for an offline inventory of T-SQL scripts and a
+  read-only conversion to Pietto with the differences left for review.
+  `tsql` is an input of [`pietto import scan` and `convert`](import.md#convert-a-sql-server-report)
+  only. It is no compilation, contract or execution target. Do not install,
+  connect to or run a SQL Server, and use synthetic data only.
+- Keep the original, the intermediate SQL and the emitted SQL apart. Pietto
+  verifies the emission for the chosen target. Source types, keys,
+  collation, session settings and the equality of both reports stay
+  unverified in `review.json`.
+- Further source dialects, statement kinds and report families wait for
+  the measurements of row 105 of the [roadmap](roadmap.md).
+
+## The origin of the database clients, 2026-12-30
+
+- The PostgreSQL client of `postgres_rows` follows psycopg 3.3.9
+  (LGPL-3.0-only) in many places, and the MySQL client of `mysql_rows`
+  follows MySQL Connector/Python 26.10.0 (GPL-2.0-only with the
+  permissions of its license file), much of it function for function. The
+  wheels have held both since 0.2.4. Their notices did not say so.
+- The owner decided on 2026-12-30: 0.2.10 names both origins with their
+  license texts in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#wheels-and-dependencies),
+  and 0.2.11 replaces the code. This is an exception to PL.120 (11) for
+  these two directories and this release only.
+- Write the replacement from the public protocol documents of PostgreSQL
+  and MySQL, without reading either source. Then remove both rows, their
+  license texts and this exception.
+
+## Declared keys in the SQL of a SQLite file, 2026-12-30
+
+- Some lookups that 0.2.10 had added to the SQL of a single SQLite file, and
+  the short page sorted by a single key of 0.2.9, gave other rows where a
+  table held a value twice that its shape declares `unique`. The owner
+  decided on 2026-12-30 that the rule of 2026-12-24 holds here too: a false
+  declaration can make a statement slow and never wrong. The SQL of a file
+  takes only forms that are right for every table.
+- The SQL of a project may rely on a declared key where the route proves the
+  key on the data first.
+- **The page** over a table, one that it looks up and a group. 0.2.9 wrote the
+  first sort column alone where a shape declares it unique. The SQL now keeps
+  every sort column. Where one of them belongs to another table, it joins one
+  row, `CROSS JOIN (SELECT 1)`, behind the first table, because SQLite forgets
+  the order of an index at an input that it indexes itself, such as a group,
+  unless it scans another input before that. It also writes `LIMIT 10 + 0`. If
+  SQLite knows the limit, it can take a sort of all rows for cheaper than the
+  order of the index: from three sort columns on, and for a limit of 1 or 2
+  beside a range test of another index. A page of 10 rows over 100,000 sales
+  takes 7.5 ms with two or three sort columns, as in 0.2.9, and 35 ms without
+  both. A page that sorts by the first table alone has no extra row, and `+ 0`
+  only from three sort columns on, because with a unique index a known limit
+  gives it the plan of 0.2.9. Not taken: the row in front of the group. It
+  keeps SQLite's early tests of a looked-up table after `ANALYZE`, but SQLite
+  then read a whole table without an index for each sale, 81 ms in place of 0.7
+  for 10,000 sales.
+- **The count for one row** takes the groups of a list, `IN (SELECT ...)`, in
+  place of one value.
+- **The largest or smallest value of a unique group** has its group again, as
+  in 0.2.9. Without the group it was up to 50 times as fast for few sales and
+  many refunds. The other text that is right for every table, a subquery for
+  each row, reads the whole table each time where the key has no index.
+- **The first row by MIN or MAX** stays. Tied rows have no order in the window
+  either. A partition with only NULL in the order key keeps a first row, and an
+  order with `nulls first` keeps the window.
+- **The short page of a SQLite project** stays. It relies only on keys that the
+  query relies on itself, and `sqlite_file` tests them before the query runs.

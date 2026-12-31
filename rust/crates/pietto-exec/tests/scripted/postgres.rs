@@ -24,6 +24,8 @@ pub const INT4: u32 = 23;
 pub const TEXT: u32 = 25;
 pub const FLOAT8: u32 = 701;
 pub const NUMERIC: u32 = 1700;
+pub const DATE: u32 = 1082;
+pub const TIMESTAMPTZ: u32 = 1184;
 
 /// `(oid, typname, typreceive, typarray)` the driver's type resolver reads.
 const TYPES: &[(u32, &str, &str, u32)] = &[
@@ -399,7 +401,7 @@ fn numeric_binary(text: &str) -> Vec<u8> {
 fn encode(cell: &Cell, oid: u32, binary: bool) -> Option<Vec<u8>> {
     Some(match (cell, binary) {
         (Cell::Null, _) => return None,
-        (Cell::Int(n), true) if oid == INT4 => (*n as i32).to_be_bytes().to_vec(),
+        (Cell::Int(n), true) if [INT4, DATE].contains(&oid) => (*n as i32).to_be_bytes().to_vec(),
         (Cell::Int(n), true) => n.to_be_bytes().to_vec(),
         (Cell::Bool(b), true) => vec![u8::from(*b)],
         (Cell::Float(x), true) => x.to_be_bytes().to_vec(),

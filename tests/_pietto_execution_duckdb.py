@@ -7,6 +7,7 @@ this helper imports no PyArrow itself."""
 from __future__ import annotations
 
 import json
+import struct
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -135,6 +136,23 @@ def events(pa: Any, rows: Sequence[tuple[Any, ...]], **columns: Any) -> Any:
     }
     arrays.update(columns)
     return pa.table(arrays)
+
+
+def restated(pa: Any, table: Any, rows: int, *changes: tuple[bytes, bytes]) -> Any:
+    """`table` as PyArrow reads it from an IPC stream, which it does not validate:
+    the one batch states `rows` rows, and each of `changes` replaced bytes."""
+    stream = pa.BufferOutputStream()
+    with pa.ipc.new_stream(stream, table.schema) as writer:
+        writer.write_table(table)
+    data = stream.getvalue().to_pybytes()
+    messages = pa.ipc.MessageReader.open_stream(data)
+    messages.read_next_message()  # The schema.
+    batch = messages.read_next_message().metadata.to_pybytes()
+    stated = batch.replace(struct.pack("<q", table.num_rows), struct.pack("<q", rows))
+    for old, new in ((batch, stated), *changes):
+        assert data.count(old) == 1 and len(old) == len(new)
+        data = data.replace(old, new)
+    return pa.ipc.open_stream(data).read_all()
 
 
 def run(pa: Any, query: execution.CompiledQuery, table: Any, **arguments: Any) -> Any:

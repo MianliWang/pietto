@@ -292,6 +292,11 @@ impl RowBytes<'_> {
                 }
                 (None, _) => return Err("AttributeError: value"),
             }
+            if self.edges.contains(&unit) && body.columns.len() / 2 <= position {
+                // A distance, the last column of an odd number, is no text.
+                let own = self.collated_key(column.column().realization.as_deref());
+                self.collate(own, &export)?;
+            }
             self.syn("alias", &export, " AS ")?;
             self.ident("label", &export, column_label(column)?)?;
         }
@@ -632,6 +637,16 @@ impl RowBytes<'_> {
                 let numbers = format!(" IN ({})", numbers.join(", "));
                 self.syn("grouping_set_having", &block, &numbers)?;
             }
+        } else {
+            self.counted_groups(body, &reference)?;
+        }
+        Ok(())
+    }
+
+    /// MySQL reads the rows of groups that it has to count (`misread_keys`).
+    fn counted_groups(&mut self, body: &RowBody, reference: &RenderSubject) -> Check<()> {
+        if misread_keys(self.ast, self.family, body) {
+            self.syn("group_having", reference, " HAVING COUNT(*) > 0")?;
         }
         Ok(())
     }
@@ -803,6 +818,7 @@ impl RowBytes<'_> {
                 }
                 let reference = sub(&stage.aggregation.r#ref());
                 self.kept_keys(&Unit::Row(body.clone()), alias, &reference)?;
+                self.counted_groups(body, &reference)?;
             }
             Some(_) if body.block.kind().value() != "aggregate" => {
                 return Err("ValueError: grouping outside its aggregation stage");

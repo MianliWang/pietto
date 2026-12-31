@@ -1218,6 +1218,79 @@ def test_a_parameter_read_in_arithmetic_and_where_is_one_placeholder(
     ] == [(b"$1", 1)] * 5
 
 
+@pytest.mark.parametrize(
+    ("header", "clauses", "counts"),
+    (
+        ("n: Int", "select id, part = substr(note, n, 1)", [0]),
+        ("n: Int", "select id\n    order by substr(note, n, 1), id", [0]),
+        ("n: Int", "let y = -id\n    select id, y, part = substr(note, n, 1)", [0]),
+        ("n: Int", 'where substr(note, n, 1) == "a" and id > 5\n    select id', [0]),
+        (
+            "n: Int",
+            'where lpad(note, n, "x") == "a" and 9 / id > 3\n    select id',
+            [0],
+        ),
+        (
+            "n: Int, m: Int",
+            'where 9 / len(substr(note, n, 1)) > 3 and substr(note, m, 1) == "a"\n'
+            "    select id",
+            None,
+        ),
+        (
+            "n: Int, m: Int",
+            'let share = 9 / id\n    where share > 2 and substr(note, n, 1) == "a"'
+            ' and substr(note, m, 1) == "b"\n    select id, share',
+            None,
+        ),
+        (
+            "n: Int, m: Int",
+            'let share = 9 / id\n    select id, x = share if substr(note, m, 1) == "a" else 0'
+            ', y = share if substr(note, n, 1) == "a" else 0',
+            None,
+        ),
+        # Each edge of the frame is a count of its own.
+        (
+            "n: Int",
+            "select id, total = avg(amount) window(order by id rows between"
+            " n preceding and n following)\n    order by id",
+            [0, 0],
+        ),
+    ),
+)
+def test_each_count_is_listed_once_in_the_order_of_the_sql(
+    tmp_path: Path, header: str, clauses: str, counts: list[int] | None
+) -> None:
+    """Also where the SQL writes the call again, and whatever was written on the way to it."""
+    body = f"query result({header}):\n    from orders\n    {clauses}\n"
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    reads = [use["owner"]["parameter"] for use in document["parameter_uses"]]
+    listed = document["binding_obligations"]
+    assert {entry["kind"] for entry in listed} == {"structural_count_interval"}
+    found = [entry["parameters"] for entry in listed]
+    assert found == [[k] for k in (counts or dict.fromkeys(reads))]
+    # In one SELECT a call of an output names the output.
+    named = [{"kind": "export", "position": 1}] if clauses.count("\n") == 0 else []
+    for entry in listed:
+        (parameter,) = entry["parameters"]
+        read = document["parameters"][parameter]["reads"]
+        assert entry["subject"] in (named or read)
+
+
+def test_the_limit_of_a_collected_list_is_listed_once(tmp_path: Path) -> None:
+    """The list is also written on the way to it, to see whether it can fail."""
+    body = (
+        "query result(n: Int):\n    let own:\n        capture orders\n"
+        "        from customers\n        where customers.id == orders.id\n"
+        "        select id\n        order by id\n        limit n\n"
+        "    from orders\n    select id, found = collect own\n"
+    )
+    status, document = _joined(tmp_path, body)
+    assert status == "VERIFIED" and document["sql"].count("$1") == 1, document
+    (entry,) = document["binding_obligations"]
+    assert entry["subject"]["kind"] == "result_limit", entry
+
+
 def test_arithmetic_needs_the_operator_environment(tmp_path: Path) -> None:
     document = _bounded()
     document["environment"] = [
@@ -1603,6 +1676,127 @@ def test_cross_join_has_no_on_or_predicate_subject(tmp_path: Path) -> None:
         ' CROSS JOIN temp.main."pietto_arrow_1"'
     )
     assert not any(c["nullable"] for c in emitted["columns"])
+
+
+BY_ID = "buyers.id == orders.id"
+MIXED = "(customers.rate > 1.0 or buyers.rate < 1.0)"
+
+
+@pytest.mark.parametrize(
+    ("kind", "on", "where", "plain", "other"),
+    (
+        ("inner", BY_ID, "", 1, 0),
+        ("inner", f"{BY_ID} and buyers.rate > customers.rate", "", 1, 0),
+        ("inner", f'{BY_ID} and (orders.ok or buyers.name == "a")', "", 1, 0),
+        ("inner", f"{BY_ID} and {MIXED}", "", 0, 1),
+        ("inner", BY_ID, f" and {MIXED}", 0, 1),
+        ("inner", BY_ID, " and any(b.id == orders.id for b in buyers)", 1, 0),
+        ("inner", BY_ID, " and any(b.rate == customers.rate for b in buyers)", 0, 1),
+        ("left", f"{BY_ID} and buyers.rate > customers.rate", "", 1, 0),
+        ("left", f"{BY_ID} and customers.rate > 1.0", "", 0, 1),
+        # No test asks for the rows without a buyer.
+        ("left", BY_ID, " and (buyers.rate > 1.0 or orders.ok)", 1, 0),
+        # A later test that can fail stands in a CASE with those before it.
+        ("inner", BY_ID, " and buyers.id * 2 > 0", 0, 2),
+        ("inner", BY_ID, " and coalesce(customers.id, 0) * 2 == 0", 2, 0),
+        ("inner", f"{BY_ID} and coalesce(customers.id, 0) * 2 == 0", "", 0, 1),
+        ("inner", f"{BY_ID} and buyers.id * 2 > 0", "", 1, 0),
+        ("left", f"{BY_ID} and buyers.id * 2 > 0", "", 1, 0),
+        # Stages refuse so many tests, and one SELECT takes them.
+        ("inner", BY_ID, f" and {MIXED}{' and orders.id > 1' * 70}", 1, 0),
+        # DuckDB takes this for one equality, and finds the rows of the JOIN by it.
+        (
+            "inner",
+            "buyers.rate == customers.rate or (buyers.rate is None and customers.rate is None)",
+            "",
+            2,
+            1,
+        ),
+    ),
+)
+def test_a_test_for_none_has_another_form_only_where_duckdb_needs_it(
+    tmp_path: Path, kind: str, on: str, where: str, plain: int, other: int
+) -> None:
+    """DuckDB 2.0.1 makes an anti JOIN of `IS NULL`. That is fast, and loses the fields of `MIXED`."""
+    body = (
+        "table result:\n    from orders\n"
+        "    left join customers on customers.id == orders.amount\n"
+        f"    {kind} join buyers on {on}\n    where customers.id is None{where}\n"
+        "    select id = orders.id\n"
+    )
+    status, emitted = _joined(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    forms = [emitted["sql"].count(form) for form in (" IS NULL", " IS NOT NULL))")]
+    assert forms == [plain, other], emitted["sql"]
+
+
+@pytest.mark.parametrize(("test", "apart"), (("orders.ok", 0), ("1 > 2", 1)))
+def test_a_none_that_a_row_chooses_leaves_a_key_to_the_join(
+    tmp_path: Path, test: str, apart: int
+) -> None:
+    """DuckDB finds no row by the other form of a `same_value`. It needs it for a None that it can know."""
+    body = (
+        "table result:\n    from orders\n"
+        "    left join customers on customers.id == orders.amount\n"
+        f"    inner join buyers on same_value(buyers.id, (None if {test} else orders.id))\n"
+        f"    where customers.id is None and {MIXED}\n    select id = orders.id\n"
+    )
+    status, emitted = _joined(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    assert emitted["sql"].count(" IS NOT NULL))") == 1, emitted["sql"]
+    assert emitted["sql"].count("), NULL)") == apart, emitted["sql"]
+
+
+@pytest.mark.parametrize(
+    ("result", "stored"),
+    (
+        ("from alone\n    where id in few\n    select id", False),
+        # A query that is read twice is stored itself.
+        (
+            "from alone\n    let same = alone\n    inner join same on same.id == alone.id\n"
+            "    select same.id",
+            False,
+        ),
+        (
+            "from alone\n    where any(b.id == alone.id for b in buyers)\n    select id",
+            True,
+        ),
+        (
+            "from alone\n    select id, found = any(b.id == alone.id for b in buyers)",
+            True,
+        ),
+        (
+            "from alone\n    where not any(b.id == alone.id for b in buyers)\n"
+            "    left join orders on orders.id == alone.id\n    select alone.id",
+            True,
+        ),
+        (
+            "let own:\n        capture alone\n        from buyers\n"
+            "        where buyers.id == alone.id\n        select id\n        order by id\n"
+            "    from alone\n    select id, own = collect own",
+            True,
+        ),
+    ),
+)
+def test_a_test_for_none_below_an_any_or_a_list_has_a_stored_stage(
+    tmp_path: Path, result: str, stored: bool
+) -> None:
+    """DuckDB 2.0.1 reads the rows around an `any(...)` or a list twice, back to the last JOIN or stored stage."""
+    body = (
+        "query few:\n    from buyers\n    select id\n\n"
+        "table alone:\n    from orders\n"
+        "    left join customers on customers.id == orders.amount\n"
+        f"    inner join buyers on {BY_ID}\n"
+        "    where buyers.rate < 1.0 and customers.id is None\n"
+        f"    select id = orders.id\n\nquery result:\n    {result}\n"
+    )
+    status, emitted = _joined(tmp_path, body)
+    assert status == "VERIFIED", emitted
+    stage = (
+        r'"n1" AS MATERIALIZED \(SELECT \* FROM "j1" AS "r" WHERE \("j\d+" IS NULL\)\)'
+    )
+    assert bool(re.search(stage, emitted["sql"])) is stored, emitted["sql"]
+    assert emitted["sql"].count(" IS NULL") == 1, emitted["sql"]
 
 
 ASOF_HEADER = (
@@ -3073,13 +3267,12 @@ def test_a_where_of_several_stages_takes_the_calendar_calls_of_a_select(
     [
         ("o.day", " AND (year("),
         ("o.at", " AND (year("),
-        ("add_months(o.day, o.id)", " IS FALSE THEN FALSE ELSE (year("),
+        ("add_months(o.day, o.id)", " THEN (year("),
     ],
 )
-def test_a_year_test_keeps_the_equality_of_an_any_visible_unless_its_argument_can_fail(
+def test_a_year_test_stands_in_a_case_only_where_its_argument_can_fail(
     tmp_path: Path, argument: str, test: str
 ) -> None:
-    """A CASE around the equality turns a hash join into a nested loop in DuckDB."""
     body = (
         "query result:\n    from orders\n"
         f"    where not any(o.id == orders.id and year({argument}) == 2024 for o in orders)\n"
@@ -3088,6 +3281,251 @@ def test_a_year_test_keeps_the_equality_of_an_any_visible_unless_its_argument_ca
     status, document = emit(_typed(tmp_path / "p", body), body)
     assert status == "VERIFIED", document
     assert test in document["sql"]
+
+
+def _outside_cases(sql: str) -> str:
+    """The SQL without its CASEs. DuckDB finds no row by a test that stands in one."""
+    depth, rest = 0, ""
+    for part in re.split(r"\b(CASE|END)\b", sql):
+        if part in ("CASE", "END"):
+            depth += 1 if part == "CASE" else -1
+        elif not depth:
+            rest += part
+    return rest
+
+
+# A query for each place of a condition over a customer and an order.
+CONDITIONS = {
+    **{
+        f"{kind} join": f"    from orders\n    {kind} join customers on {{test}}\n"
+        "    select orders.id\n"
+        for kind in ("inner", "left", "right", "full")
+    },
+    "where": "    from orders\n    cross join customers\n    where {test}\n"
+    "    select orders.id\n",
+    "any": "    from orders\n    where any({test} for customers in customers)\n"
+    "    select id\n",
+    "not any before a join": "    from orders\n"
+    "    where not any({test} for customers in customers)\n"
+    "    inner join buyers on buyers.id == orders.id\n    select orders.id\n",
+    "captured let": "    let own:\n        capture orders\n        from customers\n"
+    "        where {test}\n        select id\n        order by id\n"
+    "    from orders\n    select id, found = collect own\n",
+}
+EQUAL = r'"\w+" = ("\w"\.)?"\w+"\)'
+DOUBLE = r"AS HUGEINT\) \* CAST\(2 "
+TRIPLE = r"AS HUGEINT\) \* CAST\(3 "
+
+
+@pytest.mark.parametrize("place", CONDITIONS)
+@pytest.mark.parametrize(
+    ("test", "shown", "guarded"),
+    (
+        ("customers.id == orders.amount and customers.id * 2 > 5", EQUAL, DOUBLE),
+        # A test that can fail keeps its CASE where it stands first, too.
+        (
+            "customers.id * 2 > 5 and customers.id == orders.amount and orders.id * 3 > 7",
+            EQUAL,
+            f"{DOUBLE}|{TRIPLE}",
+        ),
+        (
+            "customers.id * 2 > 5 and substr(customers.name, 1, 1) == orders.note",
+            r"substr\(",
+            DOUBLE,
+        ),
+        (
+            "customers.id == orders.amount and matches(orders.note, customers.name)",
+            EQUAL,
+            r"regexp_matches\(",
+        ),
+        (
+            "customers.id == orders.amount and orders.note like customers.name",
+            EQUAL,
+            " LIKE ",
+        ),
+        # The first test finds no row of the other relation.
+        (
+            "customers.id * 2 == 6 and customers.id == orders.amount and orders.id * 3 > 7",
+            EQUAL,
+            f"{DOUBLE}|{TRIPLE}",
+        ),
+    ),
+)
+def test_a_test_that_cannot_fail_stands_outside_the_case_of_one_that_can(
+    tmp_path: Path, place: str, test: str, shown: str, guarded: str
+) -> None:
+    body = f"query result:\n{CONDITIONS[place]}".replace("{test}", test)
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    outside = _outside_cases(document["sql"])
+    assert re.search(shown, outside), document["sql"]
+    assert re.search(guarded, document["sql"]), document["sql"]
+    assert not re.search(guarded, outside), document["sql"]
+
+
+# In a `where` DuckDB finds no row by an equality that can fail.
+@pytest.mark.parametrize("place", [place for place in CONDITIONS if place != "where"])
+@pytest.mark.parametrize(
+    "later", ("customers.id * 3 > 7", 'substr(customers.name, 1, 1) == "a"')
+)
+def test_an_equality_that_can_fail_stands_outside_a_case_only_as_the_first_test(
+    tmp_path: Path, place: str, later: str
+) -> None:
+    """No test keeps a row from the first one."""
+    key = "customers.id * 2 == orders.amount"
+    for n, test in enumerate((f"{key} and {later}", f"customers.id > 5 and {key}")):
+        body = f"query result:\n{CONDITIONS[place]}".replace("{test}", test)
+        root = write(tmp_path / str(n), body, joined_contract(), JOINED_HEADER)
+        status, document = emit(root, body)
+        assert status == "VERIFIED", document
+        outside = _outside_cases(document["sql"])
+        assert bool(re.search(DOUBLE, outside)) is (n == 0), document["sql"]
+
+
+@pytest.mark.parametrize("joined", (False, True))
+def test_only_a_where_above_a_join_shows_its_equality(
+    tmp_path: Path, joined: bool
+) -> None:
+    """Among the rows of one table DuckDB has none to find by it."""
+    join, field = (
+        ("    cross join customers\n", "customers.id")
+        if joined
+        else ("", "orders.amount")
+    )
+    body = (
+        f"query low:\n    from orders\n{join}    select orders.id, k = {field}\n\n"
+        "query result:\n    from low\n    where k == id and id * 2 > 5\n    select id\n"
+    )
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    outside = _outside_cases(document["sql"])
+    assert bool(re.search(EQUAL, outside)) is joined, document["sql"]
+
+
+@pytest.mark.parametrize("place", CONDITIONS)
+@pytest.mark.parametrize(
+    "test",
+    (
+        'substr(customers.name, 1, 1) == "a"',
+        "same_value(customers.name, orders.note)",
+        "customers.id % 3 == 1",
+        "orders.id == customers.id",
+        'orders.note like "a%"',
+    ),
+)
+def test_a_condition_in_which_no_test_can_fail_has_no_case(
+    tmp_path: Path, place: str, test: str
+) -> None:
+    test = f"customers.id == orders.amount and {test}"
+    body = f"query result:\n{CONDITIONS[place]}".replace("{test}", test)
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED" and "CASE" not in document["sql"], document
+
+
+@pytest.mark.parametrize(
+    "test",
+    (
+        "customers.id in ({items}) and customers.id * 2 > 5",
+        "customers.id > 0 and customers.id in ({items}, 100 / orders.id)",
+    ),
+)
+def test_a_long_list_beside_a_test_that_can_fail_stands_once(
+    tmp_path: Path, test: str
+) -> None:
+    """Outside the CASE as well, or before an option that can fail, it would take the statement past the
+    limit of its parts."""
+    test = test.replace("{items}", ", ".join(map(str, range(12_000))))
+    body = f"query result:\n{CONDITIONS['left join']}".replace("{test}", test)
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    assert document["sql"].count("CAST(11999 AS BIGINT)") == 1
+
+
+@pytest.mark.parametrize("joined", (False, True))
+@pytest.mark.parametrize(
+    ("test", "staged"),
+    (
+        ("matches(orders.note, orders.note)", False),
+        ("orders.note like orders.note and orders.id == 1", False),
+        ('orders.id == 1 and orders.note like "a%"', False),
+        ("orders.id == 1 and orders.note like orders.note", True),
+        ("orders.id == 1 and (orders.ok or matches(orders.note, orders.note))", True),
+        ("not (orders.ok or matches(orders.note, orders.note))", True),
+    ),
+)
+def test_only_a_pattern_of_a_field_after_another_test_takes_stages(
+    tmp_path: Path, test: str, staged: bool, joined: bool
+) -> None:
+    body = (
+        "query result:\n    from orders\n"
+        + ("    cross join customers\n" if joined else "")
+        + f"    where {test}\n    select orders.id\n"
+    )
+    root = write(tmp_path / "p", body, joined_contract(), JOINED_HEADER)
+    status, document = emit(root, body)
+    assert status == "VERIFIED", document
+    assert document["sql"].startswith("WITH ") is staged
+    assert ("CASE" in document["sql"]) is staged
+
+
+@pytest.mark.parametrize(
+    ("condition", "sql"),
+    (
+        # DuckDB joins by an `in` that stands in no CASE.
+        (
+            "day is not None and id in chosen",
+            ' WHERE ("c1" IS NOT NULL) AND ("c0" IN (SELECT "e0" FROM "p1"))',
+        ),
+        (
+            "month(day) == 2 and id in chosen and id * 2 > 5",
+            ' WHERE (month("c1") = CAST(2 AS BIGINT)) AND CASE WHEN'
+            ' (month("c1") = CAST(2 AS BIGINT)) AND ("c0" IN (SELECT "e0" FROM "p1"))'
+            " THEN (",
+        ),
+        # A sum of 38 digits can leave them. A None in the first test leaves its row out.
+        (
+            "month(day) == 2 and cost + big > 0",
+            ' WHERE CASE WHEN (month("c1") = CAST(2 AS BIGINT)) THEN (("c3" + "c4") > ',
+        ),
+        # Among the rows of one table DuckDB has none to find: the second test only runs for those that
+        # the first keeps.
+        (
+            "id * 2 > 5 and month(day) == 2",
+            ' WHERE CASE WHEN ((CAST(CAST("c0" AS HUGEINT) * CAST(2 AS BIGINT) AS BIGINT)'
+            ' > CAST(5 AS BIGINT))) IS FALSE THEN FALSE ELSE (month("c1") = ',
+        ),
+        # DuckDB computes the quotient before it would ask a CASE.
+        (
+            "day is not None and 100 / id in chosen",
+            ' WHERE ("c1" IS NOT NULL) AND ((CAST(100 AS BIGINT) // "c0") IN'
+            ' (SELECT "e0" FROM "p1"))',
+        ),
+        # Nothing here can come first.
+        (
+            "id * 2 > 5 and id * 3 > 7",
+            ' WHERE CASE WHEN ((CAST(CAST("c0" AS HUGEINT) * CAST(2 AS BIGINT) AS BIGINT)'
+            " > CAST(5 AS BIGINT))) IS FALSE THEN FALSE ELSE (",
+        ),
+    ),
+)
+def test_the_case_of_a_condition(tmp_path: Path, condition: str, sql: str) -> None:
+    body = (
+        "query chosen:\n    from orders\n    where cost > 1\n    select id\n\n"
+        f"query result:\n    from orders\n    where {condition}\n    select id\n"
+    )
+    root = _typed(tmp_path / "p", body)
+    emission = compile_sql(
+        root,
+        **selected("query"),
+        dialect="duckdb",
+        emission_contract="contract.json",
+    )
+    assert emission.status == "VERIFIED"
+    assert sql in json.loads(emission.document)["sql"]
 
 
 @pytest.mark.parametrize(
@@ -4142,10 +4580,40 @@ _FROM_TOP = "    limit 2\n\ntable result:\n    from top\n    select id\n"
 # on either side, and a stage selects only what a later stage reads, but for
 # DISTINCT, an ordering by position and a set other than UNION ALL. A stage is
 # fenced too where a condition over it, or an aggregate above a JOIN, would write
-# more than 100 columns. `emit`
+# more than 100 columns, and VALUES where DuckDB would lose a parameter over them. `emit`
 # checks every staged statement against these rules (`fenced_ctes`); here
 # each also has its count of fences.
+_SEEDED = (
+    "query result(p: Text):\n    let seed:\n        values(a: Text, b: Int):\n"
+    '            "a", 1\n            "b", 2\n    from seed\n    where seed.a >= p\n'
+    "    select seed.a, n = count() window(partition by seed.a)\n"
+)
 STAGED_FENCES = {
+    "values_below_a_window": (_SEEDED, 1),
+    "values_without_a_parameter": (
+        _SEEDED.replace("(p: Text)", "").replace(">= p", '>= "a"'),
+        0,
+    ),
+    "values_below_a_running_window": (
+        _SEEDED.replace("by seed.a)", "by seed.a order by seed.b)"),
+        0,
+    ),
+    # The statement does not read the table of a field that nothing reads.
+    "values_beside_an_unread_table": (
+        _SEEDED.replace(
+            "    from seed\n",
+            "    let own:\n        from seed\n        select a, b, n = scalar total.n\n    from own\n",
+        ).replace("seed.a", "own.a")
+        + "\ntable total:\n    from orders\n    select n = count()\n",
+        1,
+    ),
+    "values_beside_a_table": (
+        _SEEDED.replace(
+            "    where",
+            "    inner join orders on orders.note == seed.a\n    where",
+        ),
+        0,
+    ),
     "read_once": (
         "table result:\n    from orders\n    let q = price + price\n    select id, q\n",
         0,
@@ -4412,6 +4880,60 @@ def test_staged_fences_and_columns_follow_the_reads(tmp_path: Path, case: str) -
         # ORDER BY 2 names k, which no later stage reads: the stage keeps it.
         assert ' AS "e1" FROM ' in sql
         assert ' ORDER BY 2 DESC NULLS LAST, "r"."c0" ASC NULLS LAST LIMIT 2)' in sql
+
+
+def test_a_test_beside_long_decimal_conditionals_fills_the_statement(
+    tmp_path: Path,
+) -> None:
+    """Whether such a conditional can fail is asked of a second copy of its SQL, which is no
+    part of the statement: it takes them until the next one would pass the limit."""
+    long = "big"
+    for _ in range(6):
+        long = f"max({long}, cost)"
+
+    def parts(count: int) -> int:
+        tests = " or ".join(f"{long} > {n}" for n in range(count))
+        body = f"table result:\n    from orders\n    select ok = id > 0 and ({tests})\n"
+        document = contract(source_entry(fields=TYPED_FIELDS))
+        root = write(tmp_path / str(count), body, document, TYPED_HEADER)
+        status, document = emit(root, body)
+        return len(document["ranges"]) if status == "VERIFIED" else 0
+
+    one = parts(3) - parts(2)
+    most = 32768 // one
+    held = parts(most) or parts(most - 1)
+    assert held + one > 32768 - 64
+
+
+def test_the_tests_of_a_value_inside_clamps_are_asked_once(tmp_path: Path) -> None:
+    """Each `max` and `min` writes the value up to four times, below the same test."""
+    count = 20
+    lets = "".join(f"    let v{n} = {n + 1} / amount\n" for n in range(count))
+    items = "".join(
+        f"        x{n} = max(1, min(max(0, min(v{n} if amount != 0 else 0, 100)), 50))\n"
+        for n in range(count)
+    )
+    body = f"table result:\n    from orders\n{lets}    select:\n        id\n{items}"
+    status, document = emit(write(tmp_path / "p", body, contract()), body)
+    assert status == "VERIFIED", document
+    guarded = r'CASE WHEN \("\w+" <> CAST\(0 AS BIGINT\)\) THEN \(CAST\('
+    assert len(re.findall(guarded, document["sql"])) == count, document["sql"][:900]
+    assert " THEN TRUE END" not in document["sql"]
+
+
+def test_values_that_would_lose_a_parameter_are_no_inlined_stage(
+    tmp_path: Path,
+) -> None:
+    """The reader of the stages refuses the same statement with its VALUES inlined."""
+    _, document = emit(write(tmp_path / "p", _SEEDED, contract()), _SEEDED)
+    fence = " AS MATERIALIZED ("
+    at, less = document["sql"].index(fence), len(fence) - len(" AS (")
+    document["sql"] = document["sql"].replace(fence, " AS (")
+    for part in document["ranges"]:
+        for end in ("start", "end"):
+            part[end] -= less if part[end] > at else 0
+    with pytest.raises(AssertionError, match="v0"):
+        fenced_ctes(document)
 
 
 @pytest.mark.parametrize("value", ["len(note)", "amount * id", "1 + amount", "note"])
@@ -4871,7 +5393,7 @@ def _on_tables(
     document: dict[str, Any], orders: Any = _KEPT_ORDERS, *, empty: bool = False
 ) -> list[Any]:
     """The rows of the SQL over tables of DuckDB, which have statistics: `orders`, and the
-    customers unless `empty`."""
+    customers, who are the buyers too, unless `empty`."""
     database = pytest.importorskip("duckdb").connect(config={"temp_directory": ""})
     fields = "c0 BIGINT, c1 BIGINT, c2 VARCHAR, c3 BOOLEAN, c4 DOUBLE"
     database.execute(f"CREATE TEMP TABLE pietto_arrow_0({fields})")
@@ -4882,7 +5404,96 @@ def _on_tables(
         database.execute(
             "INSERT INTO pietto_arrow_1 SELECT 1000 + i, 'c', i FROM range(4) t(i)"
         )
+    database.execute(
+        "CREATE TEMP TABLE pietto_arrow_2 AS SELECT c5 AS c8, c6 AS c9, c7 AS c10 FROM pietto_arrow_1"
+    )
     return database.execute(document["sql"]).fetchall()
+
+
+_LONE = "where customers.id is None"
+
+
+@pytest.mark.parametrize(
+    ("on", "clauses", "reader", "expected"),
+    (
+        # DuckDB takes each of these products away.
+        ("", f"{_LONE} and buyers.id * 1 > 0", "select id", [1002, 1003]),
+        ("", f"{_LONE} and buyers.id * 0 == 0", "select id", [1002, 1003]),
+        (
+            "",
+            f"{_LONE} and (buyers.id * 1 > 1002 or not orders.ok)",
+            "select id",
+            [1003],
+        ),
+        (
+            "",
+            f"{_LONE} and buyers.id > 0 and (1 if orders.ok else 0) * 2 >= 0",
+            "select id",
+            [1002, 1003],
+        ),
+        (
+            "",
+            f"let one = 1\n    {_LONE} and buyers.id * one > 0",
+            "select id",
+            [1002, 1003],
+        ),
+        # In an `on` the key of the JOIN stands in the CASE.
+        (" and coalesce(customers.id, 0) * 1 == 0", _LONE, "select id", [1002, 1003]),
+        (" and customers.id * 1 > 0", _LONE, "select id", []),
+        # Tests of a later query, after groups, after a window and of two reads of one query.
+        (
+            "",
+            "",
+            "where partner is None and buyer * 1 > 0\n    select id",
+            [1002, 1003],
+        ),
+        (
+            "",
+            "",
+            "group by partner, buyer\n    select id = buyer, partner, n = count()\n"
+            "    having partner is None and id * 1 > 0",
+            [1002, 1003],
+        ),
+        (
+            "",
+            "",
+            "select id, partner, n = count() window(partition by partner, buyer)\n"
+            "    qualify partner is None and buyer * 1 > 0",
+            [1002, 1003],
+        ),
+        (
+            "",
+            "",
+            "let same = joined\n    inner join same on same.id == joined.id\n"
+            "    where joined.partner is None and same.buyer * 1 > 0\n    select joined.id",
+            [1002, 1003],
+        ),
+        # An `any(...)` has the test for None in a stage below it.
+        (
+            "",
+            f"{_LONE} and buyers.id * 1 > 0 and any(b.id == orders.id for b in buyers)",
+            "select id",
+            [1002, 1003],
+        ),
+    ),
+)
+def test_a_later_test_that_duckdb_can_simplify_loses_no_row_without_a_partner(
+    tmp_path: Path, on: str, clauses: str, reader: str, expected: list[int]
+) -> None:
+    """The CASE around a later test reads the fields of the tests before it too."""
+    body = (
+        "table joined:\n    from orders\n"
+        "    left join customers on customers.id == orders.amount\n"
+        f"    inner join buyers on {BY_ID}{on}\n    {clauses}\n"
+        "    select id = orders.id, partner = customers.id, buyer = buyers.id\n\n"
+        f"table result:\n    from joined\n    {reader}\n"
+    )
+    status, document = _joined(tmp_path, body)
+    assert status == "VERIFIED", document
+    # The last two have no customer. Each has a buyer.
+    orders = [(1000 + i, 1002 + i, "n", True, 0.5) for i in range(4)]
+    found = sorted(row[0] for row in _on_tables(document, orders))
+    assert found == expected, document["sql"]
 
 
 @pytest.mark.parametrize(

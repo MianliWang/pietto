@@ -13,12 +13,13 @@ without it a wrong ``ax`` fails later), ``HandleMisuse`` PIE-R4002 for a
 closed batch, ``ValueError``
 for an ordinal, field, repeated label, shape, coordinate or value the adapter
 does not admit, and ``ModuleNotFoundError`` when the target's extra is not
-installed; the target library's own failures are not wrapped. After the
-conversion, the dtypes of a pandas, Polars or NumPy result, the pandas index
-and the SciPy type, shape, dtypes, entry count and order are compared with
-what docs/interop.md states, and a mismatch is refused with ``ValueError``; no
-value, and nothing in a Matplotlib artist, is compared. A refused call leaves
-the batch open and draws nothing.
+installed, or, except in ``to_polars``, ``ImportError`` when the process
+imported PyArrow before NumPy was installed; the target library's own failures
+are not wrapped. After the conversion, the dtypes of a pandas, Polars or NumPy
+result, the pandas index and the SciPy type, shape, dtypes, entry count and
+order are compared with what docs/interop.md states, and a mismatch is refused
+with ``ValueError``; no value, and nothing in a Matplotlib artist, is compared.
+A refused call leaves the batch open and draws nothing.
 
 Its contract is frozen from 0.2.3, and to_scipy_coo's from 0.2.7
 (docs/interop.md). Importing it loads no PyArrow, no target library and no
@@ -59,10 +60,10 @@ def to_pandas(batch: ResultBatch) -> pandas.DataFrame:
     ``fixed_size_binary(16)``, its 16 big-endian bytes, and a RangeIndex.
 
     Int, Bool, Float, Text, Decimal (decimal128 and decimal256), Date,
-    zone-less Timestamp and UUID fields are admitted, nullable or not, and so
-    is one level of nesting, a list of non-null structs of those fields, a
-    nested UUID as 16 bytes too; any other field, and a repeated field label,
-    is refused.
+    zone-less Timestamp, Instant, Duration and UUID fields are admitted,
+    nullable or not, and so is one level of nesting, a list of non-null
+    structs of those fields, a nested UUID as 16 bytes too; any other field,
+    and a repeated field label, is refused.
     """
     return _native.to_pandas(batch)
 
@@ -71,12 +72,12 @@ def to_polars(batch: ResultBatch) -> polars.DataFrame:
     """A DataFrame with one column per field, in field order, of the Polars
     dtype docs/interop.md maps each admitted Arrow type to.
 
-    Int, Bool, Float, Text, Decimal (decimal128), Date, zone-less Timestamp
-    and UUID fields are admitted, nullable or not, and so is one level of
-    nesting, a list of non-null structs of those fields; a UUID becomes its 16
-    bytes. A decimal256 field, alone or nested, any other field and a repeated
-    field label are refused, and any other output dtype than the mapped one is
-    refused, never cast.
+    Int, Bool, Float, Text, Decimal (decimal128), Date, zone-less Timestamp,
+    Instant, Duration and UUID fields are admitted, nullable or not, and so is
+    one level of nesting, a list of non-null structs of those fields; a UUID
+    becomes its 16 bytes. A decimal256 field, alone or nested, any other field
+    and a repeated field label are refused, and any other output dtype than the
+    mapped one is refused, never cast.
     """
     return _native.to_polars(batch)
 

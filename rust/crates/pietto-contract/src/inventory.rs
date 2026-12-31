@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use pyvalue::threading::stack_in_room;
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, CeilFloorKind, Distinct, Expr, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArguments, GroupByExpr, GroupByWithModifier, Ident, InTarget,
@@ -21,7 +22,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, DuckDbDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::draft::{self, DraftError, Item, find};
 use crate::dump::not_admitted;
@@ -212,10 +213,9 @@ pub fn read_queries(files: &[(String, Vec<u8>)], snapshot: &Snapshot) -> Result<
         Ok(walk.reads)
     };
     std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, work)
-            .ok()
+        stack_in_room(STACK_BYTES)
+            .map(|stack| std::thread::Builder::new().stack_size(stack))
+            .and_then(|thread| thread.spawn_scoped(scope, work).ok())
             .and_then(|thread| thread.join().ok())
             .unwrap_or_else(|| Err(not_admitted("The queries could not be read.")))
     })
@@ -427,6 +427,14 @@ fn bracket(
     list
 }
 
+/// Whether a line comment goes on after a carriage return. DuckDB ends the comment there, and the
+/// parser ends it there only for PostgreSQL: its tree lacks what DuckDB reads behind it.
+#[must_use]
+pub fn holds_return(token: &Token) -> bool {
+    matches!(token, Token::Whitespace(Whitespace::SingleLineComment { comment, .. })
+        if comment.trim_end_matches(['\r', '\n']).contains('\r'))
+}
+
 impl<'s> Walk<'s> {
     fn file(&mut self, path: &str, data: &[u8]) -> Read<()> {
         if data.len() > MAX_BYTES {
@@ -443,6 +451,14 @@ impl<'s> Walk<'s> {
         let tokens = Tokenizer::new(dialect, text)
             .tokenize_with_location()
             .map_err(|e| format!("{path} is not read: {e}."))?;
+        if self.snapshot.dialect == "duckdb"
+            && let Some(comment) = tokens.iter().find(|t| holds_return(&t.token))
+        {
+            let line = comment.span.start.line;
+            return Err(format!(
+                "{path} is not read at line {line}: DuckDB ends the comment at a carriage return. Save the file with LF or CRLF line ends."
+            ));
+        }
         for tokens in tokens.split(|t| t.token == Token::SemiColon) {
             let mut words = tokens
                 .iter()

@@ -454,6 +454,101 @@ def test_a_join_compares_durations(tmp_path: Path, join: str, test: str) -> None
     assert f" ON {test}" in document["sql"]
 
 
+@pytest.mark.parametrize(
+    ("form", "named"),
+    (
+        ("months_between(late, {})", True),
+        ("{} - late", True),
+        ("hours(1 if {} > ts else 2) + late", True),
+        ("add_months(late, 1 if {} > ts else 2)", True),
+        # Beside a None, but not beside a field that is never one.
+        ("months_between(tn, add_months({}, n))", True),
+        ("months_between(ts, add_months({}, n))", False),
+        ("months_between(ts + days(n), add_months({}, n))", True),
+        ("add_months(dn, month(add_months({}, n)))", True),
+        ("add_months(d, month(add_months({}, n)))", False),
+        # The check runs before SQLite reads the subquery, or nothing can fail.
+        ("months_between({}, late)", False),
+        ("late - {}", False),
+        ("late + hours(1 if {} > ts else 2)", False),
+        ("months_between(ts, {})", False),
+        ("{} - tn", False),
+        # A number of microseconds is no NULL past 9999.
+        ("{} - (ts + hours(n))", False),
+    ),
+)
+def test_a_check_that_sqlite_would_skip_stands_over_named_operands(
+    tmp_path: Path, form: str, named: bool
+) -> None:
+    form = form.format("(ts if any(o.id == rows.id for o in rows) else tn)")
+    form = form.replace("late", "add_months(ts, n)")
+    document = time_forms.project(tmp_path / "p", "sqlite", time_forms.body(form))
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert (" AS o1)) AS `v`" in document["sql"]) == named
+
+
+def _sql(tmp_path: Path, project: bool, query: str, entry: str) -> str:
+    if not project:
+        return time_forms.file_sql(tmp_path, "sqlite", query, entry)
+    document = time_forms.project(tmp_path / "p", "sqlite", query, entry=entry)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    return str(document["sql"])
+
+
+@pytest.mark.parametrize("project", (False, True), ids=("file", "project"))
+@pytest.mark.parametrize(
+    ("form", "tested"),
+    (
+        ("dn - {}", True),
+        ("{} - dn", True),
+        ("m % 7 + month({})", True),
+        # Beside a value that is never None SQLite skips nothing, nor a check without a subquery,
+        # or with one that it does not see.
+        ("d - {}", False),
+        ("7 - month({})", False),
+        ("dn - late", False),
+        ("dn - asked", False),
+    ),
+)
+def test_the_check_of_a_column_is_tested_first_where_sqlite_would_skip_it(
+    tmp_path: Path, form: str, tested: bool, project: bool
+) -> None:
+    late, asks = "add_months(d, n)", "any(o.id == rows.id for o in rows)"
+    entry = (
+        "table t:\n    from rows\n    select:\n        id\n        d\n        dn\n        m\n"
+        f"        late = {late}\n        asked = {late} if {asks} else d\n\nquery result:"
+    )
+    form = form.format("(late if any(o.id == t.id for o in rows) else d)")
+    query = f"    from t\n    select id, v = {form}\n"
+    sql = _sql(tmp_path, project, query, entry)
+    assert (" IS NULL) + (" in sql) == tested
+
+
+@pytest.mark.parametrize("project", (False, True), ids=("file", "project"))
+@pytest.mark.parametrize(
+    ("length", "other", "stored"),
+    # Beside a value that is never None the SQL has no such test.
+    ((3, "m", False), (20, "m", True), (20, "id", False)),
+)
+def test_a_chain_of_such_tests_computes_a_table_once(
+    tmp_path: Path, length: int, other: str, stored: bool, project: bool
+) -> None:
+    """Each table reads the one before it twice, and SQLite would write the first check into the
+    last of 20 a million times."""
+    tables = (
+        "table t0:\n    from rows\n    select id, m, x = month(add_months(d, n))\n\n"
+    )
+    for at in range(1, length):
+        before = f"(x if any(o.id == t{at - 1}.id for o in rows) else 1)"
+        tables += (
+            f"table t{at}:\n    from t{at - 1}\n"
+            f"    select id, m, x = {before} % 5 + {other} % 7\n\n"
+        )
+    query = f"    from t{length - 1}\n    select id, x\n"
+    sql = _sql(tmp_path, project, query, f"{tables}query result:")
+    assert ("AS MATERIALIZED" in sql) == stored
+
+
 def test_two_windows_that_order_by_a_duration_take_one_order(tmp_path: Path) -> None:
     """SQLite sorts once for them, as for an Int: their order names no collation."""
 

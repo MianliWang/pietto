@@ -427,7 +427,7 @@ fn each_rule_counts_what_the_server_makes_of_the_statement() {
 }
 
 /// MySQL parses a CTE again for each read of it but the first, with the reads of its body. 8.4.13
-/// answers the statements of the first five rows, and each with one read more with error 4169.
+/// answers the statements of the first six rows, and each with one read more with error 4169.
 #[test]
 fn each_read_of_a_cte_but_the_first_parses_it_again() {
     let read = |name: &str, times: usize| {
@@ -455,6 +455,15 @@ fn each_read_of_a_cte_but_the_first_parses_it_again() {
                 "{leaf} {}",
                 vec!["SELECT 1 FROM `a` AS `r` INNER JOIN `a` AS `s` ON TRUE"; 512]
                     .join(" UNION ALL ")
+            ),
+        ),
+        // A recursive one reads itself each time.
+        (
+            1024,
+            format!(
+                "WITH RECURSIVE `a` AS (SELECT 1 AS `x` UNION DISTINCT SELECT `x` + 1 FROM `a` WHERE `x` < 3), `b` AS ({}) {}",
+                read("a", 1),
+                read("b", 342)
             ),
         ),
         // The statement that counts the rows of a data rule.

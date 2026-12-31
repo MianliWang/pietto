@@ -206,6 +206,26 @@ impl ProjectParsedInput {
         }
         Ok(())
     }
+
+    /// Whether the module writes an export of `name` under `kind`. In `script` the export of a
+    /// model is one of its relation, which an import item can name by the model alone.
+    #[must_use]
+    pub fn exports(
+        &self,
+        ast: &pietto_ast::ast_nodes::Ast,
+        kind: pietto_ast::ast_nodes::ModuleDeclarationKind,
+        name: &str,
+    ) -> bool {
+        use pietto_ast::ast_nodes::ModuleStatement;
+        (ast.get(self.written).module_statements.iter())
+            .filter_map(|statement| match *statement {
+                ModuleStatement::ExportStatement(id) => Some(id),
+                ModuleStatement::ImportStatement(_) => None,
+            })
+            .flat_map(|id| &ast.get(id).items)
+            .map(|item| ast.get(*item))
+            .any(|item| item.declaration_kind == kind && item.local_name == name)
+    }
 }
 
 /// py: `_project/model.py:292`
@@ -1183,10 +1203,10 @@ impl ProjectAggregateCompositionResultFact {
     pub fn __post_init__(&self, ast: &pietto_ast::ast_nodes::Ast) -> Result<(), pyvalue::PyError> {
         use pietto_ast::ast_nodes::Expr;
         use pietto_semantic::semantic::aggregates::{
-            aggregate_composition_leaves, is_semantic_aggregate_call,
+            aggregate_composition_leaves, aggregates_rows, is_semantic_aggregate_call,
         };
         let parts = match aggregate_composition_leaves(ast, self.expression) {
-            Some(parts) if !is_semantic_aggregate_call(ast, self.expression) => parts,
+            Some(parts) if !aggregates_rows(ast, self.expression) => parts,
             _ => {
                 return Err(value_error(
                     "Aggregate composition requires a scalar expression",
@@ -1646,8 +1666,9 @@ pub fn _validate_project_aggregate_result_facts(
                 }
                 // `fact.expression_value_types[fact.expression]`: present by the fact's own check.
                 let value = &fact.expression_value_types[&fact.expression];
-                if row_field.resolved_type.name != value.resolved_type.name
-                    || row_field.nullability.value() != value.nullability.value()
+                if !row_field.is_untyped_none()
+                    && (row_field.resolved_type.name != value.resolved_type.name
+                        || row_field.nullability.value() != value.nullability.value())
                 {
                     return Err(value_error(
                         "Project aggregate composition field must retain its final scalar type",
@@ -4138,7 +4159,13 @@ pub fn _project_direct_relation_row_schema(
             continue;
         }
         if projection.status == Projection::Invalid {
-            diagnostics.push(_project_unknown_direct_field_diagnostic(&projection));
+            diagnostics.push(_project_unknown_direct_field_diagnostic(
+                ast,
+                expression,
+                source_schema,
+                &qualifier,
+                &projection,
+            ));
             is_unknown = true;
             unknown_reason = Some(Reason::UnknownSchema);
             continue;
@@ -4205,7 +4232,13 @@ pub fn _project_direct_relation_row_schema(
                         .binding_expressions
                         .contains_key(&lookup_name))
             {
-                diagnostics.push(_project_unknown_direct_field_diagnostic(&projection));
+                diagnostics.push(_project_unknown_direct_field_diagnostic(
+                    ast,
+                    expression,
+                    source_schema,
+                    &qualifier,
+                    &projection,
+                ));
             }
             is_unknown = true;
             unknown_reason = Some(Reason::UnknownSchema);
@@ -5020,21 +5053,30 @@ pub fn _unknown_project_relation_diagnostic(
     ))
 }
 
-/// py: `_project/model.py:4210`
+/// py: `_project/model.py:4210`: as the analysis of the one namespace of the files says it, whose
+/// equal error is reported once.
 pub fn _project_unknown_direct_field_diagnostic(
+    ast: &pietto_ast::ast_nodes::Ast,
+    expression: pietto_ast::ast_nodes::Expr,
+    source_schema: &std::sync::Arc<crate::_project::model::ProjectRowSchema>,
+    qualifier: &str,
     projection: &std::sync::Arc<crate::_project::model::_ProjectDirectFieldProjection>,
 ) -> std::sync::Arc<pietto_diag::errors::Diagnostic> {
-    let (Some(field_text), Some(location)) = (&projection.field_text, &projection.location) else {
+    let Some(location) = &projection.location else {
         // `raise AssertionError(...)`
         panic!("Unknown direct field diagnostic requires field text");
     };
-    std::sync::Arc::new(pietto_diag::errors::Diagnostic::new(
-        "PIE-S2102",
-        pietto_diag::errors::Severity::Error,
-        format!("Unknown field: {field_text}"),
-        location.clone(),
-        None,
-    ))
+    let row = crate::_project::row_expression_type_facts::project_row_schema_to_semantic_row_schema(
+        source_schema,
+        false,
+    );
+    let named = pietto_semantic::semantic::expressions::_unknown_field_near_diagnostic(
+        ast, expression, &row, qualifier,
+    );
+    std::sync::Arc::new(pietto_diag::errors::Diagnostic {
+        location: location.clone(),
+        ..(*named).clone()
+    })
 }
 
 /// py: `_project/model.py:4227`: accepted resolved data with a new scope, never reopened

@@ -170,12 +170,22 @@ pub const MAX_RELATION_LETS: usize = 64;
 /// identity before lowering replaces local names with resolved symbols.
 pub const WALK_PREFIX: &str = "$walk$";
 
+/// The private columns of a walk over tables: the source of an edge, and the
+/// distance at which each seed starts. They take no name from the author.
+pub const EDGE_KEY: &str = "$edge_key";
+pub const WALK_START: &str = "$start";
+
 /// A graph key is one scalar or a flat tuple.
 pub const MAX_VERTEX_COMPONENTS: usize = 4;
 
+/// The most steps of a walk over tables that has a limit.
+pub const MAX_SOURCE_STEPS: usize = 12;
+
 /// A recursive row contains a vertex followed by an edge key of the
-/// same width. A distance calculation adds one final Int, zero on seeds,
-/// the distinct edge count on the step input and the depth on visits.
+/// same width. A distance calculation adds one final Int. The step input
+/// has the one at which the walk ends, and each visit one more than the
+/// visit before. A walk with a limit runs from 0 to the limit. One without
+/// runs from 1 less the number of reached vertices to 0.
 #[must_use]
 pub const fn recursive_width(columns: usize) -> Option<usize> {
     if columns >= 2 && columns <= 2 * MAX_VERTEX_COMPONENTS + 1 {

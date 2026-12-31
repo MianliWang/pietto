@@ -189,16 +189,17 @@ pub fn syntax_diagnostics(
     diagnostics
 }
 
-/// One typed source, direct columns with known row equality, and no hidden ORDER key.
+/// One typed source, direct columns with known row equality, and no hidden ORDER key; the error
+/// where a selected name or such a key is what stops it.
 pub fn single_file_distinct(
     ast: &Ast,
     owner: TableDefOrQueryDef,
     model: &SemanticModel,
-) -> Option<Result<(), Expr>> {
+) -> Option<Result<(), Arc<Diagnostic>>> {
     macro_rules! parts {
         ($node:expr) => {{
             let node = $node;
-            node.distinct_clause?;
+            let distinct = node.distinct_clause?;
             if !node.join_clauses.is_empty()
                 || node.group_by_clause.is_some()
                 || node.let_clause.is_some()
@@ -208,10 +209,15 @@ pub fn single_file_distinct(
             {
                 return None;
             }
-            (node.from_clause, &node.select_items, node.order_by_clause)
+            (
+                distinct,
+                node.from_clause,
+                &node.select_items,
+                node.order_by_clause,
+            )
         }};
     }
-    let (from, items, order) = match owner {
+    let (distinct, from, items, order) = match owner {
         TableDefOrQueryDef::QueryDef(id) => parts!(ast.get(id)),
         TableDefOrQueryDef::TableDef(id) => parts!(ast.get(id)),
     };
@@ -231,7 +237,20 @@ pub fn single_file_distinct(
     let mut aliases = std::collections::HashSet::new();
     for &item in items {
         let item = ast.get(item);
-        let field = _resolve_input_field(ast, &owner, item.expression, schema)?;
+        let Some(field) = _resolve_input_field(ast, &owner, item.expression, schema) else {
+            // The name has an error of its own, and no project completes it.
+            let name = match item.expression {
+                Expr::NameExpr(id) => ast.get(id).name.clone(),
+                Expr::DottedNameExpr(id) => ast.get(id).parts.join("."),
+                _ => return None,
+            };
+            return Some(Err(availability_diagnostic(
+                &ast.get(distinct).span,
+                format!(
+                    "SELECT DISTINCT in a single file reads fields of its source, and `{name}` is none."
+                ),
+            )));
+        };
         let comparable = match field.resolved_type.name.as_str() {
             "Bool" | "Int" | "Text" | "Float" | "Date" | "Timestamp" => matches!(
                 connector.as_str(),
@@ -264,7 +283,13 @@ pub fn single_file_distinct(
             {
                 continue;
             }
-            return Some(Err(expr));
+            return Some(Err(Arc::new(crate::py::diagnostic(
+                crate::py::span(ast, expr.raw()),
+                "PIE-S2340",
+                Severity::Error,
+                "DISTINCT ORDER value is not proved determined by the complete visible row; selecting a hidden representative is unsupported.",
+                None,
+            ))));
         }
     }
     Some(Ok(()))

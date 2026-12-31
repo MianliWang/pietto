@@ -1,10 +1,10 @@
 //! native: how SQLite must read the tables and queries that a single-file statement defines as
 //! CTEs. SQLite writes a CTE that is read once into its reader, or runs it again for each row that
 //! an `EXISTS` tests, so a CTE is `MATERIALIZED` where that would repeat its work, run a check of
-//! the reader on a row that the CTE leaves out, or pass a limit. It gives a computed column no type
-//! affinity and finds no rows by it in an index, so such a column that a reader finds rows by has a
-//! CAST to its own type. The order of the JOINs is in `sqlite_order`. A SQLite project follows the
-//! same rules (`project_sqlite_sql`: `fences` and `casts`), over the project's own plan.
+//! the reader on a row that the CTE leaves out, lose rows or pass a limit. It gives a computed
+//! column no type affinity and finds no rows by it in an index, so such a column that a reader finds
+//! rows by has a CAST to its own type. The order of the JOINs is in `sqlite_order`. A SQLite project
+//! follows the same rules (`project_sqlite_sql`: `fences` and `casts`), over the project's own plan.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -17,17 +17,21 @@ use pietto_ir::ir::model::{
 };
 use pietto_semantic::semantic::source_connectors::FILE_VALUES;
 
+use crate::sql::filter_guards::named;
 use crate::sql::grouping_sets::is_flag;
 use crate::sql::latest_rows::asof_rows;
 use crate::sql::mysql_ctes::map_expressions;
+use crate::sql::mysql_expressions::is_literal;
 use crate::sql::mysql_filters::{computed, output_of};
 use crate::sql::relations::{
     _read_targets, Sources, int_type, is_key, is_window, relation_expressions, set_reads,
     source_order,
 };
-use crate::sql::sqlite_order::{Expected, JoinOrder, Plan, Unique};
+use crate::sql::sqlite_constants::{self, Role, Statement, Values};
+use crate::sql::sqlite_order::{Expected, JoinOrder, Plan, Unique, sides};
 use crate::sql::sqlite_relations::{
-    File, TABLES, call_form, fails, guard_column, holds_aggregate, holds_exists, own_levels, tests,
+    File, TABLES, call_form, can_skip, fails, floated, folded, guard_column, holds_aggregate,
+    holds_exists, is_test, own_levels, read_as, tests,
 };
 use crate::sql::sqlite_render::{EARLY, moves_null};
 use crate::sql::sqlite_stages::{Alone, skips};
@@ -79,27 +83,32 @@ pub(crate) fn read_outputs(
             }
         }
         targets.extend(_read_targets(&relation));
-        for operand in relation.set.iter().flat_map(|set| &set.operands) {
-            let owner = Some(operand.source.target.clone());
-            let columns = operand.columns.iter().flatten();
-            read.extend(columns.map(|column| (owner.clone(), column.name.clone())));
-        }
-        read.extend(
-            source_order(relation_expressions(&relation)).filter_map(|node| match node {
-                ExpressionIR::FieldRefIR(read) => {
-                    let field = read.field.as_ref()?;
-                    Some((field.owner.clone(), field.name.clone()))
-                }
-                ExpressionIR::AnyFieldIR(read) => {
-                    Some((Some(read.relation.clone()), read.name.clone()))
-                }
-                _ => None,
-            }),
-        );
+        read.extend(fields_read(&relation));
         found.push(relation);
     }
     found.reverse();
     found
+}
+
+/// The fields of sources and outputs of other relations that `relation` reads, each with its owner.
+pub(crate) fn fields_read(
+    relation: &RelationIR,
+) -> impl Iterator<Item = (Option<Arc<SymbolId>>, String)> {
+    let operands = relation.set.iter().flat_map(|set| &set.operands);
+    let columns = operands.flat_map(|operand| {
+        let owner = Some(operand.source.target.clone());
+        let columns = operand.columns.iter().flatten();
+        columns.map(move |column| (owner.clone(), column.name.clone()))
+    });
+    let nodes = source_order(relation_expressions(relation));
+    columns.chain(nodes.filter_map(|node| match node {
+        ExpressionIR::FieldRefIR(read) => {
+            let field = read.field.as_ref()?;
+            Some((field.owner.clone(), field.name.clone()))
+        }
+        ExpressionIR::AnyFieldIR(read) => Some((Some(read.relation.clone()), read.name.clone())),
+        _ => None,
+    }))
 }
 
 /// A set with the columns that are `read`, or with its first one. One that compares rows reads all.
@@ -472,8 +481,16 @@ impl Cost {
             !test && !aggregated(upper) && children.last().is_some_and(|upper| upper.checks)
         };
         let own = checked(node) || matches!(node, ExpressionIR::BetweenIR(n) if range(&n.upper));
+        // Its SQL can read both operands in a test first (`_Statement::skips`).
+        let first = |n: &BinaryIR| {
+            !connects(n)
+                && (children[0].checks && can_skip(&n.left, &n.right)
+                    || children[1].checks && can_skip(&n.right, &n.left))
+        };
         let repeats = if own || totals {
             REPEATS.saturating_mul(operands)
+        } else if matches!(node, ExpressionIR::BinaryIR(n) if first(n)) {
+            operands
         } else {
             read.map_or(0, |read| read.plain)
         };
@@ -512,11 +529,17 @@ pub(crate) fn aggregated(node: &ExpressionIR) -> bool {
 
 /// Whether each row, but for a LIMIT, is a row of the inputs, with values computed from it alone.
 pub(crate) fn row_wise(relation: &RelationIR) -> bool {
+    relation.qualify.is_none() && tests_only(relation)
+}
+
+/// The same, also with a QUALIFY where no window is left. That is a WHERE of a SELECT around the rest.
+fn tests_only(relation: &RelationIR) -> bool {
+    let qualify = relation.qualify.iter().map(|test| &test.expression);
+    let mut values = (relation.projections.iter().map(|output| &output.expression)).chain(qualify);
     relation.set.is_none()
         && relation.group_keys.is_empty()
         && relation.distinct.is_none()
-        && relation.qualify.is_none()
-        && !(relation.projections.iter()).any(|output| aggregated(&output.expression))
+        && !values.any(aggregated)
 }
 
 /// The value that a key of the ORDER BY of `relation` sorts by, also where it names an output.
@@ -920,6 +943,24 @@ impl<'a> Select<'a> {
         row_wise(self.relation) && self.relation.limit.is_none()
     }
 
+    /// Whether SQLite writes it into its reader.
+    fn inlines(&self) -> bool {
+        tests_only(self.relation) && self.relation.limit.is_none()
+    }
+
+    /// The CTEs that its FROM or its set operation reads, by input.
+    fn inputs(&self) -> Vec<(usize, usize)> {
+        let joins = &self.relation.joins;
+        let exists = |at: usize| at > 0 && joins.get(at - 1).is_some_and(|x| is_exists(x.kind));
+        (self.reads.iter())
+            .filter_map(|(input, cte)| match input {
+                Input::From(at) => Some((usize::try_from(*at).ok()?, *cte)),
+                Input::Any(_) => None,
+            })
+            .filter(|(at, _)| !exists(*at))
+            .collect()
+    }
+
     /// Whether SQLite moves its inputs among those of the reader that it writes it into.
     pub fn joins_freely(&self) -> bool {
         let outer = |kind| matches!(kind, JoinKindIR::Right | JoinKindIR::Full);
@@ -1214,6 +1255,302 @@ fn recomputes(call: &CallIR, guarded: bool, columns: &Recomputed) -> bool {
             .any(|operand| reads(operand, columns))
 }
 
+/// Where the condition being written stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// The WHERE or the HAVING of a SELECT.
+    Own,
+    /// The `on` of one of its JOINs.
+    On,
+    /// An `any(...)`.
+    Any,
+    /// That of a semi JOIN of this input, which stands in the WHERE.
+    Semi(i64),
+    /// The QUALIFY, over the SELECT without it.
+    Derived,
+}
+
+/// The inputs of a SELECT by which a test can lose the partners of a RIGHT or FULL JOIN. SQLite 3.39
+/// to 3.53.4 copies each test that an index could serve into the branches of an `or` in an earlier
+/// `on`, or in the WHERE of a relation that it writes into an earlier JOIN. The rows that it leaves out
+/// there never reach that JOIN, which gives their partners as rows without one. So a test that holds
+/// where the inputs are NULL finds these too.
+#[derive(Clone)]
+struct Forgotten<'a> {
+    /// Its own before the last such JOIN, if SQLite can find the rows of one of them by an `or`.
+    before: i64,
+    /// Those that read a CTE with such inputs into which SQLite writes a test.
+    read: Vec<Input<'a>>,
+}
+
+impl<'a> Forgotten<'a> {
+    fn is_empty(&self) -> bool {
+        self.before == 0 && self.read.is_empty()
+    }
+
+    /// Those of each SELECT of the statement.
+    fn all(selects: &[Select<'a>], materialized: &BTreeSet<usize>) -> Vec<Self> {
+        let mut found: Vec<Self> = Vec::new();
+        // Those of one input whose WHERE brings an `or` into the JOIN that reads them.
+        let mut split: Vec<bool> = Vec::new();
+        for (at, select) in selects.iter().enumerate() {
+            let joins = &select.relation.joins;
+            let brings = |input: i64| {
+                (select.cte(Input::From(input)))
+                    .is_some_and(|cte| cte < at && !materialized.contains(&cte) && split[cte])
+            };
+            let outer =
+                |join: &Arc<JoinIR>| matches!(join.kind, JoinKindIR::Right | JoinKindIR::Full);
+            let last = joins.iter().rposition(outer).unwrap_or(0);
+            let own = joins[..last].iter().any(|join| {
+                (join.condition.iter().flat_map(tests)).any(is_or) || brings(join.target_input)
+            });
+            let takes = |cte: usize| {
+                cte < at
+                    && !materialized.contains(&cte)
+                    && selects[cte].relation.limit.is_none()
+                    && !found[cte].is_empty()
+            };
+            let read = (select.reads.iter())
+                .filter(|(_, cte)| takes(*cte))
+                .map(|(input, _)| *input)
+                .collect();
+            let filter = (select.relation.filter.iter()).map(|filter| &filter.expression);
+            let alone = joins.is_empty() && (filter.flat_map(tests).any(is_or) || brings(0));
+            split.push(alone);
+            found.push(Self {
+                before: if own { joins[last].target_input } else { 0 },
+                read,
+            });
+        }
+        found
+    }
+}
+
+/// A column by the SELECT that reads its table or computes it, its input there and its name.
+type Base<'a> = (usize, Option<Input<'a>>, &'a str);
+
+/// The column that the field `name` of `input` of the SELECT `at` passes on.
+fn base<'a>(
+    selects: &[Select<'a>],
+    mut at: usize,
+    mut input: Input<'a>,
+    mut name: &'a str,
+) -> Base<'a> {
+    loop {
+        let Some(cte) = selects.get(at).and_then(|select| select.cte(input)) else {
+            return (at, Some(input), name);
+        };
+        match selects[cte].output(name).and_then(field) {
+            Some(below) => (at, (input, name)) = (cte, below),
+            None => return (cte, None, name),
+        }
+    }
+}
+
+/// The columns for which SQLite can write a constant: those of a CTE that read no other column, and
+/// those that a test equates with such a value.
+fn constants<'a>(selects: &[Select<'a>]) -> BTreeSet<Base<'a>> {
+    let mut found = BTreeSet::new();
+    loop {
+        let before = found.len();
+        for (at, select) in selects.iter().enumerate() {
+            let fixed = |value: &'a ExpressionIR| {
+                let given = |input, name| found.contains(&base(selects, at, input, name));
+                !aggregated(value) && !waits(value, &given)
+            };
+            let mut more: Vec<_> = (select.relation.projections.iter())
+                .filter(|item| fixed(&item.expression))
+                .filter_map(|item| Some((at, None, item.name.as_deref()?)))
+                .collect();
+            let any = select.exists.iter().map(|test| &test.predicate);
+            for [left, right] in (select.clauses().chain(any).flat_map(tests)).filter_map(sides) {
+                for (own, value) in [(left, right), (right, left)] {
+                    if let Some((input, name)) = field(own)
+                        && fixed(value)
+                    {
+                        more.push(base(selects, at, input, name));
+                    }
+                }
+            }
+            found.extend(more);
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+/// Whether SQLite can run `test` only once it has read a column that is not `own`, as those are for which
+/// it writes a constant. Each branch of an `or` has to say so, for SQLite leaves out one that it can
+/// decide by itself. It knows that a field which the file declares NOT NULL is no NULL, and drops what
+/// stands beside a 0 in an `and`.
+fn waits<'a>(test: &'a ExpressionIR, own: &dyn Fn(Input<'a>, &'a str) -> bool) -> bool {
+    let more = |test: &'a ExpressionIR| waits(test, own);
+    match test {
+        ExpressionIR::IsNullIR(_) => false,
+        // Beside its test it lists each field of the row around it that this reads.
+        ExpressionIR::ExistsIR(any) => more(&any.predicate),
+        _ if folded(test).is_some() => false,
+        ExpressionIR::BinaryIR(node) if node.operator == "or" => {
+            more(&node.left) && more(&node.right)
+        }
+        _ => match field(test) {
+            Some((input, name)) => !own(input, name),
+            None => test.nested_expressions().into_iter().any(more),
+        },
+    }
+}
+
+/// A column by the place of its SELECT, its input there and its name.
+type Column<'a> = (usize, Input<'a>, &'a str);
+
+/// The outputs of a SELECT that its own QUALIFY reads, as an input of it.
+const OUTPUTS: Input<'static> = Input::From(-1);
+
+/// The column that `node` is, also one of the [`OUTPUTS`].
+fn read(node: &ExpressionIR) -> Option<(Input<'_>, &str)> {
+    field(node).or_else(|| match node {
+        ExpressionIR::FieldRefIR(read) if read.field.is_none() => Some((OUTPUTS, &*read.name)),
+        _ => None,
+    })
+}
+
+/// A statement of which SQLite computes the CTEs `once` by themselves. It can find the rows of the `looped`
+/// inputs by a list, and `listed` CTEs bring one into such a JOIN.
+struct Conditions<'s, 'a> {
+    selects: &'s [Select<'a>],
+    once: &'s BTreeSet<usize>,
+    looped: &'s [Vec<(i64, bool)>],
+    listed: &'s BTreeSet<usize>,
+    forgotten: &'s [Forgotten<'a>],
+}
+
+/// What stands in a statement, as [`Conditions`] gives it.
+#[derive(Clone, Copy)]
+enum Node<'a> {
+    Value(&'a ExpressionIR),
+    /// The same in a call that the SQL adds: a CAST of an Int beside a Float, or a COALESCE in the tests of
+    /// a `looped` input ([`filled`](crate::sql::sqlite_relations)).
+    Within(&'a ExpressionIR),
+    /// The column that an operand of a set operation gives, or the NULL that it has there.
+    Column(Input<'a>, &'a str),
+    Null,
+}
+
+impl<'a> Statement for Conditions<'_, 'a> {
+    type Input = Input<'a>;
+    type Name = &'a str;
+    type Node = Node<'a>;
+
+    fn selects(&self) -> Vec<[Vec<Node<'a>>; 2]> {
+        let of = |(at, select): (usize, &Select<'a>)| {
+            let relation = select.relation;
+            let node = |filled| match filled {
+                true => Node::Within,
+                false => Node::Value,
+            };
+            let looped = |input| self.looped[at].iter().any(|(own, _)| *own == input);
+            let on = (relation.joins.iter())
+                .filter_map(|join| join.condition.as_ref().map(node(looped(join.target_input))));
+            let filter = relation.filter.iter().map(|filter| &filter.expression);
+            let having = relation
+                .result_predicate
+                .iter()
+                .map(|test| &test.expression);
+            let qualify = relation.qualify.iter().map(|test| &test.expression);
+            let tests = (filter.map(node(self.listed.contains(&at))))
+                .chain(on)
+                .chain(having.chain(qualify).map(Node::Value));
+            let values = (select.outputs.iter().copied())
+                .chain(&relation.group_keys)
+                .chain(relation.order_by.iter().map(|item| &item.expression));
+            [tests.collect(), values.map(Node::Value).collect()]
+        };
+        self.selects.iter().enumerate().map(of).collect()
+    }
+
+    fn column(&self, at: usize, node: &Node<'a>) -> Option<Column<'a>> {
+        let (input, name) = match *node {
+            Node::Value(value) => read(value)?,
+            Node::Column(input, name) => (input, name),
+            _ => return None,
+        };
+        Some((at, input, name))
+    }
+
+    fn operands(&self, node: &Node<'a>) -> Vec<Node<'a>> {
+        match *node {
+            // Its captures name fields of its test once more.
+            Node::Value(ExpressionIR::ExistsIR(test)) => vec![Node::Value(&test.predicate)],
+            Node::Value(value) => {
+                let operands = value.nested_expressions();
+                let tag = is_test(value)
+                    .then(|| read_as(operands.iter().copied()))
+                    .flatten();
+                let of = |operand| match floated(operand, tag) {
+                    true => Node::Within(operand),
+                    false => Node::Value(operand),
+                };
+                operands.into_iter().map(of).collect()
+            }
+            Node::Within(value) => vec![Node::Value(value)],
+            Node::Column(..) | Node::Null => Vec::new(),
+        }
+    }
+
+    fn role(&self, node: &Node<'a>) -> Role {
+        let Node::Value(value) = *node else {
+            return Role::Computes;
+        };
+        match value {
+            ExpressionIR::BinaryIR(node) if node.operator == "and" => Role::And,
+            ExpressionIR::BinaryIR(node) if node.operator == "or" => Role::Or,
+            ExpressionIR::UnaryIR(node) if node.operator == "not" => Role::Or,
+            ExpressionIR::ExistsIR(_) => Role::Asks,
+            ExpressionIR::ComparisonIR(test) if test.operator.ends_with("like") => Role::Computes,
+            _ if sides(value).is_some() => Role::Equal,
+            ExpressionIR::IsNullIR(_) => Role::Null,
+            ExpressionIR::ComparisonIR(_)
+            | ExpressionIR::BetweenIR(_)
+            | ExpressionIR::MembershipIR(_) => Role::Tests,
+            _ => Role::Computes,
+        }
+    }
+
+    fn given(&self, &(at, input, name): &Column<'a>) -> Values<Self> {
+        let open = |cte: &usize| !self.once.contains(cte) && self.selects[*cte].joins_tests();
+        let below = match input == OUTPUTS {
+            true => Some(at),
+            false => self.selects[at].cte(input).filter(open),
+        };
+        let Some(at) = below else {
+            return Vec::new();
+        };
+        let (select, relation) = (&self.selects[at], self.selects[at].relation);
+        let Some(set) = &relation.set else {
+            let value = select.output(name).filter(|value| !aggregated(value));
+            return value
+                .map(|value| (at, Node::Value(value)))
+                .into_iter()
+                .collect();
+        };
+        let fields = &relation.row_schema.fields;
+        let place = fields.iter().position(|own| own.name == name);
+        let of = |(input, operand): (i64, &'a SetOperandIR)| {
+            let own = place.and_then(|place| operand.columns.get(place)?.as_ref());
+            let own = own.map(|own| Node::Column(Input::From(input), &own.name));
+            (at, own.unwrap_or(Node::Null))
+        };
+        (0..).zip(&set.operands).map(of).collect()
+    }
+
+    /// As [`Ctes::forgets`] finds it.
+    fn hides(&self, at: usize) -> bool {
+        !self.forgotten[at].is_empty()
+    }
+}
+
 /// The CTEs of one statement.
 #[derive(Default)]
 pub(crate) struct Ctes<'a> {
@@ -1222,6 +1559,8 @@ pub(crate) struct Ctes<'a> {
     expected: Expected,
     /// Those that SQLite computes once, before anything reads them.
     materialized: BTreeSet<usize>,
+    /// Those of one input that join one row more ([`keep_rows`]).
+    joined: BTreeSet<usize>,
     /// The computed columns of each that a reader finds rows by.
     casts: Vec<BTreeSet<String>>,
     recomputed: Recomputed,
@@ -1242,6 +1581,13 @@ pub(crate) struct Ctes<'a> {
     /// Of each SELECT, whether SQLite joins its conditions with those of a CTE of which one holds a
     /// check, and whether one of them all does.
     failing: Vec<(bool, bool)>,
+    /// By which inputs of each SELECT a test can lose rows ([`Self::forgets`]), and the [`constants`]
+    /// where there are such inputs.
+    forgotten: Vec<Forgotten<'a>>,
+    constants: BTreeSet<Base<'a>>,
+    /// The columns whose constants SQLite must carry nowhere, and those that a CTE gives as constants
+    /// ([`sqlite_constants::called`]).
+    called: [BTreeSet<Column<'a>>; 2],
 }
 
 impl<'a> Ctes<'a> {
@@ -1279,6 +1625,8 @@ impl<'a> Ctes<'a> {
         };
         let once: Vec<_> = stages.iter().copied().filter(|at| stored(*at)).collect();
         materialized.extend(once);
+        let mut casts = columns.casts(&selects);
+        let joined = keep_rows(&selects, &mut materialized, &mut casts);
         let merged = written(&selects, sources, &materialized);
         let recomputed = recomputed(&selects, sources, &materialized, &merged);
         let ors = (selects.iter().flat_map(Select::conditions))
@@ -1342,7 +1690,21 @@ impl<'a> Ctes<'a> {
             expected: &expected,
             once: &materialized,
         };
+        let forgotten = Forgotten::all(&selects, &materialized);
+        let constants = match forgotten.iter().any(|inputs| inputs.before > 0) {
+            true => constants(&selects),
+            false => BTreeSet::new(),
+        };
         Self {
+            called: sqlite_constants::called(&Conditions {
+                selects: &selects,
+                once: &materialized,
+                looped: &looped,
+                listed: &chained,
+                forgotten: &forgotten,
+            }),
+            forgotten,
+            constants,
             looped,
             listed: chained,
             sorted: (selects.iter())
@@ -1350,9 +1712,10 @@ impl<'a> Ctes<'a> {
                 .collect(),
             merged,
             recomputed,
-            casts: columns.casts(&selects),
+            casts,
             behind: plan.behind(file),
             materialized,
+            joined,
             expected,
             columns,
             selects,
@@ -1386,22 +1749,56 @@ impl<'a> Ctes<'a> {
         )
     }
 
+    /// Whether SQLite must carry the constant nowhere that a condition of the SELECT `at` compares `column`
+    /// with ([`sqlite_constants::called`]).
+    pub fn calls(&self, at: usize, column: &ExpressionIR) -> bool {
+        read(column).is_some_and(|(input, name)| self.called[0].contains(&(at, input, name)))
+    }
+
+    /// Whether SQLite can take `value` of the SELECT `at` for a constant, also by a column of a CTE.
+    pub fn gives(&self, at: usize, value: &ExpressionIR) -> bool {
+        let conditions = Conditions {
+            selects: &self.selects,
+            once: &self.materialized,
+            looped: &self.looped,
+            listed: &self.listed,
+            forgotten: &self.forgotten,
+        };
+        sqlite_constants::fixed(&conditions, at, &Node::Value(value), &self.called[1])
+    }
+
     /// Whether a condition of the relation `target` holds a check.
     pub fn fails_in(&self, target: &Arc<SymbolId>) -> bool {
         let at = (self.selects.iter()).position(|select| select.relation.symbol == *target);
         at.is_some_and(|at| self.failing(at).1)
     }
 
-    /// Those that a QUALIFY of `relation` reads, with its outputs.
-    pub fn qualified(&self, relation: &RelationIR) -> Self {
+    /// Those that a QUALIFY of `relation`, the SELECT `at`, reads, with its outputs. It reads a field of an
+    /// input by such an output too.
+    pub fn qualified<'b>(&self, at: usize, relation: &'b RelationIR) -> Ctes<'b>
+    where
+        'a: 'b,
+    {
         let outputs = relation.projections.iter().filter_map(|output| {
             let held = Holds::output(&output.expression, &self.recomputed, false);
             Some(((None, output.name.clone()?), held.before()))
         });
-        Self {
+        let mut called: [BTreeSet<Column<'b>>; 2] = self.called.clone();
+        for own in &mut called {
+            let ports = relation.projections.iter().filter_map(|output| {
+                let (input, name) = read(&output.expression)?;
+                let port = (at, OUTPUTS, output.name.as_deref()?);
+                own.contains(&(at, input, name)).then_some(port)
+            });
+            let ports: Vec<_> = ports.collect();
+            own.extend(ports);
+        }
+        Ctes {
             recomputed: self.recomputed.clone().into_iter().chain(outputs).collect(),
             ors: self.ors,
-            ..Self::default()
+            forgotten: self.forgotten.clone(),
+            called,
+            ..Ctes::default()
         }
     }
 
@@ -1437,6 +1834,12 @@ impl<'a> Ctes<'a> {
         self.materialized.contains(&cte)
     }
 
+    /// Whether the SELECT of the CTE joins one row more: that around its QUALIFY (`outer`), or the one of
+    /// a CTE without.
+    pub fn joins_one(&self, cte: usize, outer: bool) -> bool {
+        self.joined.contains(&cte) && self.selects[cte].relation.qualify.is_some() == outer
+    }
+
     /// Whether the CTE is one of [`written`].
     pub fn is_merged(&self, cte: usize) -> bool {
         self.merged.contains(&cte)
@@ -1466,6 +1869,66 @@ impl<'a> Ctes<'a> {
     /// Whether `node` reads a column with a check that SQLite computes with it.
     pub fn fails(&self, node: &ExpressionIR) -> bool {
         reads_check(node, &self.recomputed)
+    }
+
+    /// Whether SQLite can lose the partners of a RIGHT or FULL JOIN by `test`, a part of a condition
+    /// at `place` of the SELECT `at` ([`Forgotten`]). It copies none with a subquery.
+    pub fn forgets(&self, at: usize, place: Place, test: &ExpressionIR) -> bool {
+        let Some(forgotten) = self.forgotten.get(at).filter(|own| !own.is_empty()) else {
+            return false;
+        };
+        let nodes: Vec<_> = source_order(vec![test.clone()]).collect();
+        let read: BTreeSet<_> = nodes
+            .iter()
+            .filter_map(field)
+            .map(|(input, _)| input)
+            .collect();
+        // SQLite copies no test that waits for another input.
+        let enough = |own: &dyn Fn(Input<'_>) -> bool| {
+            let given = |input, name| {
+                own(input) || (self.constants).contains(&base(&self.selects, at, input, name))
+            };
+            read.iter().any(|input| own(*input)) && !waits(test, &given)
+        };
+        let early =
+            || enough(&|input| matches!(input, Input::From(input) if input < forgotten.before));
+        // It writes a test of one CTE into that.
+        let below = || (forgotten.read.iter()).any(|own| enough(&|input| input == *own));
+        // It makes a JOIN of an EXISTS, so the parts of its test can stand in the WHERE.
+        let asked = |input: &Input<'_>| match place {
+            Place::Any => matches!(input, Input::Any(_)),
+            Place::Semi(own) => *input == Input::From(own),
+            _ => false,
+        };
+        let own = || (forgotten.read.iter()).any(|input| asked(input) && read.contains(input));
+        let copied = match place {
+            Place::On => below(),
+            Place::Derived => true,
+            _ => early() || below() || own(),
+        };
+        let answers = |node: &ExpressionIR| match node {
+            ExpressionIR::IsNullIR(_)
+            | ExpressionIR::CallIR(_)
+            | ExpressionIR::ConditionalIR(_) => true,
+            // An output that a QUALIFY reads, which the SELECT without it can compute.
+            ExpressionIR::FieldRefIR(read) if read.field.is_none() => place == Place::Derived,
+            node => field(node).is_some_and(|(input, name)| self.computes(at, input, name)),
+        };
+        copied
+            && !matches!(test, ExpressionIR::IsNullIR(node) if node.negated)
+            && nodes.iter().any(answers)
+            && !holds_exists(test)
+    }
+
+    /// Whether a CTE computes the output `name` that the SELECT `at` reads of `input`. A literal does not
+    /// count: it is one value for all rows, so by it a test leaves out all of them or none.
+    fn computes(&self, at: usize, input: Input<'_>, name: &str) -> bool {
+        let Some(cte) = self.selects.get(at).and_then(|select| select.cte(input)) else {
+            return false;
+        };
+        let output = self.selects[cte].output(name);
+        !output.is_some_and(is_literal)
+            && (output.and_then(field)).is_none_or(|(input, name)| self.computes(cte, input, name))
     }
 
     /// Whether SQLite would lose rows by `test`, a part of a condition, which it [copies](copied) beside
@@ -1854,6 +2317,295 @@ fn materialized(
         below.push(inlined);
     }
     fenced
+}
+
+/// Adds each CTE for which SQLite up to 3.53.4 would lose rows. It writes a SELECT with several inputs
+/// into each operand of a UNION ALL that one of them is, and copies the others, also those that it
+/// computes once. In a copy the `on` of an INNER JOIN leaves out the rows that a later RIGHT or FULL
+/// JOIN keeps. 3.54.1 does not. A CTE with a check would run it also for a row that the reader leaves out
+/// if SQLite computed it once. So the UNION ALL below it is the one to add, if that has no check. This then
+/// has the `casts` of the columns that the CTE passes on, for the index that SQLite builds.
+///
+/// SQLite up to 3.54.1 can also lose the WHERE and the computed values of a CTE of one input. Where it
+/// writes that into a JOIN before a RIGHT or FULL one, it marks them as parts of this JOIN. A test that
+/// needs a row of an input between the two makes the RIGHT or FULL JOIN a narrower one, but the marks stay.
+/// An outer JOIN in the CTE below then takes them for its own ([`strays`]). It writes no CTE of two inputs
+/// there, so such a CTE joins one row more: those are what this gives. SQLite computes the CTE by itself
+/// where the RIGHT or FULL JOIN stays, so one with a check stays as it is, and the first one below it that
+/// has none is the one to add.
+fn keep_rows(
+    selects: &[Select],
+    fenced: &mut BTreeSet<usize>,
+    casts: &mut [BTreeSet<String>],
+) -> BTreeSet<usize> {
+    // Whether a CTE or one below it has such JOINs, and whether SQLite runs a check of these with the
+    // reader.
+    let (mut keeps, mut guarded): (Vec<bool>, Vec<bool>) = (Vec::new(), Vec::new());
+    // Which to add so that the reader of a CTE gets no UNION ALL.
+    let mut unions: Vec<Vec<usize>> = Vec::new();
+    let behind = |select: &Select| select.relation.joins.iter().skip(1).any(keeps_right);
+    let asked = match selects.iter().any(behind) {
+        true => asked(selects, fenced),
+        false => BTreeSet::new(),
+    };
+    // The row counts as one of the tables that SQLite joins.
+    let tables: usize = (selects.iter())
+        .map(|select| select.tables() + select.exists.len())
+        .sum();
+    let mut joined = BTreeSet::new();
+    for (at, select) in selects.iter().enumerate() {
+        let (relation, inputs) = (select.relation, select.inputs());
+        for (input, n) in &inputs {
+            if narrowed(relation, *input, |input| asked.contains(&(at, input)))
+                && strays(selects, fenced, casts, *n, *input == 0)
+            {
+                let mut chain = std::iter::successors(Some(*n), |cte| only_input(&selects[*cte]));
+                let first = chain.find(|cte| !guarded[*cte]).unwrap_or(*n);
+                if first == *n && tables + joined.len() < TABLES {
+                    joined.insert(first);
+                } else {
+                    fenced.insert(first);
+                }
+            }
+        }
+        let duplicated = duplicated(selects, fenced, at);
+        for (input, n) in inputs.iter().filter(|_| duplicated) {
+            let mut others = inputs.iter().filter(|(other, _)| other != input);
+            if merged(&selects[at..], *input)
+                && (kept(&relation.joins[..input.saturating_sub(1)])
+                    || others.any(|(_, other)| keeps[*other]))
+            {
+                fenced.extend(&unions[*n]);
+            }
+        }
+        keeps.push(kept(&relation.joins) || inputs.iter().any(|(_, n)| keeps[*n]));
+        let mut taken = inputs.iter().filter(|(_, n)| !fenced.contains(n));
+        let own = select.outputs.iter().any(|output| checked(output));
+        guarded.push(own || taken.any(|(_, n)| guarded[*n]));
+        let below: Vec<_> = (inputs.iter().filter(|_| select.inlines()))
+            .flat_map(|(_, n)| unions[*n].iter().copied())
+            .filter(|n| !fenced.contains(n))
+            .collect();
+        let lower = guarded[at] && !below.iter().any(|n| guarded[*n]);
+        unions.push(match &relation.set {
+            _ if fenced.contains(&at) => Vec::new(),
+            Some(set) if !set.compares() && relation.limit.is_none() => vec![at],
+            None if !below.is_empty() && !lower => vec![at],
+            _ => below,
+        });
+    }
+    for (at, below) in unions.iter().enumerate().rev() {
+        if fenced.contains(&at) || !below.iter().any(|n| fenced.contains(n)) {
+            continue;
+        }
+        for name in std::mem::take(&mut casts[at]) {
+            let read = selects[at].output(&name).and_then(field);
+            match read.and_then(|(input, name)| Some((selects[at].cte(input)?, name))) {
+                Some((cte, name)) => casts[cte].insert(name.to_owned()),
+                None => casts[at].insert(name),
+            };
+        }
+    }
+    &joined - fenced
+}
+
+/// The inputs of each SELECT that tests of later ones read through its outputs. SQLite can run such a test
+/// there.
+fn asked(selects: &[Select], fenced: &BTreeSet<usize>) -> BTreeSet<(usize, i64)> {
+    let (mut found, mut seen, mut open) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    for select in selects {
+        let below = |(input, name): (Input<'_>, &str)| Some((select.cte(input)?, name.to_owned()));
+        open.extend(select.tested().into_iter().filter_map(below));
+        // A QUALIFY tests outputs too.
+        if select.relation.qualify.is_some() {
+            let nodes = source_order(relation_expressions(select.relation));
+            open.extend(nodes.filter_map(|node| below(field(&node)?)));
+        }
+    }
+    while let Some((at, name)) = open.pop() {
+        let (select, relation) = (&selects[at], selects[at].relation);
+        if fenced.contains(&at) || !select.joins_tests() || !seen.insert((at, name.clone())) {
+            continue;
+        }
+        if let Some(set) = &relation.set {
+            let place = (relation.row_schema.fields.iter()).position(|own| own.name == name);
+            open.extend((0..).zip(&set.operands).filter_map(|(input, operand)| {
+                let own = operand.columns.get(place?)?.as_ref()?;
+                Some((select.cte(Input::From(input))?, own.name.clone()))
+            }));
+        }
+        for node in source_order(select.output(&name).into_iter().cloned().collect()) {
+            let Some((input, name)) = field(&node) else {
+                continue;
+            };
+            if let Input::From(input) = input {
+                found.insert((at, input));
+            }
+            open.extend(select.cte(input).map(|cte| (cte, name.to_owned())));
+        }
+    }
+    found
+}
+
+/// Whether SQLite can take the next RIGHT or FULL JOIN behind `input` for a narrower one, because a test
+/// needs a row of an input between the two: a test of `relation`, or one of a later SELECT that has `asked`
+/// for it.
+fn narrowed(relation: &RelationIR, input: usize, asked: impl Fn(i64) -> bool) -> bool {
+    let next = (relation.joins.iter().skip(input).position(keeps_right)).unwrap_or(0);
+    let mut between = (input + 1..=input + next).filter_map(|input| i64::try_from(input).ok());
+    let needs = |test: &ExpressionIR, input: i64| {
+        !matches!(test, ExpressionIR::IsNullIR(node) if !node.negated)
+            && source_order(vec![test.clone()])
+                .any(|node| matches!(field(&node), Some((Input::From(at), _)) if at == input))
+    };
+    between.any(|input| {
+        let mut own = (relation.filter.iter()).flat_map(|filter| tests(&filter.expression));
+        relation.qualify.is_some() || asked(input) || own.any(|test| needs(test, input))
+    })
+}
+
+fn keeps_right(join: &Arc<JoinIR>) -> bool {
+    matches!(join.kind, JoinKindIR::Right | JoinKindIR::Full)
+}
+
+/// The CTE that is the one input of `select`, if each row of that is one of its rows.
+fn only_input(select: &Select) -> Option<usize> {
+    let one = select.inlines() && select.relation.joins.is_empty();
+    select.cte(Input::From(0)).filter(|_| one)
+}
+
+/// Whether an outer JOIN takes the WHERE of the CTE `at` of one input, or a value that it computes, for its
+/// own ([`keep_rows`]): a RIGHT or FULL JOIN below the `first` input of the reader, and a LEFT JOIN below any
+/// if the WHERE reads its right side. A CTE with a QUALIFY has one input too, the SELECT without it.
+fn strays(
+    selects: &[Select],
+    fenced: &BTreeSet<usize>,
+    casts: &[BTreeSet<String>],
+    at: usize,
+    first: bool,
+) -> bool {
+    let (select, relation) = (&selects[at], selects[at].relation);
+    let alone = relation.joins.is_empty();
+    if fenced.contains(&at) || !select.inlines() || !alone && relation.qualify.is_none() {
+        return false;
+    }
+    let mut filter = relation.filter.iter().map(|filter| &filter.expression);
+    let qualify = relation.qualify.iter().map(|test| test.expression.clone());
+    let filters = relation.filter.is_some() || relation.qualify.is_some();
+    let computes = !casts[at].is_empty() || select.outputs.iter().any(|x| field(x).is_none());
+    first && (filters || computes) && leads(selects, fenced, at)
+        || alone && filter.any(|test| filled(selects, fenced, at, test))
+        || source_order(qualify.collect())
+            .any(|test| filled(selects, fenced, at, named(relation, &test)))
+        || only_input(select).is_some_and(|cte| strays(selects, fenced, casts, cte, first))
+}
+
+/// Whether SQLite can write the CTE `at` into the first input of a reader with a RIGHT or FULL JOIN.
+fn leads(selects: &[Select], fenced: &BTreeSet<usize>, at: usize) -> bool {
+    let (select, relation) = (&selects[at], selects[at].relation);
+    let below =
+        |input| (select.cte(Input::From(input))).is_some_and(|cte| leads(selects, fenced, cte));
+    !fenced.contains(&at)
+        && match &relation.set {
+            Some(set) => {
+                let operands = (0..).zip(&set.operands);
+                !set.compares()
+                    && relation.limit.is_none()
+                    && operands.map(|(input, _)| input).any(below)
+            }
+            None => select.inlines() && (relation.joins.iter().any(keeps_right) || below(0)),
+        }
+}
+
+/// Whether `value` of the SELECT `at` reads the right side of a LEFT JOIN there, or of one in a CTE that
+/// SQLite can write into any input of a reader. It writes none with a RIGHT or FULL JOIN into a later
+/// input.
+fn filled(selects: &[Select], fenced: &BTreeSet<usize>, at: usize, value: &ExpressionIR) -> bool {
+    let select = &selects[at];
+    let left = |input| {
+        let mut joins = select.relation.joins.iter();
+        joins.any(|join| join.target_input == input && join.kind == JoinKindIR::Left)
+    };
+    source_order(vec![value.clone()]).any(|node| {
+        matches!(field(&node), Some((Input::From(input), name))
+            if left(input) || (select.cte(Input::From(input)))
+                .is_some_and(|cte| passes(selects, fenced, cte, name)))
+    })
+}
+
+/// The same for the column `name` of the CTE `at`.
+fn passes(selects: &[Select], fenced: &BTreeSet<usize>, at: usize, name: &str) -> bool {
+    let (select, relation) = (&selects[at], selects[at].relation);
+    if fenced.contains(&at) {
+        return false;
+    }
+    let Some(set) = &relation.set else {
+        let value = (select.output(name)).filter(|_| !relation.joins.iter().any(keeps_right));
+        return select.inlines() && value.is_some_and(|value| filled(selects, fenced, at, value));
+    };
+    let place = (relation.row_schema.fields.iter()).position(|own| own.name == name);
+    !set.compares()
+        && relation.limit.is_none()
+        && (0..).zip(&set.operands).any(|(input, operand)| {
+            let own = place.and_then(|place| operand.columns.get(place)?.as_ref());
+            let cte = select.cte(Input::From(input));
+            matches!((cte, own), (Some(cte), Some(own)) if passes(selects, fenced, cte, &own.name))
+        })
+}
+
+/// Whether a RIGHT or FULL JOIN stands behind an INNER one, and so keeps rows for which the `on` of
+/// that is not true. The SQL of each asof JOIN is such an INNER one.
+fn kept(joins: &[Arc<JoinIR>]) -> bool {
+    let outer = |join: &Arc<JoinIR>| matches!(join.kind, JoinKindIR::Right | JoinKindIR::Full);
+    let last = joins.iter().rposition(outer).unwrap_or(0);
+    (joins.iter().take(last)).any(|join| join.kind == JoinKindIR::Inner || join.latest.is_some())
+}
+
+/// Whether SQLite copies the SELECT `at` for the operands of a UNION ALL: it has several inputs, and
+/// neither it nor a reader that SQLite writes it into groups or compares its rows.
+fn duplicated(selects: &[Select], fenced: &BTreeSet<usize>, mut at: usize) -> bool {
+    if selects[at].relation.joins.is_empty() {
+        return false;
+    }
+    // It is the one input of such a reader.
+    while !fenced.contains(&at)
+        && selects[at].row_wise()
+        && selects[at].relation.order_by.is_empty()
+        && let Some(reader) = selects.iter().position(|reader| {
+            let alone = reader.relation.joins.is_empty() && reader.relation.set.is_none();
+            alone && reader.cte(Input::From(0)) == Some(at)
+        })
+    {
+        at = reader;
+    }
+    let (last, relation) = (&selects[at], selects[at].relation);
+    // SQLite computes a window in a SELECT of its own, before it compares rows.
+    let compares = relation.distinct.is_some() && !last.outputs.iter().any(|x| aggregated(x));
+    let totals = (last.outputs.iter().chain(&last.rest)).any(|node| totals(node));
+    !compares && relation.group_keys.is_empty() && !totals
+}
+
+/// Whether SQLite can write a UNION ALL into the first of `selects` as its `input`: no outer JOIN fills
+/// this input, or those before it, with NULL, or a test can leave out such rows. For a LEFT JOIN only a
+/// test that reads its input or a later one can. SQLite may run that of a later SELECT here.
+fn merged(selects: &[Select], input: usize) -> bool {
+    let joins = &selects[0].relation.joins;
+    let any = |from: usize, kinds: &[JoinKindIR]| {
+        (joins.iter().skip(from)).any(|join| kinds.contains(&join.kind))
+    };
+    let left = input > 0 && joins[input - 1].kind == JoinKindIR::Left;
+    let outer = &[JoinKindIR::Right, JoinKindIR::Full];
+    let outer = any(input.saturating_sub(1), outer);
+    let own = i64::try_from(input).ok();
+    let mut filter = selects[0].relation.filter.iter();
+    filter.any(|test| !left || outer || last_input(&test.expression) >= own)
+        || (selects.iter()).any(|select| select.relation.qualify.is_some())
+        || (selects[1..].iter()).any(|select| {
+            select.relation.filter.is_some()
+                || !select.relation.joins.is_empty()
+                || !select.exists.is_empty()
+        })
+        || !outer && (!left || any(input, &[JoinKindIR::Inner]))
 }
 
 /// Whether `relation` is a typed VALUES body.

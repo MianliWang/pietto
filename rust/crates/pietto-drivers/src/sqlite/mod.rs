@@ -1,4 +1,4 @@
-//! `sqlite_file`: CPython 3.13's `sqlite3` module (SQLite 3.53.1) as
+//! `sqlite_file`: CPython 3.13's `sqlite3` API over bundled SQLite 3.53.2 as
 //! `pietto.execution._sqlite` drives it: `connect(uri, uri=True, timeout=0,
 //! isolation_level=None)`, `setconfig`/`getconfig`, the progress handler, the
 //! authorizer, `execute` with its LRU statement cache of 128 (a cached

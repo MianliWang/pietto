@@ -57,6 +57,7 @@ fn with_sources(
         completion: completed.completion.clone(),
         effective_outputs: completed.effective_outputs.clone(),
         diagnostics: completed.diagnostics.clone(),
+        listed: completed.listed,
         ok: completed.ok,
     });
     let verification = Arc::new(ProjectSQLPlanVerification {

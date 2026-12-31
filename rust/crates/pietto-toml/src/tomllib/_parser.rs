@@ -255,8 +255,8 @@ struct Parser {
 /// `tomllib.loads(s)`, called with `frames` Python frames left (`loads`
 /// itself included). More than [`crate::RECURSION_LIMIT`] counts as that
 /// limit, so a parse never needs more than about 512 KiB of Rust stack in a
-/// release build (4 MiB unoptimized); it runs on a thread of
-/// `PARSE_STACK_BYTES`, so the caller's stack (1 MiB on a Windows main
+/// release build (4 MiB unoptimized); it runs on a stack of
+/// `PARSE_STACK_BYTES`, so the caller's (1 MiB on a Windows main
 /// thread) never decides between a `RecursionError` and a crash.
 ///
 /// # Errors
@@ -282,19 +282,10 @@ pub fn loads(s: &str, frames: u32) -> Result<Table, Error> {
         };
         parser.frame(Parser::loads)
     };
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(PARSE_STACK_BYTES);
-        match thread.spawn_scoped(scope, parse) {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            // No thread to be had: the caller's stack, as the syntax parse does.
-            Err(_) => parse(),
-        }
-    })
+    pyvalue::threading::on_stack(PARSE_STACK_BYTES, parse)
 }
 
-/// The parse thread's stack: 8 times what [`crate::RECURSION_LIMIT`] frames
+/// The parse's stack: 8 times what [`crate::RECURSION_LIMIT`] frames
 /// need unoptimized (reserved, not committed, on every platform).
 const PARSE_STACK_BYTES: usize = 32 << 20;
 

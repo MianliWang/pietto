@@ -23,7 +23,7 @@ use super::owner::Close;
 use super::r2;
 use super::test_jobs_publication::{
     Ordinary, accept as s16_accept, begin, copy_tree, features, publish as s16_publish,
-    schema_names,
+    schema_names, try_begin,
 };
 use super::{Accept, drain, rows, s13_accept, stage_frame, t};
 use crate::_project::project_job_capture::{self as c, StagedChunk};
@@ -34,6 +34,7 @@ use crate::_project::project_job_replay as r;
 use crate::_project::project_job_runtime as rt;
 use crate::_project::project_job_store as s;
 use crate::_project::project_job_workspace::{self as w, JobError, JobResult};
+use crate::_project::project_public_jobs::policy_for;
 
 /// The `setup` fixture: a v8 store of the small template and a runtime open on it.
 struct X {
@@ -608,6 +609,90 @@ fn test_allowance_is_exact_per_admission() {
         session._claim(ws, &format!("chk-{}", "1".repeat(32)), 10),
         "RUNTIME_ADMISSION_REQUIRED",
     );
+}
+
+/// The claims keep the files of a v7 or v8 workspace within its budget, and no call looks at the
+/// files that are there. Captures go on until the store has no room for one or for its next step,
+/// and each leaves a file that no checkpoint names. A collection gives the room of the files that
+/// it removes back.
+#[test]
+fn test_claims_keep_the_files_within_the_budget() {
+    const BUDGET: i64 = 2 * w::MIN_BUDGET;
+    let policy = policy_for(BUDGET, 65536);
+    for format in [w::FORMAT_V7, w::FORMAT_V8] {
+        let root = forge::scratch("s17-budget");
+        if !forge::qualified(&root) {
+            return;
+        }
+        let path = root.join("workspace");
+        let workspace = forge::create_workspace(&path, BUDGET, format).expect("create_workspace");
+        let values = [PyValue::Int(1.into())];
+        let st = forge::store_in(workspace, &forge::small().template, &values);
+        let (at, identity) = (&st.workspace.root, &st.workspace.identity);
+        let runtime = rt::open_runtime(at, identity, &policy, w::Number::Float(5.0));
+        let runtime = runtime.expect("open_runtime");
+        let x = X { st, runtime, root };
+        let ws = &x.st.workspace;
+        let generations: Vec<String> = (0..8).map(|_| another(&x)).collect();
+        // Blocks of 1 MiB until one capture has claimed all that it may.
+        let fill = |generation: &str, admission: &Arc<rt::Admission>| -> JobResult<()> {
+            let o = try_begin(&x.st.publisher, generation, &x.st.binding, &[])?;
+            *o.session.admission.borrow_mut() = Some(Arc::clone(admission));
+            let mut last: Option<Arc<StagedChunk>> = None;
+            loop {
+                let staged = match stage_frame(&o.session, 1, 1 << 20, None) {
+                    Err(e) if e.category() == Some("RUNTIME_ALLOWANCE") => break,
+                    staged => staged?,
+                };
+                assert!(size_of(Path::new(&ws.root)) <= BUDGET, "{format}");
+                if let Some(before) = last.replace(staged) {
+                    o.session.publish(&before, &forge::op())?;
+                }
+            }
+            // The budget also holds what an open admission has not claimed.
+            verify_store(ws)?;
+            o.close_owner(o.session._observed.get(), Close::default());
+            o.end_and_record(&x.st.publisher);
+            Ok(())
+        };
+        // A call that added the sizes of the files up would find the budget used.
+        w::ACCOUNTED.set(Some(BUDGET));
+        let mut next = generations.iter();
+        let refused = loop {
+            let generation = next.next().expect("the budget never refused");
+            let wanted = unit(&x, generation, policy.durable);
+            let filled = x.runtime.grant(&x.st.job, wanted).and_then(|admission| {
+                let filled = fill(generation, &admission);
+                x.runtime.release(&admission).expect("release");
+                filled
+            });
+            if filled.is_err() {
+                break filled;
+            }
+        };
+        w::ACCOUNTED.set(None);
+        raises_store(refused, "WORKSPACE_BUDGET");
+        verify_store(ws).expect("verify");
+        assert!(size_of(Path::new(&ws.root)) > policy.durable, "{format}");
+        retire(&x, &generations[0]).expect("retire");
+        assert!(!collect(&x).expect("collect").removed.is_empty());
+        let wanted = unit(&x, next.next().expect("a generation"), policy.durable);
+        let admission = x.runtime.grant(&x.st.job, wanted).expect("room again");
+        x.runtime.release(&admission).expect("release");
+        verify_store(ws).expect("verify");
+    }
+}
+
+/// The bytes of every file below `path`.
+fn size_of(path: &Path) -> i64 {
+    let state = path.symlink_metadata().expect("a file");
+    if !state.is_dir() {
+        return state.len() as i64;
+    }
+    let below = std::fs::read_dir(path).expect("a directory");
+    below
+        .map(|item| size_of(&item.expect("entry").path()))
+        .sum()
 }
 
 /// tests/test_jobs_collection.py::test_retirement_is_explicit_monotone_and_fenced

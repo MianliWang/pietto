@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::errors::{Token, is_layout};
+use crate::errors::{EXPRESSION_WORDS, Token, is_layout};
 use crate::generated::pietto_parser as p;
 
 /// How a person writes a word.
@@ -92,6 +92,20 @@ const fn row(
 
 const NUMBERS: &[&str] = &["Int", "Float", "Decimal"];
 
+/// The types whose values are neither true nor false in SQL's `IS TRUE`; `enum` stands for each one
+/// of the file.
+const NO_TRUTH: &[&str] = &[
+    "enum",
+    "Text",
+    "Date",
+    "Timestamp",
+    "Instant",
+    "Duration",
+    "UUID",
+    "Json",
+    "Bytes",
+];
+
 const NO_NAMES: &str = "Pietto has no names of months and days: join a table of them on \
                         `month({0})` or `weekday({0})`";
 
@@ -141,7 +155,8 @@ pub const WORDS: &[Word] = &[
     ),
     call(
         &["expandtabs"],
-        "write `replace({0}, \"\\t\", \"    \")`, four spaces for each tab",
+        "`replace({0}, \"\\t\", \"    \")` writes four spaces for each tab; Python fills to the next \
+         multiple of its tab size, 8 where none is given",
     ),
     call(
         &["removeprefix"],
@@ -344,6 +359,13 @@ pub const WORDS: &[Word] = &[
         "write `round(x, 0, \"ceiling\")` for a Decimal, and `round(x) if round(x) >= x else \
          round(x) + 1.0` for a Float (not on SQLite)",
     ),
+    row(
+        Kind::Call,
+        &["trunc", "truncate"],
+        &["Decimal"],
+        Some(2),
+        "write `round({0}, {1}, \"toward_zero\")`",
+    ),
     call(
         &["trunc", "truncate"],
         "write `round(x, 0, \"toward_zero\")` for a Decimal, or `date_trunc(unit, x)` for a Date \
@@ -369,8 +391,13 @@ pub const WORDS: &[Word] = &[
         "write `min(a, b)`, which is None when either value is None",
     ),
     // None and choices.
-    takes(&["fillna"], 2, "write `coalesce({0}, {1|0})`"),
+    takes(
+        &["fillna", "ifnull", "isnull", "nvl"],
+        2,
+        "write `coalesce({0}, {1|0})`",
+    ),
     call(&["fillna"], "a value for None is `coalesce({0}, 0)`"),
+    call(&["not"], "keywords are lowercase: write `not`"),
     call(&["isna", "isnull"], "write `{0} is None`"),
     call(&["notna", "notnull"], "write `{0} is not None`"),
     takes(
@@ -469,9 +496,14 @@ pub const WORDS: &[Word] = &[
     ),
     call(&["pstdev"], "write lowercase `pstdev({0})` (not on SQLite)"),
     call(
-        &["count_if", "countif", "sum_if", "sumif"],
+        &["count_if", "countif"],
+        "write `sum(1 if {0|x > 5} else 0)`",
+    ),
+    call(
+        &["count_if for"],
         "write `sum(1 for o in group if ...)` or `sum(o.v for o in group if ...)`",
     ),
+    call(&["sum_if", "sumif"], "write `sum({0} if {1|x > 5} else 0)`"),
     call(
         &["nunique", "n_unique"],
         "`count_distinct({0})` does not count None (polars `n_unique` counts null as a \
@@ -494,8 +526,8 @@ pub const WORDS: &[Word] = &[
     ),
     call(
         &["arg_max", "argmax", "max_by", "idxmax"],
-        "write `first(x, order by {0} desc, {key})` (not on MySQL) for the `x` of the row with the \
-         largest {0}; numpy and polars `argmax` return a position, not a value",
+        "the row with the largest {0} gives its `x` with `first(x, order by {0} desc, {key})` (not on \
+         MySQL); numpy and polars `argmax` return a position, not a value",
     ),
     takes(
         &["arg_min", "argmin", "min_by", "idxmin"],
@@ -504,8 +536,8 @@ pub const WORDS: &[Word] = &[
     ),
     call(
         &["arg_min", "argmin", "min_by", "idxmin"],
-        "write `first(x, order by {0}, {key})` (not on MySQL) for the `x` of the row with the \
-         smallest {0}",
+        "the row with the smallest {0} gives its `x` with `first(x, order by {0}, {key})` (not on \
+         MySQL)",
     ),
     call(
         &[
@@ -793,6 +825,23 @@ pub const WORDS: &[Word] = &[
         "Pietto has no `|` between values: write `or` between two tests",
     ),
     operator(&["~"], "Pietto has no `~`: write `not` before a test"),
+    operator(
+        &["~ pattern"],
+        "Pietto has no `~`: write `matches({0|...}, {1|...})` (not on SQLite) for a match by a pattern",
+    ),
+    operator(
+        &["!~ pattern"],
+        "Pietto has no `!~`: write `not matches({0|...}, {1|...})` (not on SQLite) for no match by a \
+         pattern",
+    ),
+    operator(
+        &["~~ pattern"],
+        "Pietto has no `~~`: write `{0|...} like {1|...}`",
+    ),
+    operator(
+        &["!~~ pattern"],
+        "Pietto has no `!~~`: write `{0|...} not like {1|...}`",
+    ),
     operator(&["^"], "Pietto has no `^` and no function for it"),
     operator(
         &["<<"],
@@ -826,6 +875,42 @@ pub const WORDS: &[Word] = &[
     operator(
         &["between"],
         "a range is a chain of comparisons: write `{1|2} <= {0} <= {2|5}`",
+    ),
+    // SQL's `IS TRUE` of a number, which is false for NULL.
+    row(
+        Kind::Operator,
+        &["is True"],
+        NUMBERS,
+        None,
+        "`is` tests None only: write `coalesce({0}, 0) != 0`",
+    ),
+    row(
+        Kind::Operator,
+        &["is False"],
+        NUMBERS,
+        None,
+        "`is` tests None only: write `coalesce({0}, 1) == 0`",
+    ),
+    row(
+        Kind::Operator,
+        &["is not True"],
+        NUMBERS,
+        None,
+        "`is` tests None only: write `coalesce({0}, 0) == 0`",
+    ),
+    row(
+        Kind::Operator,
+        &["is not False"],
+        NUMBERS,
+        None,
+        "`is` tests None only: write `coalesce({0}, 1) != 0`",
+    ),
+    row(
+        Kind::Operator,
+        &["is True", "is False", "is not True", "is not False"],
+        NO_TRUTH,
+        None,
+        "`is` tests None only, and `{0}` is neither true nor false: compare it, as in `{0} == {1|...}`",
     ),
     operator(
         &["is True"],
@@ -876,6 +961,10 @@ pub const WORDS: &[Word] = &[
         "a text stands on one line between `\"`; a comment starts with `#`",
     ),
     operator(&["\"\" \"\""], "write one text, `{0|\"ab\"}`"),
+    operator(
+        &["doubled quote"],
+        "a quote in a text is not doubled: write `{0|\"it's\"}`",
+    ),
     operator(
         &["[::-1]"],
         "no function turns a text round; `order by {key desc}` turns rows round",
@@ -1040,11 +1129,11 @@ pub const WORDS: &[Word] = &[
     ),
     operator(
         &["max Text"],
-        "write `first({0}, order by {0} desc, {key})` (not on MySQL)",
+        "write `first({0|...}, order by {0|...} desc, {key})` (not on MySQL)",
     ),
     operator(
         &["min Text"],
-        "write `first({0}, order by {0}, {key})` (not on MySQL)",
+        "write `first({0|...}, order by {0|...}, {key})` (not on MySQL)",
     ),
     operator(&["avg Bool"], MEAN_OF_TESTS),
     operator(&["sum start"], "a total that starts at 0 is `sum({0})`"),
@@ -1072,7 +1161,8 @@ pub const WORDS: &[Word] = &[
     ),
     statement(
         &["import"],
-        "names come from a file of the project, `from \"file.pietto\" import (name)`",
+        "names come from a file of the project, each with its kind: \
+         `from \"file.pietto\" import (source name)`",
     ),
     statement(
         &["name ="],
@@ -1185,6 +1275,10 @@ pub struct Order<'a> {
     pub key: &'a [String],
     /// Whether the rows are those of a source, the only ones that `first` and `last` read.
     pub source: bool,
+    /// Whether the rows are those of a JOIN, which no `first` or `last` reads.
+    pub joined: bool,
+    /// The operands that name a computed `let`, which `first` and `last` do not read.
+    pub computed: &'a [String],
 }
 
 /// The way of `word`, whose first operand has the type `of` (empty where it is not known). An
@@ -1212,6 +1306,25 @@ pub fn ordered_way(
     } else {
         order.key
     };
+    let operands: Vec<_> = (operands.iter().cloned())
+        .map(|operand| operand.filter(|name| !first || !order.computed.contains(name)))
+        .collect();
+    let operands = operands.as_slice();
+    if first && order.joined {
+        let why = row.text.split_once("write `").map_or("", |(why, _)| why);
+        let (_, order) = row.text.split_once("order by ")?;
+        let (order, _, _) = filled(kind, order.split_once(')')?.0, operands, &[]);
+        let ends = if row.text.contains("last(") {
+            "the reverse of an order that ends"
+        } else {
+            "an order that ends"
+        };
+        return Some(Way {
+            text: format!("{why}{}", numbered_rows(&order, ends)),
+            call: None,
+            whole: false,
+        });
+    }
     let (mut text, _, whole) = filled(kind, row.text, operands, key);
     // The call of the row, not of the text: an operand may hold a backtick.
     let code = row.text.strip_prefix("write `").and_then(|rest| {
@@ -1232,6 +1345,17 @@ pub fn ordered_way(
     }
 
     Some(Way { text, call, whole })
+}
+
+/// The way for `first` and `last` over the rows of a JOIN: number the rows in the `order`, as far as it
+/// is known. `ends` begins what the message asks of that order.
+#[must_use]
+pub fn numbered_rows(order: &str, ends: &str) -> String {
+    format!(
+        "select `rn = row_number() window(partition by ... order by {order})` with the group keys and \
+         {ends} in fields that together are unique in each group, then keep the rows with `rn == 1` in \
+         another query that reads this one with `from`"
+    )
 }
 
 fn row_of(kind: Kind, word: &str, of: &str, count: usize) -> Option<&'static Word> {
@@ -1288,6 +1412,34 @@ pub fn text_literal(value: &str) -> Option<String> {
         (c.is_ascii_graphic() || c.is_alphanumeric() || c == ' ') && !matches!(c, '"' | '\\')
     };
     (value.len() <= 40 && value.chars().all(plain)).then(|| format!("\"{value}\""))
+}
+
+/// A string literal with double quotes and the same value: an escaped single quote loses its
+/// backslash, a double quote gains one.
+#[must_use]
+pub fn double_quoted(text: &str) -> String {
+    let mut inner = text.chars();
+    inner.next();
+    inner.next_back();
+    let mut written = String::from("\"");
+    while let Some(c) = inner.next() {
+        if c == '\\' {
+            match inner.next() {
+                Some('\'') => written.push('\''),
+                Some(next) => {
+                    written.push('\\');
+                    written.push(next);
+                }
+                None => written.push('\\'),
+            }
+        } else if c == '"' {
+            written.push_str("\\\"");
+        } else {
+            written.push(c);
+        }
+    }
+    written.push('"');
+    written
 }
 
 /// The filled text, whether all places use the person's operands and whether none is open.
@@ -1385,8 +1537,11 @@ pub struct Place<'a> {
     pub wants_else: bool,
     pub in_relation: bool,
     pub in_function: bool,
-    /// The relation read here and what the file declares about its fields.
-    pub(crate) source: Option<(&'a str, &'a SourceKeys<'a>)>,
+    /// The one relation read here, the shape of the rows read here, and what the file declares about
+    /// the fields of its sources.
+    pub(crate) source: Option<&'a str>,
+    pub(crate) shape: Option<&'a str>,
+    pub(crate) known: Option<&'a SourceKeys<'a>>,
 }
 
 /// Direct sources, their shape fields and the first non-null unique key of each shape.
@@ -1395,6 +1550,8 @@ pub(crate) struct SourceKeys<'a> {
     sources: HashMap<&'a str, &'a str>,
     fields: HashMap<(&'a str, &'a str), &'a str>,
     keys: HashMap<&'a str, Vec<String>>,
+    /// The type that each alias of the file names, and `enum` for the name of each enum.
+    types: HashMap<&'a str, &'a str>,
 }
 
 pub(crate) fn source_keys(tokens: &[Token]) -> SourceKeys<'_> {
@@ -1405,9 +1562,18 @@ pub(crate) fn source_keys(tokens: &[Token]) -> SourceKeys<'_> {
         let word = |index: usize| line.get(index).map_or("", Token::text_or_empty);
         let has = |text: &str| line.iter().any(|token| token.text_or_empty() == text);
         match (word(0), word(1), word(2)) {
-            ("shape", name, _) => {
+            // A field can have the name of a keyword.
+            ("shape", name, _) if name != ":" => {
                 shape = name;
                 nullable.clear();
+            }
+            ("type", name, "=") => {
+                known.types.insert(name, word(3));
+                shape = "";
+            }
+            ("enum", name, _) if name != ":" => {
+                known.types.insert(name, "enum");
+                shape = "";
             }
             ("source", name, ":") => {
                 known
@@ -1444,25 +1610,33 @@ pub(crate) fn source_keys(tokens: &[Token]) -> SourceKeys<'_> {
     known
 }
 
-/// The one relation whose rows the token at `at` stands over: the one that the last `from` before it
-/// reads, where no JOIN follows.
+/// The one relation whose rows the token at `at` stands over, and their shape: the relation that the
+/// last `from` before it in its declaration reads, where no JOIN follows, or that of a model. A `check`
+/// of a shape reads the fields of the shape alone.
 #[must_use]
-pub fn relation_at(tokens: &[Token], at: usize) -> Option<&str> {
-    let lines = tokens.get(at.saturating_sub(4 * NEAR)..at)?;
-    let word = |token: &Token| !is_layout(token.token_type);
-    for (index, token) in lines
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, token)| word(token))
-    {
-        match token.text_or_empty() {
-            "join" | "query" | "table" => return None,
-            "from" => return lines.get(index + 1).map(Token::text_or_empty),
-            _ => {}
-        }
+pub(crate) fn rows_at<'a>(
+    tokens: &'a [Token],
+    at: usize,
+    known: &SourceKeys<'a>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    let from = at.saturating_sub(4 * NEAR);
+    let lines = tokens.get(from..at).unwrap_or(&[]);
+    for (index, token) in lines.iter().enumerate().rev() {
+        let next = lines.get(index + 1).map(Token::text_or_empty);
+        // In parentheses a line of the source can begin in column 0 too.
+        let first = token.column == 0
+            && (tokens[..from + index].last()).is_none_or(|before| is_layout(before.token_type));
+        let relation = match (token.text_or_empty(), first) {
+            _ if is_layout(token.token_type) => continue,
+            ("from", _) | ("model", true) => next,
+            ("shape", true) => return (None, next),
+            ("join" | "query" | "table", _) | (_, true) => break,
+            _ => continue,
+        };
+        let shape = relation.and_then(|relation| known.sources.get(relation).copied());
+        return (relation, shape);
     }
-    None
+    (None, None)
 }
 
 /// The way at a syntax error that a word of Python makes.
@@ -1488,6 +1662,8 @@ pub fn brace_way(tokens: &[Token], at: usize, start: usize) -> Option<(SyntaxWay
         in_relation: false,
         in_function: false,
         source: None,
+        shape: None,
+        known: None,
     };
     let close = place.closing(at);
     let before = place.word(at.checked_sub(1).filter(|&before| before >= start)?);
@@ -1581,20 +1757,55 @@ fn duration_literal(unit: &str, count: &str, whole: bool) -> bool {
 }
 
 impl Place<'_> {
-    /// Only a field of the source read here can supply a declared type at a syntax error.
+    /// Only a field of the rows read here can supply a declared type at a syntax error.
     fn field_type(&self, name: &str) -> Option<&str> {
-        let (source, known) = self.source?;
         let field = match name.split_once('.') {
-            Some((qualifier, field)) if qualifier == source => field,
+            Some((row, field))
+                if self.source == Some(row) || self.generator_over(row) == Some("group") =>
+            {
+                field
+            }
             Some(_) => return None,
             None => name,
         };
-        let &shape = known.sources.get(source)?;
-        known
-            .fields
-            .get(&(shape, field))
-            .copied()
+        self.type_of(self.shape?, field)
+    }
+
+    /// [`Self::field_type`], and that of a field of another source: in the rows of a JOIN and in an
+    /// `any(...)`.
+    fn declared_type(&self, name: &str) -> Option<&str> {
+        self.field_type(name).or_else(|| {
+            let (row, field) = name.split_once('.')?;
+            self.type_in(self.generator_over(row).unwrap_or(row), field)
+        })
+    }
+
+    /// The type that the file declares for the `field` of `source`.
+    fn type_in(&self, source: &str, field: &str) -> Option<&str> {
+        self.type_of(self.known?.sources.get(source)?, field)
+    }
+
+    /// The type that the file declares for the `field` of `shape`.
+    fn type_of(&self, shape: &str, field: &str) -> Option<&str> {
+        let known = self.known?;
+        let named = known.fields.get(&(shape, field)).copied();
+        // An alias can name another one.
+        std::iter::successors(named, |ty| known.types.get(ty).copied())
+            .take(NEAR)
+            .last()
             .filter(|ty| !ty.is_empty())
+    }
+
+    /// What a generator on this line reads as `binder`: `group` or a relation, and no list of the row.
+    fn generator_over(&self, binder: &str) -> Option<&str> {
+        let first = self.start.max(self.at.saturating_sub(NEAR));
+        (first..self.at + NEAR)
+            .take_while(|&index| {
+                (self.tokens.get(index)).is_some_and(|token| !is_layout(token.token_type))
+            })
+            .find(|&index| [0, 1, 2].map(|next| self.word(index + next)) == ["for", binder, "in"])
+            .filter(|&index| self.word(index + 4) != ".")
+            .map(|index| self.word(index + 3))
     }
 
     /// `items` only repeats a quote for a complete STRING token.
@@ -1604,12 +1815,12 @@ impl Place<'_> {
 
     /// The way of `word` over the rows here.
     fn way(&self, kind: Kind, word: &str, operands: &[Option<String>]) -> Option<SyntaxWay> {
-        let key = self
-            .source
-            .and_then(|(name, known)| known.keys.get(known.sources.get(name)?));
+        let key = (self.shape.zip(self.known)).and_then(|(shape, known)| known.keys.get(shape));
         let order = Order {
             key: key.map_or(&[], Vec::as_slice),
             source: key.is_some(),
+            joined: false,
+            computed: &[],
         };
         ordered_way(kind, word, "", operands, order).map(SyntaxWay::of)
     }
@@ -1637,6 +1848,19 @@ impl Place<'_> {
         (self.tokens.get(index)).is_some_and(|token| token.token_type == token_type)
     }
 
+    /// The operator of PostgreSQL that starts here and compares a text with a pattern.
+    fn pattern(&self) -> Option<&'static str> {
+        let next =
+            |ahead: usize| self.word(self.at + ahead) == "~" && self.touches(self.at + ahead);
+        Some(match (self.here(), next(1), next(1) && next(2)) {
+            ("~", false, _) => "~ pattern",
+            ("~", true, _) => "~~ pattern",
+            ("!", true, false) => "!~ pattern",
+            ("!", true, true) => "!~~ pattern",
+            _ => return None,
+        })
+    }
+
     /// Whether the token at `index` follows the one before it without a space.
     fn touches(&self, index: usize) -> bool {
         let Some([left, right]) = (index.checked_sub(1))
@@ -1658,6 +1882,15 @@ impl Place<'_> {
             )
     }
 
+    /// Whether a value ends at `index`: a field, which can have the name of a keyword, a literal or
+    /// a `)`.
+    fn ends_value(&self, index: usize) -> bool {
+        let word = self.word(index);
+        let field = self.is_name(index)
+            && (!EXPRESSION_WORDS.contains(&word) || self.word(index.saturating_sub(1)) == ".");
+        field || word == ")" || self.is_type(index, p::NUMBER) || self.is_type(index, p::STRING)
+    }
+
     /// The literal at `index`, if it is one that a message can repeat.
     fn literal_text(&self, index: usize) -> Option<&str> {
         let word = self.word(index);
@@ -1666,9 +1899,8 @@ impl Place<'_> {
             .then_some(word)
     }
 
-    /// The name or literal that ends before `end`, with its first token; none where an operator
-    /// that binds tighter than a sum reads it too.
-    fn before(&self, end: usize) -> Option<(usize, String)> {
+    /// The name or literal that ends before `end`, with its first token.
+    fn operand(&self, end: usize) -> Option<(usize, String)> {
         let mut first = end.checked_sub(1).filter(|&index| index >= self.start)?;
         let text = if let Some(text) = self.literal_text(first) {
             text.to_owned()
@@ -1687,15 +1919,35 @@ impl Place<'_> {
         } else {
             return None;
         };
+        Some((first, text))
+    }
+
+    /// [`Self::operand`]; none where an operator that binds tighter than a sum reads it too.
+    fn before(&self, end: usize) -> Option<(usize, String)> {
+        let (first, text) = self.operand(end)?;
         let ahead = first.checked_sub(1).filter(|&index| index >= self.start);
         let ahead = ahead.map_or("", |index| self.word(index));
         let sign = ahead == "-" && {
             let left = first.checked_sub(2).filter(|&index| index >= self.start);
-            !left.is_some_and(|left| {
-                self.is_name(left) || self.literal_text(left).is_some() || self.word(left) == ")"
-            })
+            !left.is_some_and(|left| self.ends_value(left))
         };
         (!sign && !matches!(ahead, "*" | "/" | "%" | ".")).then_some((first, text))
+    }
+
+    /// Whether the operand that starts at `first` is a later term of a sum.
+    fn in_sum(&self, first: usize) -> bool {
+        first > self.start + 1
+            && matches!(self.word(first - 1), "+" | "-")
+            && self.ends_value(first - 2)
+    }
+
+    /// [`Self::before`] with the whole sum of such operands, which `is` and `in` read.
+    fn sum_before(&self, end: usize) -> Option<(usize, String)> {
+        let (mut first, _) = self.before(end)?;
+        while self.in_sum(first) && end - first < NEAR {
+            (first, _) = self.before(first - 1)?;
+        }
+        Some((first, self.source(first, end)?))
     }
 
     /// The name or literal that starts at `first`, with its last token; none where more of the
@@ -1854,7 +2106,12 @@ impl Place<'_> {
         let end = self
             .at
             .saturating_sub(if named { 3 } else { 1 + usize::from(negated) });
-        let field = self.before(end).map(|(_, text)| text);
+        let field = if named {
+            self.before(end)
+        } else {
+            self.sum_before(end)
+        };
+        let field = field.map(|(_, text)| text);
         let values = close.and_then(|close| self.items(self.at, close));
         let values = values.filter(|values| {
             let name = |c: char| c.is_ascii_alphabetic() || c == '_';
@@ -1979,30 +2236,47 @@ impl Place<'_> {
         if !self.is_type(self.at, p::STRING) {
             return None;
         }
-        let empty = |word: &str| matches!(word, "\"\"" | "''");
-        if (empty(self.back(1)) && self.touches(self.at))
-            || (empty(self.here())
-                && self.is_type(self.at + 1, p::STRING)
-                && self.touches(self.at + 1))
+        // The literals that touch each other here, from `first` to before `end`.
+        let touching = |index: usize| self.is_type(index, p::STRING) && self.touches(index);
+        let before = (self.at.checked_sub(1)).filter(|&index| self.is_type(index, p::STRING));
+        let first = before.filter(|_| touching(self.at)).unwrap_or(self.at);
+        let more = (first + 1..first + NEAR).take_while(|&index| touching(index));
+        let end = first + 1 + more.count();
+        let empty = |index: usize| matches!(self.word(index), "\"\"" | "''");
+        // Python's `"""a"""` ends as it begins, and `"""a "b" c"""` holds a word that touches. SQL's
+        // `'''a'` is a text that begins with a quote.
+        if empty(first)
+            && (end - first > 2 && empty(end - 1)
+                || end - first > 1 && self.is_name(end) && self.touches(end))
         {
             return found("\"\"\"");
         }
-        if self.is_type(self.at.checked_sub(1)?, p::STRING) {
-            let inner = |word: &str| {
-                let text = word.strip_prefix('"')?.strip_suffix('"')?;
-                Some(text.to_owned())
+        if let Some(before) = before {
+            let quote = self.word(before).get(..1)?;
+            // The inside of a literal in the quotes of the first.
+            let inner = |index: usize| self.word(index).strip_prefix(quote)?.strip_suffix(quote);
+            let one = inner(before)?;
+            // SQL doubles a quote in a text, so its literals touch.
+            let doubled: Vec<_> = (self.at..end)
+                .take_while(|&index| touching(index))
+                .map_while(inner)
+                .collect();
+            let (word, text) = if doubled.is_empty() {
+                let other = inner(self.at);
+                ("\"\" \"\"", other.map(|other| format!("{one}{other}")))
+            } else {
+                let rest = doubled.join(&format!("\\{quote}"));
+                ("doubled quote", Some(format!("{one}\\{quote}{rest}")))
             };
-            let joined = inner(self.back(1))
-                .zip(inner(self.here()))
-                .map(|(left, right)| format!("\"{left}{right}\""))
+            let text = text
+                .map(|text| double_quoted(&format!("{quote}{text}{quote}")))
                 .filter(|text| text.chars().count() <= 60);
-            let edit = joined.clone().map(|text| (self.at - 1, self.at, text));
-            let text = way(Kind::Operator, "\"\" \"\"", "", optional(&joined))?.text;
-            return Some(SyntaxWay {
-                text,
-                edit,
-                whole: true,
-            });
+            // Python reads literals that touch as one text without the quote, so its author decides.
+            let edit = (text.clone())
+                .filter(|_| doubled.is_empty())
+                .map(|text| (before, self.at, text));
+            let way = self.way(Kind::Operator, word, &[text])?;
+            return Some(SyntaxWay { edit, ..way });
         }
         if !self.touches(self.at) {
             return None;
@@ -2070,10 +2344,18 @@ impl Place<'_> {
         match self.here() {
             "=" if back(2).is_some()
                 && matches!(self.back(2), "(" | ",")
-                && self.is_name(self.at - 1) =>
+                && self.is_name(self.at - 1)
+                && self.word(self.at + 1) != "<" =>
             {
                 let open = self.opening(self.at)?;
-                let callee = open.checked_sub(1).filter(|&index| self.is_name(index))?;
+                // The parentheses of a shape's `check` and of SQL's `NOT` hold a test.
+                let callee = open.checked_sub(1).filter(|&index| {
+                    let word = self.word(index);
+                    self.is_name(index)
+                        && !EXPRESSION_WORDS.contains(&word)
+                        && word != "check"
+                        && !word.eq_ignore_ascii_case("not")
+                })?;
                 (self.closing(open))
                     .and_then(|close| self.named(callee, &self.arguments(open, close, false)))
                     .or_else(|| found("name=", &[]))
@@ -2123,7 +2405,7 @@ impl Place<'_> {
             }
             "(" if self.back(1) == "range" && self.back(2) == "in" => {
                 let negated = self.back(3) == "not";
-                let field = (!negated).then(|| text(self.before(self.at.saturating_sub(2))))?;
+                let field = (!negated).then(|| text(self.sum_before(self.at.saturating_sub(2))))?;
                 let items = self
                     .closing(self.at)
                     .and_then(|close| self.items(self.at, close));
@@ -2147,6 +2429,13 @@ impl Place<'_> {
                 found("between", &[field, low, high])
             }
             "." => self.behind(),
+            // SQL's casts in capitals. The parser reads `cast(x as type)` to its end.
+            word if word.eq_ignore_ascii_case("as") => {
+                let open = self.opening(self.at)?;
+                let callee = self.word(open.checked_sub(1)?).to_ascii_lowercase();
+                matches!(callee.as_str(), "cast" | "try_cast" | "safe_cast")
+                    .then(|| self.way(Kind::Call, "cast", &[]))?
+            }
             _ => None,
         }
     }
@@ -2613,9 +2902,17 @@ impl Place<'_> {
             |word: &str, operands: &[Option<String>]| self.way(Kind::Operator, word, operands);
         if self.wants_else {
             let near = self.start.max(self.at.saturating_sub(NEAR));
-            let test = (near..self.at)
-                .rev()
-                .find(|&index| self.word(index) == "if");
+            // Not the `if` of a value inside its test, as in `1 if round(2 if x else 3) > 1`.
+            let mut depth = 0usize;
+            let test = (near..self.at).rev().find(|&index| {
+                match self.word(index) {
+                    ")" => depth += 1,
+                    "(" => depth = depth.saturating_sub(1),
+                    "if" => return depth == 0,
+                    _ => {}
+                }
+                false
+            });
             let value = test
                 .and_then(|test| self.before(test))
                 .filter(|&(first, _)| {
@@ -2626,24 +2923,47 @@ impl Place<'_> {
         }
         let here = self.here();
         let twice = here == self.back(1) && self.touches(self.at);
+        let before = self.at.checked_sub(1).filter(|&index| index >= self.start);
+        let behind_value = before.is_some_and(|index| self.ends_value(index));
+        // SQL writes the two in any case.
+        let truth = ["True", "False"]
+            .into_iter()
+            .find(|truth| truth.eq_ignore_ascii_case(here))
+            .filter(|_| self.back(1) == "is" || self.back(2) == "is");
         let (word, left) = match here {
             "/" if twice => ("//", 1),
             "*" if twice => ("**", 1),
             "<" if twice => ("<<", 1),
             ">" if twice => (">>", 1),
             "|" if self.word(self.at + 1) == "|" || self.back(1) == "|" => return None,
+            // PostgreSQL's `t ~ "^a"` and `t ~~ "a%"`, each also behind a `!`; `~b` negates.
+            "~" | "!" if behind_value => (self.pattern()?, 0),
             "&" | "|" | "~" | "^" => (here, 0),
             ":" if self.word(self.at + 1) == "=" && self.touches(self.at + 1) => (":=", 0),
             "=" if self.back(1) == ":" && self.touches(self.at) => (":=", 1),
-            "True" | "False" if self.back(1) == "is" || self.back(2) == "is" => {
+            _ if let Some(truth) = truth => {
                 let negated = self.back(1) == "not";
                 let end = self.at - 1 - usize::from(negated);
-                let field = self.before(end);
-                let word = format!("is {}{here}", if negated { "not " } else { "" });
-                let row = row_of(Kind::Operator, &word, "", 1)?;
+                let field = self.sum_before(end);
+                let word = format!("is {}{truth}", if negated { "not " } else { "" });
+                // What an operator or a sign stands before is a number.
+                let of = match self.operand(end) {
+                    Some((first, _))
+                        if first > self.start
+                            && matches!(self.word(first - 1), "+" | "-" | "*" | "/" | "%") =>
+                    {
+                        Some("Int")
+                    }
+                    _ => (self.before(end)).and_then(|(_, name)| self.declared_type(&name)),
+                };
+                let row = row_of(Kind::Operator, &word, of.unwrap_or_default(), 1)?;
                 let operands = [field.clone().map(|(_, text)| text)];
+                // Python's `b is True` tests a Bool, and SQL's `n IS TRUE` a number too, so there an
+                // edit needs the type. One that the file does not declare can be any.
+                let of_bool = of.map_or(here == truth, |of| of == "Bool");
                 // The code of the row, not of the text: an operand may hold a backtick.
                 let edit = field
+                    .filter(|_| row.of.is_empty() && of_bool)
                     .zip(row.text.split('`').nth(3))
                     .map(|((first, _), code)| {
                         (first, self.at, filled(row.kind, code, &operands, &[]).0)
@@ -2652,14 +2972,17 @@ impl Place<'_> {
                 return Some(SyntaxWay { text, edit, whole });
             }
             _ if self.back(1) == "is" && self.literal_text(self.at).is_some() => {
-                let field = self.before(self.at - 1).map(|(_, text)| text);
+                let field = self.sum_before(self.at - 1).map(|(_, text)| text);
                 let value = self.after(self.at).map(|(_, text)| text);
                 return found("is value", &[field, value]);
             }
             _ => return None,
         };
         let left = self.before(self.at - left);
-        let right = self.after(self.at + 1);
+        // `<<`, `>>` and `&` read a whole sum, which their way does not repeat.
+        let summed = left.as_ref().is_some_and(|&(first, _)| self.in_sum(first));
+        let signs = word.strip_suffix(" pattern").map_or(1, str::len);
+        let right = self.after(self.at + signs);
         let whole = |text: Option<&(usize, String)>| {
             (text.map(|(_, text)| text.clone())).filter(|text| !text.contains(['"', '\'']))
         };
@@ -2702,14 +3025,21 @@ impl Place<'_> {
                     whole: true,
                 })
             }
+            "~ pattern" | "!~ pattern" | "~~ pattern" | "!~~ pattern" => {
+                let text = |operand: Option<(usize, String)>| operand.map(|(_, text)| text);
+                found(word, &[text(left), text(right)])
+            }
             "<<" | ">>" => {
+                // `1 << 2 + 1` shifts by 3.
+                let more = matches!(self.word(self.at + 2), "+" | "-" | "*" | "/" | "%");
                 let power = two
+                    .filter(|_| !more)
                     .and_then(|two| two.parse::<u32>().ok())
                     .filter(|two| *two < 63)
                     .map(|two| (1i64 << two).to_string());
-                found(word, &[one, power])
+                found(word, &[one.filter(|_| !summed), power])
             }
-            _ => found(word, &[one]),
+            _ => found(word, &[one.filter(|_| !summed)]),
         }
     }
 }

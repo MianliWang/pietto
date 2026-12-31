@@ -14,6 +14,7 @@ mod hints;
 mod vectors;
 
 use pietto_diag::errors::{Diagnostic, StrOrPath};
+use pietto_syntax::parser_api::parse_source;
 use pietto_syntax::source_format::format_source;
 use pietto_syntax::source_migration::migrate_source;
 use pyvalue::PyStr;
@@ -48,7 +49,9 @@ fn outcome(value: &Value) -> Vec<Option<String>> {
     let mut out = Vec::new();
     for item in items {
         match item {
-            Value::Array(reprs) => out.extend(reprs.iter().map(text)),
+            Value::Array(reprs) => {
+                out.extend((reprs.iter()).map(|repr| text(repr).map(|text| hints::current(&text))))
+            }
             other => out.push(text(other)),
         }
     }
@@ -127,9 +130,12 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
                     .map(|text| text.map(|text| unplaced(&text)))
                     .collect();
             }
-            let equal = actual == expected
+            let equal = same(&expected, &actual)
                 || refused_a_window(&expected)
-                || reaches_further(&source, &expected, &actual);
+                || reaches_further(&source, &expected, &actual)
+                || takes_no_line_for_two(&expected, &actual)
+                || (name == "mig" && unread(&expected))
+                    && actual == ok(None, &parse_source(&source, path).diagnostics);
             if !equal {
                 failures.push(format!(
                     "{source:?} ({name})\n  oracle {expected:?}\n  rust   {actual:?}"
@@ -138,6 +144,55 @@ fn run(oracle: &str) -> (usize, Vec<String>) {
         }
     }
     (count, failures)
+}
+
+/// Whether each outcome is the recorded one, but for a text that 0.2.10 changed in its place.
+fn same(expected: &[Option<String>], actual: &[Option<String>]) -> bool {
+    expected.len() == actual.len()
+        && expected.iter().zip(actual).all(|(expected, actual)| {
+            let renewed =
+                |(old, new): (&String, &String)| hints::renewed(old).as_ref() == Some(new);
+            expected == actual || expected.as_ref().zip(actual.as_ref()).is_some_and(renewed)
+        })
+}
+
+/// 0.2.3 gave the first word of a declaration an error, a missing block or an unknown clause, where
+/// the line before it had broken off at a word that begins one, as `{t}.table("a")` does. Since 0.2.10
+/// the declaration has its own first error there, or none.
+fn takes_no_line_for_two(expected: &[Option<String>], actual: &[Option<String>]) -> bool {
+    let of_the_line = |item: &Option<String>| {
+        item.as_deref().is_some_and(|text| {
+            text.contains(", column=1, ")
+                && (text.contains("Expected an indented block after ")
+                    || text.contains("Unknown clause "))
+        })
+    };
+    let (mut expected, mut gone) = (expected.iter().peekable(), 0);
+    for item in actual {
+        let equal =
+            |old: &&Option<String>| same(std::slice::from_ref(*old), std::slice::from_ref(item));
+        while expected
+            .next_if(|old| !equal(old) && of_the_line(old))
+            .is_some()
+        {
+            gone += 1;
+        }
+        if expected.next_if(equal).is_none() {
+            let own = |text: &String| text.starts_with("Diagnostic(code='PIE-P1000'");
+            if gone == 0 || !item.as_ref().is_some_and(own) {
+                return false;
+            }
+            gone -= 1;
+        }
+    }
+    expected.all(of_the_line)
+}
+
+/// Whether no reader of 0.2.3 took the source, for which `migrate` gave the errors of its reader of
+/// old source. That one stops at `Int | None`; the errors of `check` stand there since 0.2.10.
+fn unread(expected: &[Option<String>]) -> bool {
+    let mut texts = expected.iter().flatten();
+    matches!(expected, [_, None, ..]) && !texts.any(|text| text.contains("PIE-P1011"))
 }
 
 /// 0.2.3 took a window call only as a whole `select:` item or a side of a `qualify` comparison: an

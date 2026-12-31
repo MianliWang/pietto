@@ -785,7 +785,17 @@ impl Builder<'_, '_> {
                 };
                 Some(
                     match held.filter(|_| !matches!(value, LiteralValue::None)) {
-                        None => literal(value.typed(tag.as_deref().unwrap_or(""))),
+                        None => match value.typed(tag.as_deref().unwrap_or("")) {
+                            zero if is_negative_zero(&zero) => {
+                                SQLiteExpression::SQLiteScalar(Arc::new(SQLiteScalar {
+                                    function: "negative_float".to_owned(),
+                                    arguments: vec![literal(LiteralValue::Float(0.0))],
+                                    text: false,
+                                    subject,
+                                }))
+                            }
+                            value => literal(value),
+                        },
                         Some(Held::Units(scale)) => literal(
                             literal_units(value, scale.into(), Rounding::Down).ok_or(Missing)?,
                         ),
@@ -935,6 +945,7 @@ fn statement_of(
         }
         relations.push(SQLiteRelation {
             materialized: false,
+            joins_one: false,
             types,
             cast: BTreeSet::new(),
             select,
@@ -1275,14 +1286,24 @@ fn _select(
     let reads = (view.relations())
         .map(|(alias, unit)| Ok((alias, *places.get(unit).ok_or(Missing)?)))
         .collect::<Got<_>>()?;
-    let known = (view.columns.iter())
+    // The place of an input that the SELECT does not write can go to a copy (`branches`).
+    let held = || {
+        (view.columns.iter()).filter(|((alias, _), _)| {
+            usize::try_from(*alias).is_ok_and(|alias| alias < view.rendered)
+        })
+    };
+    let known = held()
         .filter(|(_, port)| {
             view.ports[**port].field.effective_nullability == ProjectRowFieldNullability::NonNull
         })
         .map(|(column, _)| *column)
         .collect();
+    let texts = held()
+        .filter(|(_, port)| view.text(**port))
+        .map(|(column, _)| *column)
+        .collect();
     let mut unique = BTreeSet::new();
-    for (alias, input) in (0..).zip(&view.inputs) {
+    for (alias, input) in (0..).zip(&view.inputs[..view.rendered]) {
         let Input::Table(source) = input else {
             continue;
         };
@@ -1308,6 +1329,7 @@ fn _select(
         grouping_sets: grouping::sets_of(plan).to_vec(),
         float_keys,
         known,
+        texts,
         unique,
         float_picks: std::mem::take(&mut builder.float_picks),
         having,

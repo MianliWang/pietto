@@ -47,6 +47,7 @@ shape Item:
 source items: Item = {connector}
 
 """
+FLAG = "f = grouping(none)"
 ALL = "select g, k, fg = grouping(g), fk = grouping(k), level = grouping_id(g, k), n = count(), s = sum(x)"
 FORMS = {
     "rollup(g, k)": [("g", "k"), ("g",), ()],
@@ -173,23 +174,32 @@ query q:
     assert sorted(found, key=repr) == [(False, 8, 8, 1), (True, None, 8, 5)]
 
 
-def test_a_key_that_other_keys_give_is_read_by_its_name_alone(tmp_path: Path) -> None:
-    """Where a row totals `next` and not `id`, `id + 1` still has its value."""
-    body = """\
+@pytest.mark.parametrize(
+    ("low", "lets"),
+    [
+        ("id", "    let next = id + 1\n"),
+        ("low", "    let low = abs(id)\n    let next = abs(id) + 1\n"),
+    ],
+    ids=["a field", "a computed key"],
+)
+def test_a_key_that_other_keys_give_is_read_by_its_name_alone(
+    tmp_path: Path, low: str, lets: str
+) -> None:
+    """Where a row totals `next` and not `low`, `low + 1` still has its value."""
+    body = f"""\
 query q:
     from items
-    let next = id + 1
-    where id < 3
-    group by rollup(id, next)
-    select id, named = next, written = id + 1, n = count()
+{lets}    where id < 3
+    group by rollup({low}, next)
+    select {low}, named = next, written = {low} + 1, twice = ({low} + 1) * 2, n = count()
 """
     found = duckdb_rows(statement(tmp_path, "postgres", body))
     assert sorted(found, key=repr) == [
-        (1, 2, 2, 1),
-        (1, None, 2, 1),
-        (2, 3, 3, 1),
-        (2, None, 3, 1),
-        (None, None, None, 2),
+        (1, 2, 2, 4, 1),
+        (1, None, 2, 4, 1),
+        (2, 3, 3, 6, 1),
+        (2, None, 3, 6, 1),
+        (None, None, None, None, 2),
     ]
 
 
@@ -241,6 +251,25 @@ def test_mysql_reads_the_rows_for_extremes_beside_a_flag(
     sql = statement(tmp_path, "mysql", body)
     for aggregate in ("MAX(", "MIN(", "COUNT(DISTINCT "):
         assert sql.count(aggregate) == sql.count(f"{aggregate}COALESCE(") == 2
+
+
+@pytest.mark.parametrize(
+    ("form", "counted"),
+    [("grouping sets((id), (k))", 2), ("cube(id, k)", 1), ("rollup(id, k)", 0)],
+)
+@pytest.mark.parametrize(("condition", "rows"), [("k == x", True), ("k > 1", False)])
+def test_mysql_counts_the_rows_of_sets_of_which_nothing_is_computed(
+    tmp_path: Path, form: str, counted: int, condition: str, rows: bool
+) -> None:
+    """Nobody reads `n`, so that MySQL could read each group from one key of an index and lose those
+    whose key fails the condition. It reads the rows for WITH ROLLUP."""
+    body = (
+        f"table g:\n    from items\n    where {condition}\n    group by {form}\n"
+        "    select id, k, n = count(), fk = grouping(k)\n"
+        "query q:\n    from g\n    select id, k, fk\n"
+    )
+    sql = statement(tmp_path, "mysql", body)
+    assert sql.count(" HAVING COUNT(*) > 0") == counted * rows, sql
 
 
 @pytest.mark.parametrize(
@@ -432,6 +461,155 @@ query q:
     assert sorted(found, key=repr) == sorted(
         [(7, False, *total), (None, True, *total)], key=repr
     )
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize(
+    ("value", "form", "shown", "by_row"),
+    [
+        ("items.g is None", "rollup(none)", FLAG, True),
+        ("1 if items.g is None else 2", "rollup(none)", FLAG, True),
+        ("not (items.g is not None)", "cube(none, items.x)", FLAG, True),
+        ("coalesce(items.g is None, False)", "rollup(items.x, none)", FLAG, True),
+        ("(None if items.g is None else 1) is None", "rollup(none)", FLAG, True),
+        ("(items.g is None) is not None", "rollup(none)", FLAG, True),
+        # A GROUPING of the SQL numbers these sets.
+        ("items.g is None", "grouping sets ((items.x, none), ())", "items.x", True),
+        (
+            "items.g is None",
+            "grouping sets ((items.x, none, items.k), (items.x))",
+            "items.x",
+            True,
+        ),
+        # None reads the key of a set that is no part of a rollup.
+        (
+            "items.g is None",
+            "grouping sets ((items.x, items.k), (items.x), (none))",
+            "items.x",
+            False,
+        ),
+        # An output shows the key.
+        ("items.g is None", "rollup(none)", f"none, {FLAG}", True),
+        ("items.g is None", "grouping sets ((items.x, none), ())", "none", True),
+        # No GROUPING reads it, or MySQL knows no other value.
+        ("items.g is None", "rollup(none)", "none", False),
+        ("items.g is not None", "rollup(none)", FLAG, False),
+        ("items.g is None and items.x > 3", "rollup(none)", FLAG, False),
+    ],
+)
+def test_mysql_computes_a_null_test_as_a_key_for_each_row(
+    tmp_path: Path, target: str, value: str, form: str, shown: str, by_row: bool
+) -> None:
+    """MySQL knows `g IS NULL` where the database declares g NOT NULL. Beside a JOIN or a subquery a GROUPING
+    of such a key ended the server, where no output shows the key, and a test of the key by a column of
+    another table was left out. A source can be a view that joins, so the SQL over one table has the
+    same test."""
+    keys = f"    let none = {value}\n    group by {form}\n    select {shown}, n = count()\n"
+    joined = "query q:\n    from items\n    let other = items\n    left join other on other.id == items.k\n"
+    below = f"""\
+table told:
+    from items
+    where any(z.id == items.k for z in items)
+    select none = {value}, items.x, items.k
+
+query q:
+    from told
+    group by {form.replace("none", "told.none").replace("items.", "told.")}
+    select {shown.replace("none", "told.none").replace("items.", "told.")}, n = count()
+"""
+    alone = f"query q:\n    from items\n{keys}"
+    for number, body in enumerate((joined + keys, below, alone)):
+        sql = statement(tmp_path / str(number), target, body)
+        assert ("<=> NULL)" in sql) == (target == "mysql" and by_row), sql
+        # An `x IS NULL` within such a test is as known as the test.
+        assert not (target == "mysql" and by_row and "IS NULL)" in sql), sql
+
+
+@pytest.mark.parametrize(
+    ("value", "test"),
+    [
+        ("g is None", "(LENGTH(`s0`.`g`) <=> NULL)"),
+        ("not (g is not None)", "(NOT (NOT (LENGTH(`s0`.`g`) <=> NULL)))"),
+        ("x is None", "(`s0`.`x` <=> NULL)"),
+    ],
+)
+def test_mysql_tests_a_text_key_by_its_length(
+    tmp_path: Path, value: str, test: str
+) -> None:
+    """A text of a view can join two collations, and MySQL refuses such a text beside NULL."""
+    body = f"    let none = {value}\n    group by rollup(none)\n"
+    shown = "    select none, f = grouping(none), n = count()\n"
+    sql = statement(tmp_path, "mysql", f"query q:\n    from items\n{body}{shown}")
+    assert test in sql, sql
+
+
+@pytest.mark.parametrize(
+    ("value", "key", "by_row"),
+    [
+        ("g is None", "not told.none", True),
+        ("g is None", "not (told.none and told.none)", True),
+        ("not (g is not None)", "not told.none", True),
+        ("g is not None", "not told.none", False),
+    ],
+)
+def test_mysql_computes_a_null_test_of_another_table_under_a_not_for_each_row(
+    tmp_path: Path, value: str, key: str, by_row: bool
+) -> None:
+    """MySQL parses each table by itself, and so it leaves `NOT` before a column whose `g IS NULL` it knows."""
+    body = f"""\
+table told:
+    from items
+    select id, k, none = {value}
+
+query q:
+    from told
+    let other = items
+    inner join other on other.id == told.k
+    let some = {key}
+    group by rollup(some, told.k)
+    select told.k, f = grouping(some), n = count()
+"""
+    sql = statement(tmp_path, "mysql", body)
+    assert ("<=> NULL)" in sql, "IS NULL)" in sql) == (by_row, False), sql
+
+
+@pytest.mark.parametrize(
+    ("value", "by_row"),
+    [
+        # MySQL knows an `any` that reads nothing of the row, and an `in` for a value that it knows.
+        ("g is None or any(z.x == 1 for z in items)", True),
+        ("g is None and not any(z.x == 1 for z in items)", True),
+        ("(g is None) in empty", True),
+        ("not ((g is None) in empty)", True),
+        ("g is None or any(z.x == items.k for z in items)", False),
+        ("(g is None or x > 1) in empty", False),
+        # It moves the NOT into the null test alone.
+        ("not ((g is None) == True)", True),
+        ("(g is None or any(z.x == 1 for z in items)) is None", True),
+        ("not (g is None or k is None)", False),
+    ],
+)
+def test_mysql_computes_a_null_test_beside_what_it_knows_for_each_row(
+    tmp_path: Path, value: str, by_row: bool
+) -> None:
+    body = f"""\
+table empty:
+    from items
+    select none = x is None
+
+table told:
+    from items
+    select id, none = {value}
+
+query q:
+    from told
+    let other = items
+    left join other on other.id == told.id
+    group by rollup(told.none)
+    select f = grouping(told.none), n = count()
+"""
+    sql = statement(tmp_path, "mysql", body)
+    assert ("<=> NULL)" in sql) == by_row, sql
 
 
 def test_a_flag_makes_no_new_value_of_a_repeated_one(tmp_path: Path) -> None:
@@ -990,6 +1168,39 @@ def test_what_is_never_none_in_the_rows_can_be_in_a_total(
         )
         assert query.emission is not None
         assert json.loads(query.emission)["sql"] == sql
+
+
+@pytest.mark.parametrize(
+    ("form", "tested", "rows"),
+    [
+        ("rollup(items.id)", "exists", [(1, 1), (2, 1), (4, 1), (6, 1)]),
+        ("grouping sets((items.id), ())", "not exists", [(None, 4)]),
+        ("items.id", "not exists", []),
+    ],
+)
+def test_a_let_captures_a_key_of_a_join_that_a_total_lacks(
+    tmp_path: Path, form: str, tested: str, rows: list[Row]
+) -> None:
+    """The key is never None in the rows of the JOIN, whose groups are known only later."""
+    body = f"""\
+query q:
+    let totals:
+        from items
+        let other = items
+        inner join other on other.id == items.k
+        group by {form}
+        select key = items.id, n = count()
+    let named:
+        capture totals
+        from items
+        where items.id == totals.key
+        select g
+    from totals
+    where {tested} named
+    select key, n
+"""
+    found = duckdb_rows(statement(tmp_path, "postgres", body))
+    assert sorted(found, key=repr) == rows
 
 
 def test_a_key_that_a_left_join_misses_is_no_total(tmp_path: Path) -> None:

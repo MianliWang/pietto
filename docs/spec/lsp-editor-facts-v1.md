@@ -184,7 +184,7 @@ of a project alike, for imported names across modules, and for the `let` and
 | Column | each read in `let`, `select`, `where`, a JOIN condition, a relationship call, `group by`, `having`, a window, `qualify`, `order by`, a nested result, an `any`, `all` or `in` over a relation, an aggregate over one, and a `constraint` or `derive` body | `field NAME: TYPE`, with ` \| None` where the value can be missing there, as after a `left join`, and ` (nullability unknown)` where the check does not tell | the shape field, or the output of the table, query or relation `let` that is read. A column that a clause introduces, such as the element of an `unnest`, leads to that clause, and the built-in columns of a recursive walk to its `let` |
 | `self` | each read in an `ensure` | `self: TYPE` | the field or the `type` that the rule is written at |
 | Output | an alias, or the column that a `select` item names | `output NAME: TYPE`, or the hover of the column it names, and the [`reads:` line](#column-lineage) | the alias itself, or the column |
-| Value `let` | its name and each read | `let NAME: TYPE` | the `let` |
+| Value `let` | its name and each read | `let NAME: TYPE`, the type of its value, with ` \| None` where it is a key that a [total](../language.md#subtotals-and-totals) leaves out | the `let` |
 | Relation | a source, table, query or relation `let` by its name, after `from`, `join`, `in` and in a set operation too | `source NAME`, `table NAME`, `query NAME` or `let NAME`, a line `NAME: TYPE` for each column, and at the relation's own name its [`premises:` line](#column-lineage) | its declaration |
 | Row name | a name for a relation's rows, of `let c = customers`, `for c in customers` or an `unnest`, and each read of it before a dot too; rows without a name of their own are read by the relation's | `row NAME of RELATION` and the columns, or `row NAME` for the rows of a list or a table function | the `let` or `for` that introduced the name |
 | Parameter | of a `def`, `constraint`, `derive`, `query` or relationship | `parameter NAME: TYPE`; a relationship's is `row NAME of shape SHAPE` with its columns | the parameter |
@@ -267,7 +267,9 @@ Where a query reads a measure, these lines follow, which say what the member
   `computed from several branches` where the measure takes values of several;
 - `not additive: grouped by l_shipmode, one orders row can fall in several groups` where the groups do not add up to
   the whole, `one orders or lineitem row` for a measure over both, which is also so of the keys that `rollup`, `cube` or
-  `grouping sets` leaves out of a total; else `additive` for a measure that is one `sum` or `count` in a query with `group by`;
+  `grouping sets` leaves out of a total; else `additive` for a measure that is one `sum` or `count` in a query with `group by`.
+  The `not additive` line is also there for a measure grouped by the very key that its path compares, as `customer.customer_count`
+  beside `group by customer_id`, although these groups add up;
 - `total over all rows that where keeps`, or `total over the rows with the group's KEYS`, where the measure stands in a
   [total](../language.md#totals-and-shares), whose keys and branches the lines above name. A measure that takes a total itself has
   these lines for its value in the group and again for that of the total.
@@ -309,7 +311,8 @@ query reaches one of the fields: the `location` of the readers that
 modules in the order `pietto check --project` selects them, each in source
 order. A reader is thus the place in the table's or query's own text, also
 when the path to the field goes through an upstream relation, and a read
-inside a `let` is listed at each read of the `let`. With
+inside a `let` is listed at each read of the `let`. What a member
+of a model or the `on` of a path reads stands in the module that declares the model. With
 `context.includeDeclaration` the shape fields that declare the fields come
 first in their module. `context.includeDeclaration` must be a Boolean;
 otherwise the request gets JSON-RPC `-32602`.
@@ -514,10 +517,10 @@ group 5 alone after a dot.
 
 | Position | Offered |
 | --- | --- |
-| in a body | the columns of its inputs, kind `5` (Field), `detail` the type: after a `left`, `right` or `full` join with `None`. A name that two inputs have is offered as `ROW.NAME`. Then the [members](#members-of-models) of their models, the names of the rows, the `let` names with their types, the parameters, the relation `let`s, and the relations, functions, relationships and constants of the module, its imports included |
+| in a body | the columns of its inputs, kind `5` (Field), `detail` the type: after a `left`, `right` or `full` join with `None`. A name that two inputs have, and each name of a captured row, is offered as `ROW.NAME`. Then the [members](#members-of-models) of their models, the names of the rows, the `let` names with their types, the parameters, the relation `let`s, and the relations, functions, relationships and constants of the module, its imports included |
 | in the `having`, `qualify`, `order by` or `ensure` of a body | before these the outputs of its `select`, kind `5`, as the buffer writes them, each with the type that the last facts hold for the relation's column of that name; a check block has none. A set operation and `values` have the columns of the relation |
-| after `from`, `join`, `in`, `scalar`, `collect` or `exists` in a body, and in a `union`, `intersect` or `except` line | only the relations, each with its `detail`, but for the one that is being written; after `for NAME in` before them the paths of the models of the inputs |
-| after `ROW.`, `ROW.PATH.` or `PATH.` | the columns of that input, or of the relation that the paths lead to, and its [members](#members-of-models), without groups 1–5; after `for NAME in ROW.` its paths alone. Nothing after a name that is neither, after a column and after a number. In a `shape`, after an enum its members; after a connector such as `postgres.` its functions |
+| after `from`, `join`, `in`, `scalar`, `collect` or `exists` in a body, and in a `union`, `intersect` or `except` line | only the relations, each with its `detail`, but for the one that is being written; after `for NAME in` before them the paths of the models of the inputs, and after `join` the rows of each `unnest` that stands above in the same body and that no other JOIN reads |
+| after `ROW.`, `ROW.PATH.` or `PATH.` | the columns of that input, or of the relation that the paths lead to, and its [members](#members-of-models), without groups 1–5; after `for NAME in ROW.` its paths alone. Nothing after a name that is neither, after a column and after a number. In a `shape`, after an enum its members; after a connector such as `postgres.` its functions. After `scalar`, and in the `anchor` and `step` lines of a recursive `let`, a dot leads to the columns of the relation before it |
 | after `from "module" import` | what the module exports, `query orders`; after the kind, `import query`, the names alone. Nothing else, without groups 1–5 |
 | in a `shape` | its fields |
 | in a `model` | the columns and members of its relation, the relation as a row, and the names of the module; after the `on` of a path the columns of the relation and of the path's target alone |
@@ -611,10 +614,16 @@ language. No request here applies edits, emits SQL or opens a database.
 
 Signature help scans the current buffer up to the cursor, including
 incomplete calls. It distinguishes nested argument lists, strings and
-comments. The catalog supplies built-in signatures. A local declaration
-or a resolved module supplies a `def` or `relationship` header. Ambiguous
-names and unknown qualifications give no signature. A signature is a
-candidate for the call at that position, not a type-check result.
+comments. The catalog supplies built-in signatures. In a form that ends in
+`...`, that parameter stays active for each further argument. A local declaration
+or a resolved module supplies a `def` or `relationship` header. The header of a
+module comes from the project's last finished analysis, also while the document
+has an error. An edit of the open text of the module that the document imports from
+takes all its headers away until an analysis has read that text. Where that module only
+exports a `def` or `relationship` again, an edit of the module that declares it leaves
+the old header until then. Ambiguous names and unknown qualifications give no
+signature. A signature is a candidate for the call at that position, not a type-check
+result.
 
 Hints and tokens use current information only. A type label follows a
 resolved name and carries the available digits and nullability. A measure
@@ -641,7 +650,12 @@ reader with the current editor overlays. It compares the text and uses
 with the snapshot, then checks the proposed overlays together. The module
 set, target identities, occurrence roles and rebased locations must still
 agree, including for words the edit leaves alone. A collision or a changed
-reader makes the whole request fail. These additional checks run on rename.
+reader makes the whole request fail. So does a table that a `model` names,
+whose header no edit reaches, and a field that a query reads from the rows of a
+list, by `unnest` or by a generator over the list, or that a data rule reads in an
+`any(... for o in group)`. A relationship over the rows of a table or query needs
+their outputs under the names of its shape's fields, so a rename of one side fails
+too. These additional checks run on rename.
 They are outside the snapshot lookup costs of hover and definition.
 
 Open documents have their LSP version in `documentChanges`. An unopened
@@ -693,7 +707,8 @@ and whose edit, a `WorkspaceEdit` with `changes`, replaces one text of the same
 document. The [editor page](../editor-lsp.md#quick-fixes) lists them. The repair of an
 aggregate that reads a row more than once has a title that starts with `To read` or `To count`,
 and its edit can hold several texts of the document that do not overlap. Where exactly one measure of a model has
-the refused aggregate, the repair `Read orders.order_total` writes it in the aggregate's place. The
+the refused aggregate, the repair `Read orders.order_total` writes it in the aggregate's place, but not in the
+`ensure` of a data rule, which reads a measure only as an output. The
 repair comes from the check with its diagnostic, so it is there for a document
 with errors, which has no facts, and the edit is for the version that the
 diagnostic was published for. A repair of a text of several lines is not offered, nor

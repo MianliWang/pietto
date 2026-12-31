@@ -492,11 +492,9 @@ impl Joined {
         let path = (self.root).join(contract::relative(contract_path, "--emission-contract")?);
         let added = contract::missing_directories([&module, &path]);
         let replace = |new: &[u8], old: &[u8]| {
-            contract::inside(&self.root, &path)?;
             let changed = "emission contract changed while it was written; \
                            the emission contract was not changed";
-            super::super::_replace_file(&path, new, "emission contract", Some((old, changed)))
-                .map_err(|error| super::super::_cli_error_message(&error, None))
+            contract::replace_contract(&self.root, &path, new, old, changed)
         };
         let mut written = Vec::new();
         let new = self.contract.as_bytes();

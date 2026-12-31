@@ -191,6 +191,18 @@ pub(crate) fn left_behind(path: &str) -> Refusal {
     )
 }
 
+/// Where TD6 would be bad advice: what is at `path` or in it can be another program's.
+pub(crate) fn left_alone(path: &str) -> Refusal {
+    refusal(
+        "fetch_destination",
+        &[
+            &s("Fetch left "),
+            &slot(path),
+            &s(", which another program may have changed; look at it before you remove it."),
+        ],
+    )
+}
+
 /// TT1 to TT6 for a GET from `url` (the location as given, never a request target) for
 /// `coordinate`; `host` is the location's host.
 pub(crate) fn transport(url: &str, host: &str, coordinate: &str, failure: &Failure) -> Refusal {

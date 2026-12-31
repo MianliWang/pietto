@@ -76,6 +76,7 @@ fn original<'a>(sql: &'a str, sources: &'a [Source], project: Option<&'a Project
         project,
         stored: true,
         bytes: false,
+        translated: false,
     }
 }
 
@@ -180,6 +181,19 @@ fn a_test_within_a_test_is_refused_by_the_checker_too() {
     }
 }
 
+/// A constant behind an outer JOIN is NULL in some rows, so it takes no label from another output.
+#[test]
+fn a_constant_behind_an_outer_join_keeps_its_label() {
+    for outputs in ["a.k AS x, b.k AS y", "b.k AS x, a.k AS y"] {
+        let sql = format!(
+            "WITH c AS (SELECT q, 1 AS k FROM app.lots) SELECT {outputs}, p FROM app.parts
+LEFT JOIN c AS a ON a.q = p JOIN c AS b ON b.q = p ORDER BY p"
+        );
+        let (module, certificates) = converted(&sql);
+        assert_eq!(checked(&sql, &module, &certificates), Ok(()), "{module}");
+    }
+}
+
 /// The premises come from the checker's own reading: a certificate without one is refused.
 #[test]
 fn a_dropped_premise_is_refused() {
@@ -221,6 +235,23 @@ fn a_dropped_premise_is_refused() {
             "SELECT p_price / p AS x FROM app.parts".into(),
             "quotient_places",
         ),
+        (
+            "SELECT count(p) OVER (ORDER BY p) AS n FROM app.parts GROUP BY p WITH ROLLUP".into(),
+            "rollup_values",
+        ),
+        (
+            "SELECT DISTINCT k AS a, k AS b FROM (SELECT 1 AS k FROM app.parts) x".into(),
+            "output_label",
+        ),
+        (
+            "SELECT k AS a, k AS b, rank() OVER (ORDER BY p) AS r FROM (SELECT 1 AS k, p FROM app.parts) x"
+                .into(),
+            "output_label",
+        ),
+        (
+            "SELECT DISTINCT a, b FROM (SELECT k AS a, k AS b FROM (SELECT 1 AS k FROM app.parts) x) y".into(),
+            "output_label",
+        ),
     ] {
         let (module, mut certificates) = converted(&sql);
         let before = certificates.iter().map(|c| c.premises.len()).sum::<usize>();
@@ -231,6 +262,77 @@ fn a_dropped_premise_is_refused() {
         );
         assert!(checked(&sql, &module, &certificates).is_err(), "{sql}");
     }
+}
+
+/// The module of two integers, over a table that has a day or a real number in their place.
+#[test]
+fn a_column_of_mysql_changes_what_its_value_rests_on() {
+    for (sql, storage, ty, word) in [
+        (
+            "SELECT nullif(p, p) AS x FROM app.parts",
+            "my_date",
+            "Date",
+            Some(MISMATCH),
+        ),
+        (
+            "SELECT coalesce(p, p) AS x FROM app.parts",
+            "my_date",
+            "Date",
+            None,
+        ),
+        (
+            "SELECT p * p AS x FROM app.parts",
+            "my_double",
+            "Float",
+            Some(MISMATCH),
+        ),
+        (
+            "SELECT p + p AS x FROM app.parts",
+            "my_double",
+            "Float",
+            None,
+        ),
+    ] {
+        let (module, certificates) = converted(sql);
+        let mut sources = sources();
+        sources[0].fields[0].storage = storage.into();
+        let module = module.replace("    p: Int\n", &format!("    p: {ty}\n"));
+        let read = check(&original(sql, &sources, None), &module, &certificates);
+        assert_eq!(read.err().map(|refusal| refusal.word), word, "{sql}");
+    }
+}
+
+/// The name of a column in the letters that MySQL shows, which are those of the query that it merges.
+#[test]
+fn a_label_has_the_letters_of_the_merged_query() {
+    let (module, certificates) = converted("SELECT p FROM (SELECT p FROM app.parts) x");
+    for (sql, word) in [
+        ("SELECT P FROM (SELECT p FROM app.parts) x", None),
+        ("SELECT p FROM (SELECT P FROM app.parts) x", Some(MISMATCH)),
+    ] {
+        let read = checked(sql, &module, &certificates);
+        assert_eq!(read.err().map(|refusal| refusal.word), word, "{sql}");
+    }
+}
+
+/// SQLite gives a column of a query below the letters that this one writes, and the user those of the
+/// table.
+#[test]
+fn a_label_of_sqlite_has_the_letters_of_the_block() {
+    let sources = [sales("sqlite")];
+    let sql = "SELECT n FROM (SELECT N FROM sales) x";
+    let from = Original {
+        dialect: "sqlite",
+        database: "main",
+        ..original(sql, &sources, None)
+    };
+    let made = convert_from(&from).unwrap();
+    assert!(made.text.contains("        N = n\n"), "{}", made.text);
+    assert!(made.text.ends_with("        N\n"), "{}", made.text);
+    assert!(check(&from, &made.text, &made.certificates).is_ok());
+    let changed = made.text.replace("N = n", "n = n").replace(" N\n", " n\n");
+    let refused = check(&from, &changed, &made.certificates).unwrap_err();
+    assert_eq!(refused.word, MISMATCH);
 }
 
 /// SQL's NULL over nothing to add, and its 0: the `count` of a number counts rows, and the `round` of a
@@ -565,6 +667,62 @@ fn sales(dialect: &str) -> Source {
 }
 
 #[test]
+fn a_number_that_can_leave_its_range_needs_the_premise_at_its_own_node() {
+    for (dialect, sql, ranges) in [
+        ("sqlite", "SELECT -n AS neg, n / -1 AS q FROM sales", 2),
+        (
+            "sqlite",
+            "SELECT CASE WHEN n > 1 THEN n ELSE price END AS a, coalesce(n, price) AS b, \
+             rate * price AS c, n / rate AS d FROM sales",
+            4,
+        ),
+        ("sqlite", "SELECT sum(rate) + 1 AS a FROM sales", 2),
+        (
+            "sqlite",
+            "SELECT n FROM sales WHERE n > price / 2 OR price / 2 IN (n, 3) \
+             OR n BETWEEN price AND price / 2 OR nullif(price / 2, n) > 1 \
+             OR CASE n WHEN price / 2 THEN 1 ELSE 2 END = 1 OR n < price * price",
+            6,
+        ),
+        (
+            "sqlite",
+            "SELECT a.n FROM sales a JOIN (SELECT n, avg(price) AS q, sum(price) AS s \
+             FROM sales GROUP BY n) b ON a.n = b.q AND a.n = b.s",
+            3,
+        ),
+        (
+            "duckdb",
+            "SELECT -sum(n) AS a, abs(sum(n)) AS b, sum(n) // -1 AS c, avg(rate) AS d FROM sales",
+            7,
+        ),
+    ] {
+        let sources = [sales(dialect)];
+        let from = Original {
+            dialect,
+            database: if dialect == "sqlite" { "main" } else { "arrow" },
+            ..original(sql, &sources, None)
+        };
+        let made = convert_from(&from).unwrap();
+        assert!(check(&from, &made.text, &made.certificates).is_ok());
+        let mut found = 0;
+        for (at, certificate) in made.certificates.iter().enumerate() {
+            for premise in &certificate.premises {
+                if !premise.key.ends_with("_range") {
+                    continue;
+                }
+                let mut fewer = made.certificates.clone();
+                fewer[at].premises.retain(|p| p != premise);
+                let refused = check(&from, &made.text, &fewer).unwrap_err();
+                assert_eq!(refused.word, MISMATCH);
+                assert_eq!(refused.span, Some(certificate.sql), "{sql}");
+                found += 1;
+            }
+        }
+        assert_eq!(found, ranges, "{sql}");
+    }
+}
+
+#[test]
 fn a_changed_form_of_duckdb_or_sqlite_is_refused() {
     for (dialect, sql, changes) in [
         (
@@ -635,6 +793,7 @@ fn a_changed_form_of_duckdb_or_sqlite_is_refused() {
                 project: None,
                 stored: true,
                 bytes: false,
+                translated: false,
             };
             check(&from, module, certificates).map(drop)
         };
@@ -682,6 +841,7 @@ fn a_constant_that_sqlite_rounds_passes_no_comparison() {
                 project: None,
                 stored: true,
                 bytes: false,
+                translated: false,
             };
             check(&from, &made.text, &made.certificates).map(drop)
         };
@@ -783,6 +943,7 @@ fn a_constant_that_sqlite_rounds_is_told_however_it_is_written() {
             project: None,
             stored: true,
             bytes: false,
+            translated: false,
         };
         let refused = check(&from, &made.text.replace(good, bad), &made.certificates);
         let place = refused.unwrap_err().span.unwrap();
@@ -1010,6 +1171,56 @@ fn a_column_without_a_field_stands_for_no_other() {
     }
 }
 
+/// MySQL groups by the output `p` where two tables have a column `p`, and by the column of one.
+#[test]
+fn a_group_by_reads_no_column_that_a_second_table_may_have() {
+    let join = "FROM app.parts JOIN app.lots ON q = parts.p GROUP BY p";
+    for (items, columns, word) in [
+        ("2 AS p, count(*) AS n", Some("other"), None),
+        ("2 AS p, count(*) AS n", Some("P"), Some("sql_ambiguous")),
+        ("2 AS p, count(*) AS n", None, Some("sql_column_open")),
+        ("parts.p AS p, count(*) AS n", None, None),
+        (
+            "parts.p AS p, count(*) AS n",
+            Some("P"),
+            Some("sql_ambiguous"),
+        ),
+        ("parts.p, count(*) AS n, parts.p AS p", None, None),
+        // MySQL groups by a constant or a computed output before the column itself.
+        ("parts.p, count(*) AS n, 'p'", None, Some("sql_column_open")),
+        (
+            "parts.p AS p, 'p', max(q) AS n",
+            None,
+            Some("sql_column_open"),
+        ),
+        (
+            "+parts.p, max(q) AS n, 2 AS p",
+            None,
+            Some("sql_column_open"),
+        ),
+        // It refuses an output that is the bare name where two tables have the column.
+        ("p, count(*) AS n, 'p'", None, None),
+        ("p, count(*) AS n, 'p'", Some("P"), Some("sql_ambiguous")),
+        ("+p, max(q) AS p", None, None),
+        ("count(*) AS p, (p) AS x", None, None),
+    ] {
+        let sql = &format!("SELECT {items} {join}");
+        let (module, certificates) = converted(sql);
+        let mut sources = sources();
+        sources[1].left_out = columns.map(|name| vec![(name.to_owned(), WhyLeftOut::Open)]);
+        let read = convert(sql, &sources, "report", "mysql", "app", &[], &[]);
+        assert_eq!(read.err().map(|r| r.refusals[0].word), word, "{sql}");
+        let checked = |module: &str| {
+            let read = check(&original(sql, &sources, None), module, &certificates);
+            read.err().map(|refusal| refusal.word)
+        };
+        assert_eq!(checked(&module), word.map(|_| MISMATCH), "{sql}");
+        let changed = module.replace("group by parts.p", "group by lots.q");
+        assert_ne!(changed, module, "{sql}");
+        assert_eq!(checked(&changed), Some(MISMATCH), "{sql}");
+    }
+}
+
 #[test]
 fn on_duckdb_a_table_is_not_read_for_a_column_with_parts() {
     let sql = "SELECT p FROM parts WHERE EXISTS (SELECT 1 FROM lots WHERE q = 1 AND parts.p = 3)";
@@ -1060,6 +1271,430 @@ fn on_duckdb_a_table_is_not_read_for_a_column_with_parts() {
         let found = checked(storage, column, others).map(drop);
         assert_eq!(found, if read { Ok(()) } else { Err(MISMATCH) }, "{column}");
     }
+}
+
+/// The label or the alias `x` leaves the outer `p` alone; `p` in its place is what DuckDB or SQLite
+/// reads. The module is the same for both.
+#[test]
+fn a_name_with_a_nearer_meaning_reads_no_query_around() {
+    for (sql, refusing) in [
+        (
+            "SELECT p FROM parts WHERE EXISTS (SELECT 1 AS x FROM lots WHERE q = 1 AND p = 3)",
+            &["duckdb", "sqlite"][..],
+        ),
+        (
+            "SELECT p FROM parts WHERE EXISTS (SELECT 1 FROM lots AS x WHERE q = 1 AND p = 3)",
+            &["duckdb"],
+        ),
+        (
+            "SELECT 7 AS p, count(*) AS n FROM lots AS x GROUP BY p",
+            &["duckdb"],
+        ),
+    ] {
+        for (dialect, database, storage) in [
+            ("duckdb", "arrow", "arrow_int64"),
+            ("sqlite", "main", "sqlite_integer"),
+        ] {
+            let mut sources = sources();
+            for source in &mut sources {
+                source.namespace = database.into();
+                source.fields.truncate(1);
+                source.fields[0].storage = storage.into();
+            }
+            let made = convert(sql, &sources, "report", dialect, database, &[], &[]).unwrap();
+            let checked = |sql: &str| {
+                let original = Original {
+                    dialect,
+                    database,
+                    ..original(sql, &sources, None)
+                };
+                check(&original, &made.text, &made.certificates).map(drop)
+            };
+            assert_eq!(checked(sql), Ok(()), "{dialect}: {sql}");
+            let other = checked(&sql.replace("AS x", "AS p")).map_err(|refusal| refusal.word);
+            let wanted = match refusing.contains(&dialect) {
+                true => Err(MISMATCH),
+                false => Ok(()),
+            };
+            assert_eq!(other, wanted, "{dialect}: {sql}");
+        }
+    }
+}
+
+/// `0.125` has a place more than `10.25`. DuckDB has no digit for it beside a total.
+#[test]
+fn a_place_that_duckdb_lacks_beside_a_total_is_refused() {
+    fn from<'a>(sql: &'a str, sources: &'a [Source]) -> Original<'a> {
+        Original {
+            dialect: "duckdb",
+            database: "arrow",
+            ..original(sql, sources, None)
+        }
+    }
+    let sources = [sales("duckdb")];
+    for (sql, refused) in [
+        ("SELECT coalesce(sum(price), 10.25) AS a FROM sales", true),
+        ("SELECT coalesce(10.25, sum(price)) AS a FROM sales", true),
+        ("SELECT coalesce(10.25, max(price)) AS a FROM sales", false),
+        (
+            "SELECT CASE WHEN count(*) > 1 THEN 10.25 ELSE round(sum(price), 2) END AS a FROM sales",
+            true,
+        ),
+        (
+            "SELECT a FROM (SELECT sum(price) AS a FROM sales) x WHERE a IN (SELECT price + 10.25 FROM sales)",
+            true,
+        ),
+        // The type of the inner one has no third place, and that of `nullif` is no DOUBLE.
+        (
+            "SELECT CASE WHEN count(*) > 1 THEN 10.25 ELSE coalesce(sum(price), 0.000) END AS a FROM sales",
+            true,
+        ),
+        (
+            "SELECT coalesce(nullif(10.25, avg(price)), sum(price)) AS a FROM sales",
+            true,
+        ),
+        // The type of the product counts ten digits for the constant.
+        (
+            "SELECT coalesce(max(n * price) * 1, 10.25) AS a FROM sales",
+            true,
+        ),
+        (
+            "SELECT coalesce(max(n * price), 10.25) AS a FROM sales",
+            false,
+        ),
+        // The type of the sum has 38 digits, and none for the place that the module adds.
+        (
+            "SELECT coalesce(nullif(max(CAST(price AS DECIMAL(38, 2))), 0.000) + 0, 10.25) AS a FROM sales",
+            true,
+        ),
+        // `round` keeps the digits of a type, and a product of short numbers has 18.
+        (
+            "SELECT coalesce(round(max(CAST(price AS DECIMAL(38, 9))), 2), 10.25) AS a FROM sales",
+            true,
+        ),
+        (
+            "SELECT coalesce(max(price) * min(price) * max(price) * min(price), 10.25) AS a FROM sales",
+            false,
+        ),
+        // A BIGINT has 19 digits, a constant ten.
+        (
+            "SELECT coalesce(CAST(1 AS BIGINT) * max(CAST(price AS DECIMAL(19, 2))), 10.25) AS a FROM sales",
+            true,
+        ),
+        (
+            "SELECT coalesce(1 * max(CAST(price AS DECIMAL(19, 2))), 10.25) AS a FROM sales",
+            false,
+        ),
+        ("SELECT coalesce(max(price), 10.25) AS a FROM sales", false),
+        ("SELECT sum(price) + 10.25 AS a FROM sales", false),
+        (
+            "SELECT CASE WHEN count(*) > 1 THEN 10.25 ELSE avg(price) END AS a FROM sales",
+            false,
+        ),
+        (
+            "SELECT a FROM (SELECT max(price) AS a FROM sales) x WHERE a IN (SELECT price + 10.25 FROM sales)",
+            false,
+        ),
+    ] {
+        let made = convert_from(&from(sql, &sources)).unwrap();
+        for (number, refused) in [("10.25", false), ("0.125", refused)] {
+            let (sql, module) = (
+                sql.replace("10.25", number),
+                made.text.replace("10.25", number),
+            );
+            let read = check(&from(&sql, &sources), &module, &made.certificates);
+            let word = read.err().map(|refusal| refusal.word);
+            assert_eq!(word, refused.then_some(MISMATCH), "{sql}\n{module}");
+        }
+    }
+    // An integer constant has ten digits, which leave 28 places to the number after the next one. It
+    // takes none from the one that it meets. DuckDB begins with the ELSE.
+    let long = "max(CAST(price AS DECIMAL(38, 28)))";
+    for (value, refused) in [
+        (
+            format!("coalesce(nullif(7, 1), nullif(0.5, 1), {long})"),
+            true,
+        ),
+        (format!("coalesce(nullif(7, 1), {long}, 0.5)"), false),
+        (
+            format!("CASE count(*) WHEN 1 THEN 7 WHEN 2 THEN {long} ELSE 0.5 END"),
+            true,
+        ),
+        (
+            format!("CASE count(*) WHEN 1 THEN {long} WHEN 2 THEN 7 ELSE 0.5 END"),
+            false,
+        ),
+    ] {
+        let sql = format!("SELECT {value} AS a FROM sales");
+        let made = convert_from(&from(&sql, &sources)).unwrap();
+        assert!(
+            made.text.contains("Decimal(price, 38, 28)"),
+            "{}",
+            made.text
+        );
+        let (sql, module) = (
+            sql.replace("38, 28", "38, 29"),
+            made.text.replace("38, 28", "38, 29"),
+        );
+        let read = check(&from(&sql, &sources), &module, &made.certificates);
+        let word = read.err().map(|refusal| refusal.word);
+        assert_eq!(word, refused.then_some(MISMATCH), "{sql}\n{module}");
+    }
+}
+
+#[test]
+fn a_constant_is_none_where_sqlite_has_a_column_of_its_name() {
+    for sql in [
+        "SELECT n, true AS t FROM sales",
+        "SELECT n FROM sales WHERE n IN (SELECT n FROM days WHERE true)",
+    ] {
+        let mut days = sales("sqlite");
+        (days.name, days.relation) = ("days".into(), "days".into());
+        let mut sources = [sales("sqlite"), days];
+        let made = convert(sql, &sources, "report", "sqlite", "main", &[], &[]).unwrap();
+        for (column, refused) in [("false", None), ("TRUE", Some(MISMATCH))] {
+            sources[0].left_out = Some(vec![(column.to_owned(), WhyLeftOut::Open)]);
+            let from = Original {
+                dialect: "sqlite",
+                database: "main",
+                ..original(sql, &sources, None)
+            };
+            let read = check(&from, &made.text, &made.certificates);
+            assert_eq!(read.err().map(|refusal| refusal.word), refused, "{column}");
+        }
+    }
+}
+
+/// MySQL sorts by the output `'p'` and not by the column `p`.
+#[test]
+fn a_constant_without_a_label_hides_a_column_from_an_order_of_mysql() {
+    for (sql, refused) in [
+        ("SELECT 'x', p_day FROM app.parts ORDER BY p", true),
+        ("SELECT 'x' AS k, p_day FROM app.parts ORDER BY p", false),
+        ("SELECT 'x', p_day FROM app.parts ORDER BY parts.p", false),
+        (
+            "SELECT p_price + 1 AS p, 'x' FROM app.parts ORDER BY p",
+            false,
+        ),
+        (
+            "SELECT 'x', p_price + 1 AS p FROM app.parts ORDER BY p",
+            true,
+        ),
+        ("SELECT p_price AS p, 'x' FROM app.parts ORDER BY p", true),
+    ] {
+        let (module, certificates) = converted(sql);
+        let (sql, module) = (sql.replace("'x'", "'p'"), module.replace("\"x\"", "\"p\""));
+        let word = checked(&sql, &module, &certificates).err();
+        assert_eq!(word.map(|r| r.word), refused.then_some(MISMATCH), "{sql}");
+    }
+}
+
+/// A module that reads the column `p` is none of a text whose `p` is that constant for MySQL.
+#[test]
+fn a_constant_without_a_label_has_its_text_for_a_name_to_the_checker() {
+    for (sql, refused) in [
+        (
+            "SELECT p FROM app.parts WHERE EXISTS (SELECT 1 FROM (SELECT ' x', q AS i FROM app.lots) z WHERE z.i = p_price AND p = 3)",
+            true,
+        ),
+        (
+            "SELECT p FROM app.parts WHERE EXISTS (SELECT 1 FROM (SELECT ' x' AS k, q AS i FROM app.lots) z WHERE z.i = p_price AND p = 3)",
+            false,
+        ),
+        (
+            "SELECT 'x', p + 1 AS n, count(*) AS m FROM app.parts GROUP BY p + 1 HAVING p + 1 > 3",
+            true,
+        ),
+        (
+            "SELECT 'x', p + 1 AS n, count(*) AS m FROM app.parts GROUP BY p + 1 HAVING count(*) > 3",
+            false,
+        ),
+        // Without the premise that the relation is no view.
+        (
+            "SELECT 'x', p AS n, count(*) AS m FROM app.parts GROUP BY p HAVING p > 3",
+            true,
+        ),
+        (
+            "SELECT 'x', p, count(*) AS m FROM (SELECT DISTINCT p, p_day FROM app.parts) y GROUP BY p, p + 1 HAVING p + 1 > 3",
+            false,
+        ),
+        (
+            "SELECT 'x', p, count(*) AS m FROM (SELECT p_price + 1 AS p FROM app.parts) y GROUP BY p HAVING p > 3",
+            true,
+        ),
+        (
+            "SELECT p, 'x', count(*) AS m FROM (SELECT p_price + 1 AS p FROM app.parts) y GROUP BY p HAVING p > 3",
+            false,
+        ),
+    ] {
+        let (module, certificates) = converted(sql);
+        let (sql, module) = (sql.replace("x'", "p'"), module.replace("x\"", "p\""));
+        let word = checked(&sql, &module, &certificates).err();
+        assert_eq!(word.map(|r| r.word), refused.then_some(MISMATCH), "{sql}");
+    }
+}
+
+/// A month is an integer of MySQL, and a year has a type of its own.
+#[test]
+fn a_year_of_mysql_is_told_from_a_month() {
+    for (sql, refused) in [
+        ("SELECT nullif(month(p_day), 3) AS y FROM app.parts", true),
+        (
+            "SELECT nullif(y, 3) AS z FROM (SELECT month(p_day) AS y FROM app.parts) x",
+            true,
+        ),
+        (
+            "SELECT month(p_day) AS y FROM app.parts UNION SELECT month(q_day) FROM app.lots",
+            true,
+        ),
+        ("SELECT nullif(3, month(p_day)) AS y FROM app.parts", false),
+        (
+            "SELECT nullif(month(p_day) + 0, 3) AS y FROM app.parts",
+            false,
+        ),
+        (
+            "SELECT nullif(CAST(month(p_day) AS SIGNED), 3) AS y FROM app.parts",
+            false,
+        ),
+        (
+            "SELECT month(p_day) AS y FROM app.parts UNION SELECT q FROM app.lots",
+            false,
+        ),
+    ] {
+        let (module, certificates) = converted(sql);
+        // The space keeps every place.
+        let year = |text: &str| text.replace("month(", "year (");
+        let word = checked(&year(sql), &year(&module), &certificates).err();
+        assert_eq!(word.map(|r| r.word), refused.then_some(MISMATCH), "{sql}");
+    }
+}
+
+/// SQLite looks for the constant among the labels in each clause but the SELECT list.
+#[test]
+fn a_constant_is_none_where_sqlite_has_a_label_of_its_name() {
+    for (sql, refused) in [
+        ("SELECT n - 1 AS \"TRUX\" FROM sales WHERE true", true),
+        ("SELECT n - 1 AS \"TRUX\", true AS t FROM sales", false),
+        (
+            "SELECT n - 1 AS \"TRUX\" FROM sales ORDER BY CASE WHEN true THEN n ELSE 0 END",
+            true,
+        ),
+    ] {
+        let sources = [sales("sqlite")];
+        let made = convert(sql, &sources, "report", "sqlite", "main", &[], &[]).unwrap();
+        for (label, refused) in [("TRUX", false), ("TRUE", refused)] {
+            let (sql, module) = (sql.replace("TRUX", label), made.text.replace("TRUX", label));
+            let from = Original {
+                dialect: "sqlite",
+                database: "main",
+                ..original(&sql, &sources, None)
+            };
+            let read = check(&from, &module, &made.certificates);
+            let word = read.err().map(|refusal| refusal.word);
+            assert_eq!(word, refused.then_some(MISMATCH), "{sql}");
+        }
+    }
+}
+
+/// The first output that is the column `p` is `k`, and SQLite sorts by it. DuckDB sorts by the name.
+#[test]
+fn a_set_operation_is_sorted_by_the_output_that_sqlite_finds() {
+    let sql = "SELECT p AS k, p FROM parts UNION ALL SELECT q, 1 FROM lots ORDER BY p";
+    let of = |namespace: &str, storage: &str| {
+        let mut sources = sources();
+        for source in &mut sources {
+            source.namespace = namespace.into();
+            source.fields.truncate(1);
+            source.fields[0].storage = storage.into();
+        }
+        sources
+    };
+    let (arrow, main) = (of("arrow", "arrow_int64"), of("main", "sqlite_integer"));
+    let duckdb = Original {
+        dialect: "duckdb",
+        database: "arrow",
+        ..original(sql, &arrow, None)
+    };
+    let made = convert_from(&duckdb).unwrap();
+    assert!(check(&duckdb, &made.text, &made.certificates).is_ok());
+    let module = made.text.replace("duckdb.arrow(", "sqlite.table(");
+    for (order, refused) in [("ORDER BY p", Some(MISMATCH)), ("ORDER BY 2", None)] {
+        let sql = sql.replace("ORDER BY p", order);
+        let sqlite = Original {
+            dialect: "sqlite",
+            database: "main",
+            ..original(&sql, &main, None)
+        };
+        let read = check(&sqlite, &module, &made.certificates);
+        let word = read.err().map(|refusal| refusal.word);
+        assert_eq!(word, refused, "{order}");
+    }
+}
+
+/// The module of a time that SQLite keeps as text, over the same time as an integer.
+#[test]
+fn a_time_that_sqlite_keeps_as_an_integer_is_shown_by_no_output() {
+    let of = |storage: &str| {
+        let mut source = sales("sqlite");
+        source.fields[5].storage = storage.into();
+        [source]
+    };
+    let text = of("sqlite_instant_text_us");
+    let integer = of("sqlite_instant_integer_us");
+    for (sql, shown) in [
+        (
+            "SELECT n FROM sales WHERE at IS NOT NULL ORDER BY at",
+            false,
+        ),
+        ("SELECT count(DISTINCT at) AS n FROM sales", false),
+        ("SELECT count(*) AS n FROM sales GROUP BY at", false),
+        ("SELECT n, at FROM sales", true),
+        ("SELECT max(at) AS last FROM sales", true),
+        ("SELECT DISTINCT at FROM sales", true),
+        ("SELECT at, count(*) AS n FROM sales GROUP BY at", true),
+    ] {
+        let from = |sources| Original {
+            dialect: "sqlite",
+            database: "main",
+            ..original(sql, sources, None)
+        };
+        let made = convert_from(&from(&text)).unwrap();
+        for (sources, refused) in [(&text, false), (&integer, shown)] {
+            let read = check(&from(sources), &made.text, &made.certificates);
+            let word = read.err().map(|refusal| refusal.word);
+            assert_eq!(word, refused.then_some(MISMATCH), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_full_join_of_mysql_is_one_of_the_tsql_reader_alone() {
+    let sources = sources();
+    let sql = "SELECT p, q FROM app.parts FULL OUTER JOIN app.lots ON p = q";
+    let of = |translated| Original {
+        translated,
+        ..original(sql, &sources, None)
+    };
+    assert!(convert_from(&of(false)).is_err());
+    let made = convert_from(&of(true)).unwrap();
+    assert!(made.text.contains("full join lots on parts.p == lots.q"));
+    let checked = |translated| {
+        let read = check(&of(translated), &made.text, &made.certificates);
+        read.map(drop).map_err(|refusal| refusal.word)
+    };
+    assert_eq!((checked(true), checked(false)), (Ok(()), Err(MISMATCH)));
+}
+
+/// The key `nm` is the first column of the list. MySQL takes it for the output `k` where that column
+/// has the label `nm` below the list.
+#[test]
+fn a_column_list_leaves_an_item_of_mysql_the_label_from_within() {
+    let sql = "SELECT k, count(*) AS n FROM (SELECT p AS d, p_price AS zz FROM app.parts) AS x (nm, k) \
+               GROUP BY nm, k";
+    let (module, certificates) = converted(sql);
+    assert_eq!(checked(sql, &module, &certificates), Ok(()), "{module}");
+    let other = checked(&sql.replace("zz", "nm"), &module, &certificates);
+    assert_eq!(other.unwrap_err().word, MISMATCH);
 }
 
 #[test]
@@ -1584,4 +2219,63 @@ fn the_certificate_checks_the_view_behind_a_renamed_column() {
         certificate.premises.retain(|p| p.key != "base_table");
     }
     assert!(checked(sql, &module, &certificates).is_err());
+}
+
+/// The text over the tables of a dialect that finds one without its schema.
+fn over<'a>(dialect: &'a str, sql: &'a str, sources: &'a [Source]) -> Original<'a> {
+    Original {
+        dialect,
+        database: &sources[0].namespace,
+        ..original(sql, sources, None)
+    }
+}
+
+/// Where DuckDB reads the table or a CTE within, SQLite reads the CTE of that name.
+#[test]
+fn a_name_that_sqlite_takes_for_a_cte_has_no_certificate() {
+    let (arrow, sources) = ([sales("duckdb")], [sales("sqlite")]);
+    for (sql, refused) in [
+        ("WITH x AS (SELECT n FROM sales) SELECT n FROM x", false),
+        (
+            "WITH sales AS (SELECT n FROM sales) SELECT n FROM sales",
+            true,
+        ),
+        (
+            "WITH x AS (SELECT n FROM sales), sales AS (SELECT n FROM x) SELECT n FROM sales",
+            true,
+        ),
+        (
+            "WITH x AS (WITH y AS (SELECT n FROM sales) SELECT n FROM y UNION SELECT n FROM y) SELECT n FROM x",
+            false,
+        ),
+        (
+            "WITH x AS (WITH x AS (SELECT n FROM sales) SELECT n FROM x UNION SELECT n FROM x) SELECT n FROM x",
+            true,
+        ),
+    ] {
+        let made = convert_from(&over("duckdb", sql, &arrow)).unwrap();
+        let module = made.text.replace("duckdb.arrow(", "sqlite.table(");
+        let read = check(&over("sqlite", sql, &sources), &module, &made.certificates);
+        let word = read.err().map(|refusal| refusal.word);
+        assert_eq!(word, refused.then_some(MISMATCH), "{sql}");
+    }
+}
+
+/// A `*` stands for the columns behind their table, whose letters DuckDB and SQLite read in either
+/// case, so the output is one key of the ORDER BY to both readers.
+#[test]
+fn a_star_over_a_table_with_a_capital_is_certified() {
+    for dialect in ["sqlite", "duckdb"] {
+        let sources = [sales(dialect)];
+        for sql in [
+            "SELECT * FROM (SELECT n AS a FROM sales) AS \"Total\" JOIN (SELECT n AS b FROM sales) \
+             AS \"Other\" ON \"Other\".b = \"Total\".a ORDER BY \"Total\".\"a\" DESC, total.\"a\"",
+            "WITH \"Total\" AS (SELECT n AS a FROM sales) SELECT \"Total\".* FROM \"Total\" \
+             JOIN \"Total\" AS \"Other\" ON \"Other\".a = \"Total\".a ORDER BY \"Total\".\"a\"",
+        ] {
+            let from = over(dialect, sql, &sources);
+            let made = convert_from(&from).unwrap_or_else(|r| panic!("{:?}: {sql}", r.refusals));
+            assert!(check(&from, &made.text, &made.certificates).is_ok());
+        }
+    }
 }

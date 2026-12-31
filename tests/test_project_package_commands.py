@@ -855,7 +855,7 @@ def _sqlite_columns(*columns: tuple[str, str, int]) -> list[dict[str, object]]:
 CATALOG: dict[str, object] = {
     "format": "pietto.catalog-snapshot.v1",
     "dialect": "sqlite",
-    "server": {"version": "3.53.1", "encoding": "UTF-8"},
+    "server": {"version": "3.53.2", "encoding": "UTF-8"},
     "relations": [
         {
             "namespace": "main",
@@ -1659,6 +1659,57 @@ export query q, model r
 
 
 @UNIX
+@pytest.mark.parametrize(
+    ("rate", "changed"), [("2", {"sized": ["RATE"], "rows": ["RATE"]}), ("1", {})]
+)
+def test_update_follows_a_table_that_a_member_leads_to_first(
+    tmp_path: Path, rate: str, changed: dict[str, list[str]]
+) -> None:
+    """The project's module comes before those of the package and names the member alone."""
+    geo = """RATE: Int = 1
+
+shape Row:
+    id: Int
+    area: Int
+    row_key = unique(id)
+
+source rows: Row = postgres.table("a.rows")
+
+table sized:
+    from rows
+    select:
+        id
+        size = area * RATE
+
+model rows:
+    other = sized on rows.id == other.id
+    found = other.size
+
+export table sized, model rows
+"""
+    shop = b"""from "package:example/geo/geo.pietto" import model rows
+
+query report:
+    from rows
+    select found
+"""
+    root, other, streams = (tmp_path / name for name in ("shop", "other", "s"))
+    for tree, version, value in ((root, "1.0.0", "1"), (other, "1.1.0", rate)):
+        text = geo.replace("RATE: Int = 1", f"RATE: Int = {value}").encode()
+        _write_package_tree(
+            tree,
+            _TreePackage("deps/geo", "geo", (("geo.pietto", text),), version=version),
+            _TreePackage(".", "shop", (("analytics.pietto", shop),), ("deps/geo",)),
+        )
+    _publish(other / "deps/geo", streams)
+    report, _ = _compared(root, streams, "1.1.0")
+    assert {
+        item["name"]: [through["name"] for through in item["through"]]
+        for item in report["exports"]
+    } == changed
+
+
+@UNIX
 def test_an_export_changes_when_a_name_in_it_means_another_declaration(
     tmp_path: Path,
 ) -> None:
@@ -2394,9 +2445,9 @@ def test_a_new_dependency_outside_the_root_dependency_is_taken_the_way_its_refus
     text = (
         f"example/geo@1.1.0 declares example/unit@1.0.0 at {unit}, outside deps, the "
         "directory of the dependency the project declares. Declare "
-        f"example/unit@1.0.0 with sha256 {new[unit]} in {MANIFEST} too, and write the "
-        "new pin of that manifest into pietto.toml if it holds one. Then run pietto "
-        "fetch --from with the streams, and update again."
+        f"example/unit@1.0.0 at {unit} with sha256 {new[unit]} in {MANIFEST} too, and "
+        "write the new pin of that manifest into pietto.toml if it holds one. Then run "
+        "pietto fetch --from with the streams, and update again."
     )
     refusal = (2, "", _refused("fetch_destination", text, "update"))
     assert _update(root, streams, *update) == refusal
@@ -2452,10 +2503,10 @@ def test_a_package_that_stands_outside_the_root_dependency_needs_an_entry_too(
     name = place.rsplit("/", 1)[-1]
     text = (
         f"example/{by} declares example/{name}@1.0.0 at {place}, outside deps, the directory of "
-        f"the dependency the project declares. Declare example/{name}@1.0.0 with sha256 "
-        f"{pins[place]} in {MANIFEST} too, and write the new pin of that manifest into "
-        "pietto.toml if it holds one. Then run pietto fetch --from with the streams, and update "
-        "again."
+        f"the dependency the project declares. Declare example/{name}@1.0.0 at {place} "
+        f"with sha256 {pins[place]} in {MANIFEST} too, and write the new pin of that manifest "
+        "into pietto.toml if it holds one. Then run pietto fetch --from with the streams, and "
+        "update again."
     )
     assert (code, out, err) == (2, "", _refused("fetch_destination", text, "update"))
     assert _files(root) == before

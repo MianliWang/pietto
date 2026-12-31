@@ -528,7 +528,8 @@ pub fn _ran(
     };
     Ok(Arc::new(SaveReply {
         workspace: ws.identity.clone(),
-        operation: operation_result(workspace, operation)?,
+        // A run that has ended keeps its reply where the workspace cannot be read again.
+        operation: operation_result(workspace, operation).unwrap_or_default(),
         job: Some(job),
         generation: Some(generation),
         admission: Some(state.handle),
@@ -589,11 +590,11 @@ pub fn _request_parts<'a>(
     (workspace, template, job)
 }
 
-/// py: `execution/_saved.py:337-392`, the workspace half `save` and `save_recoverable` share
-/// (`_r2._generation` is `register_generation`): a replayed first step answers with its
-/// recorded reply (Break); otherwise the job is registered, or the named job is checked to be the
-/// caller's query, then its binding and a new generation, and the capture runs on the job and
-/// generation returned (Continue). Every refusal is `workspace_failure`'s.
+/// py: `execution/_saved.py:337-392`, the workspace half `save` and `save_recoverable` share: a
+/// replayed first step answers with its recorded reply (Break); otherwise the job is registered, or
+/// the named job is checked to be the caller's query, then its binding and a new generation, and the
+/// capture runs on the job and generation returned (Continue). Every refusal is
+/// `workspace_failure`'s.
 pub fn _registered(
     workspace: &WorkspaceRef,
     template: &Arc<ExecutionTemplate>,

@@ -11,7 +11,7 @@ use pyvalue::json::{Key, Value};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
 
 use crate::_project::project_job_workspace::{
-    CHUNKS, JobError, JobResult, STAGING, Workspace, admit, stat_at, valid_identity,
+    CHUNKS, JobError, JobResult, STAGING, Workspace, admit, disk_full, stat_at, valid_identity,
 };
 
 /// py: `_project/project_job_chunks.py:37`
@@ -585,6 +585,10 @@ pub fn _write_all(fd: BorrowedFd<'_>, data: &[u8]) -> std::io::Result<()> {
         let _ = rustix::io::write(fd, &data[..data.len() / 2]);
         crate::_project::project_job_workspace::cut::hold();
     }
+    #[cfg(test)]
+    if fault::at("full_disk") {
+        return Err(rustix::io::Errno::NOSPC.into());
+    }
     let mut view = data;
     while !view.is_empty() {
         #[cfg(test)]
@@ -630,8 +634,8 @@ pub fn _sync(fd: BorrowedFd<'_>) -> std::io::Result<()> {
 /// Test-only fault seam (L5 ruling Q2(b): Python patches `os.write`, `_sync` and `_link`):
 /// the armed fault fails this thread's chunk file step with EIO (`short_write`: write(2)
 /// returns 0; `file_fsync`/`directory_fsync`: the first/second `_sync`; `sync`: every
-/// `_sync`; `link`; `unlink`), or (`record_removals`) collection's removal record with
-/// STORE_FULL.
+/// `_sync`; `link`; `unlink`) or ENOSPC (`full_disk`), or (`record_removals`) collection's
+/// removal record with STORE_FULL.
 #[cfg(test)]
 pub(crate) mod fault {
     use std::cell::Cell;
@@ -872,6 +876,7 @@ pub fn write_chunk(workspace: &Workspace, identity: &str, data: &[u8]) -> JobRes
                 let _ = _unlink(&staged, staging.as_fd());
             }
             Err(match primary {
+                full if disk_full(&full) => JobError::store("STORE_FULL"),
                 JobError::Os(_) => chunk_error(if linked {
                     "CHUNK_ORPHANED_IO"
                 } else {

@@ -274,7 +274,7 @@ const TARGETS: [(&str, &str, &str, &str, &str); 4] = [
     ),
     (
         "sqlite",
-        "3.53.1",
+        "3.53.2",
         "sqlite.table(\"NAME\")",
         "main",
         "sqlite_integer",
@@ -518,6 +518,28 @@ fn the_least_integer_is_read_from_memory_as_from_disk() {
         assert_eq!(disk.1, main_emits, "{dialect}");
         inputs(&root, dialect, "preserve");
     }
+}
+
+#[test]
+fn sqlite_refuses_a_contract_for_the_previous_release() {
+    let mut query = inputs(&project("sqlite", &closure("sqlite")), "sqlite", "preserve");
+    query.contract = String::from_utf8(query.contract)
+        .expect("UTF-8")
+        .replace(r#""release":"3.53.2""#, r#""release":"3.53.1""#)
+        .into_bytes();
+    let (outcome, _, read) = emit_inputs_as_main(&query);
+    let Outcome::EmissionOutcome(emission) = &outcome else {
+        panic!("an emission failure")
+    };
+    assert_eq!(emission.status, "BLOCKED");
+    assert!(emission.artifact.is_none() && read.is_none());
+    let [blocker] = emission.blockers.as_slice() else {
+        panic!("only the release mismatches")
+    };
+    assert_eq!(blocker.code, "PIE-B1003");
+    assert_eq!(blocker.detail, "target_release_mismatch");
+    let document = String::from_utf8(serialize_emission(&outcome)).expect("UTF-8");
+    assert!(document.contains(r#""suggestion":"the reviewed sqlite release is \"3.53.2\"""#));
 }
 
 #[test]

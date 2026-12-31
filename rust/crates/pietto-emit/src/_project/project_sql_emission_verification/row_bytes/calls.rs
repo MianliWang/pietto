@@ -231,8 +231,9 @@ impl RowBytes<'_> {
         } else {
             None
         };
-        // Each writing of an operand that holds a placeholder has its own, and its guard.
-        let placed = operands.iter().any(rows::holds_placeholder);
+        // Each writing of an operand that holds a placeholder has its own, and its guard. In the bare form
+        // of a guard NULL stands for it.
+        let placed = !self.bare && operands.iter().any(rows::holds_placeholder);
         let read_before = self.guarded && !placed;
         let guarded_week = !read_before && !self.bare && rows::week_unit(&unit);
         let counted = rows::mysql_counted_unit(&unit).filter(|_| self.family == "mysql");

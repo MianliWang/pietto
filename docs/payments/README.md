@@ -13,11 +13,13 @@ missing amount. Keep both files unchanged. Choose one module that exports
 | PostgreSQL | [postgres](postgres/binding.pietto) | `app.payments` with signed `bigint` columns | [18.7](postgres/contract.json) |
 | MySQL | [mysql](mysql/binding.pietto) | `app.payments` with signed `bigint` columns | [8.4.13](mysql/contract.json) |
 | DuckDB | [duckdb](duckdb/binding.pietto) | Arrow input named `payments` with signed 64-bit columns | [2.0.1](duckdb/contract.json) |
-| SQLite | [sqlite](sqlite/binding.pietto) | `main.payments` with integer storage | [3.53.1](sqlite/contract.json) |
+| SQLite | [sqlite](sqlite/binding.pietto) | `main.payments` with integer storage | [3.53.2](sqlite/contract.json) |
 
-From the repository root, assemble four separate projects in a new directory.
-These commands check assumptions and emit SQL offline. Check the actual input
-before using the [read-only execution routes](../execution.md).
+From the [repository root](../../examples/README.md#get-the-files), assemble
+four separate projects in a new directory. These commands check assumptions and
+emit SQL offline. Compare the statements between the lines `sql:` and `end sql`.
+Check the actual input before using the
+[read-only execution routes](../execution.md).
 
 ```bash
 (
@@ -32,7 +34,7 @@ before using the [read-only execution routes](../execution.md).
         pietto check --project "$project"
         pietto emit-sql --project "$project" --module report.pietto \
             --kind query --name payment_counts --dialect "$target" \
-            --emission-contract contract.json --format json
+            --emission-contract contract.json --format text
     done
 )
 ```

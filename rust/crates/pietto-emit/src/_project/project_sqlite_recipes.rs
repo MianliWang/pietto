@@ -224,7 +224,7 @@ impl _View<'_> {
                     | Part::Plus(left, right)
                     | Part::Minus(left, right) => open.extend([left, right]),
                     Part::Negated(operand) | Part::Signed(operand) => open.push(operand),
-                    Part::Average(_) | Part::Whole | Part::Of(_) => {}
+                    Part::Average(_) | Part::Whole | Part::Rounded | Part::Of(_) => {}
                 }
                 taken.insert(value);
             }
@@ -607,6 +607,9 @@ impl Ranges<'_, '_> {
             limit: None,
             lift: Some((from, to)),
         };
+        // The SQL writes a pair from the literal, but a REAL from the value of the whole node: only
+        // a number without decimal places is the same REAL twice.
+        let literal = literal.filter(|_| to != To::Real || from.scale() == 0);
         let nodes = literal.into_iter().chain([node]);
         let scaled = nodes.map(|node| (node.r#ref().clone(), scaling));
         self.scaled.borrow_mut().extend(scaled);

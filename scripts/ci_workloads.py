@@ -42,8 +42,8 @@ NATIVE_ALONE = (
 # A workflow report holds each Python's summary verbatim, each within
 # MAX_HEALTH_BYTES, and its own assessment and history within one more.
 MAX_WORKFLOW_HEALTH_BYTES = (len(PYTHONS) + 1) * MAX_HEALTH_BYTES
-# Natural CI's job on uv's CPython 3.13.13 under the qualified classes
-# (PL.108); it needs no job and no job needs it.
+# Natural CI's job on CPython 3.13.13 under the qualified classes (PL.108). It
+# needs the Linux wheel, and no job needs it.
 QUALIFIED_JOB = "Qualified 3.13"
 # One hosted job per runtime shard and Python: with this ceiling a run holds at
 # most 39 jobs at once, the 21 that wait for the Linux wheel and its A/B job beside

@@ -2073,29 +2073,52 @@ fn cast(tokens: &[Token]) -> Option<(&[Token], String, &[Token])> {
     Some((&after[1..place], target, &after[end + 1..]))
 }
 
-/// A table as `SHOW CREATE TABLE` writes it: a column to a line, then its keys and its options.
-struct Definition<'a>(&'a str);
+/// A table as `SHOW CREATE TABLE` writes it, and its lines: a column to each, then the keys and the
+/// options.
+struct Definition<'a> {
+    text: &'a str,
+    lines: Vec<&'a str>,
+}
 
 impl<'a> Definition<'a> {
+    /// Splits outside quotes: a name can hold a line break, for which MySQL writes `\n` in a text.
+    fn new(text: &'a str) -> Self {
+        let (mut lines, mut rest) = (Vec::new(), text);
+        while let Some((line, behind)) = split_unquoted(rest, "\n  ") {
+            lines.push(line);
+            rest = behind;
+        }
+        lines.push(rest);
+        Self { text, lines }
+    }
+
     /// What stands behind the name of `column`.
     fn column(&self, column: &str) -> Option<&'a str> {
         let name = format!("{} ", quoted(column));
-        self.0
-            .split("\n  ")
-            .find_map(|line| line.strip_prefix(&name))
+        self.lines.iter().find_map(|line| line.strip_prefix(&name))
+    }
+
+    /// The name of each generated column.
+    fn generated(&self) -> impl Iterator<Item = String> {
+        self.lines.iter().filter_map(|line| {
+            let (column, _) = split_unquoted(line, GENERATED)?;
+            let tokens = lex(column, &ViewLimits::default()).ok()?;
+            let name = tokens.first().filter(|token| token.kind == "id")?;
+            Some(name.value.clone())
+        })
     }
 
     /// Whether a key has `column`, in whatever place.
     fn has_key(&self, column: &str) -> bool {
         let name = quoted(column);
-        (self.0.split("\n  "))
+        (self.lines.iter())
             .any(|line| !line.starts_with('`') && line.contains("KEY ") && line.contains(&name))
     }
 
     /// Each expression that an index has in the place of a column, and the name of the index.
     fn index_expressions(&self) -> Vec<(String, &'a str)> {
         let mut found = Vec::new();
-        for line in self.0.split("\n  ") {
+        for line in &self.lines {
             let line = line.strip_prefix("UNIQUE ").unwrap_or(line);
             let Some(line) = line.strip_prefix("KEY ") else {
                 continue;
@@ -2123,14 +2146,16 @@ impl<'a> Definition<'a> {
         let (word, digits) = typed(text);
         let places = |place: usize| digits.get(place).copied().unwrap_or(0);
         match word {
-            "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "bit" | "year" => Held::Int,
+            "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "bit" | "year" | "signed" => {
+                Held::Int
+            }
             "decimal" => Held::Decimal(places(1)),
             "float" | "double" => Held::Real,
             "date" => Held::Date,
             "datetime" => Held::Time(places(0)),
             "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => {
                 let own = text.split('\'').next().unwrap_or_default();
-                let options = self.0.rsplit("\n)").next().unwrap_or_default();
+                let options = self.text.rsplit("\n)").next().unwrap_or_default();
                 let named = [
                     (own, " COLLATE "),
                     (own, " CHARACTER SET "),
@@ -2206,31 +2231,79 @@ impl<'a> Definition<'a> {
     /// What `expression`, the one of a generated column, gives; `None` for one that no admitted SQL
     /// has as it stands. `written` is the text of the views, whose functions and texts are in it.
     fn value(&self, expression: &[Token], written: &[Token]) -> Option<Held> {
+        let expression = bared(expression);
         // MySQL puts no column in the place of another.
-        if expression
-            .iter()
-            .filter(|token| !_word(token, "(") && !_word(token, ")"))
-            .count()
-            < 2
-        {
+        if expression.len() < 2 {
             return None;
         }
         // The SQL of Pietto tests a TIMESTAMP for NULL and else reads it in a CAST to `DATETIME(6)`.
-        // Only a view has it bare, and gives what the time zone of the session makes of it.
+        // Only a view has it bare, and gives what the time zone of the session makes of it, as of the
+        // seconds in FROM_UNIXTIME.
         let bare = |(place, token): (usize, &Token)| {
-            token.kind == "id"
-                && (self.column(&token.value)).is_some_and(|text| typed(text).0 == "timestamp")
-                && !matches!(&expression[place + 1..], [next, kind, ..]
-                    if _word(next, "IS") || _word(next, "AS") && _word(kind, "DATETIME"))
+            _word(token, "FROM_UNIXTIME")
+                || token.kind == "id"
+                    && (self.column(&token.value)).is_some_and(|text| typed(text).0 == "timestamp")
+                    && !matches!(&expression[place + 1..], [next, kind, ..]
+                        if _word(next, "IS") || _word(next, "AS") && _word(kind, "DATETIME"))
         };
         if expression.iter().enumerate().any(bare) {
-            let viewed = expression.iter().all(|token| in_view(token, written));
+            // The column of a CAST stands for a value in it too, but for no column alone.
+            let (operand, ..) = unwrapped(expression);
+            let read = if operand.len() < 2 {
+                expression
+            } else {
+                operand
+            };
+            let viewed = read.iter().all(|token| in_view(token, written));
             return viewed.then_some(Held::Never);
         }
-        if (0..expression.len()).any(|place| self.narrows(&expression[place..], written)) {
+        if (0..expression.len()).any(|place| self.narrows(&expression[place..], written))
+            || self.hides(expression, written)
+        {
             return Some(Held::Never);
         }
         self.computed(expression, written, false)
+    }
+
+    /// Whether `expression` is a CAST, a COLLATE or both around a value that a statement can compute,
+    /// and does not hold that value. MySQL reads the column of such an expression for the value too.
+    // server fault: cast-read-for-its-operand
+    fn hides(&self, expression: &[Token], written: &[Token]) -> bool {
+        let (operand, collation, target) = unwrapped(expression);
+        // MySQL looks into no CAST around a second one.
+        let second = matches!(cast(operand), Some((_, _, [])));
+        if second || operand.len() < 2 || operand.len() == expression.len() {
+            return false;
+        }
+        // MySQL writes `BINARY(9)` as `char(9) charset binary`.
+        let to_text = |kind: &str| kind.starts_with("char") && !kind.ends_with("binary");
+        // Nobody computes with a column that a view has only within the whole expression, for which
+        // the column of the index stands as it should. But a CHAR without a COLLATE has the collation
+        // of the session that made the table, or that made the view.
+        let beside = match &target {
+            Some(kind) if collation.is_none() && to_text(kind) => written.to_vec(),
+            _ => beside(expression, written),
+        };
+        let named = |token: &Token| token.kind != "id" || in_view(token, &beside);
+        if !written.is_empty() && !operand.iter().all(named) {
+            return false;
+        }
+        // shortcut: a view that orders or groups by the text of a JSON path is admitted, until the
+        // check knows which values a view hands on: most only cast it, as the index does.
+        let path = operand.iter().any(|token| _word(token, "JSON_EXTRACT"));
+        let viewed = || !path && operand.iter().all(|token| in_view(token, &beside));
+        match (self.computed(operand, written, false), target) {
+            (None, _) => false,
+            // The SQL of Pietto has texts of two collations only with a COLLATE at one of them.
+            (Some(Held::Never), _) => viewed(),
+            // Strict mode reports each text that a CHAR cuts. MySQL asks for the collation where it
+            // compares, but not where it orders or groups. There the SQL of Pietto has a text that
+            // folds only under a COLLATE, and a view may have it without one.
+            (Some(Held::Text(own, ..)), kind) if kind.as_deref().is_none_or(to_text) => {
+                collation != Some(&own) && (admission::by_bytes(&own) || viewed())
+            }
+            (Some(value), kind) => !kind.is_some_and(|kind| self.holds(&kind, &value)),
+        }
     }
 
     /// The value of `expression`, or of the operand of a CAST where it stands `within` one. The SQL
@@ -2393,27 +2466,96 @@ impl<'a> Definition<'a> {
     }
 }
 
-/// Whether the text of a view has `token`.
-fn in_view(token: &Token, written: &[Token]) -> bool {
-    let mut words = written.iter().filter(|t| t.kind == token.kind);
-    words.any(|t| t.value.eq_ignore_ascii_case(&token.value))
+/// Whether two tokens are the same to MySQL.
+fn same(left: &Token, right: &Token) -> bool {
+    left.kind == right.kind && left.value.eq_ignore_ascii_case(&right.value)
 }
 
-/// The places of the first parenthesis of `text` outside quotes and of the one that closes it.
-fn parenthesized(text: &str) -> Option<(usize, usize)> {
-    let (mut start, mut depth, mut quote, mut escaped) = (None, 0, None, false);
-    for (place, c) in text.char_indices() {
+/// Whether the text of a view has `token` of a table, which writes `_utf8mb4'x'` for the `'x'` of a
+/// view.
+fn in_view(token: &Token, written: &[Token]) -> bool {
+    _word(token, "_UTF8MB4") || written.iter().any(|word| same(word, token))
+}
+
+/// The text of the views without each place that has the whole `expression` of a table.
+fn beside(expression: &[Token], mut written: &[Token]) -> Vec<Token> {
+    let mut rest = Vec::new();
+    while let [token, after @ ..] = written {
+        written = behind(expression, written).unwrap_or_else(|| {
+            rest.push(token.clone());
+            after
+        });
+    }
+    rest
+}
+
+/// What stands behind the `expression` of a table with which the text of a view begins. The view names
+/// the table of each column.
+fn behind<'a>(expression: &[Token], mut written: &'a [Token]) -> Option<&'a [Token]> {
+    for token in expression.iter().filter(|token| !_word(token, "_UTF8MB4")) {
+        while let [_, dot, column @ ..] = written
+            && token.kind == "id"
+            && _word(dot, ".")
+        {
+            written = column;
+        }
+        written = match written {
+            [word, after @ ..] if same(word, token) => after,
+            _ => return None,
+        };
+    }
+    Some(written)
+}
+
+/// `expression` without a COLLATE and a CAST around all of it, the collation and the type.
+fn unwrapped(expression: &[Token]) -> (&[Token], Option<&String>, Option<String>) {
+    let (mut operand, mut collation, mut target) = (expression, None, None);
+    if let [inner @ .., word, name] = operand
+        && _word(word, "COLLATE")
+    {
+        (operand, collation) = (bared(inner), Some(&name.value));
+    }
+    if let Some((inner, kind, [])) = cast(operand) {
+        (operand, target) = (bared(inner), Some(kind));
+    }
+    (operand, collation, target)
+}
+
+/// What stands behind the type of a generated column.
+const GENERATED: &str = " GENERATED ALWAYS AS ";
+
+/// The characters of `text` outside quotes, and the place of each.
+fn unquoted(text: &str) -> impl Iterator<Item = (usize, char)> {
+    let (mut quote, mut escaped) = (None, false);
+    text.char_indices().filter(move |&(_, c)| {
+        let outside = quote.is_none();
         match (quote, c) {
             _ if escaped => escaped = false,
             (Some('\''), '\\') => escaped = true,
             // The two halves of a doubled quote close and open.
             (Some(open), _) => quote = (c != open).then_some(open),
             (None, '`' | '\'') => quote = Some(c),
-            (None, '(') => {
+            _ => {}
+        }
+        outside
+    })
+}
+
+/// What stands before and behind the first `words` of `text` outside quotes.
+fn split_unquoted<'a>(text: &'a str, words: &str) -> Option<(&'a str, &'a str)> {
+    unquoted(text).find_map(|(place, _)| Some((&text[..place], text[place..].strip_prefix(words)?)))
+}
+
+/// The places of the first parenthesis of `text` outside quotes and of the one that closes it.
+fn parenthesized(text: &str) -> Option<(usize, usize)> {
+    let (mut start, mut depth) = (None, 0);
+    for (place, c) in unquoted(text) {
+        match c {
+            '(' => {
                 start = start.or(Some(place));
                 depth += 1;
             }
-            (None, ')') => {
+            ')' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some((start?, place));
@@ -2423,6 +2565,16 @@ fn parenthesized(text: &str) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// `tokens` without the parentheses around all of them.
+fn bared(mut tokens: &[Token]) -> &[Token] {
+    while let [_, inner @ .., _] = tokens
+        && closing(tokens) == Some(tokens.len() - 1)
+    {
+        tokens = inner;
+    }
+    tokens
 }
 
 /// The place of the parenthesis that closes the one at the start of `tokens`.
@@ -2447,25 +2599,20 @@ fn quoted(name: &str) -> String {
 /// or a view names, `written` is the text of the views.
 // server fault: indexed-column-read-for-its-expression
 fn replaces(
-    table: &SourceObject,
+    definition: &Definition,
     column: &str,
     named: &dyn Fn(&str) -> bool,
     written: &[Token],
 ) -> bool {
-    let definition = Definition(&table.native_definition);
     if !definition.has_key(column) {
         return false;
     }
     let Some((own, rest)) =
-        (definition.column(column)).and_then(|text| text.split_once(" GENERATED ALWAYS AS "))
+        (definition.column(column)).and_then(|text| split_unquoted(text, GENERATED))
     else {
         return true;
     };
-    let end = [") VIRTUAL", ") STORED"]
-        .iter()
-        .filter_map(|end| rest.find(end))
-        .min();
-    (end.and_then(|end| definition.read(&rest[..=end], named, written)))
+    (parenthesized(rest).and_then(|(_, end)| definition.read(&rest[..=end], named, written)))
         .is_some_and(|value| !definition.holds(own, &value))
 }
 
@@ -2482,11 +2629,14 @@ impl Closure<'_> {
             return Ok(());
         };
         let written: &[Token] = if in_view { &self.written } else { &[] };
+        let definition = Definition::new(&table.native_definition);
         for column in &table.columns {
             let extra = upper(column.get(1).and_then(text).unwrap_or_default());
             let name = column_name(column);
             let computed = extra.contains("VIRTUAL GENERATED") && named(name);
-            if computed || extra.contains(" GENERATED") && replaces(table, name, named, written) {
+            if computed
+                || extra.contains(" GENERATED") && replaces(&definition, name, named, written)
+            {
                 *self.generated = Some(GeneratedColumn {
                     relation: key.clone(),
                     column: name.to_owned(),
@@ -2496,8 +2646,21 @@ impl Closure<'_> {
                 return Err(ViewSourceError::new("MYSQL_SOURCE_READ_TIME_GENERATED"));
             }
         }
+        // The catalog hides a column from an account without a right on it. MySQL reads it for that
+        // account all the same.
+        let seen = |name: &str| (table.columns.iter()).any(|column| column_name(column) == name);
+        let hidden = (definition.generated())
+            .find(|name| !seen(name) && replaces(&definition, name, named, written));
+        if let Some(column) = hidden {
+            *self.generated = Some(GeneratedColumn {
+                relation: key.clone(),
+                column,
+                replaces: true,
+                index: false,
+            });
+            return Err(ViewSourceError::new("MYSQL_SOURCE_READ_TIME_GENERATED"));
+        }
         // The hidden column of an index has the type of its expression.
-        let definition = Definition(&table.native_definition);
         for (index, expression) in definition.index_expressions() {
             if definition.read(expression, named, written) == Some(Held::Never) {
                 *self.generated = Some(GeneratedColumn {

@@ -248,10 +248,10 @@ def test_cli_json_min_max_sql_output_writes_exact_sql(
         (
             MYSQL_GOLDEN,
             (
-                "MIN(`amount`) AS `smallest_amount`",
-                "MAX(`score`) + 0 AS `highest_score`",
-                "MIN(`orders`.`order_date`) AS `first_order_date`",
-                "MAX(`orders`.`created_at`) AS `latest_created_at`",
+                "MIN(COALESCE(`amount`)) AS `smallest_amount`",
+                "MAX(COALESCE(`score`)) + 0 AS `highest_score`",
+                "MIN(COALESCE(`orders`.`order_date`)) AS `first_order_date`",
+                "MAX(COALESCE(`orders`.`created_at`)) AS `latest_created_at`",
             ),
         ),
         (

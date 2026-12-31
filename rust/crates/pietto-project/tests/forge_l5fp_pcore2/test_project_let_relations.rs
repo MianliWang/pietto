@@ -59,6 +59,9 @@ fn test_modern_capture_admission_keeps_raw_diagnostics_when_naming_is_blocked() 
             ),
             _ => MODERN_NAMED_CAPTURE.to_owned(),
         };
+        // An ORDER BY that reads a captured field is refused in each variant: the let itself may
+        // end in ORDER BY and LIMIT, as a JOIN reads it.
+        let source = source.replace("order by later_id\n", "order by base.id\n");
         let mut files = vec![("pietto.toml", SCHEMA_V2), ("main.pietto", source.as_str())];
         if variant == "bad_file" {
             files.push(("a_bad.pietto", "shape Broken:\n    id Int\n"));

@@ -72,7 +72,8 @@ joins or primary keys that a consumer could use to reaggregate the rows.
 See the [worked examples](../models.md#export-one-report-at-its-original-grain).
 
 Select the full grain with the values. Cube can group equal projections
-into a single row if you omit a key. To preserve exact values, report
+into a single row if you omit a key. Its API returns 10,000 rows unless the
+request sets a larger `limit`. To preserve exact values, report
 dimensions backed by PostgreSQL `numeric` or `bigint` use
 `CAST({CUBE}."column" AS pg_catalog.text)` with type `string`. Sort them
 as text or convert them to a suitable decimal type in the consumer.
@@ -84,7 +85,7 @@ and branches are in [`meta.pietto.request`](request-v1.md#fixed-report-metadata)
 ### SQLite reports
 
 Pass `--dialect sqlite` with `--fixed-member` or `--request` and a
-[SQLite 3.53.1 contract](sqlite-project-v1.md). Use the same `main`
+[SQLite 3.53.2 contract](sqlite-project-v1.md). Use the same `main`
 database and source representations when running the resulting Cube
 query. The [order month example](../models.md#export-one-report-at-its-original-grain)
 keeps one row per order.
@@ -96,6 +97,9 @@ Each dimension uses Cube type `string` and
 all their digits. Decimal and date values keep their emitted text, and
 nulls stay null. Sorting is lexical. Use the original types in
 `meta.pietto.request.columns` for conversions in the consumer.
+The default planner of Cube 1.8.40 writes `ILIKE`, which SQLite does not
+have, for `contains`, `startsWith` and `endsWith` filters. Use `equals`, or set
+`CUBEJS_TESSERACT_SQL_PLANNER=false`.
 
 SQLite normally quotes identifiers with backticks in Pietto SQL. Cube
 reserves backticks, so the exporter uses SQLite brackets at verified
@@ -160,6 +164,10 @@ reads the stored number. To check its digits, export a query that selects the fi
 | `pg_int2`, `pg_int4`, `pg_int8`, `pg_numeric`, `pg_float8` | `number` |
 | `pg_bool` | `boolean` |
 | `pg_text`, `pg_varchar`, `pg_char`, `pg_enum`, `pg_uuid`, `pg_date`, `pg_timestamp`, `pg_timestamptz` | `string` |
+
+A `Duration` is its count of microseconds. PostgreSQL refuses the filters
+`contains`, `startsWith` and `endsWith` on a date, timestamp or UUID dimension.
+Use `equals`, or for dates and timestamps `--time-dimensions`.
 
 By default, date and timestamp dimensions are strings. Use
 `--time-dimensions` to export both as [Cube time dimensions](https://docs.cube.dev/reference/data-modeling/dimensions).
@@ -344,8 +352,14 @@ separate relation to reduce the list.
   by the exporter.
 - Cube and dimension names must match `^[a-z][a-z0-9]*(_[a-z0-9]+)*$`.
   Python hard keywords are reserved. Cube also reserves `constructor` as
-  a cube name and `sql` and `sql_table` as dimension names. The generated
-  `cube__dimension` alias must fit PostgreSQL's 63-byte identifier limit.
+  a cube name and `sql`, `sql_table` and `extends` as names of dimensions
+  and measures. The generated `cube__dimension` alias must fit PostgreSQL's
+  63-byte identifier limit. With `--time-dimensions`, keep the alias of a
+  time dimension within 55 bytes: Cube appends the granularity, such as
+  `_quarter`, and PostgreSQL cuts the longer name. Cube names a joined table
+  `cube_key__target`. Where the names of two targets agree up to the 63rd byte
+  of that, one request for both fails with `specified more than once`: shorten
+  the relation names.
 - A duplicate cube name reports the entire group. A group involving a
   source counts as an input error. Select a single declaration or change
   its name in the source.

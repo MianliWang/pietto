@@ -774,6 +774,7 @@ fn _with_completed_rows(
 }
 
 /// py: `_project/project_completed_semantics.py:598`
+#[derive(Clone)]
 pub struct ProjectConcreteCompletedSemanticResult {
     pub roots: std::sync::Arc<
         crate::_project::project_completed_semantics::_ProjectCompletedSemanticRoots,
@@ -790,6 +791,8 @@ pub struct ProjectConcreteCompletedSemanticResult {
     pub effective_outputs:
         std::sync::Arc<crate::_project::project_final_outputs::ProjectEffectiveOutputCompletion>,
     pub diagnostics: Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>>,
+    /// Native only: whether `diagnostics` are those that the document of its one statement lists.
+    pub listed: bool,
     pub ok: bool,
 }
 pyvalue::identity_eq!(ProjectConcreteCompletedSemanticResult);
@@ -874,6 +877,7 @@ impl ProjectConcreteCompletedSemanticResult {
             semantic_result,
             effective_outputs,
             diagnostics,
+            listed: false,
             ok,
         })
     }
@@ -2610,8 +2614,9 @@ fn independent_order_keys(
     errors: &mut Vec<Arc<Diagnostic>>,
 ) {
     use crate::_project::project_final_outputs::{_DerivedRelation, _output_names};
+    use crate::_project::row_expression_type_facts::project_row_schema_to_semantic_row_schema;
     use pietto_ast::ast_nodes::Expr;
-    use pietto_semantic::semantic::relation_schemas::_unknown_field_diagnostic;
+    use pietto_semantic::semantic::expressions::_unknown_field_near_diagnostic;
     let DefinitionOrValuesRelationDefEtcab6652::Definition(Definition::QueryDef(id)) =
         facts.owner.definition
     else {
@@ -2658,11 +2663,13 @@ fn independent_order_keys(
         return;
     };
     let outputs: std::collections::BTreeSet<_> = outputs.into_iter().collect();
+    let schema = project_row_schema_to_semantic_row_schema(input, false);
     for item in &ast.get(order).items {
-        if let Expr::NameExpr(id) = ast.get(*item).expression {
+        let expression = ast.get(*item).expression;
+        if let Expr::NameExpr(id) = expression {
             let name = &ast.get(id).name;
             if !input.fields.contains_key(name) && !outputs.contains(name) {
-                errors.push(_unknown_field_diagnostic(ast, id));
+                errors.push(_unknown_field_near_diagnostic(ast, expression, &schema, ""));
             }
         }
     }
@@ -3513,23 +3520,29 @@ pub fn _selected_unknown_group_keys(
             let message = format!("Unknown field: {}", name.name);
             // The key's own may name its remedy (a computed `let` value).
             let hinted = format!("{message};");
-            if unknown.iter().any(|diagnostic| {
-                (diagnostic.message == message || diagnostic.message.starts_with(&hinted))
-                    && _within(ast, &diagnostic.location, key_span.clone())
-            }) {
-                found.extend(
-                    unknown
-                        .iter()
-                        .filter(|diagnostic| {
-                            (diagnostic.message == message
-                                || pietto_semantic::semantic::expressions::without_near_name_hint(
-                                    diagnostic,
-                                )
-                                .is_some_and(|bare| bare.as_str() == Some(message.as_str())))
-                                && _within(ast, &diagnostic.location, name.span.clone())
-                        })
-                        .map(|diagnostic| Arc::as_ptr(diagnostic) as usize),
-                );
+            let own: Vec<usize> = (unknown.iter())
+                .filter(|diagnostic| {
+                    (diagnostic.message == message || diagnostic.message.starts_with(&hinted))
+                        && _within(ast, &diagnostic.location, key_span.clone())
+                })
+                .map(|diagnostic| Arc::as_ptr(diagnostic) as usize)
+                .collect();
+            let selected: Vec<usize> = (unknown.iter())
+                .filter(|diagnostic| {
+                    (diagnostic.message == message
+                        || pietto_semantic::semantic::expressions::without_near_name_hint(
+                            diagnostic,
+                        )
+                        .is_some_and(|bare| bare.as_str() == Some(message.as_str())))
+                        && _within(ast, &diagnostic.location, name.span.clone())
+                })
+                .map(|diagnostic| Arc::as_ptr(diagnostic) as usize)
+                .collect();
+            // An added item, as the copy of a key that a check reads, has the place of the key: one
+            // error stays there.
+            let kept = own.iter().find(|key| !selected.contains(key));
+            if let Some(kept) = kept.or(own.first()) {
+                found.extend(selected.into_iter().filter(|item| item != kept));
             }
         }
     }

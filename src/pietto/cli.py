@@ -51,7 +51,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         _end_stdout_lines_with_lf()
         exit_code = _main(argv)
-        _flush_stdout()
     except UnicodeEncodeError:
         _print_output_encoding_error()
         exit_code = _EXIT_USAGE_ERROR
@@ -105,13 +104,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 if note is None:
                     raise
                 raise _StdoutWriteError(note) from error.__cause__
-    if isinstance(end, _native._EmissionSession):
-        return _serve_compiles(end)
     if end is None:
-        return _serve_lsp()
-    if isinstance(end, str):
+        return _serve_lsp()  # Its output needs no flush, and may be closed.
+    if isinstance(end, _native._EmissionSession):
+        end = _serve_compiles(end)
+    elif isinstance(end, str):
         _write_stderr(f"{end}\n")
-        return _EXIT_USAGE_ERROR
+        end = _EXIT_USAGE_ERROR
+    _flush_stdout()
     return end
 
 
@@ -135,8 +135,26 @@ def _serve_compiles(session: _native._EmissionSession) -> int:
 
 
 def _serve_lsp() -> int:
+    """Serve one editor session; a closed output ends it with status 1.
+
+    The server flushes each frame. What is still buffered at the end is a frame
+    that the output refused. It must not fail again when the process exits, and
+    it tells a closed output from one that fails otherwise, such as a full disk.
+    """
+
+    if sys.stdin is None or sys.stdout is None:
+        closed = "input" if sys.stdin is None else "output"
+        _write_stderr(f"pietto: error: standard {closed} is closed\n")
+        return 1
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
-    return _native.serve_lsp(stdout, _package_version(), stdin, _read_stdin)
+    code = _native.serve_lsp(stdout, _package_version(), stdin, _read_stdin)
+    try:
+        stdout.flush()
+    except (OSError, ValueError) as error:
+        if isinstance(error, OSError) and not _reader_closed(error):
+            raise _StdoutWriteError from error
+        _discard(sys.stdout)
+    return code
 
 
 def _read_stdin(

@@ -81,9 +81,9 @@ pub struct QueryTotals {
     pub reads: Vec<TotalRead>,
     /// Errors of the original scope. The rewritten relations still need checking.
     pub errors: Vec<Arc<Diagnostic>>,
-    /// The place of each name of which another stands in the relations, and of that one: two reads of
-    /// one value have one column.
-    pub shared: Vec<(Place, Place)>,
+    /// The place of each name of which another stands in the relations, and that one: two reads of one
+    /// value have one column.
+    pub shared: Vec<(Place, Span)>,
 }
 
 impl QueryTotals {
@@ -177,7 +177,7 @@ struct Below {
     names: BTreeSet<String>,
     /// The value of each column, by its relation and its shape.
     values: HashMap<(usize, String), Expr>,
-    shared: Vec<(Place, Place)>,
+    shared: Vec<(Place, Span)>,
 }
 
 /// Which relation gives all that a value reads.
@@ -364,7 +364,7 @@ struct Relations {
 /// The averages to keep exact and the rounds whose operands must round
 /// separately, including rounds inside a total or a model member.
 #[derive(Default)]
-pub(super) struct Rounds {
+pub(crate) struct Rounds {
     means: HashSet<Expr>,
     separate: HashSet<Span>,
     results: HashMap<Span, DecimalType>,
@@ -823,14 +823,43 @@ impl Writer<'_> {
         self.read_measures(ast, relation, value);
         let key = self.key(ast, value);
         let below = &mut *self.below.borrow_mut();
+        let place = |leaf: Expr| {
+            let at = span(ast, leaf.raw());
+            (at.line, at.column)
+        };
+        // Where a key computes what the author wrote, its name stands there. That place, and those of the
+        // names that went with it, need what the `let` of the key reads, itself or through others.
+        let let_of = |name: &Expr| match name {
+            Expr::NameExpr(id) => self.query.lets.get(&ast.get(*id).name).copied(),
+            _ => None,
+        };
+        let (keys, kept): (Vec<Expr>, Vec<Expr>) =
+            names_in(ast, value).partition(|name| let_of(name).is_some());
+        let kept: HashSet<Place> = kept.into_iter().map(place).collect();
+        let authored = names_in(ast, read).filter(|name| let_of(name).is_none());
+        let gone: BTreeSet<Place> = (authored.map(place))
+            .filter(|name| !kept.contains(name))
+            .collect();
+        for bound in keys {
+            let mut places = gone.clone();
+            places.insert(place(bound));
+            let (mut pending, mut seen) = (vec![bound], HashSet::new());
+            while let Some(name) = pending.pop() {
+                match let_of(&name) {
+                    Some(text) if seen.insert(text) => pending.extend(names_in(ast, text)),
+                    Some(_) => {}
+                    None => {
+                        let held = span(ast, name.raw());
+                        (below.shared).extend(places.iter().map(|name| (*name, held.clone())));
+                    }
+                }
+            }
+        }
         if let Some(held) = below.values.get(&(relation, key.clone())) {
-            let place = |leaf: Expr| {
-                let at = span(ast, leaf.raw());
-                (at.line, at.column)
-            };
             let pairs = names_in(ast, value).zip(names_in(ast, *held));
-            let pairs = pairs.map(|(name, held)| (place(name), place(held)));
-            (below.shared).extend(pairs.filter(|(name, held)| name != held));
+            let pairs = pairs.filter(|(name, held)| place(*name) != place(*held));
+            let pairs = pairs.map(|(name, held)| (place(name), span(ast, held.raw()).clone()));
+            below.shared.extend(pairs);
         } else {
             below.values.insert((relation, key.clone()), value);
         }
@@ -841,7 +870,8 @@ impl Writer<'_> {
             },
             _ => &mut below.groups,
         };
-        let mut column = stage.column(ast, value, key, read, wanted, &below.names);
+        let taken = self.query.taken(ast, value, &below.names);
+        let mut column = stage.column(ast, value, key, read, wanted, &taken);
         // A project checks a private aggregate's result where it reads
         // the column. An argument around that aggregate inside total(...)
         // has no written call left at this read.
@@ -1022,6 +1052,27 @@ impl Query<'_> {
         (typed.at(places, mode).ok()?.digits != result).then_some(result)
     }
 
+    /// Notes how the query over the relations reads what the `round` `value` of `clause` takes: the sum
+    /// and the count of its one average keep the exact value. Of several fractions each rounds first.
+    pub(crate) fn note_round(
+        &self,
+        ast: &mut Ast,
+        value: Expr,
+        clause: Clause,
+        names: &TotalNames,
+        rounds: &mut Rounds,
+    ) {
+        match self.round_core(ast, value, names, rounds, clause) {
+            Some(Core::Average(input)) => {
+                rounds.means.insert(input);
+            }
+            Some(Core::Value(_)) => {
+                rounds.separate.insert(span(ast, value.raw()).clone());
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn protect(
         &self,
         ast: &mut Ast,
@@ -1052,7 +1103,7 @@ impl TotalNames {
 }
 
 impl Rounds {
-    pub(super) fn mean(&self, ast: &Ast, value: Expr) -> Option<Expr> {
+    pub(crate) fn mean(&self, ast: &Ast, value: Expr) -> Option<Expr> {
         let Expr::CallExpr(id) = value else {
             return None;
         };
@@ -1123,12 +1174,17 @@ impl Query<'_> {
         let other = self.copied(ast, input)?;
         let sum = written(ast, "sum", vec![input], &place);
         let count = written(ast, "count", vec![other], &place);
+        // Both read the rows of the average, each once.
+        let own = call_key(&at);
+        let parts = [sum, count].map(|part| (own, call_key(span(ast, part.raw()))));
+        self.rules.copies.borrow_mut().extend(parts);
         let left = column(ast, sum)?;
         let number = column(ast, count)?;
         Ok(self.average(ast, left, number, &at))
     }
 
-    fn average(&self, ast: &mut Ast, left: Expr, number: Expr, at: &Span) -> Expr {
+    /// The average of `number` values that add up to `left`, None where there are none.
+    pub(crate) fn average(&self, ast: &mut Ast, left: Expr, number: Expr, at: &Span) -> Expr {
         let place = || self.place(at);
         let zero = Expr::LiteralExpr(ast.push(LiteralExpr {
             span: place(),
@@ -1283,13 +1339,16 @@ impl Writer<'_> {
                         };
                     }
                     let written = self.query.resolved(ast, value, clause)?;
+                    let key = matches!(written, Expr::NameExpr(id)
+                        if self.query.keys.contains(&ast.get(id).name));
                     match self.home(ast, written)? {
                         // An output that it names reads a total.
                         Home::Total(_) | Home::Above => {
                             Some(self.lowered(ast, written, Clause::Select)?.raw())
                         }
                         Home::Constant => Some(written.raw()),
-                        Home::Groups if keep => {
+                        // A key is one column, whose read keeps the names that the author wrote.
+                        Home::Groups if keep && !key => {
                             Some(self.scalar(ast, home, written, &mut rounds, clause)?.raw())
                         }
                         Home::Groups => {
@@ -1313,7 +1372,7 @@ impl Writer<'_> {
 }
 
 impl Query<'_> {
-    pub(super) fn boundaries(
+    pub(crate) fn boundaries(
         &self,
         ast: &mut Ast,
         lowered: NodeId,
@@ -1808,12 +1867,11 @@ impl Writer<'_> {
         let mut names: HashSet<String> = HashSet::new();
         while let Some(root) = read.pop() {
             for node in _tree_nodes(ast, root) {
-                let name = match ast.node(node) {
-                    Node::NameExpr(node) => &node.name,
-                    // A `let` of a whole row, or of the list of one.
-                    Node::DottedNameExpr(node) => &node.parts[0],
-                    _ => continue,
+                // Before a dot stands an input or a path, also where a `let` has its name.
+                let Some(id) = ast.cast::<NameExpr>(node) else {
+                    continue;
                 };
+                let name = &ast.get(id).name;
                 if names.insert(name.clone())
                     && let Some(value) = self.query.lets.get(name)
                 {

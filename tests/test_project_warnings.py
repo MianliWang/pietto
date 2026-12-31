@@ -232,6 +232,10 @@ def test_a_relationship_call_is_read_as_its_body(place: str) -> None:
         )
 
     assert called(f"{_LINKED} and {_NAMED}", "") == ["PIE-S2384"]
+    query = f"relationship Same(o: Order, c: Customer):\n    {_LINKED} and {_NAMED}\n\nquery q:\n"
+    text = _SOURCES + query + place.format("Same(o, customers)")
+    for found in (diagnostics(text), project_diagnostics(text)):
+        assert "when `o.note` is None" in found[0].message
     assert called(_LINKED, f" and {_NAMED}") == ["PIE-S2384"]
     assert called(f"{_LINKED} and {_NOTED}", f" and {_NAMED}") == []
     assert called(f"{_LINKED} and {_NAMED}", f" and {_NOTED}") == []
@@ -920,6 +924,22 @@ def test_a_legacy_flat_project_warns_as_a_file_but_for_the_count_of_a_bool(
         *result.codes,
         "PIE-S2388",
     ]
+
+
+def test_a_legacy_flat_project_computes_with_aggregates_and_none(
+    tmp_path: Path,
+) -> None:
+    source = _SOURCES + (
+        "query none:\n    from orders\n    select v = None, n = count()\n\n"
+        "query larger:\n    from orders\n    group by customer_id\n"
+        "    select customer_id, v = max(count(), 3), w = min(sum(n), max(n))\n"
+    )
+    config = 'schema_version = 1\n\n[sources]\ninclude = ["*.pietto"]\n'
+    root = project(tmp_path, {"main.pietto": source}, config)
+    result = run("check", "--project", root, "--format", "json")
+
+    codes = [item.code for item in diagnostics(source)]
+    assert (result.code, result.codes) == (0, codes)
 
 
 _UNAVAILABLE = (

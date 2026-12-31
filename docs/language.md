@@ -52,11 +52,12 @@ mode with `--check-mode loose`, `checked`, or `strict`; the default is
 shape (PIE-S2303) and a computed projection without an alias (PIE-S2304).
 `loose` omits them, `checked` reports them as warnings, and `strict` reports
 them as errors. Project commands reject `--check-mode`. Choose the target with
-`--dialect`. Single-file `emit-sql` accepts PostgreSQL, MySQL and
-[SQLite](#sqlite-single-files). Project `emit-sql` also accepts
+`--dialect`. Single-file `emit-sql` accepts PostgreSQL, MySQL,
+[SQLite](#sqlite-single-files) and four
+[offline warehouses](spec/warehouse-sql-v1.md). Project `emit-sql` also accepts
 [DuckDB](spec/duckdb-arrow-route-v1.md#admission). The separate
-[`emit-change` command](#change-blocks) accepts all four targets in either
-mode.
+[`emit-change` command](#change-blocks) accepts PostgreSQL, MySQL, DuckDB and
+SQLite in either mode.
 
 A file has no header. The older header lines `pietto <number>`,
 `mode <mode>`, `dialect <name>` and `encoding <name>`, which warned with
@@ -139,11 +140,14 @@ PIE-P1000. LF, CRLF and lone CR follow the position rules above.
 
 Declaration and clause words such as `type`, `source`, `select` and `is` can be
 field, output, parameter and scalar-binding names where the grammar permits a
-name. `any` and `for` are contextual: `any(value)` remains an ordinary function
-call, and `def any(...)` and fields named `for` are not banned. Only the exact
-`any(predicate for row in relation)` form introduces an existence binder.
-`None`, `True`, `False`, Boolean operators and `window` are reserved in their
-expression roles. String contents and comments are never rewritten as keywords.
+name. `any` and `for` are contextual: a field, an output or a parameter can have
+either name. A call `any(value)` is PIE-S2103 and a `def any` PIE-S2398, since
+`any` is a built-in name. Only the exact `any(predicate for row in relation)`
+form introduces an existence binder.
+<a id="reserved-words"></a>`None`, `True`, `False` and the words `and`,
+`between`, `false`, `like`, `not`, `null`, `nullable`, `or`, `true` and
+`window` are never names. String contents and comments are never rewritten as
+keywords.
 The words of the retired header lines, `pietto`, `mode`, `dialect`,
 `encoding`, `loose`, `checked` and `strict`, are no keywords: each is an
 ordinary name, also where only a name may stand, as a declaration's.
@@ -280,8 +284,9 @@ pietto migrate old.pietto > migrated.pietto && pietto check migrated.pietto
 `migrate` reads its input without changing it and writes one complete UTF-8
 source to stdout only after the result passes the modern parser. It preserves
 untouched comments, strings, line endings and a leading BOM. It emits diagnostics
-and no partial source when migration needs a decision. It does not validate SQL
-backend capability or access a database.
+and no partial source when migration needs a decision. For a source that does not
+parse it prints the syntax errors of the reader, old or modern, that gets further
+in it. It does not validate SQL backend capability or access a database.
 
 `semi join name on predicate` and `anti join name on predicate` become
 `where any(predicate for name in name)` and `where not any(...)` in place: the
@@ -450,9 +455,10 @@ parsing a form is not a promise that every combination emits. Single-file
 [single-file JOIN limits](#single-file-joins). Single-file
 `explain` describes [the inputs of each written JOIN](spec/semantic-metadata-artifact-v1.md#joined-relations),
 including two bindings of the same table, the condition's field reads and
-which inputs may gain NULLs. A JOIN introduced by a model path or a query with
-[subtotals](#subtotals-and-totals) still gives PIE-I1000 at stage `ir`.
-Single-file `check` and PostgreSQL emission also accept
+which inputs may gain NULLs. A JOIN introduced by a model path, and a query with
+[`total(...)`](#totals-and-shares) or [subtotals](#subtotals-and-totals), still
+give PIE-I1000 at stage `ir`.
+Single-file `check`, and `emit-sql` for PostgreSQL, MySQL and SQLite, also accept
 [typed VALUES and local relations](#typed-values-and-local-relations-in-a-single-file).
 
 Single-file SQL emits each table and query as its own statement. A statement
@@ -523,9 +529,10 @@ visible columns or their aliases and LIMIT applies last. A hidden column
 or a computed ORDER key gives PIE-S2340 at that expression. An alias
 that makes the key ambiguous still gives PIE-S2102.
 
-This form excludes JOIN, LET, grouping, windows, QUALIFY, SATISFYING,
+This form excludes JOIN, LET, grouping, windows, QUALIFY, HAVING,
 computed projections and reads of another table or query of the file.
-Other single-file DISTINCT forms remain PIE-S2334.
+Other single-file DISTINCT forms remain PIE-S2334, whose text names the project that
+takes them.
 A LEGACY_FLAT project keeps PIE-S2334 for
 every DISTINCT. Other project-only forms open to single files one at a
 time, each by its own decision.
@@ -574,8 +581,14 @@ emission both refuse a RANGE frame with an offset whose `order by` is not one
 its body, that is not an equality (`==` or `same_value`) between an `Int`
 field of the target and one of an earlier input (such as `a.id == b.id and b.kind == "x"`,
 `a.id < b.id`, `True` or an `or`); and a FULL JOIN after a `where any(...)`
-or `where not any(...)` that no RIGHT JOIN takes into its `on`. In a relation
-whose FROM does not end at a `mysql.table` source, `check` also warns for an
+or `where not any(...)` that no RIGHT JOIN takes into its `on`. On a
+[warehouse](spec/warehouse-sql-v1.md) a FULL JOIN takes `==` between fields
+of any type. Except on Redshift it also takes other tests beside one such
+`==`. `check` warns by that rule. The table at the end of its FROM tells
+`check` which dialect a relation is for. Where a FROM ends at literal rows,
+the first table that a JOIN reads tells it. A relation of literal rows alone
+is for any dialect, so its FULL JOIN gets a warning only where all of them
+refuse it. In a relation that is not for MySQL, `check` also warns for an
 untyped all-None output read by another relation or by the relation's own
 QUALIFY (through a derived table, which PostgreSQL types as text), an
 operator whose
@@ -586,8 +599,11 @@ read, a `Float(...)` or `Text(...)` of a value not known to be `Int` (other
 than one that reads a field of unknown type, such as `Text(x + 1)` over a
 source without a shape), a `count` of a field typed by a shape, a
 `substr` index or `ntile`, `lag`, `lead` or `nth_value` integer literal
-outside PostgreSQL's 32-bit range, and a CTE that would hide a table, named
-without a schema, that the same statement reads. A SQLite file emits an all-None
+outside PostgreSQL's 32-bit range, and a CTE that would hide a `postgres.table`
+source, named without a schema, that the same statement reads. A SQLite file
+takes such integers, and a value that is always `None` beside others in
+`coalesce`, `nullif`, `in` or the branches of a conditional, without a warning.
+It emits an all-None
 output, and `check` warns there only where the SQL of another relation uses that
 column (a local relation has no SQL of its own, and that of its reader leaves out
 what nothing reads), or its own QUALIFY other than as a condition, in `is None` or
@@ -696,7 +712,7 @@ or PIE-B1005 for the windows of one SELECT.
 | 64 SELECTs inside one another | MySQL | The statement's own SELECT and one more for each relation that is read through another, as well as for each subquery |
 | 127 windows in one SELECT | MySQL | Inline windows and the named windows that the SQL defines: one for each `let` that calls name, and one for all calls that write an equal window out |
 | 30,000 SELECTs | MySQL | The SELECTs of a relation once for each read of it, with each JOIN as ten |
-| 1,024 repeated reads | MySQL | Each read of a relation but the first, with those inside the relation again: MySQL 8.4.13 parses it for each, and answers more with error 4169 |
+| 1,024 repeated reads | MySQL | Each read of a relation but the first, with those inside the relation again: MySQL 8.4.13 parses it for each, and answers more with error 4169. A recursive walk over tables also reads itself, which counts each time |
 
 A source that is a view adds its own SELECT to those inside one another, and so
 does each view that it reads. Pietto cannot see them, so MySQL refuses a
@@ -735,7 +751,9 @@ A step with GROUP BY, an aggregate, DISTINCT, a window or LIMIT stays apart,
 and its columns count as one node each in what reads them. A filter on such a
 column still goes below the step, except below a LIMIT or where it tests an
 aggregate. It goes below a window only where it tests a key of the PARTITION BY
-of every window of the step. It goes into each operand of a set operation, so
+of every window of the step. On PostgreSQL a test of [a `Text` key in a
+project](#postgresql-text-indexes) can stay above the step, and so can one in [the `qualify` of a
+single file](#qualify). A filter goes into each operand of a set operation, so
 it counts once for each, but on PostgreSQL not into an `except`, and in a MySQL project
 only into a `union` or a set of [rows with a Float](#mysql-float-sets), where a
 filter on the Float itself stays above. On the nullable side `t` of an outer join it stops at the
@@ -756,6 +774,19 @@ tested](#decimal-results). PostgreSQL also
 keeps a relation apart that the statement reads more than once. MySQL writes it
 again for each read, so its SELECTs double where each step joins the one before
 to itself, or reads it in a FULL JOIN, whose SQL holds both inputs twice.
+
+<a id="postgresql-two-reads"></a>PostgreSQL stores all rows of a relation that a statement
+reads more than once, and no index serves the reads. That saves time where the relation groups
+rows or has windows, and the statement needs most of its rows. Where the statement needs few, write
+the relation a second time under another name. For one of 1,000,000 orders and the order that it
+refers to, two reads of a query `paid` took 240 to 370 ms, and 0.3 ms at most with a second query
+`paid_too`. One order beside the totals of two customers took 260 to 490 ms, and 1 ms at most with a
+second query for the totals. Groups and windows need a test of their key in each copy for that, such
+as `customer_id == 77` or one that [rule K](#computes-only-what-the-result-needs) adds. Where the
+relation only filters, selects or renames, reading its source twice helps as much.
+
+Keep the one relation over a [view that may choose its rows](execution.md#postgresql-views), such as
+one with a `LIMIT`: two reads of that view can give different rows.
 
 The repeated reads limit a chain whose tables each read the one before twice, by a JOIN
 with itself, an `any(...)` or `not any(...)` over it, or a `union` with a query over it. It can
@@ -852,12 +883,11 @@ only `id`. The server can skip computing `k` in that case. If the query reads
 the [integer division](#int-division) with a zero `amount` fails. If zero
 should give `None`, write `k = 7 / amount if amount != 0 else None`.
 
-When a query such as `count()` needs only the rows, Pietto keeps one column,
-choosing one that is never `None` if available. On MySQL
-such a column also stays where a `full join` reads a computed value of the relation, and where
-another outer JOIN reads one that does not become `None` by itself in a row that the JOIN
-misses, such as a `coalesce`, or that Pietto's own check can fail, such as a division: the
-column tells these rows.
+When a query such as `count()` needs only the rows, Pietto keeps one column. On MySQL
+a column that tells the rows that an outer JOIN misses also stays where a `full join` reads a
+computed value of the relation, and where another outer JOIN reads one that does not become
+`None` by itself in such a row, such as a `coalesce`, or that Pietto's own check can fail, such
+as a division.
 
 A table, query or `let` relation that only left-out columns read is not in the SQL
 either. The parts of a collected list go together: where only `len(items)` is read, the
@@ -1033,8 +1063,10 @@ table named `__pietto_apart` without its schema. A set operation that
     [names `C`](#text-collation) at the `Text` literal of a function or a conditional, such
     as `coalesce` or `nullif`. So a test with one, such as `r.k == coalesce(u.k, "x")`,
     counts there where the contract declares `C` for each `Text` column of the statement's
-    sources. With another collation the chain is stored. A list such as `r.k in (u.k, "x")`
-    counts under every collation.
+    sources. Give `r.k` [an index in byte order](#postgresql-text-indexes) then. Another index
+    does not serve the test, not even in a database whose locale is C: 1,000 rows of `u` beside
+    100,000 of the chain took 7 seconds, and 0.006 with one in byte order. With another collation
+    the chain is stored. A list such as `r.k in (u.k, "x")` counts under every collation.
   - No index serves a column that the chain computes, also by an aggregate or a cast, as
     a project reads a `char(n)`, nor one below a `limit` or a window function that does
     not partition by it. There the chain is stored too: below a `limit` or a window that
@@ -1267,6 +1299,16 @@ other statements keep the plain SQL:
   `CASE WHEN a > 1 THEN begun ELSE ended END` for a value that is never NULL and
   `x IS NULL` for a constant, also where the JOIN found no row: `not (r.v > "2021-01-01")`
   would keep such rows. Both forms give the same value and cost no index.
+- **`(x <=> NULL)`** for the same two tests, in the outputs of the tables that a single file's
+  statement reads, where one of these outputs has an `any(...)` and reads its row in such tests
+  alone, as `urgent = due is None or any(h.id == 1 for h in holidays)` does. MySQL stores such a
+  table, but over a `NOT NULL` column it would merge it: `urgent is None` was false where a
+  `left join` found no row, and `grouping(a)` over `rollup(a, b)`, with `a = tasks.parent + 1` and
+  `b = states.parent + 1`, where `states` is the table, failed with error 3602. A statement without
+  a JOIN, groups, a `count_distinct` or a value that can fail keeps `x IS NULL`, so that MySQL can
+  merge the table and use its indexes. A `min` or `max` there
+  [reads `COALESCE(x)`](#mysqls-min-and-max-without-group-by) where it does over any table that MySQL
+  merges.
 - **`(x <=> NULL)`** for the same two tests, in both modes, of a column that is a key of the
   groups, windows or `distinct` of its relation, or, in a project, an output of its `union`, and
   that MySQL can fail to compute, such as `quantity * 1000` or `hours(n)`; also where that relation
@@ -1274,13 +1316,23 @@ other statements keep the plain SQL:
   that computes with their keys, such as `coalesce(amount / quantity, 2)`, and of a column that a
   FULL JOIN reads, whose SQL is a UNION ALL of two SELECTs. Where a window reads the groups,
   the same test stands in the GROUP BY and in the window, including a named window.
-  This holds in a statement with an outer JOIN, and in a project also in one with a `union`.
+  This holds in a statement with an outer JOIN, and in a project also in one with a `union`, or
+  with an `intersect` or `except` of a `Float`, whose SQL is the groups of a UNION ALL.
   Where another condition, such as `x > 0`, makes the JOIN an inner one, or another SELECT
   of the union can give None, MySQL moves the test into that
   relation, takes `x IS NULL` for a constant there and computes `x` while it plans, over the
   last row that it read from the table: the statement could end with error 1690 for a row that
   a filter removes, from its second run on, or for a zero divisor that no row has. A file's
   `union` of such values ends in a LIMIT, into which MySQL moves no condition, and keeps `x IS NULL`.
+- **`(x <=> NULL)`** for the same two tests, in both modes, of a `Date`, a `Timestamp` or an
+  `Instant` that a set operation gives, in a condition that each row has to pass. Where
+  the column is `NOT NULL` in each table, MySQL moves the test into the operands as
+  `x = '0000-00-00'` and then refuses that date with error 1525, under the default `sql_mode`.
+  In a project it moves none into an `intersect` or `except` without a `Float`, which ends in a LIMIT.
+- **`(LENGTH(x) <=> NULL)`** in both modes for each of these tests of a `Text` or an `enum` `x`. A text such
+  as `concat(name, Text(id))` or `coalesce(nick, name)`, also one that a view of the database
+  computes, can [join two collations](#text-collation), and MySQL then refuses `x <=> NULL` with
+  error 1267. It finds no row by an index with either form in such an output.
 - **`CASE WHEN id = id THEN value ELSE NULL END`** in such an output, where a computed `Date` or
   `Timestamp` can have a value although the fields of its row are all `None`, but is no
   constant: `coalesce(day, cutoff)`, or a conditional such as `(cutoff if state != 9 else shipped)`.
@@ -1446,7 +1498,9 @@ A bare name equal to a constant reads it anywhere a value is read: WHERE,
 lets, SELECT items, `def` bodies, `any(...)` predicates, JOIN conditions,
 `limit`, function arguments. A source's connector is not such a place: what
 a source reads is part of its identity, so `postgres.table(name)` with a
-constant `name` is PIE-S2391. Each read is the constant's literal at the
+constant `name` is PIE-S2391. Nor is the test of a generator over `group`, such as
+`sum(o.id for o in group if o.amount > LEAST)`, which is PIE-S2334: write
+`sum(id if amount > LEAST else 0)`, or the value itself. Each read is the constant's literal at the
 read, typed as declared: a `Date` constant is a `Date` (so `year(cutoff)` and
 `date_of(at) == cutoff` work, and comparing it with a Text field is a type
 error), and single-file PostgreSQL and MySQL SQL write it as
@@ -1619,15 +1673,15 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 
 | Feature | PostgreSQL single file | MySQL single file | PostgreSQL project | MySQL project |
 | --- | --- | --- | --- | --- |
-| `concat(a, b)` ([Expressions](#expressions)) | `(a \|\| b)` | `CONCAT(a, b)` | emitted; refused for only `None` (PIE-B1003) or a binding-width `Text` (PIE-B1004) | emitted for a common text profile and a known result width up to 16,777,216 characters |
+| `concat(a, b)` ([Expressions](#expressions)) | `(a \|\| b)` | `CONCAT(a, b)` | emitted; refused for only `None` (PIE-B1003) | emitted for a common text profile and a known result width up to 16,777,216 characters |
 | `same_value(a, b)` ([Expressions](#expressions)) | `(a IS NOT DISTINCT FROM b)` | `(a <=> b)` | select items, WHERE, `let` and `qualify`, also after a JOIN; and a JOIN `on`, where a comparison of the two inputs is written with `=` ([Expressions](#expressions)); `Float` where `==` is | as PostgreSQL, always `<=>`, but for one [beside the equality of its operands](#mysql-relations-of-an-in-or-a-not-in); two `Float` operands may be [compared as sums with zero](#mysql-float-equality) |
-| `stddev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` | `Float` (`STDDEV_SAMP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `STDDEV_SAMP` as the only select item of a global aggregate over one direct nullable `Float` field of one source with no `let`, other clause or header parameter |
-| `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | refused: `Int` PIE-B1003, `Float` PIE-B1004, except `VAR_SAMP`, `VAR_POP`, `STDDEV_POP` in the shape of `stddev` |
+| `stddev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` | `Float` (`STDDEV_SAMP`); `Int` refused (PIE-B1000) | `Int` and `Float` | `Float`, as the file; `Int` refused (PIE-B1003) |
+| `variance(x)`, `pvariance(x)`, `pstdev(x)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`VAR_SAMP`, `VAR_POP`, `SQRT` of `VAR_POP`) | `Float` (`VAR_SAMP`, `VAR_POP`, `STDDEV_POP`); `Int` refused (PIE-B1000) | `Int` and `Float` | `Float`, as the file; `Int` refused (PIE-B1003) |
 | `median(x)`, `quantile(x, q)` ([Aggregates](#aggregates-and-grouping)) | `Int` and `Float` (`PERCENTILE_CONT ... WITHIN GROUP`); an exact `Decimal` from two elements of an `ARRAY_AGG` | `Int`, `Float` and an exact `Decimal`, from two rows of a derived table that ranks the values | as the file, and a `Float` as a `Decimal` | as the file; a value that reads a bind-safe `?`, a header parameter or another relation is refused (PIE-B1003) |
 | `first(x, order by k, id)`, `last(...)` ([Aggregates](#aggregates-and-grouping)) | `(ARRAY_AGG(x ORDER BY k ASC, id ASC))[1]`; `last` flips every direction and the place of `None` | refused (PIE-B1000) | as a file; the value keeps its carrier; a key orders as a relation ORDER BY key (R19), else PIE-B1003 `first_last_order_key_not_admitted` | `MAX(CASE WHEN <rank> = 1 THEN x END)` over a `ROW_NUMBER()` derived table, only in the qualified forms that [Aggregates](#aggregates-and-grouping) lists; otherwise refused (PIE-B1003 `first_last_not_admitted`) |
 | `sum(1 for o in group if t)`, `sum(o.f for o in group if t)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(CASE WHEN t THEN 1 END)`; `COALESCE(CAST(SUM(CASE WHEN t THEN CAST(f AS pg_catalog.int8) END) AS pg_catalog.int8), 0)` | count `COUNT(CASE WHEN t THEN 1 END)`; sum refused (PIE-B1000) | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), over JOIN rows too | the same count for a field-reading Boolean test. The sum is [checked](#mysql-project-sumint-forms) |
 | `any(t for o in group)`, `all(t for o in group)` ([Aggregates](#aggregates-and-grouping)) | `(COUNT(CASE WHEN t THEN 1 END) > 0)`; `(COUNT(CASE WHEN t THEN NULL ELSE 1 END) = 0)` | as PostgreSQL, an integer 0/1 | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project); no JOIN inputs | as single-file MySQL for a Boolean test that reads a field |
-| `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `Instant`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `Instant`, `UUID` as their comparison and conditional are; `Bool` refused (PIE-B1003) | as PostgreSQL project |
+| `max(a, b)`, `min(a, b)` ([Expressions](#expressions)) | `CASE WHEN` of `<`/`>` and `IS NOT NULL`; `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `Instant`, `UUID`, `Bool` | as PostgreSQL; a `Bool` result arrives as an integer 0, 1 or NULL, as every computed `Bool` does on MySQL | `Int`, `Decimal`, `Float`, `Text`, `Date`, `Timestamp`, `Instant`, `UUID`, `Bool` as their comparison and conditional are | as PostgreSQL project |
 | `lpad(s, width, fill)` ([Expressions](#expressions)) | `CASE WHEN length(s) >= width THEN s ELSE lpad(...) END`; a literal width outside the signed 32-bit range refused (PIE-S2385 at check) | `CASE WHEN CHAR_LENGTH(s) >= width THEN s ELSE LPAD(...) END`; a result past the server's packet fails | emitted for a width with a proven bound; one that can leave the signed 32-bit range, or a computed one beside a header parameter, has a guard, and a result above 268,435,454 characters fails with `lpad_result_limit_exceeded`; refused for a width with no value in that range (PIE-B1002) and for one without a bound (PIE-B1004) | emitted for a width proven in the signed 32-bit range; a result past the server's packet fails with `lpad_result_limit_exceeded`; refused for another width (PIE-B1002) and for one without a bound (PIE-B1004) |
 | `add_months(d, n)` ([Expressions](#expressions)) | `d + make_interval(years => 8000, months => n)` in a guard, less 8000 years | `DATE_ADD(d, INTERVAL n MONTH)`, `d` in a guard | emitted; a `None` argument refused (PIE-B1003) | as single-file MySQL for a Date and an integer month offset |
 | `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `second`, `microsecond`, `months_between`, `add_months` of a `Timestamp`, `date_trunc` units `quarter`, `week` and `second` ([Expressions](#expressions)) | `EXTRACT`, `make_interval` and `date_trunc`; the last two fail where the result leaves the civil range | `QUARTER` and MySQL's other parts, and `DATE_ADD` of a `TIMESTAMPDIFF`; an `add_months` and a week fail as on PostgreSQL | as single-file PostgreSQL | as single-file MySQL, each part cast to `SIGNED` |
@@ -1641,7 +1695,7 @@ and [DuckDB projects](spec/duckdb-arrow-route-v1.md#admission).
 | JOIN aggregates without fan-out ([Aggregates](#aggregates-and-grouping)) | accepted | accepted | accepted | accepted, an `Int` total [checked](#mysql-project-sumint-forms) |
 | Top-level constants and `--set` ([Top-level constants](#top-level-constants)) | literals; `DATE '...'`, `TIMESTAMP '...'` | as PostgreSQL; a `Timestamp` always with six fractional digits, a `DATETIME(6)` | literals; `CAST('...' AS pg_catalog.date)`, `CAST('...' AS pg_catalog.timestamp)` ([Constants in projects](#constants-in-projects)) | literals; `CAST('...' AS DATE)`, `CAST('...' AS DATETIME(6))` |
 | Project aggregate arguments ([Aggregates](#aggregates-and-grouping)): `count`/`count_distinct` of `Text`, `Bool`, `Float`, `Decimal`; `min`/`max` of `Float`, `Decimal`; `sum`/`avg` of `Float`; a row expression argument (`sum(qty * 2)`); a [conditional](#conditionals-inside-aggregates) | emitted (unchanged) | emitted (unchanged) | emitted, also an argument holding a scalar call over JOIN rows (`count(lower(r.label))`); `sum` of a `Decimal` is an exact `Decimal` of 19 more digits, at most 38 or its own, and its `avg` is [exact](#decimal-averages) | as PostgreSQL for a single finite DOUBLE in `count_distinct` and for signed integer arithmetic such as `sum(qty * 2)`. Float `sum` and `avg` of a column are [Float totals](#float-totals). `sum` and `avg` of a `Decimal` have PostgreSQL's types, for at most 46 digits. An `Int` total is [checked](#mysql-project-sumint-forms) |
-| `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | `COUNT(DISTINCT a, b)` on direct signed `Int`, `Bool` and binary-collated NO PAD `Text` fields |
+| `count_distinct(a, b, ...)` ([Aggregates](#aggregates-and-grouping)) | `COUNT(DISTINCT CASE WHEN a IS NOT NULL AND b IS NOT NULL THEN ROW(a, b) END)` | `COUNT(DISTINCT a, b)` | as PostgreSQL single file, `schema_version = 2` (PIE-S2334 in a `schema_version = 1` project), also over JOIN rows | `COUNT(DISTINCT a, b)` on direct signed `Int`, `Bool` and `Text` fields, the last of `VARCHAR` or `CHAR` columns |
 | `len(c.xs)`, `sum(o.f for o in c.xs ...)`, `any(t for o in c.xs)` ([Nested relations](#nested-relations-collect-and-unnest)) | `sum` and `any` refused at check (PIE-S2334; a single file collects no list); `len(c.xs)` has no list to read (PIE-S2102 for an unknown field, or only the Collect's own refusals) | as PostgreSQL | the count column; `sum` and `any` a scalar subquery over `pg_catalog.unnest` of the list's arrays | refused (PIE-B1003 `collect_not_admitted`); DuckDB projects write `len`, `list_sum` and `list_bool_or` over the list |
 | `min(x)`, `max(x)` of a `Timestamp`, `Instant` or `Date` ([Aggregates](#aggregates-and-grouping)) | emitted (unchanged) | emitted (unchanged) | emitted (unchanged) | `MIN(x)` and `MAX(x)` keep `DATETIME(6)` or `DATE` in groups and windows. An empty input or frame gives NULL |
 | `asof left join`, `asof inner join` ([Backward asof JOIN](#backward-asof-join)) | emitted | emitted, except in a relation with a FULL JOIN (PIE-B1000) outside seven qualified files ([0.1.12](release-notes-archive.md#an-asof-join-beside-a-full-join-in-seven-mysql-single-files)) | emitted in a table or query without a relation `let NAME:` block whose FROM is not a table function, elsewhere refused (PIE-S2336); a `let NAME:` block as the joined input is PIE-S2386 in a project; an aggregate of earlier fields after it, as in a single file | as PostgreSQL |
@@ -1755,7 +1809,7 @@ An INNER, LEFT, RIGHT, FULL or CROSS JOIN follows the rules of
 [single-file JOINs](#single-file-joins). An `on` holds the expressions of a
 `where`, and each input is a source, table, query or relation let of the file,
 which may be read more than once. A FULL JOIN takes only equalities (`==` or `same_value`) of `Int`
-fields, as on the other targets:
+fields, as on PostgreSQL and MySQL:
 
 ```pietto
 shape Item:
@@ -1819,14 +1873,57 @@ query latest:
     select account, amount
 ```
 
+SQLite names a column of a CTE or of a derived table by its place, as `column1`, where its own
+name is `TRUE` or `FALSE` in any case, so no SQL can read it by that name. A column of such a name is
+refused (`PIE-B1000`) where another `SELECT` of the statement reads it. That is an output that
+another table or query reads, and often one of a query with `qualify`,
+[subtotals](#subtotals-and-totals), `having` or a window over groups. It is also a field of the
+source that an asof JOIN looks up, and any output of `intersect all` and `except all`. Select it
+under another name, in the query itself or in a table that it reads. A
+[SQLite project](#sqlite-projects) takes the name.
+
 SQLite may merge a CTE into its reader, or compute it again for each read. Where
 that could change the result or take much longer, the SQL writes `AS MATERIALIZED`,
 by the [rules of project SQL](spec/sqlite-project-v1.md#queries-over-tables-and-queries):
 for a relation that is read twice, for example, for one whose computed column a JOIN
 compares, for one whose computed value several aggregates read, for one whose tests
 the reader's `and` and `or` would repeat more than 40 times, and for one with a
-check that could run for a row that it drops. SQLite
-builds an index for a JOIN only where it knows the type of the compared column, so the SQL
+check that could run for a row that it drops. So it is for a `union all` that a query joins,
+where the query or anything else that it joins has an INNER or asof JOIN before a RIGHT or FULL
+JOIN. SQLite 3.51.3 to 3.53.4 loses rows there, and 3.39 to 3.50 fails with
+`ON clause references tables to its right`. A check in the `union all` then runs for each of its
+rows, also for one that the query leaves out. Leave such a row out in the operands.
+
+A table that does no more than filter another one or compute with its fields can join one row more,
+`INNER JOIN (SELECT 1)`. So it is where the other one has an outer JOIN, and where a query reads the
+table before a RIGHT or FULL JOIN. Where another table or query of the file stands between the two and a
+test needs a row of it, SQLite up to 3.54.1 can otherwise lose the filter, and give `None` for what the
+table computes. An example is `from big inner join paid on paid.sale == big.id full join banks on banks.id
+== paid.bank` with `where paid.id is not None`. A table with such a JOIN counts too if it has a `qualify`
+itself and the statement needs no window of it. The row changes no result. SQLite 3.55.0 does not have
+this fault. Where a [checked](spec/sqlite-project-v1.md#checked-int-results) value of the table could fail
+for a row that the query leaves out, the other table is `MATERIALIZED` instead, if it has no such value.
+
+A single file does not say what a view of your database holds. A view that is a `UNION ALL` itself or such
+a table, or has such JOINs, can meet the same faults. Write it as a table or query of the file.
+
+Take a query that reads `orders` twice, the second time as `let late = orders`. SQLite writes the constant
+of `late.note == "Late"` into the other tests that read `late.note`. So it can compute the call in
+`lower(late.note) == lower(orders.note)` before it has found a row of `late`. With an index on this call, as
+`CREATE INDEX low ON orders (LOWER(note))`, SQLite 3.40 to 3.54.1 reads the value from the index all the
+same, and the query loses rows or gives too many, without an error. SQLite 3.55.0 does not have this fault.
+So if a condition computes with a field, or with one that an `==` ties to it, each constant of that field has
+a form that SQLite carries nowhere: `` `late`.`note` = CAST('Late' AS TEXT) ``, also for a `Date` or
+`Timestamp`, and `` `late`.`amount` COLLATE BINARY = 5 `` for a number or a `Bool`. Neither changes a value,
+and an index on the column finds the rows as before, but no partial index with that test as its `WHERE`. If
+the query is slow, write the value of the call yourself, here `lower(orders.note) == "late"`. SQLite can
+also compute a joined table with groups, a window or a set operation for all values then: test its field with
+the constant too.
+[Projects](spec/sqlite-project-v1.md#a-constant-beside-a-call-over-its-column) do the same, and their page
+says what counts. A view of your database that computes such a call, or keeps the rows with such a constant,
+can still meet the fault in a query that reads it. Write it as a table or query of the file.
+
+SQLite builds an index for a JOIN only where it knows the type of the compared column, so the SQL
 converts a computed one: ``CAST(... AS INTEGER) AS `k` ``.
 SQLite expects few rows of a table or query with groups, and of the rows that a test picks by
 the value of a window, as `pos == 1` does, however many there are, and could pair them with
@@ -1855,7 +1952,8 @@ non-null `Int` columns and `id` has its own `unique(id)`, the SQL can group
 by `cust` and use `MAX(id)` to pick the sale. With ascending order it uses
 `MIN(id)`. SQLite takes the other fields from
 [the same row as that single extremum](https://www.sqlite.org/lang_select.html#bareagg).
-The unique key rules out ties. The SQL still reads `id` even when the
+By the unique key no two sales tie. If the table breaks it, any of the tied sales
+can be the first one, as in the window. The SQL still reads `id` even when the
 reader wants only the customer and the quantity.
 
 The numbered rows must have a single reader. This form applies to a
@@ -1864,9 +1962,9 @@ Both inputs must start from the same declared table. A separate history
 table with the same row shape could be tiny, and grouping its rows can
 lead SQLite to scan a different table for each sale. The test can be in
 the reader or in a projection between the two queries. The window stays
-when the numbered rows come first, another reader needs them or a check
-could fail. Asking for the numbered query itself still returns all its
-rows.
+when the numbered rows come first, the order has `nulls first`, another
+reader needs the rows or a check could fail. Asking for the numbered query
+itself still returns all its rows.
 
 A left join can skip building groups that have no effect on its rows.
 Suppose `totals` groups refunds by the single `Int` key `cust`. A sale
@@ -1876,19 +1974,32 @@ fail, the SQL can put `WHERE 0` before the grouping. SQLite still checks
 access to the refunds column. Ordering by a field of `totals` or grouping
 refunds by a second key keeps the original grouping.
 
-For a final page of up to 1,000 rows, a single file can write just the first
-sort column. For example, suppose `sales.id` is an `Int` with `unique(id)`
-and each sale looks up one group by `totals.cust == sales.cust`. Then
-`order by sales.id, totals.last` has no ties on `sales.id` for `totals.last`
-to settle. When the joins already keep sales first, SQLite can stop in the
-order of an index on `sales.id`. Where SQLite can start from the groups,
-the SQL keeps the `+` described above so it can seek a few matching sales.
-The lookup must be an inner equality on the group's one integer key. Each earlier join
-must also find at most one row by a non-null integer key of a table. This
-relies on the declared keys holding in the database. Running the SQL directly
-against duplicate keys can change which rows appear on the page.
-[Project SQL](spec/sqlite-project-v1.md) also requires an existing proof
-that uses each such key.
+A final page of up to 1,000 rows can follow an index. For example, suppose
+`sales.id` is an `Int` with `unique(id)`, and each sale looks up a product by
+`prod.id == sales.prod` and a group by `totals.cust == sales.cust`. For
+`order by sales.id, totals.last` with `limit 10`, SQLite can then read the first
+sales in the order of an index on `sales.id` and stop. It sorts by `totals.last`
+only the sales that share an `id`. None do while the key holds, but to see that,
+SQLite reads on to the next sale that belongs to the result. For this the SQL joins
+one row behind the sales, ``CROSS JOIN (SELECT 1)``, and has `LIMIT 10 + 0`, because
+SQLite expects a sort of all rows to be cheap where it knows the limit. Neither
+changes the result. Without them SQLite can sort every row of the joins, which took
+almost five times as long for 100,000 sales. An order by fields of the sales alone
+needs no extra row and, where `sales.id` has a unique index, no sort at all. It has the
+`+ 0` from three fields on, for a table with a plain index.
+
+Such a page has one looked-up table and one group. The group comes last, by an inner
+equality on its one integer key. The other join is an inner one too, and finds the
+table by a non-null `Int` field with a `unique(...)` of its own. With more tables, or
+where SQLite can start from the groups, an order that also reads the group has the
+`+` described above. SQLite then sorts all rows, but can seek a few matching sales.
+
+After `ANALYZE`, SQLite can skip products early by a test of `prod`, but not behind
+the extra row. A page whose test few sales pass can then take as long as without
+`ANALYZE`. It can take many times as long where the looked-up table has a few dozen
+rows and no index on its key, because SQLite reads that table once for each sale. Give
+each key that a shape declares a unique index.
+[Project SQL](spec/sqlite-project-v1.md#sql) can write the first sort column alone.
 
 A group can also meet a join through a field of its second table. When the join
 matches `sales.prod == prod.id` and an inner join to the group tests
@@ -1897,26 +2008,25 @@ that test. The joined query can carry `prod.id` privately. Even for a left join
 from products to sales, the inner equality rejects every missing sale.
 
 A single file can also use two **different** keys of the same row. For
-example, `sales.prod` finds a product and `sales.cust` finds a group
-by customer. The SQL keeps both equalities. The customer must be at
-most the largest key of a matching group, and the product input cannot
-be empty. With a non-null unique group key, the minimum and maximum of
-a direct `Int` column each equal its one value, including None. The SQL
-can then use that column directly, drive both lookups from the sale
-and check both ends of the key range. The rule also applies to a left
-join from products to sales when the final inner equality rejects every
-missing sale. It cannot replace a count with the value of a column, or
-infer a unique group key from a few rows.
+example, `sales.prod` finds a product, and `sales.cust` finds a group of a
+query that reads the sales by `prod`, such as the first sale of each product.
+The SQL keeps both equalities. It adds that the customer is at most the
+largest key of a group, and that the product input is not empty. The rule
+also applies to a left join from products to sales when the final inner
+equality rejects every missing sale.
 
 For a lookup by `sales.id == 77` with `unique(id)` on a non-null `Int`,
 only the group with that sale's customer can contribute to an inner
-join. SQLite can apply this condition before counting. A missing sale or
-a missing customer matches no group. A short ordered page with two
+join. SQLite can apply this condition before counting:
+``WHERE `refunds`.`cust` IN (SELECT `cust` FROM `sales` WHERE `id` = 77)``.
+A missing sale or a missing customer matches no group. A short ordered page with two
 lookups on the same field can visit the group first while keeping the
 driving table first. A count grouped by the two keys of a joined input
 can put the key of the sale first, retaining both grouping columns.
-All these forms depend on the declared keys. Using the SQL on a table
-that violates a declaration can change counts, multiplicity or page contents.
+
+A declared key only chooses between two SQL texts with the same rows. If a table
+breaks the key, a query can take longer, and its rows stay those of the authored query.
+[No option turns these forms off](#forms-that-hold-under-every-value).
 
 Where a reader finds a join by a later input, SQLite can index the rows of a separate
 `AS MATERIALIZED` query. A reader's filter can still reach the input if it needs to pick
@@ -1927,13 +2037,15 @@ A calendar call or an operation with a `Duration` can read an operand several ti
 SQLite would compute one that another table or query computes at each of these places. The
 SQL then computes it once, in a subquery of the call:
 ``(SELECT DATE(SUBSTR(`o0`, 1, 10), ...) FROM (SELECT `late`.`ts` AS `o0`)) COLLATE BINARY``.
-The `COLLATE BINARY` changes no value: SQLite 3.53.1 would not run such a subquery beside a
-NULL, nor the check in it, but it does not see one behind a COLLATE.
+The `COLLATE BINARY` changes no value. SQLite 3.53.1 skipped such a subquery
+and its check beside a NULL unless a COLLATE hid the subquery.
 Where no index of a table decides otherwise, SQLite tests the parts that `and` joins in a
 `where` or an `on`, those over one input, in the order of the file, but each part with such a
-subquery after all others. An `any(...)` also counts, including one read through a column.
-So behind one the SQL gives a check in a later part a subquery of
-its own, and no row that the first part leaves out reaches it. After
+subquery after all others. A `not any(...)` also counts, and so does an `any(...)` read through a
+column of another table or query. So behind one the SQL gives a check in a later part a subquery of
+its own, and no row that the first part leaves out reaches it. An `any(...)` that is itself a part
+holds no check back: SQLite can make a JOIN of it and run the check first. Write
+`(n * 3 < 100 if any(...) else False)`. After
 `late.ts < "2025-01-01 00:00:00"`, `n * 3 < 100` is
 ``(SELECT CASE TYPEOF(`late`.`n` * 3) WHEN 'real' THEN ... END) < 100``. This one has no
 COLLATE: beside a NULL its check does not run. In an `and`, `or` or `not` of such a part each
@@ -1997,7 +2109,7 @@ stands there too, since SQLite builds no index for what it computes after a wind
 one in an aggregate by group, and so do the rows of a `where` or a JOIN before a `group by`
 whose aggregates read one from a relation below. The test then runs for the rows of every
 group, also beside a `having` that tests a group key alone: write that test as a `where`,
-which gives the same rows and reads only those of its groups. An
+which reads only the rows of its groups, [if that keeps the result](#key-test-in-where). An
 `any(...)` in an `on` stays where it is, and so does one whose own condition has a check
 where a row can leave it out.
 
@@ -2057,9 +2169,14 @@ runs on:
   ([civil dates and timestamps](spec/sqlite-project-v1.md#civil-dates-and-timestamps)).
   SQLite's `CURRENT_TIMESTAMP` writes no decimals: such a value would not equal
   the same time with them.
-- The SQLite that runs a calendar call is 3.46.0 or later. An earlier one has
-  no `'floor'`, `%G` and `%V`, so `add_months`, `months_between`, `iso_year` and
-  `iso_week` would give NULL there.
+- The SQLite that runs the SQL is 3.53.1 or later. Earlier releases have faults
+  of their own that change rows without an error. For example, 3.51.3 loses
+  rows of
+  `any((r.shop == orders.shop or r.id == orders.amount) and r.code != orders.note for r in rates)`
+  where an index serves each branch of the `or`. A calendar call needs 3.46.0
+  in any case: an earlier one has no `'floor'`, `%G` and `%V`, so `add_months`,
+  `months_between`, `iso_year` and `iso_week` would give NULL there, and before
+  3.44 no `%u`, so `weekday` would too.
 - Every `REAL` value is finite. SQLite stores a NaN as NULL but keeps an
   infinity, which is not a Pietto value.
 
@@ -2083,8 +2200,9 @@ these SQLite facts:
 - **Date and Timestamp.** Text of this one width compares, orders and groups by
   time. A `Text` literal beside a `Date` or a `Timestamp` is the value it
   spells, written in that width: `ts > "2024-02-29 12:00:00"` is
-  ``WHERE `t`.`ts` > '2024-02-29 12:00:00.000000'``. A literal that spells no
-  such value is refused with PIE-B1000, and so is a `Date` beside a
+  ``WHERE `t`.`ts` > '2024-02-29 12:00:00.000000'``. In a comparison a day that
+  does not exist, such as `"2024-02-30"`, is PIE-S2105, and any other literal
+  that spells no such value is refused with PIE-B1000. So is a `Date` beside a
   `Timestamp`: compare `date_of(ts)`.
 - **Bool.** SQLite has no Boolean value: a comparison is the integer 1 or 0,
   as a `Bool` literal is written, so a `Bool` result arrives as an integer
@@ -2116,7 +2234,10 @@ these SQLite facts:
   order only if the reader has no window and its only totals are counts,
   minimums or maximums. With a `sum`, for example, a guard
   inside the total comes too late to protect a column of the ordered table.
-  The items of an `in` list and the operands of a comparison may all run. The parts
+  SQLite can also compute a `union all` first if its reader groups rows or has a total.
+  The items of an `in` list and the operands of a comparison may all run. But an operand
+  of a comparison or a `concat` that holds an `any(...)` does not run beside a `None`,
+  so a failure in it does not show. The parts
   that `and` joins at the top of a `where` or an `on` have no fixed order, as in
   PostgreSQL, and a range there is two parts. Put the guard inside one part:
   `where (1.0 / x > 0.5 if x != 0.0 else False)`.
@@ -2144,7 +2265,7 @@ these SQLite facts:
   a window included:
   `NULLS LAST`, or `NULLS FIRST` where the source says `nulls first`. Rows that
   tie in the final order have no promised relative order, and `limit 0` keeps
-  no rows. A `+` before a key, which changes no value, makes SQLite 3.53.1
+  no rows. A `+` before a key changes no value. It made SQLite 3.53.1
   [sort the groups](spec/sqlite-project-v1.md#sql) of a sorted table or query, or of a
   set operation other than `union all`, whose order it would keep.
 - **Aggregates.** `count` gives an integer, 0 over no rows, and
@@ -2187,10 +2308,9 @@ these SQLite facts:
   The order of a `rows` frame must
   [lead to single rows](#rows-that-tie-in-an-order).
 
-These rules hold on one measured SQLite library, which its version, source id
-and compile options identify together. A version number alone is not that
-identity, and no other build is qualified; the SQL text is the same whatever
-library later runs it.
+The [support matrix](spec/support-matrix-v1.md#targets-and-accepted-releases)
+identifies each SQLite build by its release, source ID and compile options.
+The SQL text is the same whatever library later runs it.
 
 ### SQLite projects
 
@@ -2297,8 +2417,9 @@ A `cross join x` has no `on` and returns every pair. A LEFT JOIN preserves
 the earlier inputs, a RIGHT JOIN the new source, and a FULL JOIN both.
 Missing rows supply NULLs. An aggregate
 over rows a JOIN may repeat still fails with PIE-S2333. One
-[backward asof JOIN](#backward-asof-join) can stand among the joins. A
-relationship match without a call is BLOCKED with PIE-B1003. A query
+[backward asof JOIN](#backward-asof-join) can stand among the joins. An
+`on` takes a relationship only as a call, such as `on Placed(orders, customers)`:
+its bare name is PIE-S2335. A query
 that reads a JOIN query which only filters and selects fields, as the
 PIE-S2334 remedy for a test of a group over JOIN rows suggests, is one
 SELECT over the JOIN. A table or query that groups, deduplicates, orders,
@@ -2318,17 +2439,20 @@ The SQL is one `SELECT` over `` `main`.`<table>` AS `s0` ``, or over
 `` <kind> JOIN `main`.`<table>` AS `s1` `` and its match if present, with `s2`,
 `s3`, ... for later inputs, and each `any(...)` an
 `` EXISTS (SELECT 1 FROM `main`.`<table>` AS `sN` WHERE ...) `` with the next
-alias. It writes every field as `` `sN`.`<column>` ``
+alias. A table whose texts or times an `or` compares is read through
+[a subquery that names its columns](spec/sqlite-project-v1.md#indexes-of-an-or-over-texts-and-times),
+so that SQLite can use its indexes. The SQL writes every field as `` `sN`.`<column>` ``
 with its input's alias, quotes every name in backticks, writes each
 parameter read as `?N`, numbered from 1 by its first read, writes a `Bool`
 literal as `1` or `0`, and ends every key with `NULLS LAST` or `NULLS FIRST`,
-as single files do. It writes
+as single files do, but for a key that cannot be `None` on a
+[page with a `limit`](spec/sqlite-project-v1.md#sql). It writes
 `abs(x)` as `ABS(x)` and a unary `-` before an `Int` literal as one signed
 literal, so `-9223372036854775808` is SQLite's `INTEGER` minimum. It keeps
 the single-file premises above except the collation: project SQL writes
 `COLLATE BINARY` at each `Text`, `Date`, `Timestamp` and `Instant` comparison, a JOIN's
-`on` included, `group by` key, `order by` key, window key, `count_distinct`
-argument and `min` or `max` argument, so a
+`on` included, or at its column in that subquery, and at each `group by` key, `order by` key,
+window key, `count_distinct` argument and `min` or `max` argument, so a
 `COLLATE NOCASE` column still compares by its bytes, and the contract's
 `Text` collation `BINARY` names that comparison, not the column's. It writes
 each window inline as `OVER (...)`, with the frame the plan resolves written
@@ -2341,7 +2465,7 @@ such a query for the read-only
 The builtin scalar names are:
 
 ```text
-Any Bool Bytes Date Decimal Float Int Json Text Timestamp UUID
+Any Bool Bytes Date Decimal Duration Float Instant Int Json Text Timestamp UUID
 ```
 
 Enum declarations are nominal definitions rather than builtin scalar names.
@@ -2420,7 +2544,9 @@ otherwise the evidence remains lax and usable under standard equality.
 This does not claim catalog enforcement, DDL, or physical database UNIQUE
 behavior. An `index(...)` without a `when` names an index of the table. MySQL SQL
 reads it, with the `unique` keys, where it
-[chooses between two right texts](#mysql-reads-of-a-whole-table), and where it
+[chooses between two right texts](#mysql-reads-of-a-whole-table),
+[builds a set for a membership test](#mysql-tests-stored-together),
+[takes the steps of a recursive union](#walk-indexes) or
 [computes only the groups that the result needs](#computes-only-what-the-result-needs); nothing else does.
 Only an execution attempt verifies declared keys. On `postgres_rows`,
 `postgres_adbc` and `mysql_rows` it verifies the keys that the statement's
@@ -2561,7 +2687,7 @@ rows of PostgreSQL 18.6:
 | The same, ordered by `price`, the first ten, in a project | 0.2 ms | 427 ms |
 | The same in a single file, by HAVING or ordered | 0.1 to 0.2 ms | the same |
 
-So write a condition on a key in `where`.
+So write a condition on a key in `where`, [if that keeps the result](#key-test-in-where).
 
 <a id="text-collation"></a>**The collation of `Text`.** `Text` has one equality
 and one order in Pietto: two values are equal if they have the same characters,
@@ -2591,15 +2717,23 @@ names the binary collation, `COLLATE utf8mb4_0900_bin` on MySQL and
   collations get it, as PostgreSQL refuses to choose one (`42P22`). A literal or a
   parameter follows the same rule: `status == "paid"` and `status in ("paid", "open")`
   are plain, and so is `status < "p"` where the contract declares one of those four
-  collations, so an index over `status` serves them. A column with
+  collations, so an index over `status` serves them. In `low <= p <= "m"` the literal has it,
+  as PostgreSQL would compare it with `p` by the collation of the database. `p` has none, so
+  an index over `low` serves the range.
+  [Other tests](#postgresql-text-indexes) can need another index. A column with
   such a collation also has it as a value of `x if test else y` or `coalesce`, or
   as the first value of `nullif`, beside a literal, a parameter or a text of
   another collation: where PostgreSQL knows the test while it plans, it sorts by
   the column's collation instead of the literal's;
-- a **PostgreSQL single file** uses `"C"` for the text components of
-  [recursive graph keys](#recursive-relation-lets). Ordinary column comparisons
-  and ordering use the column's collation. For `==` this gives the same answer
-  unless that collation is a nondeterministic one.
+- a **PostgreSQL single file** uses `"C"` where a step of a
+  [walk](#recursive-relation-lets) compares text components. Ordinary column
+  comparisons and ordering use the column's collation. A vertex or a path of a walk
+  has the collation of the database, and beside a column it takes the column's. A
+  comparison of two literals, as in `low <= "B" <= "b"`, uses that of the database too.
+  For `==` this gives the same answer unless that collation is a nondeterministic
+  one, or a `char(n)` stands beside a `varchar`: PostgreSQL compares these two
+  without the spaces at their ends, so `"ab"` equals `"ab  "`. A project keeps the
+  two apart, and so does a check of the form [`references`](#data-rules).
 
 A `Text` that is only shown is never changed: a MySQL GROUP BY shows
 `ANY_VALUE(x)`, where all values of a group have the same bytes, in a project with
@@ -2618,22 +2752,82 @@ union. The text that `replace` searches for and the second value of `nullif` put
 no letter into the result, so their collation does not count. A MySQL project maps
 letters under `utf8mb4_0900_bin`, whatever the column has. Each collation of
 MySQL 8.4 with `0900` in its name, its default among them, maps them the same way.
+A MySQL single file cannot name the collation of a column, so `lower` and `upper` do not
+always follow it there:
 
-An index serves a comparison or an order in its own collation only. On a MySQL
-column with another collation than `utf8mb4_0900_bin` an equality of a project, such as a
-JOIN's, therefore reads the whole table where the index could have given the rows:
+- After a set operation, after [subtotals](#subtotals-and-totals) by the text, for a vertex
+  of a [walk](#recursive-relation-lets) and in a `nullif(name, other)` whose `other` is no
+  literal, the letters follow `utf8mb4_0900_bin`. To keep those of the column, write
+  `lower(name)` in each query of the set, as the key of the subtotals or in
+  `None if name == other else lower(name)`. For a vertex, join the table and write it there.
+- A text that joins two collations, such as `coalesce(name, Text(id))` where the connection
+  has another one than `name`, follows neither. MySQL takes `utf8mb4_bin`, or
+  `utf8mb4_0900_bin` where one of the two is that. Write `coalesce(lower(name), Text(id))`.
+  A `replace(name, "x", other)` follows the collation of `name` alone.
+
+A MySQL single file writes a FULL JOIN, and most asof JOINs, as a `UNION ALL`. A text that a
+`table` computes from columns of two collations, such as `coalesce(name, alias)`, fails in
+such a JOIN with error 1271, and so does a label in an asof JOIN. It works where the name of
+just one of the two collations ends in `_bin`. Else compute the value in the query that has
+the JOIN.
+
+An index serves a comparison or an order in its own collation only. MySQL still finds
+the rows of an `==` or an `in` with written texts by the index of a column with another
+collation than `utf8mb4_0900_bin`, and then tests their bytes, so such a lookup needs no
+other collation. But an equality of two columns of a project, such as a JOIN's, a range, a
+`like` and an order read the whole table there where the index could have given the rows:
 in one measurement of a JOIN that keeps few rows, 7.34 ms in place of
-0.231 ms. Where that matters, declare the column
+0.231 ms. If the JOIN also compares a number that follows the text in the index, MySQL
+plans the lookup again for each row: 4,000 orders joined with their lines on a tenant and
+a number took 12 s, and 0.01 s without the index. Where that matters, declare the column
 `COLLATE utf8mb4_0900_bin` in the database. In a single file
 [a second test](#mysql-text-lookups) can let MySQL use a column's index under its own collation.
 But a single file names the collation at each order and key, so its `order by` and `group by` of a
 `Text` sort the rows, where a
 project whose contract declares `utf8mb4_0900_bin` reads them from the index, and a
 later `where` on such a key of a GROUP BY tests the groups: 350 ms in place of 0.3 ms with
-100,000 rows and an index. Write that test in the `where` of the query that groups.
+100,000 rows and an index. Write that test in the `where` of the query that groups, [if that
+keeps the result](#key-test-in-where).
 MySQL refuses that `COLLATE` for a
 column of another character set than `utf8mb4` (error 1253), and in a session
 whose own character set is another one.
+
+<a id="postgresql-text-indexes"></a>**`Text` and indexes in a PostgreSQL project.** PostgreSQL
+makes the following comparisons under `C`, and an ordinary index of a column that is not declared
+`COLLATE "C"` does not serve them. The times are for 1,000,000 orders of 50,000 customers on
+PostgreSQL 18.7.
+
+- **A key under another collation.** Where the contract declares another collation than `C`,
+  `POSIX`, `ucs_basic` or `pg_c_utf8`, such as `en_US.utf8`, a `Text` key of a `group by`,
+  `distinct`, `union distinct`, window or asof JOIN is `cust COLLATE "C"`. A JOIN of a table with
+  the key, and a test of it in `having` or in the next query, read the whole table. A test after a
+  window stays above it, and so does one of a joined column that equals the key: PostgreSQL then
+  computes the windows or groups of all rows. Write a test such as `cust == "C77"` also in the
+  `where` of the query that reads the table, [if that keeps the result](#key-test-in-where). The
+  latest order of one customer took 0.5 to 1.0 s without that, and 0.3 ms at most with it.
+- **A range, a `like` and an order under another collation.** With such a contract
+  `"C77" <= cust < "C78"`, `cust like "C77%"` and the first ten rows of `order by cust, at, id` took
+  60 to 300 ms, and 0.4 ms at most in a database whose locale is C.
+- **A computed text**, under every collation and also where the locale of the database is C.
+  `orders.cust == k` reads all orders where `k` is a row of `values`, a conditional with a written
+  text, `coalesce(city, "none")`, `concat("C", Text(id))`, `nullif(code, "none")`,
+  `replace(code, "-", "")`, `lpad(code, 2, "0")`, `max(code, "C5")` or `Text(id)`. So do
+  `cust in wanted` and an `any(...)` over `values`. The orders of two customers whose codes stand in
+  `values` took 55 to 120 ms. A text made of `Text` columns alone, such as `trim(code)`, keeps the
+  index.
+- **Two columns with two collations.** A column that is declared `COLLATE "C"` and one that is not
+  have two, also in a database whose locale is C, where the contract declares `C` for both. The
+  orders of ten customers took 55 to 140 ms where only `customers.code` was declared so, and 0.3 ms
+  where `orders.cust` was as well, or neither.
+
+An index in byte order, such as `(cust COLLATE "C", at, id)`, serves all of these and an asof JOIN
+by such a key, but no test that stays above. The orders of the two customers took 0.3 ms at most
+with it. The index of a column that is declared `COLLATE "C"` in the database, and `C` in the
+contract, serves that test too. Then declare each column that it is joined with in the same way.
+
+Run `ANALYZE` first: without statistics PostgreSQL can still read the whole table for a JOIN. With
+such an index it can also read the table in that order for a window over all rows, which is slower:
+the latest order of every customer took 3.1 to 3.8 s with one, and 0.5 to 1.1 s without.
 
 <a id="mysql-text-lookups"></a>**How a MySQL file compares two texts.** An equality of two
 texts from two rows compares them by their bytes. For two table columns the SQL can
@@ -2911,14 +3105,12 @@ rows can differ between the databases in the same way.
 <a id="mysql-float-arithmetic-cell"></a><a id="mysql-float-wider-cells"></a>MySQL
 emits `Float` `+`, `-`, `*` and the signs wherever PostgreSQL does, in a project
 and in a single file: in a SELECT item, a `let`, a WHERE, a JOIN's `on`, an
-ORDER BY key (in a project, one that names a `let`), a `qualify`, a function or
-aggregate argument or a `def`, over any relation, nested in one another and beside any
-other form (`x + y`, `-(x * y) - 1.0`, `let t = x * 2.0`, `where t + y > 0.0`), but for
-a `percent_rank` or `cume_dist` result as an operand: PIE-B1003 in a MySQL project
-(`float_operand_not_admitted`, with a sign `sign_operand_type_mismatch`) and, but for a
-sign, in a DuckDB one (`select_expression_not_admitted`). In an
-earlier release a project admitted a list of statements only. So does a
-[key](#mysql-float-keys) of GROUP BY, DISTINCT or a window that such an operation computes.
+ORDER BY key, a `qualify`, a function or aggregate argument or a `def`, over any
+relation, nested in one another and beside any other form (`x + y`, `-(x * y) - 1.0`,
+`let t = x * 2.0`, `where t + y > 0.0`), but for a `percent_rank` or `cume_dist` result
+as an operand: PIE-B1003 in a MySQL project (`float_operand_not_admitted`, with a sign
+`sign_operand_type_mismatch`). A [key](#mysql-float-keys) of GROUP BY, DISTINCT or a
+window that such an operation computes is emitted too.
 
 MySQL's own `+`,
 `-` and `*` raise error 1690 (SQLSTATE 22003) where a result
@@ -3042,14 +3234,20 @@ check net_output_is_positive:
 
 A check groups when it has `group by`, or an aggregate such as `count()` or a
 measure of a [model](#reading-members-in-queries) in its `select` or condition, which makes the whole body one group; a window, such
-as `sum(x) window(partition by k)`, does not group. Without grouping, the rows
+as `sum(x) window(partition by k)`, does not group, and neither does `max(a, b)` or `min(a, b)` of
+[two values](#expressions). Without grouping, the rows
 of a check are the rows after its last `where`, and the condition reads what
 that `where` reads, the `let` names included, and the outputs of the check's
 `select`: each output as the value it selects, as `net_output_is_positive`
 reads `net`, and an output that is or computes with a window as its value after the window, as in
-`ensure rn == 1` after `rn = row_number() window(...)`. An output named like an
+`ensure rn == 1` after `rn = row_number() window(...)`. A window has the rows that
+violate the check too, so `ensure id == 1` does not make its order total. An output named like an
 input field is ambiguous there, PIE-S2102 as in an ORDER BY, unless it selects
-that very field. A condition that reads a window output is tested after the
+that very field. An output keeps its value beside the row of an `any(...)`: after
+`select zone = customer.zone`, the condition
+`any(customer.zone == zone for customer in customers)` compares the zone of each
+customer with that of the row of the check. A field that the `select` lists by its own
+name, as `zone` in `select id, zone`, keeps its value too. A condition that reads a window output is tested after the
 window, as a `qualify` is, where `any(...)`, `now()`, the `exists`, `scalar` and
 `in` relation reads and a nested relation field, in the condition or in an
 output it reads, are PIE-S2808: select the window in a query, and check that
@@ -3057,7 +3255,23 @@ query's rows. With grouping, the rows are the groups after `having`, and
 the condition reads their group keys, the outputs of the `select`, and
 aggregates and group tests such as `count() == 1` and
 `any(o.x > 0 for o in group)`; reading anything else of the rows is
-PIE-S2808, whose message lists the keys and outputs a group has.
+PIE-S2808, whose message lists the keys and outputs a group has. In an `any(...)`
+over another relation, a bare name that no key, output or `let` has is a field of
+its row, and any other field of the check's rows is PIE-S2102.
+The condition reads a key as `group by` writes it, with or without the name of the FROM input
+before it, or by its last name alone. Beside a JOIN a key without a name before it counts as one of the
+FROM input here. So after `group by lead`, with `lead` a field of the joined `t`, `t.lead` is PIE-S2808:
+read `lead`, or write `group by t.lead`. A key that several grouping sets list is one key, also where
+one of them leaves out the name of its input. After `group by chief.pay, pay` the name `pay` is the field
+`pay`, and `chief.pay` the other key. A last name that only several longer keys have is ambiguous,
+PIE-S2335, unless the `select` outputs one of them under it. A `let` of that last name hides the key,
+as in a `having`, unless its value is the key: beside `let zone = 5` and `group by customer.zone`
+the name `zone` is the `let`, which no group has (PIE-S2808), so write `customer.zone` for the key.
+A `max(a, b)` or `min(a, b)` that reads no output of the `select`, other than a group key by its
+own name, and no key over a path by its last name, is computed as
+[an output over groups](#aggregates-and-grouping) is. It may also read
+the `let` of a number, as in `ensure min(sum(paid), cap) == sum(paid)` with `let cap = 100`, and
+a field in it that is no group key is PIE-S2318.
 
 A check body has no `order by`, `limit`, `qualify`, set operation, `values` or
 relation `let`, which the parser refuses where they stand, and no
@@ -3182,7 +3396,8 @@ included. An output that the check does not name is `output 2`, by its place in
 the `select`. Two inputs' fields that have one name in any case are named
 `INPUT.FIELD`, or `output N` where that is longer than the 63 bytes that
 PostgreSQL keeps of a name. A nested relation field is left out, and the
-aggregates of a condition are `ensure value 1`, `ensure value 2` and so on. Rows
+aggregates of a condition are `ensure value 1`, `ensure value 2` and so on, each such
+`max(a, b)` and `min(a, b)` among them. Rows
 with no field that Pietto knows, such as those of a source without a shape or of
 a `generate_series`, have the one output `ensure value`, which is always true, so
 give such a check a `select`. A `unique` key whose own field is named `rows` counts in `rows_`. The
@@ -3205,17 +3420,36 @@ project counts it. MySQL sorts the keys of a
 `unique` rule (`SQL_BIG_RESULT`), which may be as many as the rows; keys of tens
 of thousands of characters overflow the default `sort_buffer_size` of that sort
 with error 1038, `sort_memory_limit_exceeded` as a
-[detail](execution.md#server-limits), until it is raised. A `references` check is a
-`NOT EXISTS` anti join. A key field has a type that the target compares as
-Pietto does: `Int`, `Bool`, `Text`, `Float`, `Date`, `Timestamp`, `Instant`, `Bytes` or an
-enum, and on PostgreSQL and MySQL also `Decimal` or `UUID`.
+[detail](execution.md#server-limits), until it is raised. A `references` check is an anti join,
+`NOT EXISTS (SELECT 1 FROM ...)`, but on SQLite. A key field has a type that the target compares as
+Pietto does: `Int`, `Bool`, `Text`, `Float`, `Date`, `Timestamp`, `Bytes` or an
+enum, and on PostgreSQL and MySQL also `Decimal`, `Instant` or `UUID`.
+
+SQLite makes no index of a table for the test inside an `EXISTS`: without an index of the key it reads
+the parent again for each row. The fixed statement of a `references` check has another form there, for which
+SQLite makes an index, once, where the table has none that serves:
+
+- `CASE WHEN (KEYS) IN (SELECT ...) THEN 0 ELSE 1 END`. An index of the parent serves it if it begins with
+  all the equal fields.
+- A `LEFT JOIN` that keeps the rows without a match, where the shape of the parent declares a `unique` key among
+  several equal fields. An index of one of them, such as the primary key, serves it too: with the fields
+  `tenant` and `id`, 1,000 rows beside 1,000,000 took 2 milliseconds, and 2 seconds with the `IN`. So declare
+  the key, and keep an index of it. With an index of `tenant` alone SQLite reads each order of the tenant for
+  every row, which can be slow. So can rows that break the key. The violating rows are right in both cases.
+
+Any other check with an `any(...)` over a source keeps the `EXISTS`: one over a table or query, such as
+`from open_lines`, and the same rule written as `any(o.id == lines.order_id for o in orders)`. Without an
+index 50,000 rows beside 20,000 took more than 10 seconds so, and 0.07 as a JOIN:
+`left join orders on orders.id == open_lines.order_id`, then `ensure orders.id is not None`.
 
 Any other rule is the query of its violating rows, with the condition as
 `NOT COALESCE(CONDITION, FALSE)`, or as `NOT` alone before a lone `any(...)`,
 which is never None and which a database then plans as an anti join. The target's single-file SQL writes this query
 as it writes a query of the file, so on PostgreSQL it orders Text under the column's
 [collation](#text-collation), and it has that SQL's limits, such as
-[those of SQLite](#sqlite-single-files). A check with two outputs whose
+[those of SQLite](#sqlite-single-files). In a SQLite file a rule still shows a `Decimal`,
+`UUID`, `Json` or enum column that it does not compute with, as the column is stored, also one
+that a table or a `union all` hands on. A check with two outputs whose
 names differ only in case is refused on MySQL, and on SQLite where it groups or
 selects a window: the target reads them from a derived table as one name. The test
 adds two levels to the condition, and a third beside a `where` or in a type's
@@ -3224,6 +3458,55 @@ that passes the limit of 450 levels with them is refused (PIE-S2006), and no rul
 of the file gets SQL; `--name` leaves the condition out when it selects another
 rule. The `ensure` of a type alias reads only `self` and constants here
 (PIE-S2102).
+
+The SQL of such a rule lacks some forms of the equal query:
+
+- On PostgreSQL and MySQL it has no [rewrite rule](#rewrite-rules), like a query with
+  `--rewrite-rules off`. So a table also computes the groups and windows that the `where` of the rule
+  leaves out. That takes longer, and on MySQL `100 / min(price)` can fail there for such a group. Write
+  `100 / min(price) if min(price) != 0 else None` in the table.
+- On MySQL and SQLite the shared test of an [`or` over a JOIN](#an-or-over-a-join) is not written once
+  more, and this JOIN can then compare every pair of rows. Write the shared test before the `or`
+  yourself.
+- On PostgreSQL no `OFFSET 0` stands behind a `qualify`, nor behind the `where` of a table that reads
+  another relation, as an `any(...)` does, nor behind a `union all` where a `where` of the rule or of a table
+  above the union chooses rows. An index can then find these: a rule with `where customer == 7` over
+  3,000,000 rows took 0.5 milliseconds, and 120 with the `OFFSET 0`. But such a test, or one of a table below
+  the union, need not [protect a value](#filtered-values-on-postgresql) from the rule. Where `share` is
+  `100 / price`, write `ensure True if price == 0 else share > 1`.
+- On PostgreSQL no JOIN and no test of another table protects a value of a table with an `order by`, since
+  PostgreSQL computes such a table by itself. A rule needs no order, so leave the `order by` out.
+- On MySQL and SQLite a table repeats an `any(...)` of the rule around such a `share` only where the database
+  does not store the table for it, since it would then divide for each row: on MySQL in a table that shows an
+  `any(...)` itself, on SQLite in a table that reads no other one with a value that can fail.
+
+On PostgreSQL a rule with an asof JOIN tests a condition that reads only the rows before the JOIN there, so
+that few rows reach the JOIN. An `ensure` that divides itself, as `100 / price > 1`, stands on both sides of the
+JOIN. So a row with a price of 0 does not end the rule if a `where` on the joined table leaves it out.
+If the `ensure` also has an `any(...)` over a table or a query, it stands before the JOIN alone, since PostgreSQL
+stores a table that a statement reads twice. Then write `where price != 0` too.
+
+In a SQLite file the statement that counts ends its rows in `LIMIT -1` where a value of a table or a JOIN
+can fail. SQLite then computes the same rows for both statements. In a SQLite project the count can compute
+each row of a table with an `order by`, or of a `union all`, before it tests one. In a MySQL project both
+statements can do so with a `union all`. Then `100 / price` can fail there for a price of 0 which the
+`where` of the rule leaves out. A rule needs no order, so leave the `order by` out. In a table below a
+`union all` write `100 / price if price != 0 else None`.
+
+SQLite computes each row of a table that has a `where` or a JOIN before it tests one, and MySQL does so
+where the rule tests an `any(...)` of the table. If such a table has `share = 100 / price`, a rule such as
+`ensure True if price == 0 else share > 1`, or on MySQL `ensure known if price == 0 else share > 1` with
+`known = any(...)`, still fails for a price of 0 if it shows `share`. A rule without a `select` shows every
+column. In a single SQLite file each such rule over a table with a JOIN fails. Write
+`100 / price if price != 0 else None` in the table. In a project the statement that counts does not need
+this. On SQLite both statements of a rule with `where price != 0` and `ensure share > 1` fail over such a
+table too, in files and projects, also if the rule shows `id` alone. Write the same in the table, or
+`ensure True if price == 0 else share > 1` in place of the `where`.
+
+Where the condition holds a `max(a, b)` or a `min(a, b)` outside an `any(...)`, SQLite computes it only for
+the rows that pass the `where` of the rule, in files and projects. So `where price != 0` protects
+`ensure max(share, 1) > 5` there, as does `ensure price == 0 or max(share, 1) > 5`, unless the table has a
+`limit` or a `qualify`.
 
 A rule that the target cannot state is PIE-B1000 at its declaration,
 `SQLite SQL emission refuses check rule NAME. REASON`, and the command exits 1
@@ -3258,7 +3541,7 @@ for two kinds:
   so this rule tests the contract against the rows. A `max_characters` that is
   the most a column can hold, as `pietto contract draft` writes it, gives no
   rule, except on SQLite.
-- The rule of an enum field, `SOURCE.FIELD.enum`, compares the text of the column with the labels
+- The rule of an enum field, `SOURCE.FIELD.enum.ENUM`, compares the text of the column with the labels
   of the emission contract, which are those of the `enum`. On DuckDB and SQLite it is BLOCKED, and so is every
   other rule of a source with such a field, since neither has a [storage](project-package.md#enum-storages) for one.
 
@@ -3266,7 +3549,11 @@ The table and the columns of a source are those of the contract. A `not_null`,
 `unique` or `domain` rule, and a `references` check over two sources whose equal
 fields have one type, is a fixed statement on one line. It relies on nothing that
 the contract states of the rows: it tests NULL itself and compares Text by code
-point under any collation. On SQLite a `references` check compares two `Decimal`
+point under any collation. PostgreSQL compares a `char(n)` with a `varchar` as if neither had a space at its
+end. Beside a column of another type a `references` check therefore casts the `char(n)` to `text`: `ab ` in the
+`varchar` is no match of `ab` in the `char(n)`. The second statement of each rule shows a `char(n)` without the
+spaces that fill the column.
+On SQLite a `references` check compares two `Decimal`
 fields that the file keeps in two [storages](spec/sqlite-project-v1.md#decimal-values)
 or at two scales as numbers, and converts the child's value, so that an index of
 the parent's field finds it. So these rules need no
@@ -3844,7 +4131,9 @@ partition of equal rows that keeps one of each. Windows take the rows that tie i
 one order where all windows of the query name the same `partition by` and `order
 by` keys, with the same directions; a `let` and the field that it stands for are
 two names, and an expression is none. Otherwise two windows with ties may each
-take those rows in an order of its own, so give both a key. Where a key is a
+take those rows in an order of its own, so give both a key. A
+[warehouse](spec/warehouse-sql-v1.md#ranking-windows) promises no common order, so
+in a query there only one window may depend on the order of tied rows. Where a key is a
 `Text`, a `Date`, a `Timestamp` or an `Instant` in a project's SQL, SQLite sorts once for
 `row_number`, `lag` and the frame `rows unbounded preceding`, and again for each
 other window, and with worker threads each sort may take the ties in another
@@ -4090,8 +4379,6 @@ that is a top-level `and` operand of its ON, `field is not None` as such an
 operand, and a comparison's field operand there. Each such field is non-null in
 the result unless an earlier outer JOIN NULL-extended it or a later RIGHT or
 FULL JOIN NULL-extends it, and the emitted ON keeps the test that proves it.
-Comparing a Bool field with `True` does not establish a supported Bool
-comparison: it can instead report PIE-B1003 `comparison_types_not_admitted`.
 These target restrictions are separate from row-predicate and ANY syntax. The
 same test in WHERE narrows nothing; moving a condition to WHERE can change
 outer-JOIN semantics and is not an automatic rewrite.
@@ -4250,12 +4537,7 @@ reports PIE-S2395. With JOIN inputs a `let` name bound to it and another
 output of enum type, over groups too, may be selected, and `count(c.status)` reports PIE-S2314.
 Without JOIN inputs the same reads complete, a computed output such as
 `coalesce(new_status, status)` of two enum fields or a conditional between them
-included, over groups too. But a project check does not type the ungrouped `order by` of such a
-relation that is not `select distinct`, so `order by lower(status)` passes
-`check --project` there. A list output whose `None` option the other operands
-leave untyped, such as `amount in (2.5, None)` with a `Decimal` field, reports
-PIE-S2333 without JOIN inputs (`status in ("active", None)` is typed by its
-label), and a window value function over an enum field of a row that also has
+included, over groups too. A window value function over an enum field of a row that also has
 a field of another enum of the same name, declared in another module, reports
 PIE-S2333 with or without JOIN inputs. A single file keeps an alias of an enum as the
 alias, so its messages name the alias and its window value functions refuse it
@@ -4295,7 +4577,7 @@ the field, but selecting it from the groups reports PIE-S2333 as well. An
 aggregate of it reports PIE-S2315 at the call, and a window partitioned or
 ordered by it reports PIE-S2103 (`window partition field type must be
 concrete` or `window order field type must be concrete`); a JOIN `on` that
-reads such a field reports PIE-S2334 and PIE-S2335. Shape-valued JOIN operands
+reads such a field reports PIE-S2335. Shape-valued JOIN operands
 remain outside the supported condition domain. Project SQL emission has no
 representation for shape fields, and none for [enum fields](project-package.md#enum-storages) on DuckDB
 and SQLite: with or without a JOIN,
@@ -4380,6 +4662,9 @@ project:
   for 2155. A single file has no storage contract. For MySQL, Pietto adds integer
   zero to each field entering an `Int` set column before MySQL chooses the
   common type. An `Int` entering a `Decimal` column uses the conversion above.
+  No index serves a filter by such a column of a file. Write the filter in each
+  operand, or use a project: `who in (42, 77)` over a `union all` of two tables with
+  1,000,000 rows each took 310 ms, and 0.3 ms in either way.
 - In a single MySQL file, the result can be a signed or unsigned `BIGINT` or a
   `DECIMAL` with zero places. For example, a `YEAR` beside a signed `TINYINT`
   gives `DECIMAL(5, 0)`, which a driver can return as a Python `Decimal`.
@@ -4393,6 +4678,12 @@ project:
   represents a `Timestamp` or an `Instant` in microseconds. MySQL project SQL gives the
   result six places. In a file MySQL uses the most places of the operands. PostgreSQL
   can retain the declared precision when both operands have it.
+- In a single MySQL file each operand gives a `Text` and an `enum` with the collation
+  `utf8mb4_0900_bin`, since MySQL refuses a UNION of two collations with error 1271.
+  An index of a `VARCHAR` with another collation then serves no filter above the set, and
+  MySQL can pass over that of an `ENUM` that holds two labels, one of them rare. Write the
+  filter in each operand: for 200 rows of two tables with 200,000 rows each that took 1 ms,
+  and above the set 25 ms.
 - A column that is only `None` in an operand takes the type of the others and may be
   None. In a project no other clause than a `union all` or another set operation reads such an
   output. A table or a query with one has no SQL of its own there (PIE-S2385) but is still an
@@ -4663,9 +4954,9 @@ where an operand reads an outer JOIN: then the set ends in
 below has removed.
 
 A `Text` column takes texts of any length on MySQL. An `intersect all` or an
-`except all` sorts the rows of each operand there, and fails with error 1038 once
+`except all` sorts the rows of each operand there, and can fail with error 1038 once
 the texts of one row together take more than a fifteenth of `sort_buffer_size`:
-about 17 KB at the default of 256 KiB, as a project's does. The other four forms do
+about 17 KB at the default of 256 KiB, as a project's can. The other four forms do
 not sort. On
 PostgreSQL an enum, `Json` or `Any` column that is `None` in the first two operands is
 refused (PIE-B1000): write an operand with its values before them.
@@ -4749,8 +5040,8 @@ Single-file JOIN lowering and selected project JOIN lowering consume checked
 input occurrences and conditions. Project SQL still requires its explicit
 emission contract and verified physical representations; successful parsing or
 semantic completion does not substitute for those target premises. Single-file
-`explain` keeps its one-input metadata boundary and reports PIE-I1000 at each
-JOIN relation.
+`explain` describes [each written JOIN](spec/semantic-metadata-artifact-v1.md#joined-relations)
+and reports PIE-I1000 for one that a model path or [`total(...)`](#totals-and-shares) makes.
 
 ### Single-file JOINs
 
@@ -4761,13 +5052,15 @@ So does [SQLite](#sqlite-single-files) `emit-sql`. A relation joins under its
 own name, as in `inner join customers on customer_id == customers.id`. A `let`
 gives it another name, which a second read of one relation needs:
 `let peer = customers` followed by `inner join peer on ...` beside
-`from customers`. Each JOIN introduces a distinct input occurrence. The FROM
+`from customers`. PostgreSQL [stores a table or query](#postgresql-two-reads) that is read
+twice, but no source. Each JOIN introduces a distinct input occurrence. The FROM
 input's name is the name written after `from`: a relation's own name, or a
 `let` that names the relation, so after `let base = rows` and `from base` the
 query reads `base.id`, not `rows.id`. A JOIN may not take the FROM input's name
 (`JOIN binding cannot have the FROM input's name: <name>`) or join one name a
 second time (`Duplicate JOIN binding name: <name>`), both PIE-S2335 at the
-name; a second `let` of one name is PIE-S2604 (`Duplicate query local name`).
+name, with the `let` to write; a second `let` of one name is PIE-S2604
+(`Duplicate query local name`).
 A JOIN on more than equalities can lose rows on MySQL 8.4.12 and 8.4.13 unless its
 SQL turns off [a switch of MySQL's](#mysql-index-intersections), which Pietto does.
 
@@ -4787,8 +5080,9 @@ write `c.id` there. A grouped ORDER BY reads no qualified
 input field, with or without an alias: it is PIE-S2321.
 
 Every JOIN but CROSS has an `on` predicate: a declared relationship never joins
-by itself, and a JOIN without `on` is PIE-S2335
+by itself, and a JOIN without `on` is PIE-S2335, in a project PIE-S2333
 (``JOIN c: write `on` with the condition that matches orders to customers``).
+In a project a RIGHT or FULL JOIN without `on` also reports PIE-S2335.
 CROSS takes no `on` (PIE-S2336). An `on` is an ordinary row predicate: field
 comparisons, calls of [relationship predicates](#named-inputs-and-reusable-relationship-predicates)
 such as `on OrderCustomer(orders, customer)`, and their `and`, `or` and `not`
@@ -4980,10 +5274,11 @@ JOIN](#boolean-existence-with-any). In a single file it writes a Text equality w
 `'toronto'` and `'tóronto'` are three values there too, whatever the columns'
 [collation](#text-collation) is.
 
-FULL JOIN requires every condition leaf, after splitting AND, to be
-an equality between a field of an earlier input and a field of its own input,
-both of builtin Int type after alias expansion; otherwise every target reports
-PIE-B1000. A FULL JOIN with a pending `any` or `not any` filter is also
+On PostgreSQL, MySQL and SQLite a FULL JOIN requires every condition leaf, after
+splitting AND, to be an equality between a field of an earlier input and a field of
+its own input, both of builtin Int type after alias expansion; otherwise they report
+PIE-B1000. A [warehouse](spec/warehouse-sql-v1.md) takes such an equality of any type.
+A FULL JOIN with a pending `any` or `not any` filter is also
 PIE-B1000: a RIGHT JOIN must come between that filter and FULL to consume it.
 These refusals are once per relation; other artifacts remain and the command
 exits 1.
@@ -5023,7 +5318,7 @@ files and both targets emit their resolved JOIN bindings; a hidden QUALIFY
 window uses the same facts. ORDER BY after
 an aggregate without GROUP BY remains PIE-S2334. Aggregates over JOIN rows
 follow the conservative rule in [Aggregates and grouping](#aggregates-and-grouping).
-LATERAL capture, set inputs and table functions require a project. A
+LATERAL capture and table functions require a project. A
 single-file JOIN cannot use DISTINCT. See also
 [typed VALUES and local relations](#typed-values-and-local-relations-in-a-single-file).
 
@@ -5345,13 +5640,18 @@ a relation again for each outer row in these places.
 In a project Pietto can give one such read its own set of values. For example,
 the SQL for `u.a not in ids` can read the one column of `ids` through
 ``(SELECT DISTINCT * FROM `p1`)`` where `p1` is the CTE of `ids`. This lets MySQL
-index that set even with `materialization=off`. Other readers still see all rows
+index that set even with `materialization=off`. With a filter for which MySQL
+[can lose a value of a DISTINCT](#mysqls-groups-over-an-index), such as `n <= m`,
+it is ``(SELECT * FROM `p1` GROUP BY 1 HAVING COUNT(*) > 0)``. Other readers still see all rows
 of `ids`. A match, the presence of a NULL and an empty input all survive removing
 duplicates. For example, a NULL left value passes `not in` on an empty input,
 and gives unknown on a nonempty one.
 
 Both sides must be `Int` fields. The right side is one field projected from a
-source, optionally after a simple filter. This applies to a nullable `not in`
+source, optionally after a filter of `<`, `<=`, `>`, `>=`, `is None` and
+`is not None` tests that `and`, `or` and `not` join. A filter with `==`, `!=`,
+`in`, a call, a calculation or a range that includes both ends, such as
+`5 <= n <= 9`, keeps the original form. The set applies to a nullable `not in`
 and to a membership test in a result or under an `or`. It leaves a required
 `in` and a required `not in` of two never-null columns alone. It needs a
 statement of plain reads, filters and projections without operations that
@@ -5360,6 +5660,50 @@ page, an explicit `resource_limits` premise or a guarded R1 read keeps the
 original form for the affected read. Pietto also keeps that form unless
 the SELECTs of the row stages, the subqueries and all proposed sets fit
 together within the server's 64 nesting levels.
+
+MySQL builds the whole set before the first answer, even for a single row. So the
+original form also stays where the program shows that few rows ask, or that an index
+answers each of them:
+
+- for at most 10 rows of the query that `==` or `in` picks by a declared `unique`
+  key, as in `where u.id == 42`. A query that reads the test through a table can pick
+  them too, where nothing else reads that table;
+- where the shape of the right side's source declares an
+  [`index(...)`](#types-and-shapes) that begins with the field, or a `unique` key of
+  that field alone, and the field can never be None. For an `in` that only `and` and
+  `or` join to a `where`, None in the field does not matter. A longer `unique` key
+  does not count here, so declare its index too.
+
+With an index MySQL still reads every None of the field again for each row where it has
+to tell unknown from false: for a `not in`, and for an `in` in a result. So these keep
+the set where the field can be None. A None on the left side alone needs no set, as one
+answer serves all such rows. Medians of three runs on MySQL 8.4.13, with 1,000,000 rows
+on the right side, ten to a value of `buyers` and two to one of `parents`, and an index
+on its field:
+
+| Test | Form | 1 row asks | 100 rows ask | 10,000 rows ask |
+| --- | --- | ---: | ---: | ---: |
+| `id in buyers` in a result, two fields that are never None | original | 0.2 ms | 0.6 ms | 32 ms |
+| | set | 232 ms | 230 ms | 248 ms |
+| the same, where a tenth of `buyers` passes a filter | original | 0.3 ms | 3.3 ms | 245 ms |
+| | set | 2.1 s | 2.7 s | 2.5 s |
+| `ref in buyers` in a result, where only `ref` can be None, in 3 rows of 10 | original | 0.2 ms | 0.5 ms | 22 ms |
+| | set | 228 ms | 227 ms | 238 ms |
+| `ref not in parents`, no None in the data | original | 0.2 ms | 0.6 ms | 34 ms |
+| | set | 976 ms | 964 ms | 1.0 s |
+| `ref not in parents`, one None in 20 values on both sides | original | 12 ms | 570 ms | over 5 s |
+| | set | 961 ms | 960 ms | 0.99 s |
+
+So declare each index that the table has. Pietto cannot see one that the shape does not
+name, or count the rows that ask, and builds the set for a few rows too. In place of the
+`not in`, the `not any` [below](#mysql-ways-out-of-repeated-reads) took 0.3 to 21 ms in the
+last case.
+
+Where many rows ask for values that many rows share, the set is faster beside an index too:
+MySQL reads ahead over the rows of a value, and behind a filter until one passes it. Then
+write `select distinct` in the relation, which MySQL stores. With 1,000 rows to each value,
+100,000 rows asked 1,000,000 in 0.1 s so, and in 2.4 s by the index. Behind a filter that
+one row in 1,000 passes, 10,000 rows took 1.9 s in place of 16 s.
 
 For `any(z.id == t.b and any(c.id == z.a for c in kept) for z in u)` testing
 a row of `t`, the inner `any` can also become `(EXISTS (...) <> 0)`. This
@@ -5382,7 +5726,7 @@ runs gave median times of 4.6 ms in place of 900 ms for a nullable `not in`,
 13 ms in place of 858 ms for `in` under `or`, and 8 ms in place of 5.21 s
 for the nested `any`. With 100,000 rows per table, indexes and 5,000 NULL
 keys, the nullable `not in` took 72 ms in place of 2.57 s. The extra work
-can cost more than it saves. With indexes, 5,000 rows and no NULLs in the
+can cost more than it saves: with indexes, 5,000 rows and no NULLs in the
 right key, one nested `any` took 5.56 ms in place of 3.57 ms.
 
 Another 8,960 runs on MySQL 8.4.13 checked all eight spellings of the
@@ -5400,7 +5744,7 @@ Earlier measurements of the repeated scans used the original membership SQL.
 With 5,000 rows on each side and no index on the relation's column, such statements took 5 to 11 s in
 place of 0.02 to 0.04 s. With 20,000 rows they took 19 s, or longer than our limit of 30 s, in place of
 0.1 s. An `in` that each row must meet, and a `not in` of two values that are never None, took
-as long as before. There are four ways out:
+as long as before. <a id="mysql-ways-out-of-repeated-reads"></a>There are four ways out:
 
 - An index on the relation's column. With it all of them took as long as without the switch, but for a
   `not in` over a column that holds many Nones. MySQL reads all of these again for each value that it does not
@@ -5568,11 +5912,19 @@ SELECT MAX(n) FROM app.t WHERE n <= CAST(4.5 AS DECIMAL(2,1));   -- 5, not 4
 SELECT MAX(n) FROM app.t WHERE n BETWEEN 0 AND 4.5;              -- NULL, not 4
 ```
 
-It did so beside a `sum` or a `count()` too, over a cross or an outer JOIN, and with a
-fraction of a second beside a `DATETIME`, a number such as `4.1` beside a `FLOAT`, or a
-text that ends with a space beside a `CHAR`. The `min` and `max` therefore read
-`COALESCE(n)`, which is `n` but no column of an index, where a condition of the query,
-of one of its JOINs or of a relation that MySQL merges into it compares
+It did so beside a `sum` or a `count()` too, over a cross or an outer JOIN, over an inner
+one by a column that a condition makes constant, and with a fraction of a second beside a
+`DATETIME`, a number such as `4.1` beside a `FLOAT`, or a text that ends with a space
+beside a `CHAR`. It looks a text up by the collation of the column. Under MySQL's default
+collation, with an index on `status`, `MAX(id)` was that of a row with `Open` here:
+
+```sql
+SELECT MAX(id) FROM app.t WHERE status = 'open' COLLATE utf8mb4_0900_bin;
+```
+
+The `min` and `max` therefore read `COALESCE(n)`, which is `n` but no column of an index,
+where a condition of the query, of one of its JOINs or of a relation that MySQL merges
+into it compares
 
 - in a project, an `Int` column with a number that has decimal places, such as `4.5`, a
   parameter of type `Decimal(10, 2)`, or a `scalar r.v` of such a type, which MySQL
@@ -5583,7 +5935,15 @@ of one of its JOINs or of a relation that MySQL merges into it compares
   where `low` is `-3.5`), that bounds a range `low <= n <= high` or that lies
   between `-1` and `0`, a `Float` with a number that is computed or that a `FLOAT`
   rounds, a `Timestamp` or `Date` with a time that can have a fraction of a second, as
-  `now()` has, and a `Text` with a text that ends with a space.
+  `now()` has, and a `Text` with a text that ends with a space;
+- a `Text` with a text by `==`, `same_value` or a list of one, unless the contract of a
+  project declares the column `utf8mb4_0900_bin`. A test under an `or` counts too: MySQL
+  leaves out a side that it finds false before it reads a row, such as `status is None`
+  over a `NOT NULL` column, or an `any(...)` over another table. A single file does not
+  know the collation. There an `enum` counts too if some collation takes two of its
+  labels for one, such as `open` and `Open`. A project counts no text that the condition
+  reads through another relation, as the `where` of a query with a JOIN does: MySQL looks
+  nothing up by it.
 
 MySQL also knows a column as a constant that a relation which it merges computes from
 constants alone, and one that a condition makes equal to a constant. So each of these
@@ -5617,11 +5977,24 @@ query most_seats:
     select seats = max(seats)
 ```
 
+The `on` of a LEFT or RIGHT JOIN counts for a text only where a condition other than `x is None` reads
+the side that the JOIN can leave out, also one in a query over a table with that JOIN. By
+`other.id is not None`, for example, MySQL makes an inner JOIN of it.
+
+In a project the same form stands for a column of a table beside a joined `let` with `capture`
+lines that MySQL fills for each row of the table
+([which ones](#mysql-joins-beside-a-lateral-table)), such as one with a `limit`. MySQL looks the
+`min` or `max` up in the table and does not ask whether the `let` has a row for it. With `last`
+as the latest order of a customer, `max(customers.joined)` over
+`inner join last on True` was the date of a customer without an order. A `cross join` counts too,
+and so does a `left join` of which a later condition drops the rows without a match.
+
 MySQL then reads the rows of the range: 1,000,000 of them took 0.2 s, where the lookup
 took 0.1 ms. To have the lookup back, compare with a constant of the column's type:
 `n <= 4` or `n < 5` for `n <= 4.5`, `x < 4.5` rather than `x < 4.1`, and
 `at <= date_trunc("second", now())` for `at <= now()` where `at` holds whole seconds. A
-project knows that a `Float` is a `DOUBLE`, and keeps the lookup for each number.
+project knows that a `Float` is a `DOUBLE`, and keeps the lookup for each number. For a
+text, declare the column `COLLATE utf8mb4_0900_bin` and use a project.
 
 ### MySQL reads of a whole table
 
@@ -5792,12 +6165,23 @@ an earlier row, such as `e.ingest_id < events.ingest_id`, where a key has thousa
 rows. MySQL then reads many of them for each row, and
 `qualify row_number() window(partition by ...) == 1` reads each once.
 
+<a id="mysql-pages-of-a-project"></a>**A page of a MySQL project** can read the whole table where
+the same query in a single file stops after its rows. The project's SQL has the `order by` and the
+`limit` in a SELECT above the one that computes the outputs. MySQL computes that one for all rows
+where it holds a `group by`, or an `any(...)` or an `in` over a relation as a selected value. Over
+1,000,000 orders the first ten by `id` with such an `any(...)` took 2.6 s in a project and 0.2 ms in
+a file, and the first ten groups by an indexed key 170 ms and 0.2 ms. So choose the page in a table
+of its own, with its `order by` and `limit`. The query that reads the table selects the test and
+has the `order by` again, which took 0.3 ms. For groups, choose the keys there with
+`select distinct` and keep their rows by
+`where any(k.customer_id == orders.customer_id for k in keys)`, which took 0.4 ms.
+
 ### MySQL's groups over an index
 
-For a `min` or `max` with `group by`, for `select distinct` and for
-`count_distinct`, MySQL 8.4 can read one key of each group from an index whose
-first columns are the group's, which takes milliseconds on a table of a million
-rows. It then tests the conditions on the last key that it read alone. Where they
+For a `min` or `max` with `group by`, for `select distinct`, for a `count_distinct`
+and for groups without an aggregate, MySQL 8.4 can read one key of each group from an
+index whose first columns are the group's, which takes milliseconds on a table of a
+million rows. It then tests the conditions on the last key that it read alone. Where they
 fail, it leaves the group out, or gives a `min` or `max` of a row that fails them.
 At default settings, MySQL 8.4.12 and 8.4.13.1 lose groups of each of these
 statements, without an error, once `app.t` has the index beside it:
@@ -5805,7 +6189,7 @@ statements, without an error, once `app.t` has the index beside it:
 ```sql
 SELECT a, MAX(b) FROM app.t WHERE COALESCE(b <= 5, FALSE) GROUP BY a;             -- (a, b)
 SELECT a, MAX(b) FROM app.t WHERE c IN (1, 2) AND (c = 1 OR a = 1) GROUP BY a;    -- (a, c, b)
-SELECT DISTINCT a FROM app.t WHERE c IN (1, 2) AND (c = 1 OR a = 1);              -- (a, c)
+SELECT DISTINCT a FROM app.t WHERE c IN (1, 2) AND (c = 2 OR a = 1);              -- (a, c)
 SELECT a, MAX(b) FROM app.t WHERE c IN (1, 2) AND b >= 39 GROUP BY a;             -- (a, c, b)
 ```
 
@@ -5827,11 +6211,23 @@ and of each relation that MySQL merges into it, is one of these:
   condition, unless the list is on that column or on a column of the `group by`:
   `c in (1, 2)` for `max(b)`, but not `c in (1, 2) and b >= 39`.
 
+An equality of a `Text` with a text is none of these, also in a list and under `or`,
+unless a project's contract declares the column `utf8mb4_0900_bin`. MySQL finds the
+keys of `status == "open"` by the collation of the column, where `Open` can be equal,
+and then tests the text on the one key. In a single file the same holds for an `enum` if
+some collation takes two of its labels for one. In a project an equality with a label counts,
+as an `ENUM` column holds it exactly. A `!=`, a `<` and a `like` find no key by another collation.
+
 With any other condition, whichever column it reads, the query's `min`, `max` and
 `count_distinct` read `COALESCE(b)`, which is `b` but no column of an index, and
 its `select distinct a` is written as
 `SELECT a ... GROUP BY a HAVING COUNT(*) > 0`, which holds for each group and
-makes MySQL read its rows.
+makes MySQL read its rows. The SQL of a project
+[leaves out](#columns-that-nothing-reads) an aggregate that the query does not read. Where
+a table then has groups alone, they get the same `HAVING`.
+The SQL of an [asof JOIN](#backward-asof-join) reads the greatest time of each key
+before the JOIN. It reads the `COALESCE` of that time by the same rules, in a single
+file and in a project, as a key that MySQL leaves out there would find no joined row.
 
 A range `low <= b <= high` counts only where the type of `b` holds `low`. A
 project knows the storage of the column, also the length of a `Text`: one of
@@ -6210,6 +6606,20 @@ would do harm: with more than 61 reads, also where they stand in the parts of a
 repeat, a `limit`, or a window that picks among tied rows, each read takes the relation
 [by its name](#mysql-relations-that-a-statement-reads-twice), as it takes one that
 MySQL stores anyway, such as one with a test in its `select`.
+
+<a id="mysql-captured-values"></a>Under a `left join`, MySQL merges a joined `let` with
+`capture` lines that does not end in a `LIMIT`. A field such as `cap = customers.cap` is then a
+value of the row of `customers` alone. For an equality of the `on`, such as
+`theirs.amount == theirs.cap`, MySQL computes it before it reads a row of the `let`, and
+takes it for NULL once a customer had no match: no later customer found one. The SQL of a project
+therefore compares the value itself in such an equality, as in
+`` `m1`.`c1` = `m0`.`cap` ``, also where it is computed, as `coalesce(customers.cap, 7)` is.
+Where the value holds a `?`, which stands in the SQL once, the `let` ends in
+`LIMIT 18446744073709551615` instead, and MySQL stores its rows for each customer. Give the field
+by which the `let` finds them an index then, here `orders.customer_id`: 6,000 customers with as
+many orders took 4 to 7 s without one and 0.03 s with it. Under `==`, two fields of one storage and
+two days or times need neither, and neither does any other test. A `CHAR` and a `VARCHAR` are two
+storages.
 
 ### MySQL equalities over the rows of an outer JOIN
 
@@ -6644,7 +7054,8 @@ left for temporary tables: while other sessions hold its `temptable_max_ram`, or
 [run the statement a second time](execution.md#mysql-second-run) with these tables on disk.
 Raise `temptable_max_ram`, or send
 `SET SESSION big_tables = ON` before SQL that you run yourself: with it none of 124
-generated programs failed, and they took 2.4 to 2.9 times the time.
+generated programs failed, and they took 2.4 to 2.9 times the time. One kind of
+[`count_distinct`](#mysql-count-of-one-value) counts rows then.
 
 In this form 5,148 generated programs with two to nine such reads gave the rows of
 PostgreSQL 18.7 on MySQL 8.4.12 and 8.4.13, under twelve settings of the optimizer and
@@ -6728,6 +7139,10 @@ the test and takes 0.4 with it. On SQLite each input also has
 and an `or` stays as it is in a statement that holds
 [a test that can fail](#a-test-that-can-fail), such as `10 / lines.quantity > 2`.
 
+In a SQLite project some of these `or`s over texts and times use no index, most of them in the
+`on` of a LEFT JOIN or beside another outer JOIN.
+[This list](spec/sqlite-project-v1.md#an-or-that-still-reads-the-whole-table) says what to write instead.
+
 ### Backward asof JOIN
 
 `asof left join NAME on ...` keeps, for each earlier row, the latest row of
@@ -6770,8 +7185,9 @@ query order_prices:
   `asof inner join rate on orders.ordered_at >= rate.valid_from`. Another
   spelling of the line, such as `left asof join` or an `on` in parentheses,
   is PIE-P1000, with this form as its hint. Another `on` is PIE-S2336, with
-  its rewrite where one exists. A JOIN without `on` is PIE-S2335, and so is
-  a field name without its input that both inputs have, as in any JOIN.
+  its rewrite where one exists. A JOIN without `on` is PIE-S2335, in a project
+  PIE-S2333, and a field name without its input that both inputs have is
+  PIE-S2335, as in any JOIN.
 - **One latest row.** `NAME` is a `source` whose shape declares a
   `unique(...)` whose fields all lie within the matched key fields and the
   time field: `price_key = unique(product_id, valid_from)` above, or
@@ -6815,7 +7231,8 @@ query order_prices:
   inputs: a running `MAX` of the joined times, in the order of time, over the joined rows
   that some earlier row can still choose. It joins to each earlier row each joined row
   of the same keys at that time. The statement reads the joined source twice, needs no
-  index for the window, and takes about the time of a sort of both inputs. On PostgreSQL
+  index for the window, and takes about the time of a sort of both inputs, except where
+  MySQL [needs an index](#asof-index-on-mysql). On PostgreSQL
   and MySQL the rows of the window hold the columns of the earlier relation, which the
   statement reads once, and a second time for the last time of each key. SQLite reads the
   earlier relation four times. On MySQL the joined rows come to the earlier ones by a
@@ -6906,7 +7323,8 @@ query order_prices:
   a conversion fail the statement for some rows. A comparison, a range, an `in` list, a
   test for `None`, and their `and`, `or` and `not`, cannot, and nor can `coalesce`, `len`, `lower`,
   `upper`, `trim`, `contains`, `starts_with` and `ends_with`. Any other call counts as one that
-  can, but on SQLite, where only arithmetic fails. What a test reads counts too: where a
+  can, but on SQLite, where only arithmetic fails. On DuckDB a `like` with a field as its pattern
+  counts as one too. What a test reads counts as well: where a
   table below selects `q = 10 / n`, the test `q > 2` can fail, since a server computes `q` when it
   tests it. A total or a window is computed before any test of it. Of the relations that a
   statement joins, or reads in an `any(...)`, each value counts: a server that no longer sees
@@ -6947,16 +7365,21 @@ query order_prices:
   page limits apply. The query must have no filter and project only `Int`, `Date` or
   `Timestamp` fields without casts. The order must use non-null `Int` fields of the
   orders and include a declared key that makes the order unique. The SQL groups the
-  prices by key to find the earliest price times. It keeps the original upper bound on
-  price times and still joins back all latest prices. Lowering the SQL or artifact byte
-  limit in the emission contract keeps the shorter form with the full window.
+  prices of the keys that an order has to find their earliest times. It keeps the original
+  upper bound on price times and still joins back all latest prices. Lowering the SQL or
+  artifact byte limit in the emission contract keeps the shorter form with the full window.
 
-  For a project with the same million orders and 100,000 prices, the median of three
-  runs of `limit 20` on MySQL 8.4.13 fell from 3.36 s to 0.58 s with an index on the
-  price key and time, and from 6.43 s to 0.93 s without it. With just five orders and
-  no such index, grouping the 100,000 prices raised the time from 107 ms to 173 ms.
-  For small inputs, a matching [statistics snapshot](spec/index-advice-v1.md#choosing-the-asof-window)
-  can select the full window and avoid this extra scan.
+  For a project with the same million orders and 100,000 prices of 10,000 products, the
+  median of three runs of `limit 20` on MySQL 8.4.13 fell from 4.26 s to 1.03 s with an index
+  on the price key and time, and from 7.9 s to 1.5 s without it. Where the orders have an
+  index on the product too, as a foreign key makes one, it fell from 5.8 s to 4.8 s, and from
+  9.0 s to 5.2 s. The extra read costs little where orders are few: with an index on the
+  prices 10 orders took 0.80 ms in place of 0.65, and 10,000 orders 174 ms in place of 152.
+  Without it MySQL scans the prices once more, and 10 orders took 183 ms in place of 143.
+  There a matching [statistics snapshot](spec/index-advice-v1.md#choosing-the-asof-window)
+  can select the full window. With the index the full window is also faster where nearly each
+  order has a product of its own: 1,000,000 orders beside as many products with one price
+  each took 21 s in place of 10 s, and 100,000 orders 1.2 s in place of 0.8 s.
 
   For a query outside these cases, put a JOIN that filters the earlier rows before the
   asof JOIN. An `inner join` with a table of 20 orders took
@@ -7103,17 +7526,25 @@ query shipped_prices:
   with such an asof JOIN are joined by their id, 0.1 to 0.5 s and now 1.6 to 2.7 s. Beside
   1,000,000 prices, 20,000 orders took 0.07 s and take 1.0 s, and a chain of four such JOINs took
   0.1 s and takes 5 s.
+  In a project a `Text` key under [another collation than `C`](#postgresql-text-indexes) needs an
+  index in byte order, such as `(code COLLATE "C", valid_from)`: one order beside 1,000,000 prices
+  took 0.5 ms with it, and 230 to 370 ms without.
 - **An `any(...)` that is selected on PostgreSQL.** For `b = any(...)` in a `select`, or an
   `any(...)` beside an `or`, over a table with an asof JOIN, PostgreSQL first costs a search for
   each row, and by that cost compiles the statement with
   [JIT](#statements-too-large-for-the-server), once: over 20,000 rows it took 0.4 to 0.6 s, and
   0.1 s without the JIT. Over 200,000 rows it took 1.1 to 1.9 s.
-- **An index on MySQL.** Where another JOIN or a test such as `any(...)` reads a table
+- <a id="asof-index-on-mysql"></a>**An index on MySQL.** Where another JOIN or a test such as `any(...)` reads a table
   with an asof JOIN, MySQL can look up the latest rows in the joined source again for each row
   that it reads there. Give that source an index on its keys and its time, such as that of
   its declared unique: an `any(...)` for each of 20,000 rows, over as many earlier and
   joined ones, took 0.26 s with it in a project and more than 60 s without, and a
   `left join` of such a table in a single file 0.2 s and more than 15 s.
+  In a project a few earlier rows need that index too: without it one order beside 20,000 prices
+  of its product took 21 s, and 0.02 s with it. That is so for an `asof inner join`, and for an
+  `asof left join` whose joined row a test or a later JOIN reads, but not in a single file.
+  An index on the keys without the time can do harm: beside one, an `asof left join` of
+  1,000 orders and 20,000 prices of five products took 2.2 s, in a file too, and 0.03 s without.
   Give an index, such as that of a primary key, to each table too that an `inner join` reads
   before an `asof inner join` and another one after it, by the joined field: without one
   MySQL expects too many rows and pairs those of both tables, which took more than 30 s for
@@ -7255,7 +7686,10 @@ Check statements in order within that block. A second change cannot
 assume the first has run. A table may have one namespace, as in
 `app.tickets`. Use a consistent qualification for the same table name.
 Physical names start with a lowercase ASCII letter and contain up to 63
-lowercase ASCII letters, digits or underscores.
+lowercase ASCII letters, digits or underscores. The words that are
+[never names](#reserved-words), such as `like`, `null` and `window`, are
+refused here too. A change has no quoted names, so it cannot use an existing
+table or column that has one of these names.
 
 On PostgreSQL, a table whose name starts with `pg_` needs its namespace, as
 in `app.pg_notes`. PostgreSQL reads the bare name as a relation of its own
@@ -7279,9 +7713,12 @@ table name that starts with `sqlite_` on SQLite.
   `TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin` on MySQL, and SQLite
   compares text that way already. MySQL and SQLite store a `Bool` as an
   integer, so its column has `CHECK (... IN (0, 1))`. A SQLite table that a
-  change creates is `STRICT`, so that it holds no value that the
-  [`sqlite_file` route](execution.md#sqlite-file-route) would refuse to read;
-  SQLite accepts `STRICT` from 3.37.0.
+  change creates is `STRICT`, which SQLite accepts from 3.37.0: each column
+  keeps only values of its own type, and NULL where the column is nullable.
+  SQLite does not check the text itself. Another program can store a NUL
+  character or invalid UTF-8 there, and the
+  [`sqlite_file` route](execution.md#sqlite-file-route) refuses to read such a
+  value (`PIE-R2007`).
 - MySQL refuses to rename a column that a CHECK reads (error 3959), so Pietto
   names each MySQL CHECK, and renaming a `Bool` column that the change
   declared drops its CHECK and adds it again in the same `ALTER TABLE`. The
@@ -7314,6 +7751,17 @@ table name that starts with `sqlite_` on SQLite.
   change declared, copy the table to check its rows against the CHECK and
   block writes to it until they finish (`ALGORITHM=COPY`, `LOCK=SHARED`).
   MySQL can add a column that has no CHECK without copying the table.
+- Two session settings make MySQL refuse statements of a change, because a
+  change declares no key and no index. With `sql_require_primary_key` on,
+  MySQL refuses to create a table, and to add or rename a column of an
+  existing table without a primary key (error 3750). With
+  `sql_generate_invisible_primary_key` on as well, it gives each new table a
+  hidden key column, `my_row_id`, and accepts it, unless the change gives a
+  column of the table that name (error 4108 or 1060). With `sql_safe_updates`
+  on, as in `mysql --safe-updates`, it refuses the updates and deletes of a
+  change (error 1175), also on an existing table with a primary key: the
+  change itself creates or adds the `where` column, and no index covers it.
+  Only `is None` on a required column passes, and it matches no row.
 - An insert supplies one row. Set each column once and supply all known
   required columns. Values are signed 64-bit decimal integers without
   separators or leading zeros, `True`, `False`, double-quoted text without
@@ -7346,7 +7794,12 @@ table name that starts with `sqlite_` on SQLite.
 `pietto emit-change FILE --name prepare --dialect postgres`. For a project,
 replace `FILE` with `--project ROOT --module PATH`. The path identifies the
 file that declares the change. An error anywhere in the project check
-prevents emission. The [JSON report](spec/cli-json-v1.md#emit-change)
+prevents emission. The project needs `schema_version = 1` or `2`: a
+[package root](project-package.md#compiling-a-package-root-project) is refused
+with `config_schema`. There, use `emit-change FILE` on the file that declares
+the change. If that file does not check on its own, for example because a
+query reads an imported source, put the change and any shape it names in a
+separate file. The [JSON report](spec/cli-json-v1.md#emit-change)
 lists the ordered statements and the `external_tables` they require.
 `--format json` is optional.
 
@@ -7516,32 +7969,123 @@ For the same data the rows are (1, 0), (2, 1) and (NULL, 2). An empty
 edge table leaves every distinct seed at distance 0. With no seeds,
 the result is empty.
 
-The SQL counts the distinct source and destination pairs in the same
-statement. Call this count E. A shortest walk can omit every cycle, so
-it uses at most E edges. The recursive union keeps each (vertex, depth)
-once, follows edges only below depth E and takes the minimum depth per
-vertex. Parallel edges add no rounds. On a cyclic graph, the union can
-still hold up to E squared rows in addition to the seeds.
-
-Database resource limits apply to both distinct forms. In particular
-MySQL can fail the statement with error 3636 at
-`cte_max_recursion_depth`. Pietto leaves this setting unchanged.
+The SQL first finds the reached vertices, as without `as distances`,
+and counts them. Call their number n. A shortest walk visits no vertex
+twice, so it has at most n - 1 edges. A second recursive union starts
+again at the seeds, keeps each pair of a vertex and a distance once and
+ends after n - 1 steps. The query takes the least distance of each
+vertex. Edges that no seed reaches add no step, and parallel edges add
+no row.
 
 For a table walk with `union all limit N`, use N from 0 through 12 in a
 single file or a project. The compiler generates one layer per depth
-using joins and `UNION ALL`. At limit 0 only anchors contribute rows.
-The query still requires access to every seed, edge source and destination
-field, even when it selects only `depth`. The row count depends on the data.
+using joins and `UNION ALL`. With `as distances` it uses the recursive
+union above, which then ends after N steps. At limit 0 only anchors
+contribute rows. The query still requires access to every seed, edge
+source and destination field, even when it selects only `depth`.
+
+On MySQL a join that the next layer reads ends in
+`LIMIT 18446744073709551615`, which keeps every row. Otherwise MySQL
+could join the edges with each other first, also those that no seed
+reaches. A project leaves this `LIMIT` out where the query tests rows, as
+with `where vertex == 5`. MySQL can then begin at the rows that the test
+keeps. Of walks from each of 100,000 people to those below them, up to 12
+steps down, the visits to one person took 0.003 seconds in place of 2.8.
+But MySQL can also choose the slow order there. If the key is a text of
+another collation than `utf8mb4_0900_bin` and then a number, as in
+`(tenant, id)`, an index on it makes this slow: four steps over 1,500 edges
+took 14 seconds with `where depth > 0`, and 0.6 without the test. Declare
+the text `COLLATE utf8mb4_0900_bin`. In a single file MySQL computes every
+visit before such a test.
+
+<a id="walk-costs"></a>**What a table walk costs.** `union distinct`
+follows the edges of each reached vertex once, so its time grows with
+the number of those edges. The other forms can need much more:
+
+- `union distinct as distances` keeps a vertex once for each number of
+  edges, below n, with which some walk reaches it. In a chain or a tree
+  that is one row for each vertex. It can be up to n rows for each, n
+  squared in all, as soon as one cycle is reachable, even an edge from a
+  vertex to itself or back to the root. Edges in both directions do the
+  same, and so do ways of different lengths to the same vertices. The
+  database holds these rows until the statement ends, PostgreSQL in
+  memory beyond `work_mem`.
+- `union all limit N as distances` keeps a vertex at most N + 1 times.
+  Where no vertex that you need lies more than 12 edges away, write
+  `union all limit 12 as distances`.
+- `union all limit N` and `as paths` give every visit. Where 20 edges
+  leave each vertex, each step can have twenty times the visits of the
+  step before.
+
+Seconds for the distances from one seed over `Int` fields, with an index
+on the source field that the shape declares, and on MySQL with a higher
+`cte_max_recursion_depth`. The first number of each graph is its reached
+vertices, n. `Text` fields took up to three times as long.
+
+| Graph | PostgreSQL 18.7 | MySQL 8.4.13 | DuckDB 2.0.1 | SQLite |
+| --- | --- | --- | --- | --- |
+| 3 in a cycle, beside 100,000 other edges | 0.001 | 0.001 | 0.02 | 0.001 |
+| 10,000 in a chain | 0.05 | 0.1 | 0.3 | 0.03 |
+| 2,500 in a grid | 0.02 | 0.03 | 0.01 | 0.01 |
+| 1,000 in a tree, edges in both directions | 1.2 | 5 | 0.1 | 2 |
+| 3,000 in the same kind of tree | 10 | 42 | 0.8 | 21 |
+| 3,000 in a tree whose root leads to itself | 16 | 42 | 3 | 42 |
+| 3,000 people who know 10 others each | 65 | over 60 | 10 | over 60 |
+| The same people with `all limit 12` | 0.2 | 0.4 | 0.05 | 0.2 |
+
+<a id="walk-indexes"></a>**An index for the steps.** Each step looks up
+the edges that leave the vertices of the step before. Give the edge
+table an index that begins with the source fields of the `step`, such
+as `(src)` or `(src, dst)`:
+
+- PostgreSQL uses it under any collation of a text column, and SQLite
+  under `BINARY`, the default. A PostgreSQL `char(n)` column needs one on
+  [its text](project-package.md#text-storages), `(src::text)`. Run
+  `ANALYZE` first. Without an index each step can read the whole table.
+- MySQL uses it where the shape of the edges declares it, as
+  `by_src = index(src)`. A `unique(...)` does the same, in a single file
+  where it begins with these fields and in a project where it has no
+  others. In a project a text field must also be a `VARCHAR` with the
+  collation `utf8mb4_0900_bin`. Otherwise MySQL reads all edges for each
+  recursive union, of which `union distinct as distances` has two, and
+  stores them with a key: 0.13 seconds for 100,000 edges, 2 seconds for
+  1,000,000.
+- DuckDB reads all edges once for each recursive union and holds them in its
+  memory. A walk over 10,000,000 text edges of about 30 characters needs more than
+  the default [`memory_bytes`](spec/duckdb-arrow-route-v1.md#resources) of 2 GiB.
+
+SQLite can also read all edges once for each layer of `union all limit N`.
+
+A JOIN of the vertices with the table that describes them can use an
+index of that table like any other JOIN. In a PostgreSQL project the text
+vertices of `union distinct` and `as distances` need one under `"C"`, as
+[other text keys](#postgresql-text-indexes) do.
+
+**One state of the tables.** The SQL reads the seeds and the edges more
+than once, on PostgreSQL and SQLite the edges in each step. A statement
+sees one state of a table, so each read finds the same rows. A view that
+gives other rows at each read, such as one that calls `random()`, can
+give distances that belong to no single graph. A view that takes long to
+compute makes each step slow. Read the edges from a table there.
+
+**Limits of the database.** Pietto leaves the settings of the database
+unchanged. MySQL ends a recursive statement with error 3636 after
+`cte_max_recursion_depth` steps, 1,000 by default. That ends each walk
+to a new vertex over 1,000 or more edges. With `union distinct as
+distances` it also ends a walk with a reachable cycle that reaches more
+than 1,000 vertices, the seeds among them, however short the distances
+are. Raise the setting with `SET GLOBAL`, or give the walk a limit.
 
 Single-file walks use the exact [text comparison](#text-collation),
 including `COLLATE "C"` on PostgreSQL and `COLLATE BINARY` on SQLite.
-In a MySQL project each text component of a distinct table walk needs a
-declared bound of at most 16,383 characters across seeds and destinations.
+In a MySQL project each text component of a table walk with `distinct`
+or `as distances` needs a declared bound of at most 16,383 characters
+across seeds and destinations.
 
 A file allows up to 64 generated auxiliary relations. A distinct table
-walk uses three for reachability and five for distances.
-For a bounded table walk, count the larger of two or
-N + 1, double it for `as paths` or add one for `as distances`. An empty
+walk uses three for reachability and seven for distances. A bounded table
+walk with `as distances` uses three. For any other one, count the larger
+of two or N + 1, and double it for `as paths`. An empty
 literal result uses one. The usual limits of 64 local relations per
 declaration and 16 nested reads also apply. Diagnostics refer back to
 the written let. The anchor and step of a distinct table walk are
@@ -7627,12 +8171,14 @@ test of a relation or a model path in a declaration with local relations,
 including its local bodies, gives PIE-S2334. This holds for both `lines` and
 `orders.lines`. A separate declaration without local relations can still use these tests. Mixing
 these blocks with `capture`, query parameters or other
-project-only syntax keeps the original refusals for the whole file.
+project-only syntax keeps the original refusals for the whole file. Their text names
+a project also at a block that the file could keep: take the other form out first.
 Single-file `explain` lists [SELECT lets](spec/semantic-metadata-artifact-v1.md#local-relations)
 in `metadata.locals` with the name of the containing table or query, and
 [recursive lets](#checking-and-inspecting-a-walk) in `metadata.walks`.
 An explicit VALUES body or set operation in the file still prevents this
-form of `explain`. Schema-version-1 projects keep PIE-S2345 for a local
+form of `explain`, whose refusal names a project too; `explain --lineage` takes the
+file. Schema-version-1 projects keep PIE-S2345 for a local
 relation and PIE-S2347 for a VALUES body.
 
 ### Relation blocks in projects
@@ -7868,6 +8414,15 @@ NOT EXISTS (SELECT 1 FROM <block> AS e<n> WHERE e<n>.<column> IS NULL) AND
 ([Rewrite rules](#rewrite-rules)). On MySQL a `Float` read compares the sums
 of both sides with zero ([Float values](#mysql-float-equality)).
 
+For a `not in`, and for an `in` beside `or` or in a `select`, PostgreSQL hashes the rows of an `r`
+without `capture` lines only while it expects few enough of them: up to 262,144 numbers, or some
+115,000 texts of 40 characters, at the default `work_mem`. Above that it compares each value with
+one row after the other. 50,000 customers beside 500,000 paid orders took 113 to 175 s. With
+`select distinct` in `r` they took 0.2 to 0.3 s, for 50,000 different values. Where `r` has too many
+different values, and neither side can be None, write
+`not any(p.customer_id == customers.id for p in paid)`: 0.2 to 0.4 s. An `any(...)` in place of such
+an `in` is as fast only with an index on the column that it compares.
+
 In an EXPLICIT_MODULES project a typed VALUES body is also the body of a
 top-level table or query. It is its own zero-input relation, read by `from`, a
 JOIN target, a set operand or a grouped query. A query may also group or
@@ -7893,9 +8448,12 @@ inside a CAST to its column's declared type, so no column name or type is left
 to the database; cells are never bound parameters. A VALUES table or let read by
 the statement is a CTE, a selected VALUES query is a SELECT over a derived
 VALUES table, and a zero-row body is a typed `SELECT CAST(NULL AS ...) ...
-WHERE FALSE`. A VALUES body joined or combined with a physical source is
-emitted and compiled for PostgreSQL and MySQL. A statement whose only
-inputs are typed VALUES bodies also supports SQL generation, export and
+WHERE FALSE`, on a [warehouse](spec/warehouse-sql-v1.md) with `LIMIT 0` in
+place of the WHERE. A VALUES body joined or combined with a physical source is
+emitted and compiled for PostgreSQL and MySQL. On PostgreSQL a large table that a JOIN, an `in` or
+an `any(...)` compares with a `Text` column of the body needs
+[an index in byte order](#postgresql-text-indexes). A statement
+whose only inputs are typed VALUES bodies also supports SQL generation, export and
 [execution](execution.md) on both targets. MySQL verifies that the plan
 has no physical read or table function before accepting the empty source
 set. It still checks deployment, session, bindings and result metadata.
@@ -7994,6 +8552,14 @@ read the renamed let, for example `let inner:` with an indented `from orders` an
 All but PIE-S2369 are reported with the file's pre-admission diagnostics
 (below), in one (path, line, column, code) order with them and before the
 file's query header checks; semantic analysis then does not run.
+
+On PostgreSQL an `exists`, `not exists` or `not in` of such a let runs it again for each outer
+row. An `any(...)` or `not any(...)` with the same condition becomes a JOIN where it stands in a
+`where` alone or beside `and`. Write it in a query that declares no such let, and in place of a
+`not in` only where neither side can be None. For 50,000 customers and 1,000,000 orders,
+`any(o.customer_id == customers.id and o.status == "lost" for o in orders)` took 3 to 7 ms, and
+`exists recent` with that condition in the let 3.3 to 5.5 s. `customers.id not in recent` took
+3.3 to 3.9 s, and `not any(...)` 13 to 21 ms.
 
 Joining a let with capture lines is LATERAL: no new keyword is needed. Its
 capture lines then name the FROM input or the binding of a JOIN written before
@@ -8170,9 +8736,7 @@ BLOCKED with `PIE-B1002` (`table_function_binding_unrepresentable`) at its own
 input. It is PostgreSQL only: MySQL `emit-sql` and `compile_query` report each
 table function BLOCKED with `PIE-B1003` (`table_function_not_admitted`)
 at its own input, whether or not the statement also reads a physical source.
-Either blocker is reported once per input, in source order, and a MySQL
-statement's `scalar` and `in` reads of lets ending in ORDER BY and LIMIT are
-refused beside them, in that one source order. PostgreSQL runs a
+Either blocker is reported once per input, in source order. PostgreSQL runs a
 statement whose only input is a table function under the session-context
 qualification of a VALUES-only statement (see [Execution](execution.md)); no
 runtime catalog check of the function is made. R2 refuses a query with a table
@@ -8187,8 +8751,9 @@ a relation body are admitted, so a let there never receives the temporary
 PIE-S2345, a capture line never receives PIE-S2351, a VALUES body never
 receives PIE-S2347, a table-function input never receives PIE-S2352 and such a
 read never receives PIE-S2348, PIE-S2349 or PIE-S2350; any other unavailable
-form inside a let still receives its own code. Single-file checks and
-PostgreSQL emission admit the [subset above](#typed-values-and-local-relations-in-a-single-file).
+form inside a let still receives its own code. Single-file checks, and emission
+for PostgreSQL, MySQL and SQLite, admit the
+[subset above](#typed-values-and-local-relations-in-a-single-file).
 Each unavailable form receives its temporary ERROR diagnostic in every check
 mode before any semantic reader runs. The codes are PIE-S2345 relation let,
 PIE-S2346 query header parameter, PIE-S2347 VALUES body, PIE-S2348 scalar
@@ -8833,7 +9398,6 @@ query neighbours(step: Int, fill: Int):
 | --- | --- | --- |
 | a GROUP BY key that names the parameter itself | PIE-S2355 | the key would be the same in every row; name a `let` computed from a field |
 | an ORDER BY key that reads no field, binding or output | PIE-S2355 | the key would be the same in every row |
-| an ORDER BY key such as `amount + k` whose value is not selected | PIE-B1003 `order_expression_not_admitted` (`order_key_not_admitted` on DuckDB and SQLite) | the [key's own calculation](#sources-and-relations) takes a written number; select the value (`fee = amount + k`) and order by its name, which PostgreSQL, MySQL and DuckDB admit |
 | the digits of `round(x, digits)` | PIE-S2104 | the digits give the result's type |
 | the unit of `date_trunc(unit, x)` | PIE-S2104 | the unit selects the SQL |
 | a value of a window function (`lag(k, 1)`) on PostgreSQL and MySQL, but for `Int` and `Float` | PIE-B1003 `window_parameter_not_admitted` | every row would have the same value; a literal value is refused there too, with PIE-B1003 `window_value_not_admitted` |
@@ -8841,11 +9405,12 @@ query neighbours(step: Int, fill: Int):
 | the default of `lag` and `lead` on PostgreSQL and MySQL, but for `Int` and `Text` | PIE-B1003 `window_default_not_admitted` | as a literal default of these types |
 | a `Date` or `Timestamp` default of `lag` and `lead` on SQLite | PIE-B1003 `window_not_admitted` | the default must be an `Int`, `Float`, `Text` or `Bool` |
 | an operand of a `Float` `*` or `/` on MySQL | PIE-B1003 `float_operand_parameter_not_admitted` | the [guard](#mysql-float-arithmetic-cell) of the operation writes each operand several times; name the parameter in a `let` (`let r = rate`), which the guard can read again; beside an aggregate, select the aggregate in a relation `let` and name the parameter where the query reads that `let` |
-| an operand of an `Int` `/` or `%` on MySQL in which the parameter can hide a NULL or a failure, such as `a / (b - n)` | PIE-B1003 `binary_operator_not_admitted` | the [guard](#int-division) reads the parameter once; name the operand in a `let` |
-| the number of a MySQL `sum` form that admits one number alone, such as `having paid >= 0` over a conditional sum | PIE-B1004 `sum_range_proof_missing` | the [form](#mysql-project-sumint-forms) admits no other literal either |
+| an operand of an `Int` `/` or `%` on MySQL in which the parameter can hide a NULL or a failure, such as `a / (b - n)` where `a` or `n` can be `None` | PIE-B1003 `binary_operator_not_admitted` | the [guard](#int-division) reads the parameter once; name the operand in a `let` |
+| the divisor of a `Decimal` `/` or `%` on MySQL, such as `price / n`, and beside a divisor that is no literal a dividend that can be `None` | PIE-B1003 `decimal_operand_not_admitted` | the SQL writes that operand more than once; name the parameter in a `let` |
+| the value of a `round` with a [mode](#rounding-modes) other than `"half_away_from_zero"` and `"toward_zero"` on PostgreSQL and MySQL, and on MySQL a `Float` that a `round` computes, such as `round(ratio + k)` | PIE-B1003 `decimal_operand_not_admitted`, for the `Float` `call_signature_not_admitted` | as above |
+| the value of a `median` or a `quantile` on MySQL, such as `median(Float(n + k))` | PIE-B1003 `aggregate_argument_not_admitted` | the SQL ranks the rows by the value; compute it in a relation `let` and read that. For `q` see [Aggregates](#aggregates-and-grouping) |
 | a column of a MySQL set operation whose width a parameter gives, such as `coalesce(note, k)` or `substr(note, 1, n)` | PIE-B1003 `set_column_parameter_width_not_admitted` | every side must have one physical type, and the width is the bound value's; compute the value after the set operation |
 | on SQLite, the pattern of `like` and the width and fill of `lpad` | PIE-B1003 `expression_not_admitted` | the pattern, width and fill select the SQL |
-| a ROWS offset of a window `sum` on SQLite | PIE-B1003 `window_sum_frame_not_admitted` | the sum must fit its type for every number of rows that the parameter may give |
 | the offset of a RANGE frame on MySQL | PIE-B1003 `window_frame_parameter_not_admitted` | MySQL computes the frame's bounds in the type of the bound value, which its driver sends as UNSIGNED, so a bound below 0 is an error; write the offset as a literal |
 | `concat`, and a `replace` that can add characters, on MySQL over a column of an earlier stage whose width a parameter gives, such as `lag(note, 1, fill)` in a relation `let` | PIE-B1004 `text_concat_result_bound_missing`, `text_replace_result_bound_missing` | the SQL writes the width of the result; put the parameter in the call itself |
 | on PostgreSQL and MySQL, `scalar latest.note` where a parameter gives the width of `note` inside a let with `capture` lines, as an argument of `concat`, `nullif`, `coalesce`, `replace`, `substr`, `lpad`, `lower`, `upper` or `len`, in a conditional or left of `in` | PIE-B1003, PIE-B1004 | such a read does not carry a width that only the binding gives; select it, compare it, or write the call inside the let |
@@ -8964,8 +9529,8 @@ an `Int` literal, with a sign written directly before it, lies in the signed
 64-bit range from -9223372036854775808 to 9223372036854775807, or a file
 with no other error reports PIE-S2364 at it; beside a `Decimal` it has at most
 65 digits instead, and beside a `Float` it is a `Float`. A warning is no such
-error, so an `lpad` width or `substr` index beyond the range is PIE-S2385 and
-PIE-S2364.
+error, so over a PostgreSQL table an `lpad` width or `substr` index beyond the
+range is PIE-S2385 and PIE-S2364.
 
 <a id="number-literals"></a>A number without a decimal point is an `Int`. A
 number with one is an exact decimal, whose type counts the digits that it
@@ -9072,6 +9637,13 @@ the same with or without `NO_BACKSLASH_ESCAPES` and compares by its bytes as
 any other literal. Another Text literal stays in single
 quotes with each `'` doubled.
 
+<a id="mysql-no-backslash-escapes"></a>Do not run the SQL of a single file under `NO_BACKSLASH_ESCAPES`, which no default
+`sql_mode` has. Where a condition stands above a set operation or a `full join`, MySQL
+moves it into the operands as a text that it writes and reads again, and there it reads
+a literal with a backslash, a `'` or a control character as another one: `body == "a\\b"`
+above a `union all` finds other rows, and `body == "it's"` fails with error 1064. The SQL
+of a project is right under that mode.
+
 <a id="mysql-texts-without-a-column"></a>MySQL asks of two expressions of a
 statement whether they are one, and compares their literals under the collation
 of the connection, which for an ordinary client ignores case and accents. A
@@ -9137,6 +9709,23 @@ Project SQL needs no such form: it writes a Text literal with a letter in it as
 binary literals by their bytes. A header parameter is no literal, as long as the
 client sends its value with a prepared statement and does not write it into the
 SQL.
+
+<a id="mysql-two-constants-of-a-column"></a>MySQL also puts the text of one
+equality in the place of the column in other tests. In
+`(amount < 5 and status == "Open" or vip) and status == "OPEN"` it reads the
+first test as `'OPEN' = 'Open'`, and compares the two texts under the collation
+of the column. Under MySQL's default collation, which ignores case, the query
+then finds each `OPEN` order below 5. So the SQL writes a test in another form
+where it stands in an `and` below an `or`, and another equality of the statement
+has a text that some collation holds equal:
+
+- a single file writes the test again inside an expression, into which MySQL
+  puts no text: `status = 'Open' AND COALESCE(status = 'Open')`, or
+  `status = 'Open' AND ((status = 'Open') + 0)` in a query with an outer JOIN;
+- a project whose contract declares another collation than `utf8mb4_0900_bin`
+  for the column writes a list: `status IN ('Open', NULL)`.
+
+An index of the column serves both forms.
 
 Arithmetic (`+ - * / %` and unary `+`/`-`), `not`, `and`, `or`, comparisons,
 `like`/`not like`, inclusive comparison chains, `in`, the arguments of the scalar functions
@@ -9426,11 +10015,14 @@ zero as usual. Any other Decimal quotient or average that a `round` reads
 is rounded to its own type first and then once more, and PIE-S2115 warns
 of it: each average of `round(avg(x) / avg(y), 3)`, both quotients of
 `round(price / 3 + 1.0 / 3, 2)`, a [long fraction](#number-literals) of numbers,
-an average over a window or in a `having` or `qualify`, a quotient behind a `let`
+an average over a window, in a `having` or `qualify` or beside
+[subtotals](#subtotals-and-totals) in a single file, a quotient behind a `let`
 name or a field that another table or query computes, and one inside a call or a
 conditional. A `having` that tests the output of
 the `round` by its name rounds once: `having mean == 1.00` for
-`mean = round(avg(price), 2)`. A `let` name
+`mean = round(avg(price), 2)`. The name of a [measure](#models-paths-and-measures)
+stands for what it computes, also over a path: with `mean = avg(price)` in the
+model of `lines`, `round(lines.mean * 0.06, 2)` rounds once. A `let` name
 bound to a quotient of numbers alone, such as `2.0 / 3`, is that quotient. What a
 `sum` or an `avg` adds up is taken as it is, without a warning. Write
 such a value as one quotient where it is one: `sum(x) / sum(y)` is
@@ -9735,7 +10327,10 @@ A filter keeps a row from failing the statement where the value reads every tabl
 that the filter tests. But for the cases listed further below, these filters do:
 
 - the `where` of the relation that computes the value, of an earlier one whose
-  columns the value reads, and of a later one that passes the value on;
+  columns the value reads, and of a later one that passes the value on, but not
+  behind a `limit`, an `intersect` or an `except`, nor in a single file behind a
+  `union`, or behind a window whose `partition by` lacks the tested column: MySQL
+  computes the rows of these before it tests one;
 - a test of one table in the `on` of an INNER JOIN, such as
   `on r.id == o.id and r.quantity != 0`, also where another JOIN follows;
 - a test of the table whose row the JOIN can leave out in the `on` of a LEFT or
@@ -9751,6 +10346,12 @@ Filter the rows in a table before the computation in that case.
 The filter of a relation also counts where an outer JOIN, a `let` with a `capture`
 or another relation reads it. A value in an `on` has the filters of the relations
 that are joined up to there.
+
+But a test of a captured field in the `where` of a `let` is no such filter. With
+`capture customers` and `where orders.customer_id == customers.id and customers.parts != 0`,
+a `share = 100 % customers.parts` of the `let` can fail the statement for a customer with 0
+`parts`, where an `on` or a later `where` tests `share`. Write
+`100 % customers.parts if customers.parts != 0 else None` there.
 
 A filter that fails itself for a row, such as `where a / b > 1` for a zero `b`, can fail
 the statement, also where a later relation has a condition that this row does not meet.
@@ -9983,8 +10584,8 @@ could otherwise make `100 / r.id` fail even if every `r.id` is positive.
 
 MySQL stores the rows of a relation with groups, a window, a `distinct` or a union.
 It still tests a reader's condition on a key of the groups or of the window, or on
-any column of a `distinct` or a union, on the rows below that relation, after the
-filters there. <a id="mysql-keys-in-other-words"></a>MySQL also takes the value for the
+any column of a `distinct` or, in a project, of a union, on the rows below that
+relation, after the filters there. <a id="mysql-keys-in-other-words"></a>MySQL also takes the value for the
 key where the key has a unary plus, as in `partition by +rate`, or computes the same with the
 same columns. To MySQL `not (a <= b)` is `a > b`, `not (p or q)` is `not p and not q`, and
 `a in (1)` is `a == 1`, but `not not flag` is `flag <> 0`, another value than a Bool
@@ -10158,7 +10759,8 @@ cheapest first, for example `rate > 5` before `abs(quantity) + abs(quantity) + a
   outer JOIN fills it with None.
 - A LEFT, RIGHT or FULL JOIN whose rows without a match a later condition drops is written as the
   JOIN that never makes them, in a statement with such a `CASE`. PostgreSQL does so by itself, but not
-  through a `CASE` around a value of a relation that is a JOIN.
+  through a `CASE` around a value of a relation that is a JOIN. The JOIN stays as it is where that
+  condition stands in an `any`, an `exists`, an `in` or a `let` with a `capture`.
 
 The column of an earlier relation that tells its rows is `kept` in a project and
 `__pietto_kept` in a single file, as on MySQL. These filters are not enough on PostgreSQL:
@@ -10166,11 +10768,29 @@ The column of an earlier relation that tells its rows is `kept` in a project and
 - one that holds a header parameter or a placeholder of a [bind-safe](execution.md) statement;
 - in one condition, one that reads another relation: in `where id in active and a / b > 1`
   PostgreSQL tests the quotient first. Write the `in` in a relation before it;
+- an `any(...)` in a `where` before a JOIN, for a value that a later condition tests, and in a
+  project also one in a query whose `having` computes with a group key or tests one that is
+  computed, such as `let k = 100 / zone`. Write the `any` after the JOIN, in a relation that the
+  later condition or the groups read. Before a RIGHT JOIN, where that would drop rows, write it in
+  a relation of its own that the JOIN reads;
 - the equality by which a JOIN or a `let` with a `capture` finds its rows, such as
   `on r.id == o.id`: PostgreSQL can compute `r.amount / r.quantity` for a row of `r` that has no `o`;
+- one before a value that PostgreSQL knows while it plans the statement, such as `total / parts` over
+  a `values` of one row, or `100 / coalesce(0, n)`: it computes that before any filter. Write
+  `total / parts if parts != 0 else None`;
 - the other operand of an `intersect` or `except`;
-- in a single file, a `qualify`, and a later filter on a value beside a window: PostgreSQL computes
-  all columns of such a relation first. Compute the value in a relation that reads it;
+- in a single file, a `qualify`, and a later filter on a value beside a window or an asof JOIN; in both
+  modes, a later filter on a value beside a `limit` or below an `except`. PostgreSQL computes all columns
+  of such a relation first. Compute the value in a relation that reads it;
+- a test of a table that an asof JOIN adds, such as `where quotes.quote > 0`, for a column
+  `share = 100 / price` of a table before that JOIN: the JOIN carries this column of each row. Write
+  `100 / price` in the condition itself. Where a single file has no condition on the rows before the JOIN,
+  PostgreSQL computes every column of their table, also one that nothing reads;
+- in a query of a single file, its own `where price != 0` for a `share` that nested branches of an `any(...)`
+  read three or more times, as in
+  `(n > 0 if n < 100 else share != 0 and share < 50) if any(...) else share != 5`: the SQL can store the
+  table of `share` then. Write the `where` in a table that the query reads. In a
+  [data rule](#the-sql-of-data-rules) with the same condition the `where` is enough;
 - in a single file, one that reads another relation, for a value by which the same relation sorts, groups or
   numbers its rows. Do that in a relation that reads it;
 - one past the first 200 or so names, constants and operations of the filters, as on MySQL. A
@@ -10199,15 +10819,23 @@ A filter that can fail itself also stays in place after a JOIN, since it must no
 that the JOIN leaves out. It stays in place too where a later condition may read the value first.
 Even an `in` or `any` beside a `let` can need this when a later condition tests the `let`.
 The earlier stage records the test in a column such as `"held0"`, using `TRY` for a test that can
-fail. The value stands in `CASE WHEN "held0" THEN <value> END`. A relation that such a filter reads
+fail. The value stands in `CASE WHEN "held0" THEN <value> END`, so a row whose test fails has none.
+The row keeps its value, by `coalesce(TRY(<test> IS TRUE), TRUE)`, where another condition reads the
+value. Where the value fails too, the statement then fails, also for a row that only a JOIN leaves out:
+write a conditional in the value there. A relation that such a filter reads
 stands before the value in the SQL. In one condition, a value after an `any` or `in` stands in a `CASE` of the
-tests before it. A Decimal product whose bounds fit its result type needs no such stage
-for the multiplication itself. The following filters can still come too late on DuckDB.
+tests before it, and so does a test that can fail where one `WHERE` holds the tests of several conditions.
+One that reads another relation itself [has none there](spec/duckdb-arrow-route-v1.md#sql).
+A Decimal `+`, `-` or `*` whose bounds fit its result type needs no such stage
+for the operation itself. The following filters can still come too late on DuckDB.
 
 - a later filter that reads a column from another input or a value computed in between.
   Two reads of the same table count as separate inputs. If `priced` reads `orders`,
   `inner join orders on orders.amount == priced.id` compares fields of two rows.
   The comparison cannot filter the one row that `priced` reads before the JOIN;
+- the equality by which a `let` with a `capture` finds its rows, such as
+  `lines.order_id == orders.id`: DuckDB also computes the values of the `let` for a row of `lines`
+  that belongs to no order;
 - one behind groups, a window, a `qualify`, a `distinct`, a `limit`, a set operation or a FULL JOIN, or in a
   relation that two others read. A filter that you move before a `limit` or a `qualify` changes the
   rows that these keep: write a conditional in the value there;
@@ -10235,7 +10863,11 @@ A database can store the quotient before it reads the last line. On PostgreSQL,
 MySQL, DuckDB and SQLite a project puts the test around the quotient itself,
 as in `CASE WHEN quantity = 0 THEN NULL ELSE amount / quantity END`. A single
 file writes a row `let` where it is read. The same protection applies when a
-reader takes the calculated column from an earlier query by `from` alone.
+reader takes the calculated column from an earlier query by `from` alone and has
+no groups, no aggregate and, in a single file, no `limit`. A
+[data rule](#the-sql-of-data-rules) is such a reader too. In a single SQLite file
+a `where` is no such reader if the earlier query has a JOIN. For any other reader
+put the test in the value, as shown below.
 
 A test that gives `None` takes the `else` branch. For instance, in
 `0 if waived else rate`, a row with `waived` missing still needs `rate`.
@@ -10252,6 +10884,11 @@ Use this form for a test that reads another relation or is too large to repeat,
 and in PostgreSQL and MySQL projects for one that would repeat a parameter
 or a bound literal. If adding tests would exceed a statement limit, the
 compiler can omit the added tests.
+
+The SQL of `max(a, b)` and `min(a, b)` writes each value up to four times. Where
+such calls stand one in another, a test inside them can be too large to repeat, on
+PostgreSQL and MySQL already with two of them. Name the guarded value first: with
+`let safe = rate if quantity != 0 else 0`, write `max(0, min(safe, 100))`.
 
 Because Python's `/` keeps the fraction, every `/` whose two operands are
 `Int` (an alias of `Int` included) reports the warning PIE-S2106 in every check
@@ -10374,15 +11011,14 @@ other types, such an always-null number takes the widest of their types
 (`Int`, then `Decimal`, then `Float`), nullable, in `+`, `-`, `*`, `/`, `%`,
 a sign, a conditional's branches, `in`, `coalesce` and `nullif`, as
 PostgreSQL and MySQL convert `Int` to `Decimal` and either to `Float` where
-they need one type: with a `Float` field `fl`, `(None + d) + 1.5` and
-`(None + n) if b else 1.5` are a `Float`, `coalesce(None + d, n)` is a
-`Decimal` and `sign(None + fl)` an `Int`, while `d + 1.5`,
-`n if b else 1.5`, `coalesce(d, fl)` and `sign(fl)` are refused. The remaining
+they need one type: with a `Float` field `fl`, `(None + d) + Float(1.5)` and
+`(None + n) if b else Float(1.5)` are a `Float`, `coalesce(None + d, n)` is a
+`Decimal` and `sign(None + fl)` an `Int`, while `d + Float(1.5)`,
+`n if b else Float(1.5)`, `coalesce(d, fl)` and `sign(fl)` are refused. The remaining
 operands that are not always null must satisfy `in` and `coalesce`'s original
 type rule, so `coalesce(d, None + n, fl)` and `d in (fl, None + n)` are refused as
-`coalesce(d, fl)` and `d in (fl, 1.5)` are. An always-null Float does not
-qualify the PostgreSQL project-only Float remainder, so `(None + fl) % 2` is
-still PIE-S2105. A
+`coalesce(d, fl)` and `d in (fl, 1.5)` are. `(None + fl) % 2` passes `check`,
+but no target emits the remainder of an always-null `Float`. A
 nullable numeric `def` parameter also takes such a number of another numeric
 type, and the call is typed with that number in place, as its SQL is: with
 `def fn(x: Float | None) -> Float | None: return x`, `fn(None + n)` is an
@@ -10429,8 +11065,7 @@ SQL types an always-null number as Pietto does. Single-file SQL writes a
 it casts an always-null `Int` or `Decimal` operand of a `Float` result of
 arithmetic, a conditional, `coalesce` or `nullif` to `double precision`
 (MySQL `DOUBLE`), as `CAST((CAST(NULL AS numeric) + "d") AS double
-precision) + 1.5` for `(None + d) + 1.5`, where SQL would otherwise keep the
-decimal type of the literal `1.5`. An untyped NULL, as in `None + None`,
+precision) + CAST('1.5' AS pg_catalog.float8)` for `(None + d) + Float(1.5)`. An untyped NULL, as in `None + None`,
 stays `NULL`. A `let` name bound to `None` is typed at each read as an
 inline `None` there, so `amount + k` after `let k = None` writes
 `"amount" + CAST(NULL AS bigint)`. Project SQL (`emit-sql --project`)
@@ -11038,7 +11673,9 @@ of the type in the place of NULL:
 
 Any other `same_value` stays `(x IS NOT DISTINCT FROM y)`: one under `or` or
 `not`, and one whose operands do not read one input each. An `on` that has only
-such tests runs as a nested loop.
+such tests runs as a nested loop. PostgreSQL 18.7 uses no index for such a test:
+`where same_value(ref, 77)` took 61 to 86 ms over 1,000,000 rows. Beside a value that is never
+`None`, write `where ref == 77`, which keeps the same rows and took 0.1 ms at most.
 Pietto promises no plan. In a single file, a `Text` field over a column of
 another type, such as a PostgreSQL enum or `uuid`, fails on the server with
 this form, which needs a value of the column's type; a JOIN on `==` reads such
@@ -11089,11 +11726,13 @@ compare as for `<` and have one canonical type, or be `Decimal` and `Int`, as
 `coalesce`'s values and a conditional's branches do (PIE-S2104 `Invalid argument types for function
 max: expected same canonical comparable type`): `Int`, `Decimal`, `Float`,
 `Text`, `Date`, `Timestamp`, `Duration`, `Instant`, `UUID` or `Bool` values of one
-type in a single file, so `max(n, 1.5)` with an `Int` field is refused where
+type in a single file, so `max(n, Float(1.5))` with an `Int` field is refused where
 `max(Float(n), 1.5)` is not; a `None` argument, also a `let` name bound to it,
 is refused (PIE-S2104 `Invalid argument type for function max at position 2:
 expected a non-None value, got None`). The result is nullable when either
-value is. They work in WHERE, inside larger expressions and in a `def` body; a
+value is. They work in WHERE, inside larger expressions, in the
+[test of a group](#aggregates-and-grouping), as in
+`any(max(o.low, o.high) > 9 for o in group)`, and in a `def` body; a
 `None` that a def call passes to such a body is refused at the def call with
 the same message. One argument is the aggregate `max(x)`/`min(x)`, unchanged.
 For more values nest the calls, `max(a, max(b, c))`; each call writes its
@@ -11101,10 +11740,11 @@ values out again in its conditional, so a nest is bounded as a `def`'s
 expansion is (PIE-S2399, more than 1000 expression nodes): five fields nested
 in the second position, or seven in the first, fit. What it writes out counts
 toward the [1,000,000 nodes](#expansion-limit) of a file or project. Three or more arguments
-are PIE-S2309 with the nesting hint, and `greatest`/`least` are unknown
-functions (PIE-S2103) whose hint names `max` and `min`. A file that declares a
-`constraint`, `derive` or relationship template named `max` or `min` keeps the
-two-argument call's earlier meaning (the aggregate's arity error, PIE-S2309);
+are PIE-S2309 with the nesting hint in a select item and in `having`. Elsewhere they are an
+aggregate where none can stand, as PIE-S2308 in `where` and PIE-S2311 in the test of a group.
+`greatest`/`least` are unknown functions (PIE-S2103) whose hint names `max` and `min`. A
+file that declares a `constraint`, `derive` or relationship template named `max` or `min`
+keeps the two-argument call's earlier meaning (the aggregate's arity error, PIE-S2309);
 a `def` of either name stays PIE-S2398. On MySQL, which has no boolean
 type, the larger or smaller of two `Bool` values arrives as an integer column
 holding 0, 1 or NULL, as every computed `Bool` (such as `a < b`) does there.
@@ -11134,48 +11774,11 @@ query bounded:
 `top` is `Int | None` (None where `high` is); `floor` is an `Int`; `latest` is
 a `Timestamp | None`.
 
-The closed scalar surface has explicit signatures, and no argument is
-converted to fit one, except for the always-null numeric D-12 rule described
-above:
-
-```text
-lower(Text) -> Text
-upper(Text) -> Text
-trim(Text) -> Text
-len(Text) -> Int
-matches(Text, Text) -> Bool
-substr(Text, Int, Int) -> Text
-replace(Text, Text, Text) -> Text
-lpad(Text, Int, Text) -> Text
-concat(Text, Text, ...) -> Text
-contains(Text, Text) -> Bool
-starts_with(Text, Text) -> Bool
-ends_with(Text, Text) -> Bool
-coalesce(T, T, ...) -> T
-nullif(T, T) -> T
-same_value(T, T) -> Bool
-abs(Int) -> Int
-abs(Float) -> Float
-abs(Decimal) -> Decimal
-sign(Int | Decimal) -> Int
-year(Date | Timestamp) -> Int
-month(Date | Timestamp) -> Int
-day(Date | Timestamp) -> Int
-quarter(Date | Timestamp) -> Int
-weekday(Date | Timestamp) -> Int
-day_of_year(Date | Timestamp) -> Int
-iso_year(Date | Timestamp) -> Int
-iso_week(Date | Timestamp) -> Int
-hour(Timestamp) -> Int
-minute(Timestamp) -> Int
-second(Timestamp) -> Int
-microsecond(Timestamp) -> Int
-date_of(Timestamp) -> Date
-add_months(Date, Int) -> Date
-add_months(Timestamp, Int) -> Timestamp
-months_between(Date, Date) -> Int
-months_between(Timestamp, Timestamp) -> Int
-```
+The [function table](#function-table) has the signatures of each function, and no argument
+is converted to fit one, with three exceptions: in `coalesce`, `nullif`, `max(a, b)` and
+`min(a, b)` an `Int` beside a `Decimal` counts as a `Decimal`, `same_value` takes two values
+that `==` compares, such as an `Int` and a `Float`, and the always-null numeric D-12 rule
+described above.
 
 `sign` returns -1, 0 or 1 as an `Int`. D-12 also admits an always-null Float
 numeric expression such as `sign(None + fl)`, which is a
@@ -11186,7 +11789,7 @@ PostgreSQL SQL casts the result: single-file `emit-sql` renders
 MySQL `SIGN` already returns an integer; single-file MySQL SQL renders
 `SIGN(x)` and project SQL `CAST(SIGN(x) AS SIGNED)`.
 
-`abs` picks its line by the argument's type and keeps the argument's
+`abs` picks its form by the argument's type and keeps the argument's
 nullability; a `None` argument is read as a `Decimal`, an argument of unknown
 type, such as a field of a source without a shape, makes it a number of
 unknown type, so
@@ -11204,8 +11807,8 @@ a `None` argument is read as a `Text`, as for `lower`. One argument (or none)
 is PIE-S2104 (`Invalid arguments for function concat: expected at least 2,
 got 1`), and a known argument of another type is PIE-S2104 at its position
 (`Invalid argument type for function concat at position 2: expected Text,
-got Int`, and `got numeric` for a number of unknown type such as
-`amount / 2`); write `Text(n)` for an `Int`. Pietto has no `||` operator (its
+got Int`, and `got numeric` for a number of unknown type such as `abs(x)`
+over a source without a shape); write `Text(n)` for an `Int`. Pietto has no `||` operator (its
 parser hint reads ``Write `concat(a, b)` to join Text, or `or` for a
 condition.``), and `+` does not join Text: `label + label` stays PIE-S2105,
 whose message ends ``use `concat(...)` to join Text values`` beside a `Text`,
@@ -11343,11 +11946,11 @@ also overflows MySQL's default `sort_buffer_size` with error 1038 until that is
 raised.
 
 A MySQL project result that may pass 16,383 characters, the most that a
-`VARCHAR` holds, is a `TEXT` value. An `intersect` or `except` refuses it, and
-`lower`, `upper`, `replace` and `concat` refuse a text or result that may pass
-16,777,216 characters, such as an `lpad` to an `INT` field, since a route compares
-the bound of their results with the server's packet;
-`substr(lpad(s, width, "0"), 1, 100)` gives them a shorter one.
+`VARCHAR` holds, is a `TEXT` value. `lower`, `upper`, `replace` and `concat`
+refuse a text or result that may pass 16,777,216 characters, such as an
+`lpad` to an `INT` field, since a route compares the bound of their results
+with the server's packet; `substr(lpad(s, width, "0"), 1, 100)` gives them a
+shorter one.
 
 `add_months(d, n)` moves the `Date` `d` by `n` whole months, back for a
 negative `n`. When the day does not exist in the month reached, it is that
@@ -11792,7 +12395,8 @@ PostgreSQL, MySQL and, in projects, DuckDB convert in each listed zone:
 - **PostgreSQL** reads `CET`, `EET`, `EST`, `HST`, `MET`, `MST` and `WET` as offsets without a summer
   time, so the SQL writes the zone that each is a link to, such as `Europe/Brussels`. It writes
   `America/New_York` for `EST5EDT`, and alike for `CST6CDT`, `MST7MDT` and `PST8PDT`, which a server
-  that lacks their files reads by today's US rules for every year. A system's package can leave
+  that lacks their files reads by today's US rules for every year. Before 1970 these four therefore
+  show the times of the zone that the SQL writes, not their own. A system's package can leave
   out older names such as `US/Eastern`: write the zone that the name links to, or install them, on Debian
   and Ubuntu as `tzdata-legacy`.
 - **MySQL** converts only from 1970 to 2037: an `Instant` from 1970-01-01 00:00:01 and before
@@ -12056,9 +12660,10 @@ CASE WHEN x < 0 THEN -1.0 ELSE 1.0 END ELSE TRUNCATE(x, 0) END`, which is
 exact. MySQL project SQL accepts a Float field, a literal with at most one
 leading sign, and a computed Float such as `round(coalesce(x, y))` or
 `round(x / y)`. The literal in `round(Float(2.5))` stays inline under either
-literal policy. Because the formula writes the operand five times, an operand
-that holds a read of another relation, or a computed `round` call inside
-another, is refused (PIE-B1003). MySQL has no `date_trunc`;
+literal policy. Because the formula writes the operand five times, one that reads
+another relation, or that computes with a header parameter, is refused (PIE-B1003).
+So is one that nests two `round` calls of computed values, as
+`round(round(round(x / y) * 2.0) * 2.0)` does. MySQL has no `date_trunc`;
 single-file MySQL SQL builds the start of the unit from the
 value's parts. For a Date `x` it writes
 `DATE_SUB(x, INTERVAL (DAYOFYEAR(x) - 1) DAY)` for a year,
@@ -12136,7 +12741,10 @@ a parameter, only ASCII letters change, as on SQLite, so `lower("É")` stays
 `É`; a text of a column with another collation follows
 [that one](#text-collation), as in a single file. So `lower(name) == lower(p)`
 finds no `é` for the parameter `É` where `name` has the collation `en_US.utf8`:
-give the parameter in lower case.
+give the parameter in lower case. A collation of ICU, such as `en-US-x-icu`, and
+`pg_unicode_fast` can write up to three characters for one, as `SS` for `ß`. Under
+these, and under `default`, which can be either, the `max_characters` of the result
+is three times that of the text.
 MySQL and DuckDB map other letters too, each by its own table. A MySQL project
 uses the one of `utf8mb4_0900_bin`; a single file uses that of the column's
 collation, in which `utf8mb4_turkish_ci` makes `I` an `ı`, and the older ones
@@ -12222,6 +12830,12 @@ error 1267 where the connection has another collation than the column, as
 In a single file, MySQL SQL writes `contains(value, part)` as
 `INSTR(value COLLATE utf8mb4_0900_bin, part) > 0`, as `INSTR` compares under its
 first argument's collation.
+
+On MySQL no index serves `starts_with`, `ends_with` or `contains`. Where an index of
+a `utf8mb4_0900_bin` column should find the texts with a known beginning, write
+`code like "C000004%"` in place of `starts_with(code, "C000004")`, with `!` before
+each `%`, `_` or `!` of the text itself: 118 of 1,000,000 rows took 0.3 ms in place
+of 180 ms.
 
 `matches(value, pattern)` searches for a match anywhere in the text.
 It uses the target's native regular expressions. PostgreSQL writes
@@ -12334,6 +12948,11 @@ must be at least 1 and count at least 0. A non-null `Int` parameter can
 also supply either bound where the target accepts parameters. A column
 such as `orders.id` cannot supply a bound.
 
+On PostgreSQL no index serves `starts_with(name, "abc")`. Write `name like "abc%"`, with a `!`
+before each `%`, `_` and `!` of the text. An index of `name` serves it in a database whose
+locale is C, and elsewhere [an index in byte order](#postgresql-text-indexes): 0.1 to 0.5 ms over
+1,000,000 rows, in place of 68 to 126.
+
 | Function | What it gives |
 | --- | --- |
 | `Decimal(x: Int) -> Decimal(19, 0)`<br>`Decimal(x: Decimal) -> Decimal`<br>`Decimal(digits: Text) -> Decimal`<br>`Decimal(x: Int, p: Int, s: Int) -> Decimal(p, s)`<br>`Decimal(x: Decimal, p: Int, s: Int) -> Decimal(p, s)` | The exact number, never rounded; digits is a Text literal that writes one. |
@@ -12341,7 +12960,7 @@ such as `orders.id` cannot supply a bound.
 | `Text(x: Int) -> Text` | The decimal digits of the Int, after a minus sign where it is negative. |
 | `abs(x: Int) -> Int`<br>`abs(x: Float) -> Float`<br>`abs(x: Decimal) -> Decimal`<br>`abs(x: Duration) -> Duration` | The value of x without its sign. |
 | `add_months(x: Date, months: Int) -> Date`<br>`add_months(x: Timestamp, months: Int) -> Timestamp` | The same day of the month, months later, or that month's last day where it has no such day. |
-| `all(condition for row in relation) -> Bool` | True when the condition holds for every row of the relation. |
+| `all(condition for row in group) -> Bool` | True when the condition holds for every row of the group. |
 | `any(condition for row in relation) -> Bool` | True when the condition holds for at least one row of the relation. |
 | `avg(x: Int \| Float) -> Float \| None`<br>`avg(x: Decimal) -> Decimal \| None`<br>`avg(x: Duration) -> Duration \| None` | The mean of the values of x that are not None. |
 | `bigquery.table(name: Text)` | The BigQuery table with that name for offline SQL compilation. |
@@ -12483,8 +13102,8 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   binding is PIE-S2706 (`; import def pos as <name>`); a module's own def
   collides only with a def or relationship import. A def import binding named
   like a built-in
-  function, `Float`, `Text` or `concat` included, is PIE-S2398, except
-  `grouping` and `grouping_id`: a module that forgets to import such a def calls
+  function, `Decimal`, `Float`, `Text` or `concat` included, is PIE-S2398, except
+  `grouping`, `grouping_id` and `total`: a module that forgets to import such a def calls
   the built-in, whose refusal names no import. A def import
   item that fails, or a def import along an import cycle (PIE-S2703), stops
   the check before semantic analysis, as a def error does. `def *` and a
@@ -12547,9 +13166,11 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   `None if x > 0 else x` does.
 - Names: defs share the callable namespace with `constraint` and `derive` (a
   repeated name or parameter is PIE-S2001). A def cannot take the name of a
-  built-in scalar, aggregate or window function, other than `grouping` and
-  `grouping_id`, or of `generate_series` (PIE-S2398). Fields, lets and relations
-  are values, not functions, so a def may share their names.
+  built-in scalar, aggregate or window function, other than `Decimal`, `Float`,
+  `Text`, `concat`, `grouping`, `grouping_id` and `total`, or of `generate_series`
+  (PIE-S2398).
+  Fields, lets and relations are values, not functions, so a def may share
+  their names.
 - Recursion: a def that calls itself, directly or through other defs, is
   PIE-S2396, wherever in the body the call is written (also in a refused
   position such as a type argument). It is reported at the first def of the
@@ -12597,8 +13218,7 @@ WHERE ("ordered_at" BETWEEN '2026-01-01 00:00:00' AND '2026-12-31 23:59:59') AND
   with `w = nn(n + 1)`. A form the aggregate accepts for no argument type
   is PIE-S2315 too: `count(nn(upper(text)))` is PIE-S2395 and PIE-S2315, as
   `count(upper(text))` is PIE-S2315, also through a `let` name the
-  aggregate reads, with `w = upper(text)` or a constant such as `w = 1.5`,
-  and `min(nn(n) + 1)` is both, as `min(n + 1)` is PIE-S2315.
+  aggregate reads, with `w = upper(text)` or a constant such as `w = 1.5`.
   A null argument is no exception: `sum(nn(None))` is PIE-S2395 and
   PIE-S2315, as `nn(None)` outside an aggregate is PIE-S2395, and so is
   `sum(nn(k))` with `k = None`, while `count(nn(n + None))` is PIE-S2395
@@ -12893,9 +13513,12 @@ computed signed value with proven bounds can take part in checked integer
 arithmetic. The same rule applies to nullable and non-null inputs, including
 `abs(n)`, `n + 1`, `-(a + b)`, an ORDER BY or window key, and an aggregate
 argument such as `min(qty + 1)`. MySQL raises error 1690 (SQLSTATE 22003)
-if the operation overflows when evaluated. It also raises that error for a
-product of exactly -2⁶³, which PostgreSQL returns, unless a factor is 1 or -1.
-The `my_signed_int` result
+if the operation overflows when evaluated. A product of exactly -2⁶³ is no
+overflow, and a project returns it, as PostgreSQL does. MySQL's own `a * b`
+raises the error for it unless a factor is 1, so where the factors can reach
+it, as two `BIGINT` columns can, the SQL is
+`(CAST(a AS DECIMAL(65, 0)) * b DIV 1)`. A single file writes `a * b`, which
+fails for it. The `my_signed_int` result
 retains the part of its computed range inside signed 64 bits. Query
 parameters still require their binding checks. `abs` on an `Int` has the
 same overflow boundary as unary minus. `abs` of a `Float` or `Decimal` keeps its argument's carrier. It also admits `avg(Int)` for a direct
@@ -13116,14 +13739,20 @@ with PIE-B1000.
 Literal-only and arbitrary expression widening remain fail closed unless a
 current retained contract says otherwise.
 
-MySQL 8.4 counts a value that it computes once for all rows without a look at whether it
+<a id="mysql-count-of-one-value"></a>MySQL 8.4 counts a value that it computes once for all rows without a look at whether it
 is NULL: 1 for a column `late = 1 if any(o.id == 3 for o in orders) else None` that is
 None in every row, for one that tests `now()`, or for one that is a header parameter without
-a value. Over such a value the MySQL SQL of a file and of a project is therefore
-`LEAST(COUNT(x), COUNT(DISTINCT x))`, with a COUNT for each argument of that kind, and so
+a value. With `big_tables` on it counts such a value once for each row, also one that is
+never None. Where each row has the same value, the MySQL SQL of a file and of a project is therefore
+`LEAST(COUNT(x), 1)`, with a COUNT for each argument. Else, and over a relation that MySQL stores,
+it is `LEAST(COUNT(x), COUNT(DISTINCT x))`, with a COUNT for each argument of that kind, and so
 it is for a conditional argument that reads a header parameter. A value that reads the row
 only in a test for None is one of that kind too, since MySQL knows the answer for a NOT NULL
-column: `None if day is None else late`.
+column: `None if day is None else late`. With `big_tables` on, the count of such a value can still
+be the number of the rows where `day` is `NOT NULL` in the database. In a single file so is that of a
+value such as `1 if low.found else 2` where the query reads `low` a second time, behind an outer
+JOIN that can leave out that row. Group a table by such a value, with `group by v` and
+`select v, rows = count()`, and count its groups in a query over that table, with `n = count(v)`.
 
 `count_distinct(a, b, ...)` with two or more arguments counts the distinct
 tuples of its arguments among the rows in which none of them is None, as
@@ -13155,22 +13784,20 @@ in a single file and in a `schema_version = 2` project (each field under the
 R13 law of `count_distinct(x)`: on PostgreSQL also `Text`, `Bool`, `Float`
 and `Decimal` fields under the GROUP BY key law), also over JOIN rows.
 Without the `CASE`, `COUNT(DISTINCT (a, b))` would count a row such as
-`(NULL, 'x')`, which MySQL skips. Single-file MySQL emits MySQL's own
+`(NULL, 'x')`, which MySQL skips. PostgreSQL sorts these records: over 1,000,000 rows
+`count_distinct(cust, status)` took 2.2 to 7.3 s, and the `count()` of a query `pairs` with
+`select distinct cust, status` 0.4 to 0.5 s. For a field that can be None, `pairs` needs a
+`where note is not None`. Single-file MySQL emits MySQL's own
 `COUNT(DISTINCT a, b)`, which skips a row in which any field is NULL, and
 writes a `Float` field `x` as `x + 0`, so that `-0.0` and `0.0` count as one
 value ([MySQL's `Float` keys](#mysql-float-keys)). MySQL projects emit `COUNT(DISTINCT a, b)` for direct signed
 `Int`, `Bool` and `Text` fields. Each text field must be a `VARCHAR` or `CHAR`
-column in `utf8mb4_0900_bin` and NO PAD, so `'ab'` and `'ab '` count as two in a
+column. The SQL counts it by its bytes whatever its [collation](#text-collation) is,
+so `'ab'` and `'ab '` count as two in a
 `VARCHAR` column; a `CHAR` column holds [no text that ends in a space](#text-values).
 Other tuple members such as Float and Decimal are refused with PIE-B1003
-`count_distinct_tuple_not_admitted`. DuckDB projects take it only in a
-query that [one stage](spec/duckdb-arrow-route-v1.md#multiple-stages) writes.
-Elsewhere, such as in a query that groups by a computed key, adds 1 to the count
-or is read by another query, it is PIE-B1003 `aggregate_not_admitted`. Count
-distinct rows there: over a query `pairs` with
-`select distinct region, customer, product`,
-`count(customer if product is not None else None)` under `group by region` is
-`count_distinct(customer, product)`. A
+`count_distinct_tuple_not_admitted`. DuckDB projects take it wherever they take
+`count_distinct(a)`. A
 `schema_version = 1` project refuses it with PIE-S2334
 (``count_distinct(a, b, ...): a schema_version = 1
 project has no count_distinct of several columns in the current syntax; set
@@ -13577,9 +14204,9 @@ above 0.5, where numpy writes `hi - (hi - lo) * (1 - f)`.
 `q` is a number with a decimal point from 0.0 to 1.0, such as `0.9` for the
 90th percentile, or a constant expression or a `let` name that
 [equals one](#number-literals); any other second argument is PIE-S2104, at that
-argument (`q 1.5 is outside 0.0 to 1.0` for one out of range, `q must be a
-Float literal from 0.0 to 1.0, written in the call` for an Int literal, a
-signed literal, a field, or another `let` name or expression). A
+argument (`q 1.5 is outside 0.0 to 1.0` for one out of range, ``q must be a
+number with a dot from 0.0 to 1.0, or a `let` of one`` for an Int literal, a
+negative number, a field, or another `let` name or expression). A
 [header parameter](#query-header-parameters-in-explicit-module-projects) declared
 `Float` also gives `q` where the database itself refuses a binding outside 0.0 to
 1.0: for an `Int` on PostgreSQL, and on SQLite, which refuses it when the
@@ -13811,7 +14438,8 @@ aggregates and no GROUP BY (whose whole input is one group), as every other
 non-window aggregate; `having` and `order by` read its output name. TEST is a
 Bool row expression that reads the member's fields as `o.f` and, besides
 them, only GROUP BY key fields; it holds no aggregate, window, `any(...)`,
-generator, relation read or captured field. In a relation with JOIN inputs
+generator, relation read or captured field. `max(a, b)` and `min(a, b)` compare two
+values of the row and are no aggregates. In a relation with JOIN inputs
 `o.f` is the field `f` of the one input that has it, and the two sums are read with the test
 [in the argument](#conditionals-inside-aggregates): the first as `count(1 if TEST else None)`, the second as
 `sum(f if TEST else None)`, where `f` has any number type. Such a sum
@@ -13889,8 +14517,9 @@ Boolean on both targets. A MySQL conditional sum is
 `count(x)` of a `Bool` field counts every row whose `x` is not None, False
 included; outside a window call the check of a single file or an
 EXPLICIT_MODULES project warns about it
-(PIE-S2388) and names `sum(1 for o in group if o.x)`, which counts the rows
-where it is True.
+(PIE-S2388) and names `sum(1 for o in group if o.x)`, or `sum(1 if x else 0)`
+in `having`, beside another value and over JOIN rows. Both count the rows where
+it is True.
 
 Over a source without a shape, whose fields have no type, GROUP BY keys and
 aggregate arguments read its fields by name, and an aggregate is checked as
@@ -14363,8 +14992,9 @@ PIE-P1000, whose message shows the spelling. Self-join keys
 such as `customers.id` and `peer.id` remain distinct; a bare and qualified
 read of the same field remain one key. SELECT aggregates must be directly
 aliased (PIE-S2313). Grouped ORDER BY reads their selected
-outputs, and so does [`having`](#conditions-on-groups). ORDER BY after an ungrouped aggregate is PIE-S2334 even when fan-out
-is safe. This rule does not widen the existing aggregate argument/type domain
+outputs, and so does [`having`](#conditions-on-groups). ORDER BY after an ungrouped
+aggregate is PIE-S2333 in a project. In a single file it is PIE-S2334 over JOIN rows, even
+when fan-out is safe. This rule does not widen the existing aggregate argument/type domain
 or any window contract beyond the admitted window families.
 
 The proofs that follow hold in a single file too, but where the text names a
@@ -14716,15 +15346,12 @@ field does, and ORDER BY and HAVING may name that output; with JOIN inputs
 an EXPLICIT_MODULES project accepts `x = k` then `order by x`, while
 `check --project` refuses `k` then `order by k` with PIE-S2321 at the ORDER
 BY item, which a single file accepts. A `let` alias of
-a computed binding keeps its rejection. A single file still refuses a
-qualified let name, a selected `let` name that is no GROUP BY key
+a computed binding keeps its rejection. A single file and an EXPLICIT_MODULES
+project refuse a qualified let name and a selected `let` name that is no GROUP BY key
 (PIE-S2329 for `k`, PIE-S2102 for `x = k`, each with the hint `k is not a
-GROUP BY key`, which PIE-S2329 leaves out over an input row of unknown type)
-and a computed key over an unknown input row. A LEGACY_FLAT
-check accepts these selections, and reports JOIN inputs with PIE-S2334. In
-an EXPLICIT_MODULES project a selected `let` name that names no group key,
-such an alias included, is PIE-S2333 at the table or query rather than an
-unknown field.
+GROUP BY key`, which PIE-S2329 leaves out over an input row of unknown type).
+A single file also refuses a computed key over an unknown input row. A LEGACY_FLAT
+check accepts these selections, and reports JOIN inputs with PIE-S2334.
 
 ### Subtotals and totals
 
@@ -14805,10 +15432,14 @@ that returns its argument, is PIE-S2117.
 A flag can guard arithmetic over the aggregates. For example,
 `sum(amount) / sum(cost) if not grouping(region) and sum(cost) != 0 else None`
 skips the division on the grand total and in regions with zero cost. This works
-in a window key too. A guard keeps the usual [Decimal rounding](#decimal-averages).
+in a window key too. In a project a guard keeps the usual [one rounding](#one-rounding).
 For example, with amounts 1.00, 0.00 and 0.00 in one region,
 `round(avg(amount) * 0.015, 2) if not grouping(region) else 0` gives 0.01
 in that region. The product is exactly half a cent before rounding.
+Beside subtotals a single file rounds the average to its own type first, with or
+without a guard, unless an output of the query computes with a window and, outside its
+call, with an average, as `avg(amount) * (rank() window(...))` does.
+PIE-S2115 warns of it: the example gives 0.00 there.
 
 Where a key can be None in the input, a None in the result is a total or the group of
 None. Pietto reports what cannot tell them apart:
@@ -14818,7 +15449,7 @@ None. Pietto reports what cannot tell them apart:
   is PIE-S2390, an ERROR. So is one of a value that is None with the key, as
   `coalesce(Text(k), "All")` or `upper(k) is None`. The clause of a `where`, `having` or
   `qualify` is one expression: `having nation is not None` would drop the totals with the
-  group of None.
+  group of None. `max(k, v)` and `min(k, v)` are None with the key and test nothing.
 - An output `k` of the query without any output that reads its flag is the warning
   PIE-S2393. With `select distinct`, adding a flag can separate rows that would count
   as one, changing even a later query's count or first few rows. The editor keeps
@@ -14834,9 +15465,11 @@ None. Pietto reports what cannot tell them apart:
 
 A key that is never None in the input needs no flag: its None is the total. A computed key,
 such as `let k = qty + 1`, can be None where a field that it reads can, but not where a
-conditional fills it, as in `qty if qty is not None else 0`. Written out again, `qty + 1` is
-that key, but where it reads keys alone, or nothing: with `let one = 1` and `rollup(one)`,
-`one` is None in the total and `1` is 1.
+conditional fills it, as in `qty if qty is not None else 0`. Written out again inside another
+value, `qty + 1` is that key. But what reads keys alone, or nothing, is computed from them:
+with `let low = abs(qty)`, `let high = abs(qty) + 1` and `rollup(low, high)`, `low + 1` has a
+value in the subtotals over `high`. With `let one = 1` and `rollup(one)`, `one` is None in the
+total and `1` is 1.
 
 Each input row contributes once to each set at grouping time. Later filters, `distinct` and
 `limit` can remove result rows. An aggregate or an aggregate window that adds up several
@@ -14871,13 +15504,40 @@ a window of the query itself write `having not grouping(nation)`, or
 (orders.id) would add the fee once for each line, while `group by orders.id, lines.id`
 takes it.
 
-PostgreSQL and DuckDB write their own clause. MySQL has only `WITH ROLLUP`: each chain of sets, every
+PostgreSQL and DuckDB write their own clause. Where the `SELECT` of the groups computes with a key
+that is a constant, or one column with another key, PostgreSQL shows the value of the key in a total
+over it. A PostgreSQL single file therefore adds [the zero of a `Float` key](#one-zero) and converts a
+computed `Decimal` key in a `SELECT` around the groups. A column that is the only `Float` among the
+keys gets its zero in the `SELECT` of the groups, unless another key needs the one around them.
+MySQL has only `WITH ROLLUP`: each chain of sets, every
 one part of the one before, is one of those, and several stand under `UNION ALL`; the
-total of an empty input, which MySQL leaves out, comes from a JOIN to one row. MySQL sorts
+total of an empty input, which MySQL leaves out, comes from a JOIN to one row. A `median` or
+`quantile` and, in a single file, an `enum` key need one `SELECT` for each set instead. In a
+single file each set with a key that holds an `any(...)` has a `SELECT` of its own too. MySQL sorts
 the rows for `WITH ROLLUP`, so that text keys of tens of thousands of characters can overflow
 its default `sort_buffer_size` with error 1038, where a plain `group by` runs. SQLite has one
 `SELECT` for each set. `pietto explain` without `--lineage` refuses such a file, as its
 document has no place for the sets.
+
+In a single MySQL file a key of `WITH ROLLUP` can stand as `COALESCE(k, k)`, or read a column so,
+which has the same value. MySQL would otherwise give wrong totals for a key that is a constant, also
+an `Int`, a `Decimal` or a `Text` that a table fills in, such as `level = 1`. It would do so for two
+keys that are one column or, to MySQL, one test, such as `qty < 2` and `not (qty >= 2)`. And it would
+end the server for a key over a `Text` that a table behind an outer JOIN computes from constants, or
+from the one row that the query reads of it. Pietto does not see into a view of the database. Where
+a view fills a key with a number, as `1 AS level` does, group by `let k = coalesce(level, level)`,
+in a project too.
+
+Where the database declares `x` as `NOT NULL`, MySQL 8.4.13.1 takes a key such as `k = x is None` or
+`k = 1 if x is None else 2` for a constant. Where a `GROUPING` reads such a key, for `grouping(k)` or
+to tell the rows of sets such as `((state, k), ())` apart, two things went wrong beside a JOIN or an
+`any(...)`, also one in a view. If no output shows the key, the server ended. If a `table` computes
+the key, MySQL left out a test of it by a column of another table, such as `refund.rate == priced.k`,
+and the totals counted other rows. The SQL of a file or a project tests `(x <=> NULL)`, or for a text
+`(LENGTH(x) <=> NULL)`, in each such key, which MySQL computes for each row. Pietto cannot see where a
+view of the database computes such a key itself, as `x IS NULL AS missing` does. In a file or a project over such a view, show the key in
+the result too. If the query also compares the key with another table, do that in a `table` with
+`select distinct` first, which MySQL stores, and group that table.
 
 When a query's own GROUP BY expands to several sets, the
 [JSON of `emit-sql`](spec/project-cli-json-v2.md#grouping-sets) lists the sets and flags,
@@ -14933,6 +15593,15 @@ the order of the author: from the first of them that needs the second SELECT on,
 there. So write a test that computes before the one that it protects: with
 `share = 100 / (max(fee) - min(fee))`, `having max(fee) - min(fee) != 0 and share > 5` leaves
 out a group whose fees are all equal, and the other order can fail for it.
+
+<a id="key-test-in-where"></a>A test of a group key or of a window's `partition by` key, such as
+`shop == "north"`, can also stand in the `where` of the query that reads the table. The server then
+reads the rows of that key alone, by an index if one fits. The result stays the same unless something
+between that `where` and the `having`, `qualify` or later `where` takes in other keys: a `total(...)`,
+a `limit`, a window without the key in its `partition by`, such as
+`rank() window(order by total desc)` over the groups, or another read of these groups. Beside
+[subtotals](#subtotals-and-totals) keep both tests: the later one drops each total in which the key
+is None.
 
 SQLite can compute an output of a group before that WHERE. Where an output has a check, its
 HAVING therefore has all of these tests too: `having max(fee) != 0` leaves a group out
@@ -15315,8 +15984,11 @@ key count or type that no target takes (PIE-S2385); a project refuses with PIE-B
 (`range_frame_key_count_mismatch`, `range_frame_key_type_not_admitted`,
 `range_frame_nullable_key_not_admitted`). MySQL computes each edge of such a frame as
 a `BIGINT`, so in a single file a key within the offset of either end of the 64-bit range
-fails the statement with MySQL error 1690; a project refuses such a frame on every target
-where the contract's range of the key allows it. GROUPS uses canonical peer
+fails the statement with MySQL error 1690. A project refuses a frame whose edges could leave
+that range. On PostgreSQL and MySQL that is PIE-B1002 `window_range_boundary_out_of_range`, and a
+field has the range of its column type there, whatever `int_range` the contract states. So each
+offset of 1 or more over a `bigint` column is refused. On DuckDB it is PIE-B1003
+`query_shape_not_admitted`, and a field has the range of the contract. GROUPS uses canonical peer
 groups; EXCLUDE is a removal-only membership filter after base-frame clipping.
 
 Value/navigation modifiers occur between the call and `window`:
@@ -15420,6 +16092,8 @@ declaration gives the FROM input or a JOIN input): that is PIE-S2329
 Like a value `let`, a window reads only the value `let`
 names declared before it: a read of one declared after it is PIE-S2330
 (`Let binding cannot reference a later binding`) at the read.
+A field name in a named window is looked up where a call uses the window: `check` accepts
+an unknown one in a window that no call uses.
 Window references are query-block-local, forward/backward capable, and single-base;
 duplicates, dangling references, cycles, and repeated inherited components
 fail closed. Named declarations and uses preserve relation-local occurrence
@@ -15489,7 +16163,8 @@ order key, or of another column or expression that it reads as that key, from th
 a `rows` frame alone, and gives NULL where a NULL or no row stands there; COALESCE stops
 that. It is left out where `x` is never None and the frame starts before the current row and
 holds it. A frame of the first key with at most 24 rows that would need two more windows, or
-whose start a header parameter gives, is read this way too. A `COALESCE` stands around the call that is
+whose start a header parameter gives, is read this way too. So is one from the current row to the
+offset of a header parameter, if the extremum stands at that row. A `COALESCE` stands around the call that is
 tested for NULL, because MySQL makes that test before the window where it reads the table as one row.
 
 The first two ways can read two windows where the query has one: beside a `count`, a `sum` or a `rank` of the
@@ -15592,6 +16267,14 @@ not accepted, and adding QUALIFY does not make window expressions legal in
 WHERE, LET, GROUP BY, or the global scalar grammar. A condition may
 [compute with a window](#windows-over-computed-values), as in
 `qualify amount > avg(amount) window() * 2`.
+
+On PostgreSQL the `qualify` of a single file tests a field that the query also selects only after
+the windows of all rows. Write that test in `where` too, [if that keeps the
+result](#key-test-in-where): the latest order of one customer among 1,000,000 orders took 0.4 to
+4.4 s with `customer_id == 77` in `qualify` alone, and 0.2 ms at most with both. PostgreSQL itself
+moves a test of a field that the query does not select, or of an output with a new name, as
+`customer == 77` for `customer = customer_id`, below windows that all have the field in their
+`partition by`.
 
 In a single file, outer QUALIFY names resolve across the complete pre-window
 input bucket and complete selected-output bucket. Under GROUP BY the
@@ -15731,7 +16414,7 @@ that collides with a local declaration (a def or relationship included) or
 another import binding is PIE-S2706 (`; import relationship OrderCustomer as
 <name>`); a module's own def or relationship collides only with a def or
 relationship import. A binding named like a built-in function, `Float`,
-`Text` or `concat` included, but not `grouping` or `grouping_id`, is PIE-S2398.
+`Text` or `concat` included, but not `grouping`, `grouping_id` or `total`, is PIE-S2398.
 A def or relationship import or export item that fails, or one along an import cycle (PIE-S2703), stops the
 check before semantic analysis. In a package-root project a def or
 relationship crosses packages by the same rules; through `0.2.4` a
@@ -15891,8 +16574,9 @@ model lineitem:
 A module exports a model with `export model orders`, and another imports it with
 `from "models/model.pietto" import model orders`, or `model orders as o`. The import
 brings the relation too: `from o` reads it. Importing a relation under the same name
-as well is PIE-S2706: import only the model, or give another relation another name. Re-exports
-chain, and a model crosses packages, as the other kinds do.
+as well is PIE-S2706: import only the model, or give another relation another name. The
+import item `source orders` needs an export of the source itself. Re-exports chain, and a
+model crosses packages, as the other kinds do.
 
 A model that no query reads adds nothing to any SQL. `pietto describe`
 [lists the models](spec/semantic-catalog-v1.md) of a file or project with their proofs, types
@@ -15956,10 +16640,13 @@ query by_segment:
   `let customer = customer.c_mktsegment`, `customer` is the `let`, and `customer.c_nationkey` and
   `for c in customer` read the path. In the predicate of an `any(...)`, its row hides both. An unknown name joins
   nothing and stays PIE-S2102; where one model of the project has it and the module
-  does not import that model, the message gives the import. So does a bare name that only the relation of a path
-  has: the message says how to write it, as `orders.customer.c_nationkey`.
+  does not import that model, the message gives the import. A bare name that only the relation of a path
+  has stays PIE-S2102 too. Where the query also reads that path, the message says how to write it, as
+  `orders.customer.c_nationkey`.
 - **Modules.** A module reads the members of the models that it declares or imports. It needs
-  no import of the relations and relationships that their paths use.
+  no import of the relations and relationships that their paths use. A query that
+  reads a path does not export its relation: an `import` of a relation that its module does not
+  export stays PIE-S2705.
 - **Paths.** Reading fields over a path adds one LEFT JOIN on its condition, however often
   the query reads those fields, after the JOINs that the query writes itself. So a row without
   a match stays, and a field over the path is `T | None`. A path used only in `any(...)` or
@@ -15989,8 +16676,9 @@ query by_segment:
 - **Data rules.** The body and the `ensure` of a `check` read members as a query does, with the same refusals.
   A measure stands in `ensure` as an output: `select order_count` in the body and `ensure order_count > 0`. Without a
   `group by` the rows of the body are one group then, as with an aggregate. One that the
-  body does not select is PIE-S2808, though `having order_count > 0` reads it, and so is a test of the rows of a path
-  after the groups.
+  body does not select stands in a [`max(a, b)` or `min(a, b)`](#data-rules) alone, as in
+  `ensure max(order_count, 1) < 10`. Elsewhere it is PIE-S2808, though `having order_count > 0` reads it, and so is a
+  test of the rows of a path after the groups.
 - The `on` of a JOIN and the arguments of a relationship read fields and rows only: a member or a path
   there is PIE-S2909, and so is a path without a field where a value stands. A name there that is also an
   input or a field is that one: `left join customer on customer.c_custkey == o_custkey` stays right beside a
@@ -16077,6 +16765,15 @@ value, and no group appears or goes away.
   them on the GROUP BY keys; the groups of None are one group. The parts are the queries that you would write
   with `let name:` and JOINs, and the SQL is theirs. `having`, windows, `qualify`, `order by` and `limit` read the
   joined groups.
+- In `select` and in a window, a `round` of an average has the same value beside other measures as without them:
+  [one rounding](#one-rounding) of the exact average. The part of the average computes the whole `round`, or gives its
+  sum and its count where the `round` also reads a key or a measure of another relation. MySQL refuses such a `round`
+  where the exact value needs more digits than it has (`PIE-B1004`, in a file `PIE-B1000`), as the product of an average
+  and a `sum` of `Decimal(15, 2)` fields does. Round the average first there:
+  `round(round(lines.mean, 6) * order_total, 2)`.
+- A `having` or `qualify` that computes the `round` itself rounds the average first, and PIE-S2115 warns of it. In a
+  query that reads a [total](#totals-and-shares) the same test can round once, without the warning, and so keep other
+  groups. Test the output of the `round` by its name: that rounds once in every query.
 - Each row of the query that passes WHERE has its group in the result, also where a measure has no row there. The
   measure then has its value over no rows: a sum and a count 0, `any` False, `all` True, the others None.
 - A row that reaches several groups counts in each of them. The order totals by `lines.l_shipmode` do not add up to the
@@ -16252,7 +16949,8 @@ In a file `select distinct` takes no JOIN and so no total. `save_recoverable` an
   rows of the JOIN, and a test that reads the path itself, `count(1 if lines.l_quantity > 5 else None)`, counts the rows
   of the path.
 - Where a measure of the aggregated input has the same aggregate and argument, these messages name it:
-  ``read orders.order_total, a measure that counts each orders row once``. Rows that only
+  ``read orders.order_total, a measure that counts each orders row once``. In the `ensure` of a data rule,
+  which reads a measure only as an output, they say to select it and to test that output. Rows that only
   [measures](#measures-of-several-relations-in-one-query) read repeat nothing for an aggregate of the query itself.
 
 ## Rewrite rules
@@ -16263,9 +16961,9 @@ set: `--rewrite-rules`, in Python `rewrite_rules`
 
 | Value | Statement | Where |
 | --- | --- | --- |
-| `v2`, the default | the authored one, but that it [computes only what the result needs](#computes-only-what-the-result-needs) and, on MySQL, [reads a relation once beside its own total](#one-read-of-a-relation-beside-its-own-total) | files and projects, PostgreSQL and MySQL; any other target gets the authored statement |
-| `off` | every authored form that this page states | everywhere |
-| `v1` | the authored one, but for the sites of R1 and R3 below | projects on PostgreSQL |
+| `v2`, the default | that of `off`, but that it [computes only what the result needs](#computes-only-what-the-result-needs) and, on MySQL, [reads a relation once beside its own total](#one-read-of-a-relation-beside-its-own-total) | files and projects, PostgreSQL and MySQL; it has no rule for any other target, which gets the statement of `off` |
+| `off` | the authored one, in the [forms that hold under every value](#forms-that-hold-under-every-value) | everywhere |
+| `v1` | that of `off`, but for the sites of R1 and R3 below | projects on PostgreSQL |
 
 - **Where `v1` applies.** To PostgreSQL 18.7 project emission only. A
   MySQL, DuckDB or SQLite emission with `v1` is BLOCKED
@@ -16274,28 +16972,42 @@ set: `--rewrite-rules`, in Python `rewrite_rules`
   and `compile_query` refuse the value `v1`. `check` and `explain` take no
   such option. `execute()` runs the statement that `compile_query` compiled, also
   from a bundle, which keeps its rule set. `save()`, `save_recoverable()`,
-  `recover()` and relay run the statement as authored: the pages of a
+  `recover()` and relay run the statement of `off`: the pages of a
   recoverable save take the first rows in the order of a key.
-- **Forms that hold under every value.** A rule set chooses what the statement computes, not how
-  a clause is written. The tests that an [asof JOIN](#backward-asof-join) has before its window
-  and those [beside an `or`](#an-or-over-a-join) stand there under `off` too.
+- <a id="forms-that-hold-under-every-value"></a>**Forms that hold under every value.** `off` turns the
+  rules of `v2` off and nothing else. What the other sections of this page and
+  [the page of SQLite projects](spec/sqlite-project-v1.md#sql) say about the SQL holds under every
+  value. Some of these forms also choose which rows the server reads first, or leave out work:
+
+  - the [columns that nothing reads](#columns-that-nothing-reads), which the SQL of a project or of
+    a SQLite file does not compute;
+  - the tests that an [asof JOIN](#backward-asof-join) has before its window, those
+    [beside an `or`](#an-or-over-a-join) and the first rows of an asof JOIN, which PostgreSQL and
+    MySQL files and MySQL projects take early;
+  - the [set of values](#mysql-tests-stored-together) of a membership test in a MySQL project;
+  - the [lookups](#sqlite-tables-queries-and-relation-lets) of a SQLite file, and the
+    [short page](spec/sqlite-project-v1.md#sql) of a SQLite project.
+
+  A table that breaks a declared key changes the rows of none of these forms but the last. The
+  short page of a SQLite project leaves out the sort columns behind a key, and only behind one
+  that the query [relies on anyway](#the-rules-that-a-query-relies-on).
+  [`sqlite_file`](execution.md#sqlite-file-route) tests that key before the query runs. If you
+  run this SQL yourself, first count the rows that break the key with `--kind check --name`.
 - **Output.** No JSON document gains a member. The text output of a VERIFIED
   result with `v1` gains one line, `rewrite_rules: v1`, after its
   `literal_policy:` line.
 - **Rule set `v1`.** It holds two rules, R1 and R3, below, applied in that
-  order. A statement that the
-  default compile does not verify keeps its default document, and so does a
-  statement with no site that a `v1` rule proves, apart from the text line
-  above. A site whose premises Pietto does not prove keeps its authored form,
-  with no error, except premise (4) of R1, which Pietto cannot check: keep the
-  option off when a source, such as a view that calls `random()`, may give two
-  reads of one statement different rows. A rewritten statement that would pass
-  the emission
-  contract's SQL byte or generated-structure limit keeps the default
-  compile's statement, never PIE-B1007. Each rewrite carries a certificate
-  that an independent check re-reads, and the emission verifiers check the
-  rewritten SQL; a refusal of either is an internal error and nothing is
-  emitted.
+  order to the statement of `off`. A statement that is not VERIFIED keeps the
+  document of `off`, and so does one with no site that a `v1` rule proves, apart
+  from the text line above. A site whose premises Pietto does not prove keeps
+  its authored form, with no error, except premise (4) of R1, which Pietto
+  cannot check: keep the option off when a source, such as a view that calls
+  `random()`, may give two reads of one statement different rows. A rewritten
+  statement that would pass the emission contract's SQL byte or
+  generated-structure limit keeps the statement of `off`, never PIE-B1007. Each
+  rewrite carries a certificate that an independent check re-reads, and the
+  emission verifiers check the rewritten SQL; a refusal of either is an internal
+  error and nothing is emitted.
 - **Evaluation order.** Both rules first check the whole statement. A
   field can stand for a computation in a row `let` or an upstream query.
   Changing one filter can also change when another runs. To preserve
@@ -16400,9 +17112,27 @@ another column type or relies on another declared fact, the statement stays as
 authored. `--rewrite-rules off` gives the authored statement, to compare or
 where the condition costs more than it saves. A test that keeps almost every
 key makes a statement slower: in the slowest of our measurements, over many small
-groups, twice as slow on PostgreSQL and three times on MySQL. MySQL looks the rows of
+groups, 2.7 times as slow on PostgreSQL and three times on MySQL. On PostgreSQL that was a
+range of the joining field, `customers.id >= 100`. Where such a range keeps most keys of an
+`inner join`, test the grouped field, `counts.customer_id >= 100`: PostgreSQL moves that test below
+the groups by itself, and the statement took about as long as with `off`. MySQL looks the rows of
 each key of a joined table up through an index of the grouped one: where such a test
 keeps every key of large groups, a statement took 1.8 seconds in place of 0.3.
+
+**Where PostgreSQL expects one row of the joined table and thousands come**, the statement can take
+far longer, as it then compares each of these rows with each stored group.
+
+- Several tests of the joined table can say the same thing, as those of six columns that repeat one
+  segment do. PostgreSQL multiplies their shares: a report over 1,100,000 orders took 35 seconds in
+  place of one. Two tests that each keep one row in a thousand can be enough, or four that each keep one in
+  twenty. With `CREATE STATISTICS repeats (mcv, dependencies) ON segment, region, grade FROM customers`,
+  over all of these columns, and an `ANALYZE` it took 0.2.
+- A test can ask for values newer than the statistics, such as `customers.since >= "2026-12-30"` after
+  today's rows were loaded: 2.8 seconds in place of 0.2 over 330,000 orders, and 0.06 after an `ANALYZE`.
+  In a joined table of 200,000 rows and more this needs a column of at most 100 different values, as the
+  days of three months: 24 seconds in place of one beside 1,000,000 customers.
+
+`--rewrite-rules off` avoids both.
 
 On MySQL, compare the two forms if a large table has no usable index and
 the query groups very few rows on the other side of the JOIN. The added
@@ -16429,7 +17159,8 @@ with an offset counts as what can fail, since MySQL adds the offset to the key. 
   for which PostgreSQL can read the whole table, with the condition and without. With a
   `limit` this does not hold: a server that takes the rows in their order stops early.
 - MySQL computes a relation that groups, or has windows, whole or not at all. So what it computes
-  may fail where the statement joins nothing but the partner. **There a part that no
+  may fail where the statement joins nothing but the partner, and the condition asks of it all that
+  MySQL can ask before it computes the groups. **There a part that no
   result needs may stay uncomputed, also where it would fail**: the sum of a group that
   the reader drops can pass its type, and with the condition the statement gives its rows.
 
@@ -16439,11 +17170,71 @@ with an offset counts as what can fail, since MySQL adds the offset to the key. 
 | --- | --- |
 | LHS | a relation X that groups, or has windows or DISTINCT, and that the statement reads once, as an input of a JOIN, in FROM or in an `any(...)` that a `where` requires |
 | RHS | the same with one more condition in X's `where`. PostgreSQL can copy a short list directly as in `selected_parts`. When another read is needed, a project writes `u in keys`, with `keys` a relation of its own, a file `any(...)`. PostgreSQL then stores (`AS MATERIALIZED`) the groups that a partner's keys pick, or it could compute them again for each row of another relation. The partner's key stands there as it is, so MySQL begins with the partner or with X's rows as its own counts tell. What the reader itself asks of X's keys, as in `x.day >= "2024-01-01"`, is written into X's `where` too, for PostgreSQL takes no test below groups that it stores |
-| The keys | either those of a **partner**, a table that the reader joins to X's column u by `==`, at once or through other equal columns, in the rows that pass the reader's tests on it; or those of X's **own rows** that pass the reader's tests on columns which X hands on unchanged, where windows are X's only barrier. A test on a column that is equal to the key, or to a column of X, counts for that one as well. There both sides are `coalesce(u, c)` with one constant c, since the rows without a key are one partition |
+| The keys | either those of a **partner**, a table that the reader joins to X's column u by `==`, at once or through other equal columns, in the rows that pass the reader's tests on it; or those of X's **own rows** that pass the reader's tests on columns which X hands on unchanged, where windows are X's only barrier. A test on a column that is equal to the key, or to a column of X, counts for that one as well, but [not each one in a single file](#a-test-stays-with-its-column). For the own rows both sides are `coalesce(u, c)` with one constant c, since the rows without a key are one partition |
 | Observation domain | the result rows with their multiplicities and values, NULLs included. An error of a group or partition that no result row needs may go; no new one comes |
-| Premises | (1) u is a field of the input that X's FROM names, not an output of its groups that has the name of one, and a key of X's `group by`, of the `partition by` of each of its windows, and of DISTINCT, of all that X has; X may read, or be read through, other relations with one input each that keep this. (2) None of them has a `limit`, JOINs another input or adds up Floats, whose last digits depend on the order of the rows. Nor does the reader or a relation above it, for the server can hand on fewer rows of X in another order. The mean of an `Int` adds up Floats, that of a `Decimal` does not. Nor does a total that only tests a Float, as `sum(1 if rate > 0.5 else 0)`. (3) The reader has no RIGHT or FULL JOIN and does not take X as the later side of an as-of JOIN. Each test is one that every row of X in the result has passed: a condition of the reader's `where`, of the `on` of an INNER JOIN or of an `any(...)`, of the `on` that joins X, and of the `on` of a LEFT JOIN only where another test drops the rows that it fills. Where X itself stands on the filled side, a test of the `where` that reads X counts only if one such test drops the filled rows; `x.v not in ()` does not, for it is true of None. (4) Equal columns have one type, `Int`, `Text`, `Bool`, `Date`, `Timestamp` or `UUID`, in which equal values are the same value. (5) The tests are built of fields, literals and parameters by comparisons, `in` a list, `like`, NULL tests, `and`, `or`, `not` and `coalesce` with a literal beside which the type has room for each value, so none can fail, and each name in them means what it means to the reader: a `let` of the query goes before a field of the same name of the row that `any(...)` reads. (6) The table gives two reads of one statement the same rows, as a table does; a view that calls a volatile function such as `random()` may not. (7) Nothing in the statement can fail, but for the two kinds of value above: no test of a `where`, `on`, `having`, `qualify` or `any(...)`, no key, no `order by` beside a `limit` and no output, of each relation that the statement reads |
+| Premises | (1) u is a field of the input that X's FROM names, not an output of its groups that has the name of one, and a key of X's `group by`, of the `partition by` of each of its windows, and of DISTINCT, of all that X has; X may read, or be read through, other relations with one input each that keep this. (2) None of them has a `limit`, JOINs another input or adds up Floats, whose last digits depend on the order of the rows. Nor does the reader or a relation above it, for the server can hand on fewer rows of X in another order. The mean of an `Int` adds up Floats, that of a `Decimal` does not. Nor does a total that only tests a Float, as `sum(1 if rate > 0.5 else 0)`. (3) The reader has no RIGHT or FULL JOIN and does not take X as the later side of an as-of JOIN. Each test is one that every row of X in the result has passed: a condition of the reader's `where`, of the `on` of an INNER JOIN or of an `any(...)`, of the `on` that joins X, and of the `on` of a LEFT JOIN only where another test drops the rows that it fills. Where X itself stands on the filled side, a test of the `where` that reads X counts only if one such test drops the filled rows; `x.v not in ()` does not, for it is true of None. (4) Equal columns have one type, `Int`, `Text`, `Bool`, `Date`, `Timestamp` or `UUID`, in which equal values are the same value. In a single file that [does not hold of each type](#a-test-stays-with-its-column). (5) The tests are built of fields, literals and parameters by comparisons, `in` a list, `like`, NULL tests, `and`, `or`, `not` and `coalesce` with a literal beside which the type has room for each value, so none can fail, and each name in them means what it means to the reader: a `let` of the query goes before a field of the same name of the row that `any(...)` reads. (6) The table gives two reads of one statement the same rows, as a table does; a view that calls a volatile function such as `random()` may not. (7) Nothing in the statement can fail, but for the two kinds of value above: no test of a `where`, `on`, `having`, `qualify` or `any(...)`, no key, no `order by` beside a `limit` and no output, of each relation that the statement reads |
 | Evidence | A row of X in the result has passed the tests. By a partner its key is that of a partner's row that passes, which the condition asks for; by its own row it is that row's key. So the condition keeps each key that is needed. All rows of a key stay or go together, and each group, partition and equal row of DISTINCT has one key, so what stays has the same rows as before. The reader keeps all its own tests, and drops what the condition keeps too much. No row rests on a declared fact. An independent check tests each condition again: it reads the names, the tests and the rows that a JOIN fills by itself, and finds the condition in the changed program as the compiler has read it. Random programs on PostgreSQL and MySQL under many planner settings compare `off` and `v2` |
-| Counterexamples | Without (1): `rank() window(partition by priority)` over groups by customer and priority, read for the customers of one segment, ranks among fewer customers; and with `v = max(v)`, a window parted by `max(v)` has no key in X's input, where `v` is another field. Without (2): X that ends in `order by total desc limit 3` gives three other groups. Without (3): over `left join x ... where x.v is None or x.v >= 1`, a key whose rows all fail loses them, the JOIN fills the row, and the test keeps it. Without the `coalesce`: the partition of the rows with u NULL is lost. Without (4): two Float zeros are equal and not the same. Without (7): over X, its partner and a third table with the test `10 / parts > 1`, PostgreSQL looks the third one up by its key as authored; beside the few stored groups it reads all of it, and divides by zero for a row that joins none |
+| Counterexamples | Without (1): `rank() window(partition by priority)` over groups by customer and priority, read for the customers of one segment, ranks among fewer customers; and with `v = max(v)`, a window parted by `max(v)` has no key in X's input, where `v` is another field. Without (2): X that ends in `order by total desc limit 3` gives three other groups. Without (3): over `left join x ... where x.v is None or x.v >= 1`, a key whose rows all fail loses them, the JOIN fills the row, and the test keeps it. Without the `coalesce`: the partition of the rows with u NULL is lost. Without (4): two Float zeros are equal and not the same, and a `char(10)` that equals a `varchar` fails its `like "%-EU"`. Without (7): over X, its partner and a third table with the test `10 / parts > 1`, PostgreSQL looks the third one up by its key as authored; beside the few stored groups it reads all of it, and divides by zero for a row that joins none |
+
+<a id="a-test-stays-with-its-column"></a>**In a single file a test stays with its column.** A file
+declares `yr: Int`, and does not say whether the column is an `INT` or a `YEAR`. MySQL finds 2001 in both
+equal, and `yr >= 50` holds of the `INT` alone, since beside a `YEAR` the 50 is the year 2050. So where a file
+reads
+
+```pietto
+shape Sale:
+    id: Int
+    yr: Int
+    sale_key = unique(id)
+    by_year = index(yr)
+
+shape Year:
+    yr: Int
+    kind: Text
+    year_key = unique(yr)
+
+source sales: Sale = mysql.table("app.sales")
+
+source years: Year = mysql.table("app.years")
+
+query per_year:
+    from sales
+    group by yr
+    select yr, n = count()
+
+query fair_years:
+    from per_year
+    inner join years on years.yr == per_year.yr
+    where per_year.yr >= 50 and years.kind == "fair"
+    select per_year.yr, per_year.n
+```
+
+the condition is `any(y.yr == sales.yr and y.kind == "fair" for y in years)`. The `>= 50` stands in
+`per_year` too, over `sales.yr`, and not beside `y.yr`. Three types can have such columns:
+
+| Type | On | Two equal columns of which a test can hold of one alone |
+| --- | --- | --- |
+| `Int` | MySQL | a `YEAR` and any other integer. [Read such a table in a project](project-package.md#mysql-integers) |
+| `Text` | PostgreSQL | a `char(n)` and a `varchar` or `text`: `A1-EU` is equal in both, and `like "%-EU"` holds of the `varchar` alone, since the other one ends in spaces; two texts under two collations; a `citext` and a `text` |
+| `Timestamp` | PostgreSQL | a `timestamptz` and a `timestamp`, where the clocks change |
+
+- **A `Text` or a `Timestamp` of a PostgreSQL file** has no partner but X's own table, joined by the grouped
+  column itself. For another column the comparison alone says too little. PostgreSQL puts `a` and `A` of a
+  `citext` into one group and tells them apart beside a `text`, so the condition would keep a part of the
+  group. And two times without a zone can equal one with a zone, whose rows PostgreSQL then counts twice.
+  So K picks no groups and no windows by such a key of another table. Where both columns have one type,
+  write the condition into X yourself, or use a project.
+- **A `citext` that a file groups by.** Which of its spellings a group shows is PostgreSQL's choice, and
+  another plan can show another one, with `--rewrite-rules off` too. A `text` in another table equals that one
+  alone, so give both columns one type.
+- **The own rows of X.** Their condition has `coalesce(u, "")` for a `Text`, and an enum column of PostgreSQL
+  takes no `""`. A file may declare such a column as `Text`, so on PostgreSQL it uses the own rows of X only
+  by a key that is an `Int` or a `Bool`.
+- **The other types** compare alike over each column that is made for such values, and there a test counts
+  for both columns: an `Int` on PostgreSQL, a `Date`, `Bool` or `UUID`, a `Timestamp` on MySQL, and a
+  `Text` on MySQL, which a file [compares by its bytes](#text-collation).
+- **A project** copies every test: its contract names the type of each column, and an attempt
+  [compares that with the catalog](execution.md#premise-verification), unless you tell it to trust the contract.
 
 K is used only where a program shows that few keys are likely to stay and that
 the second read is small, without any statistics:
@@ -16462,21 +17253,34 @@ the second read is small, without any statistics:
 - a window counts only if something reads what it gives, for a server computes no other;
 - the partner's key is a declared `unique` field of its table, or the partner is
   X's own table. On PostgreSQL a short selection on another declared key
-  can also qualify, as described below. A false declaration costs time and no row;
+  can also qualify, as described below. A false declaration costs time and no row. In a PostgreSQL file
+  [a `Text` or a `Timestamp`](#a-test-stays-with-its-column) has X's own table alone;
 - the reader does not already ask for few groups by `==` or `in`, which goes below them on both
   servers: on PostgreSQL by a test of any key of X, also one that reaches the key
   through `==`, as in `days.day == "2024-12-24"` beside `days.day == x.day`, or in the `where` of a
   relation that is joined on the key; on MySQL by a test of u, or of any key where X has windows
   alone. For groups MySQL reads the table in the order of a key all the same, so the condition pays.
-  The own rows are not asked where another input has one key;
+  The own rows are not asked where another input has one key. In a PostgreSQL project a test of
+  [a `Text` key under another collation](#postgresql-text-indexes) counts here too, although it can
+  stay above;
 - no other reader further up, and no filter between X and its reader, tests a key of X alone;
 - nothing in the statement can fail but what premise (7) lets: not the sum of an `Int` or of a `Decimal`
   of more than 19 digits, the average of a `Decimal` with more than 26 before the point, a quotient, a test
   such as `x.k * 2 > 9`, or a choice between numbers of which one has the most places and another so many
-  digits before the point that the two together pass 38. On MySQL what X itself computes may fail where the reader joins nothing but the partner,
-  each of its tests on the partner is one of those that the condition takes, and nothing above the reader joins or tests its
-  rows;
-- on PostgreSQL, where the groups are stored: each test of the reader on a key can stand in X;
+  digits before the point that the two together pass 38;
+- on MySQL what X itself computes may fail, but only where the reader joins nothing but the partner, nothing
+  above the reader joins or tests its rows, and the condition has all that MySQL can ask of the partner first.
+  MySQL computes no group where no row of the partner passes. It reads a field that X hands on as the column of
+  the partner that equals it, and asks a part of a test where the rest reads other rows. So beside
+  `shops.shop == takings.shop` a statement stays as authored where it has:
+  - a second equality of one field, as `shops.parent == takings.shop`, or one of a value that X computes, as
+    `shops.goal == takings.n`;
+  - another test that reads both sides, as `shops.parent != takings.shop`, `shops.goal < takings.n` or
+    `not (shops.since < 100 or takings.n < 1)`, or one of `shops` that K does not take, as `len(shops.name) > 3`;
+  - a test of such a field in a `having`, a `qualify` or a relation between X and the reader;
+  - in a file, a test of a second key that [stays with its column](#a-test-stays-with-its-column);
+- on PostgreSQL, where the groups are stored: each test of the reader on a key can stand in X, but for
+  one that a file [leaves with the partner's column](#a-test-stays-with-its-column);
 - on PostgreSQL the statement reads X to its end: no `limit` above takes the
   first rows in the order of X's key, as a page of a list does, where the server
   groups along an index and stops, and no `any(...)` in an output or beside
@@ -16503,8 +17307,10 @@ against 13.4 ms with `off`. These are median planning and execution times
 over 15 paired runs.
 
 A relation that the statement reads twice, one over a JOIN, a test in a reader's
-reader, and a partner that X's module does not name keep the authored form for
-now.
+reader, and a partner that X's module does not know by the name that the reader
+has for it, such as a table that only the path of an imported model leads to, keep
+the authored form for now. Other relations of the statement can still get their
+conditions.
 
 <a id="common-test-in-the-join"></a>**C: join only the rows that an aggregate counts.**
 A report with a line for each user, also for those who bought nothing, asks for the
@@ -16649,6 +17455,11 @@ gains from it: PostgreSQL reads a stored relation again without an error.
   project so did the row before where a key is a long Text (`VARCHAR(2000)`), and with 20 sums of 20,000 groups,
   each compared with that of the year before, it took 1.5 times as long: 1.9 seconds for 1.3. In a single file such a
   Text key gains instead, 0.33 seconds for 5.1 with 20,000 groups. `--rewrite-rules off` writes the authored statement.
+- **Beside a `YEAR` column in a single file.** MySQL reads `yr >= 50` as `yr >= 2050` over the column, and as
+  written over the value of a window. So a test with a number below 1901 can give other rows than with `off`.
+  `yr - 1` fails for the year 0, and with `off` MySQL can leave that row out. And a total such as
+  `coalesce(max(yr), 0)` is a `DECIMAL` in place of a whole number.
+  [Read such a table in a project](project-package.md#mysql-integers).
 - **What stays authored**: a total by some keys of X, which `window(partition by ...)` gives; a row two
   keys before, or the next one; a step in time, such as the month before by a `Date`; another
   condition in the `on` of the row before; a `union`, `intersect` or `except`; a relation that is read a further time; a statement that adds up Floats or takes the mean of an `Int`
@@ -16662,7 +17473,7 @@ Phase64 route lock's semantic laws:
 
 | Part | R1 |
 | --- | --- |
-| LHS | `x not in r` as the default compile writes it in a WHERE: `(x NOT IN (SELECT e.c FROM B AS e))`, `B` being `r`'s CTE or its source |
+| LHS | `x not in r` as `off` writes it in a WHERE: `(x NOT IN (SELECT e.c FROM B AS e))`, `B` being `r`'s CTE or its source |
 | RHS | `(NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c = x) AND NOT EXISTS (SELECT 1 FROM B AS e WHERE e.c IS NULL) AND (x IS NOT NULL OR NOT EXISTS (SELECT 1 FROM B AS e)))`, three reads of the same `B` |
 | Observation domain | the rows the WHERE keeps, with their multiplicities and values, NULLs included, and the errors the statement may raise |
 | Premises | (1) the test is the WHERE's condition or a conjunct of it reached through `and` only, where FALSE and NULL both drop the row; (2) `x` is a field read or a literal written inline, which effect catalog v1 holds deterministic and unable to raise, never a placeholder (a bind-safe literal or a header parameter); (3) `r` is a source, or a chain of single-input projections from a source with only row-level `let` and WHERE stages. Every expression in that chain is a field read or an inline literal in effect catalog v1. No capture, subquery, JOIN, grouping, window, DISTINCT, ORDER BY, LIMIT, set operation or VALUES body occurs in the chain; (4) the source gives each read of one statement the same rows. The compiler cannot see whether it does: a table does, a view that calls a volatile function such as `random()` may not |
@@ -16676,22 +17487,22 @@ on `y` can divide by zero. The same risk applies to a sibling test such as
 
 A `not in` in a SELECT item or under `or` or `not`, one whose `x` is a
 computed value or a placeholder, and one whose `r` fails premise (3) keep the
-default compile's form, as does every other test.
+form of `off`, as does every other test.
 
 **R3: a DISTINCT over distinct input as a plain SELECT.** Its law, in the
 same form:
 
 | Part | R3 |
 | --- | --- |
-| LHS | a `select distinct` as the default compile writes it: `SELECT DISTINCT f1, ..., fn FROM i` |
+| LHS | a `select distinct` as `off` writes it: `SELECT DISTINCT f1, ..., fn FROM i` |
 | RHS | `SELECT f1, ..., fn FROM i`, the same block without `DISTINCT`; its ORDER BY and LIMIT stay |
 | Observation domain | the result rows with their multiplicities and values, NULLs included, and the errors the statement may raise |
 | Premises | the DISTINCT's input carries a key over fields that the DISTINCT compares, unique in every database state with NULLs equal, as DISTINCT compares them: the keys of a GROUP BY, the row of a `select distinct` below, the empty key of an input of at most one row (`limit 0` or `limit 1`), and their images through the operators that keep them, such as a projection that selects the key's fields or an inner JOIN that pairs two such keys. A key that rests on an authored `unique(...)`, which the data may violate, never serves, nor does a key whose origin the compiler cannot trace, a key that the selection drops, or the key that the removed DISTINCT itself gives |
 | Evidence | Proven from the operators. GROUP BY and DISTINCT both compare NULLs as equal, so their keys, and the empty key of at most one row, hold with NULLs equal in every database state; with such a key among the compared fields no two input rows are equal on those fields, so the DISTINCT removes no row and every multiplicity stays. The statement-wide evaluation check also applies. Removing DISTINCT can otherwise let LIMIT skip an expression that the original comparison must evaluate. Each rewrite carries a certificate that cites the key, which an independent check re-reads; the emission verifier admits the plain SELECT only where a checked certificate names its site. The bag/NULL oracle and an on/off PostgreSQL 18.6 differential observe it |
 | Counterexamples | A declared key: `orders` declares `unique(id)` but holds `(1, 'a')` and `(1, 'b')`, and `by_both` groups it by `id, name` with `n = count()`; `select distinct id` over `by_both` returns `id = 1` once, where a plain SELECT returns it twice. A key the selection drops: `select distinct n` over a relation grouped by `name` merges equal counts that a plain SELECT repeats |
 
-A DISTINCT that no such key reaches keeps the default compile's form. The JSON
-document of a statement that R3 rewrites differs from the default's only in
+A DISTINCT that no such key reaches keeps the form of `off`. The JSON
+document of a statement that R3 rewrites differs from that of `off` only in
 its `sql` and that SQL's `ranges`. In `v1`, a declared key of a GROUP BY's
 input that survives the grouping hides a GROUP BY key of more fields, so
 `select distinct id, name` over `by_both` keeps its DISTINCT although the

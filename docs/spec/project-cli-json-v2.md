@@ -15,7 +15,7 @@ Other project commands identify their JSON by `format`.
 | Need | Command and result |
 | --- | --- |
 | Inspect relation columns | [`explain --project`](project-relation-columns-v1.md) |
-| Check whether one query can emit SQL | [`capabilities --project`](capability-report-v1.md) for explicit modules on all four targets |
+| Check whether one query can emit SQL | [`capabilities --project`](capability-report-v1.md) for explicit modules on every project target |
 | Inspect paths, types and measure grains | [`describe --project`](semantic-catalog-v1.md) |
 | Ask for measures without declaring a query | [`emit-sql --project --request`](request-v1.md) |
 | Obtain SQL for tables and queries | [`emit-sql --project`](#emit-sql-result) or [`--all`](#project-invocation) |
@@ -154,10 +154,12 @@ The argument rules are:
   and JSON output. Statistics require MySQL with `v2` and `preserve`.
 - `--rewrite-rules {off,v1,v2}`, default `v2`, is an option of `emit-sql`
   ([rewrite rules](../language.md#rewrite-rules)). `v2` changes the SQL text of
-  a VERIFIED statement that computes more than its result needs, `off` gives
-  the authored form, a VERIFIED result's text output with
-  `v1` gains the line `rewrite_rules: v1` after its `literal_policy:` line, no
-  JSON document gains a member, and a MySQL, DuckDB or SQLite emission with
+  a VERIFIED statement that computes more than its result needs, `off` turns
+  these rules off and
+  [no other form](../language.md#forms-that-hold-under-every-value),
+  a VERIFIED result's text output with `v1` gains the line
+  `rewrite_rules: v1` after its `literal_policy:` line, no JSON document
+  gains a member, and a MySQL, DuckDB or SQLite emission with
   `v1` is BLOCKED with PIE-B1003 `rewrite_rules_not_admitted`. A single file
   takes `off` and `v2`;
 - a directory supplied as positional `path` remains a single-file input error,
@@ -283,7 +285,8 @@ Once the pin, graph, refusal and collision steps pass, the check lists every
 module that is not valid UTF-8, across packages, in path order. Three more
 refusals are `project_path` naming the occurrences: two packages' modules at one path, one physical file listed
 by two packages, and a dependency path that resolves to no valid project
-path. Each `path` is project-relative: an error in a `[[dependencies]]` entry
+path. Each `path` is project-relative: a malformed `version` or `sha256` of
+`[package]` lies at `pietto.toml`; an error in a `[[dependencies]]` entry
 that the structure check of the declaring manifest reports
 (`Package manifest ...`) lies at that `pietto-package.toml`, or, for a path
 that breaks the path policy, at the declaring package's directory joined to
@@ -318,8 +321,8 @@ standard output on success.
 The `capabilities` command has its own
 [query capability report v1](capability-report-v1.md) JSON contract.
 `emit-change --project ROOT --module PATH --name NAME --dialect DIALECT`
-checks the project, selects one file-local block and writes a
-[change report](cli-json-v1.md#emit-change). No change appears in
+checks a project of schema version 1 or 2, selects one file-local block and
+writes a [change report](cli-json-v1.md#emit-change). No change appears in
 `emit-sql --all`. Neither command applies a change to a database.
 
 The [alpha surfaces](compatibility-policy-v1.md#alpha-surfaces) include
@@ -564,6 +567,7 @@ syntax range for the ` AND ` at the authored JOIN condition. Its operands
 retain the original column references. Statistics alone add no JSON member.
 
 For a [distinct table walk](../language.md#recursive-relation-lets),
+and for one with `as distances` and a limit,
 the PostgreSQL and MySQL documents identify the recursive CTE with
 `recursive_with_bytes` (R23). The generated R22 set operation and
 row-equivalence evidence use `kind: "recursive_union"`,
@@ -572,21 +576,26 @@ ranges `walk_join`, `walk_input` and `walk_on` locate the recursive join.
 Each component has its own `walk_scope`, `walk_vertex` and `walk_equal`
 ranges for comparison with the previous vertex. A `walk_and` range joins
 each adjacent pair of comparisons. Each edge source column keeps its
-input reference.
+input reference. On PostgreSQL a `walk_collate` range holds the
+` COLLATE "default"` of a text vertex, which gives way to the
+collation of the edge source in a comparison.
 
-With [`distinct as distances`](../language.md#paths-and-distances) the
-seed starts at zero. Two `walk_distance` ranges identify the preceding
-distance. The first precedes `walk_increment` (` + 1`), and the second
-precedes `walk_bound` (` < `) and the edge count in the join condition.
-The recursive step and the count use the same distinct pairs of
-endpoints. The query groups by the vertex and takes the minimum distance.
+With [`as distances`](../language.md#paths-and-distances) two
+`walk_distance` ranges identify the preceding distance. The first
+precedes `walk_increment` (` + 1`), and the second precedes `walk_bound`
+(` < `) and the end of the steps in the join condition. With a limit
+the seeds start at 0 and the end is the limit. With `distinct` a
+recursive set operation without distances stands before this one. The
+seeds then start at 1 less the number of its rows, which are the
+reached vertices, and the end is 0. The query groups by the vertex
+and takes the minimum distance, less the start.
 
 DuckDB and SQLite use their own SQL documents. On all four targets a
 distinct table walk exposes `vertex` for a scalar key or `vertex_1`
 through `vertex_N` for a key of N components, plus `distance` when
-requested. Bounded walks use ordinary joins and `UNION ALL`. Their path
-columns have the corresponding component type and can hold NULL after
-the end of a path.
+requested. Bounded walks without `as distances` use ordinary joins and
+`UNION ALL`. Their path columns have the corresponding component type
+and can hold NULL after the end of a path.
 
 The `diagnostics` of an emission document, of any of its formats, hold every
 error, a warning inside a table or query only where the statement holds the SQL
@@ -959,11 +968,13 @@ between ` IS NULL AND `. The derived table of a `let` with a
 `capture` has the guard and the columns as a CTE has, but no test of a captured
 column in either. Where a LEFT JOIN reads it, a value in the `ON` of that JOIN can ask
 its `kept`, and what is computed after that JOIN asks none of it.
-In a statement with an outer JOIN or a union, the null test of a column that a CTE which
-MySQL stores gives its readers, and that MySQL can fail to compute there or in a stored CTE
-below it, is `(x <=> NULL)` for
+In a statement with an outer JOIN or a union, or with an INTERSECT or EXCEPT of a `Float`, the
+null test of a column that a CTE which MySQL stores gives its readers, and that MySQL can fail
+to compute there or in a stored CTE below it, is `(x <=> NULL)` for
 `x is None` and `(NOT (x <=> NULL))` for an `x is not None` under a `not`, in the roles that
-` IS NULL` and ` IS NOT NULL` have ([why](../language.md#relations-of-a-file-on-mysql)).
+` IS NULL` and ` IS NOT NULL` have ([why](../language.md#relations-of-a-file-on-mysql)). So is that of
+a day or a time that a set gives, and one in a key of [grouping sets](../language.md#subtotals-and-totals)
+that a `GROUPING` reads. A `Text` or an `enum` `x` stands there as `LENGTH(x)`.
 In a CTE with groups or windows, a `kept` of the CTE that it reads is also a
 last key of the `GROUP BY` and of each `PARTITION BY`.
 
@@ -1284,13 +1295,19 @@ not a literal whose characters all sort after the space (U+0020), and
 [computes once](../language.md#aggregates-and-grouping), it writes
 `aggregate_least_open` (`LEAST(`), for each such argument `aggregate_open`
 (`COUNT(`), the argument and `aggregate_least_separator` (`), `), then the
-COUNT(DISTINCT ..) and `aggregate_least_close` (`)`).
+COUNT(DISTINCT ..) and `aggregate_least_close` (`)`). Where each row has the same
+arguments, `aggregate_least_close` is `1)` and stands in place of both.
 
-MySQL writes the same two roles, over any source, around the argument of a
+MySQL writes the two roles of that `COALESCE`, over any source, around the argument of a
 `min` or `max` and around the first one of a `count_distinct`, where the conditions
 of the SELECT are such that an index can answer it wrong,
 [with GROUP BY](../language.md#mysqls-groups-over-an-index) or
 [without](../language.md#mysqls-min-and-max-without-group-by).
+
+In the `ON` of a LEFT JOIN of a `let` with a `capture`, MySQL compares
+[a captured value itself](../language.md#mysql-captured-values) in place of the column of the
+`let` that repeats it. Its tokens have the roles and the subjects that the value has in the
+`let`, and one that stands in both has a range for each place.
 
 The MySQL project [FULL JOIN](../language.md#mysql-project-full-join)
 has two arms with the same projections, input bindings and equalities.
@@ -1429,6 +1446,12 @@ its own range, and after the read's alias `copy_columns_open` (` (`), the CTE's
 `terminal_column` tokens and `copy_columns_close` (`)`). The CTE stays in the
 `WITH` list.
 
+Where a MySQL project gives an `in` or a `not in`
+[its own set of values](../language.md#mysql-tests-stored-together), the additive `syntax` roles
+`member_set_open` (`(SELECT DISTINCT * FROM ` or `(SELECT * FROM `) and `member_set_close` (`)`
+or ` GROUP BY 1 HAVING COUNT(*) > 0)`) stand around that read of the relation. Their subject is
+that of the relation's CTE.
+
 The tests of a `where` that an asof JOIN of a PostgreSQL or MySQL statement has before it
 ([Backward asof JOIN](../language.md#backward-asof-join)) stand in a CTE of their own,
 `"f0"`, `"f1"` and so on, just before that JOIN, which reads it in place of its left input. The
@@ -1475,7 +1498,10 @@ subquery after it. The additive `ranges` roles of the window are, in the order o
 For the [first matches of a MySQL inner asof JOIN](../language.md#backward-asof-join),
 `asof_rows` opens a parenthesis around the first SELECT. Before `asof_union`, the
 `syntax` role `asof_page_open` starts a JOIN to the earliest time per key, with
-`asof_bound` for the minimum. The `syntax` roles `asof_order` and `asof_direction`
+`asof_bound` for the minimum. The `syntax` roles `asof_keyed_open`
+(` WHERE EXISTS (SELECT 1 FROM `) and `asof_keyed_close` enclose a further read of
+the earlier relation, whose equalities follow `asof_where`: only the keys that it has
+count. The `syntax` roles `asof_order` and `asof_direction`
 refer to the final `order_item` of each key. The `syntax` role `asof_limit` and
 `literal` role `asof_count` refer to the final `result_limit`. The `syntax` role
 `asof_page_close` closes the first SELECT. The final order and limit keep their
@@ -1627,9 +1653,10 @@ v1 reader rejects v2 by its tag. v2 is v1 with these differences:
   One check has no entry: a `Text` default of `lag` or `lead` on MySQL is
   refused at binding above 16383 characters.
   `subject` is an expression ref for an operation and, for a count,
-  the ref of its read above, but on DuckDB an argument of `substr` or `lpad`
-  has the ref of the output that it is in (`{"kind": "export", "position":
-  1}`). `parameters` lists every parameter the subject
+  the ref of its read above. On DuckDB, where the SQL has no `WITH` and an
+  output is a `substr` or an `lpad` of a field and nothing around it, an
+  argument of this call has the ref of that output instead
+  (`{"kind": "export", "position": 1}`). `parameters` lists every parameter the subject
   depends on, directly or through scalar `let` bindings, and, for an operation
   of a query with relation lets, every parameter that a let reads (a let column
   reaches its readers without its reads); a count names only the parameter it
@@ -1815,12 +1842,12 @@ and query, without a target.
 | `branches` | the SELECTs that compute measures, in the order in which they are joined; the first has a row for each group. `branch` is the number of each |
 | `branches[].strategy` | whose rows its aggregates read: `"direct"`, those of the query; `"grain"`, those of the query that reach the measure's relation; `"distinct_keys"`, those of the measure's relation, once for each group and key; `"spine"`, none: it holds the groups alone, where no other branch has them all |
 | `branches[].anchor` | the relation of these rows: `binding` the input of the query and `path` the names from there, and `relation` with `module`, `kind` and `name` |
-| `branches[].grain_key` | the key by which `"distinct_keys"` names each row once: `fields`, and `name`, null for a key that no `unique(...)` declares, as the GROUP BY keys of a table; null for every other strategy |
+| `branches[].grain_key` | the key by which `"distinct_keys"` names each row once: `fields`, and `name`, null where the proof uses no `unique(...)` with exactly these fields, as for the GROUP BY keys of a table; null for every other strategy |
 | `branches[].reverse` | for `"grain"`, each path to many rows on the way to the relation: `from`, `path`, and `key`, the declared key by which a row there reaches one row back; else an empty array |
 | `branches[].covers_groups` | whether it has a row for each group |
 | `branches[].total_by` | only on the branches of a total, after those of the groups: the GROUP BY keys after its `by`, present in every set, in the order of `group_keys`; an empty array for `total(m)`. The strategy, the paths and the keys are those of `m` in a query with these keys |
 | `branches[].joins` | each path that the branch reads: `from` the input and `path` the names from there, `cardinality` `"one"` or `"many"`, and `key` the declared key that says one, with `name` and `fields`; null where no declared key is needed or none says it |
-| `outputs` | each read of a measure, in the order of the query: `output` the output that it is part of, null in `having`; `member` with `module`, `model` and `name`; `read` as the query writes it, the measure in `total(m)` and the share for the measures that it reads; `branch` the one that computes it, null where it takes values of several; `aggregate`, null for a measure that is not written as one aggregate, such as a sum of two or the name of another measure; `empty` the value of that aggregate over no rows, null for None and where `aggregate` is null; `additive`, and `overlap_keys`, the keys by which one row of a relation whose rows the measure adds up can be in several groups, so that the groups do not add up to the whole: among them each key that a grouping set of `rollup`, `cube` or `grouping sets` leaves out |
+| `outputs` | each read of a measure, in the order of the query: `output` the output that it is part of, null in `having`; `member` with `module`, `model` and `name`; `read` as the query writes it, the measure in `total(m)` and the share for the measures that it reads; `branch` the one that computes it, null where it takes values of several; `aggregate`, null for a measure that is not written as one aggregate, such as a sum of two or the name of another measure; `empty` the value of that aggregate over no rows, null for None and where `aggregate` is null; `additive`, and `overlap_keys`, the keys by which one row of a relation whose rows the measure adds up can be in several groups, so that the groups do not add up to the whole: among them each key that a grouping set of `rollup`, `cube` or `grouping sets` leaves out. The very key that the path of a measure compares is there too, as `customer_id` for `customer.customer_count` beside `group by customer_id`, although these groups add up |
 | `totals` | one entry for each set of keys that a total has, in the order in which the query first reads one: `by` the keys, `join` `"cross"` where there are none, else `"keys"`, and `branches` the numbers of the branches that compute it; an empty array without a total |
 
 If a measure defines `population = total(count())`, its `member.name` is
@@ -1898,6 +1925,12 @@ On MySQL a text between quotes that holds a letter or ends in a space has the in
 Without it MySQL, where it asks whether two expressions of the statement are one, would
 compare `'MAIL'` with `'mail'` under the collation of the client's connection
 ([why](../language.md#mysql-texts-without-a-column)).
+
+Where MySQL could compare
+[two texts of a statement under the collation of a column](../language.md#mysql-two-constants-of-a-column),
+the equality of that column has the operator ` IN (` or ` NOT IN (` and ends in the `syntax`
+role `float_comparison_null` (`, NULL)`), and a range of one text is two comparisons with
+`float_comparison_bound` (` AND `) between.
 
 ## Input File Object
 
@@ -2032,10 +2065,10 @@ no contract, selector, dialect or output path.
 | `source_read` | A selected source cannot be read or decoded, including, for a `schema_version = 4` package root, a package module over the size limit or not valid UTF-8 (with the message `explain --project` gives it, at the module's project-relative path) |
 | `output_path` | Project output path fails safety validation |
 | `output_write` | Atomic project output write or replacement fails, or the output file is read-only or belongs to another user |
-| `emission_contract_read` | Project `emit-sql` only: the `--emission-contract` file cannot be read safely, because its path is not a normalized project-relative path, or it escapes the root, is a symbolic link, is not a regular file, is absent, exceeds 1 MiB, or changes while it is read; `path` is null for a path that is not valid UTF-8 |
-| `emission_contract_schema` | Project `emit-sql` only: the contract is not valid UTF-8 JSON of the contract schema, or its target family differs from `--dialect`, which is looked at first: the message then names both targets and the commands that draft a contract for `--dialect` |
+| `emission_contract_read` | Project `emit-sql`: the `--emission-contract` file cannot be read safely, because its path is not a normalized project-relative path, or it escapes the root, is a symbolic link, is not a regular file, is absent, exceeds 1 MiB, or changes while it is read; `path` is null for a path that is not valid UTF-8. `pietto import`: the contract does not read or does not fit [the target](../import.md#check-the-limits), or a `--from` table that supplies a key [does not fit the contract](../import.md#give-the-keys-of-the-tables) |
+| `emission_contract_schema` | Project `emit-sql`: the contract is not valid UTF-8 JSON of the contract schema, or its target family differs from `--dialect`, which is looked at first: the message then names both targets and the commands that draft a contract for `--dialect`. `pietto import convert`: a key of the contract is missing or unexpected, or a value has the wrong form |
 | `snapshot_format_mismatch` | `pietto contract draft` and `check`, and `pietto import convert`, only: a `--from` file that holds JSON, or an `--against` file, is not a [`pietto.catalog-snapshot.v1`](contract-snapshot-v1.md#the-snapshot) document, or a file cannot be opened or read |
-| `snapshot_dialect_mismatch` | `pietto contract draft` and `check`, and `pietto import convert`, only: a snapshot of another target than `--dialect` (draft) or than the contract's `target` (check) |
+| `snapshot_dialect_mismatch` | `pietto contract draft` and `check`, and `pietto import convert`, only: a snapshot of another target than `--dialect` (draft, import), than `--target` (import with `--dialect tsql`) or than the contract's `target` (check) |
 | `snapshot_limit_exceeded` | `pietto contract draft` and `check`, and `pietto import convert`, only: a snapshot, or another file that `draft` reads as text, over 16 MiB |
 | `draft_input_not_admitted` | `pietto contract draft` and `pietto import convert` only: a `--from` file is none of the [other inputs](contract-snapshot-v1.md#other-inputs) of `--dialect` or is over their limits, or a `--queries` file holds a statement that is not read, or the relations of the inputs do not fit in one new module |
 | `draft_input_mismatch` | `pietto contract draft` and `pietto import` only: two inputs describe one relation, or the server, differently, or a dbt catalog lists a relation under another name than the manifest |
@@ -2270,11 +2303,12 @@ inclusive comparison chains. This adds no JOIN kinds, key domains, arbitrary
 ON expressions, or new joined LET/WHERE forms. Their existing diagnostics and
 result nullability rules remain in force.
 
-Timestamp columns with the existing intrinsic civil-microsecond meaning and
-identical physical carriers may participate in UNION ALL and UNION DISTINCT.
-ALL preserves multiplicity; DISTINCT uses the existing Timestamp equality and
-NULL row-equivalence rules. Timestamp INTERSECT/EXCEPT, Date/UUID set carriers,
-and unreviewed coercions remain refused.
+On PostgreSQL, MySQL, DuckDB and SQLite, `Date`, `Timestamp`, `Instant` and
+`UUID` columns take part in every set form. `union all` compares no rows and keeps
+every copy. The other five compare [equal rows](../language.md#equal-rows-of-a-set):
+of a row that two operands hold m and n times, `intersect all` keeps min(m, n)
+copies and `except all` max(m - n, 0). An operand of another type,
+such as a `Date` beside a `Timestamp`, is PIE-S2343.
 
 A finite Float compares, groups, deduplicates, orders and joins by Float
 equality (`-0.0 == 0.0`) on PostgreSQL, in every set form included; after
@@ -2318,7 +2352,9 @@ roles `distinct_separator` (`, `) and `distinct_qualifier` (`.`) and the
 A MySQL DISTINCT that
 [an index can answer wrong](../language.md#mysqls-groups-over-an-index) has the same
 roles, and after them the `syntax` role `distinct_having`
-(` HAVING COUNT(*) > 0`, with the same subject).
+(` HAVING COUNT(*) > 0`, with the same subject). Groups that an index can answer wrong too, as
+the MySQL statement computes no value of them, end in the `syntax` role `group_having`, with
+this text and the subject of `group_by`.
 The last SELECT of a MySQL statement that is a DISTINCT with an `order by`
 [sorts its rows after it has them](../language.md#the-order-of-distinct-rows-on-mysql).
 Without a `limit`, one whose outputs hold a key of its one source has the roles from

@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import math
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from _pietto_semantic_constants import CONSTANTS, FIRST, QUERY, SHAPE
@@ -28,6 +32,7 @@ def _errors(source: str) -> list[tuple[str, int, int, str]]:
     [
         ("distinct", "events.id", "edge_key"),
         ("distinct", "(events.id, events.note)", "edge_key_2"),
+        ("distinct as distances", "events.id", "start"),
         ("all limit 2 as distances", "events.id", "depth"),
     ],
 )
@@ -395,3 +400,37 @@ def test_a_float_constant_takes_an_int_literal_and_keeps_its_sign_of_zero() -> N
     negative = _value("rate: Float = -0.0", "f * rate")
     assert _value("rate: Float = -0", "f * rate") == negative != written
     assert _value("rate: Float = 2.5", "f * rate", "rate=-0") == negative
+
+
+@pytest.mark.parametrize("name", ["lag", "lead"])
+def test_a_negative_zero_is_the_default_of_a_window_as_written(name: str) -> None:
+    """A Float has a negative zero, and a Decimal has none."""
+
+    def written(field: str, default: str) -> str:
+        source = PRICED.replace("id: Int", "row_key = unique(id)\n    id: Int")
+        call = f"{name}({field}, 1, {default}) window(order by id)"
+        (text,) = sql(
+            f"{source}query q:\n    from items\n    select x = {call}\n"
+        ).values()
+        return text
+
+    negative = written("f", "-0.0")
+    assert "'-0.0'" in negative
+    assert negative.replace("-0.0", "0.0") == written("f", "0.0")
+    assert written("price", "-0.0") == written("price", "0.0")
+
+
+@pytest.mark.parametrize(("default", "sign"), [("-0.0", -1), ("0.0", 1)])
+def test_sqlite_gives_the_negative_zero_of_a_window(default: str, sign: int) -> None:
+    """There a minus in front of 0.0 is still 0.0."""
+    (text,) = sql(
+        "shape Item:\n    row_key = unique(id)\n    id: Int\n    f: Float\n\n"
+        'source items: Item = sqlite.table("items")\n\nquery q:\n    from items\n'
+        f"    select x = lag(f, 1, {default}) window(order by id)\n",
+        "sqlite",
+    ).values()
+    with closing(sqlite3.connect(":memory:")) as database:
+        database.execute("CREATE TABLE items (id INTEGER, f REAL)")
+        database.execute("INSERT INTO items VALUES (1, 2.5)")
+        ((value,),) = database.execute(text).fetchall()
+    assert (value, math.copysign(1, value)) == (0, sign)

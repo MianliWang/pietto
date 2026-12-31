@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import _pietto_cli_public as cli
+from _pietto_semantic_messages import aggregate_argument
 
 SOURCES = """\
 shape Item:
@@ -271,6 +272,11 @@ NOT_A_KEY = (
     "Grouped projection is not a GROUP BY key: x; add x to `group by`, or select an "
     "aggregate of it, such as `max(x)`"
 )
+NO_WINDOW = (
+    "a window function cannot stand in an aggregate; select it with its `window` "
+    "specification under a name in one query and `sum` that name in another that reads it "
+    "with `from`"
+)
 IN_AN_AGGREGATE = (
     "A window call cannot stand inside sum(): select the window under a name in one "
     "query, and write sum() over that name in another that reads it with `from`"
@@ -283,6 +289,11 @@ IN_AN_AGGREGATE = (
         (
             ROWS + "        w = sum(lag(x) window(order by id))\n",
             [("PIE-S2103", IN_AN_AGGREGATE, 6, 17)],
+        ),
+        # Without its `window` the call has no type, which is not what to repair.
+        (
+            GROUPED + "        w = sum(lag(x))\n",
+            [("PIE-S2315", aggregate_argument("sum", NO_WINDOW), 10, 13)],
         ),
         (
             GROUPED + "        w = rank() window(order by x)\n",
@@ -440,6 +451,7 @@ IN_AN_AGGREGATE = (
     ],
     ids=[
         "a window in an aggregate",
+        "a window call without its window in an aggregate",
         "a field that is no key",
         "a let that is no key",
         "having over a field that is no key",
@@ -495,6 +507,31 @@ def test_a_let_and_an_output_never_share_a_name(
     assert _found(tmp_path, body) == [
         ("PIE-S2329", NAME + name, line, 5) for name, line in conflicts
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "group", "value"),
+    [
+        ("rank", "", "rank() window(order by id) + 1"),
+        ("lag_x", "", "coalesce(lag(x) window(order by id), 0)"),
+        ("sum_x", "", "x - sum(x) window(partition by g)"),
+        ("count", "    group by g\n", "count() / total(count())"),
+        ("sum_x", "    group by g\n", "sum(x) / total(sum(x))"),
+        ("count", "    group by rollup(g)\n", "count() + 1"),
+        ("sum_x", "    group by rollup(g)\n", "sum(x) + 1"),
+    ],
+)
+@pytest.mark.parametrize("read", [False, True])
+def test_a_let_may_have_the_name_of_a_column_that_no_output_has(
+    tmp_path: Path, name: str, group: str, value: str, read: bool
+) -> None:
+    """The query that computes the value below another one keeps the `let`s beside its columns."""
+    shown = f"        y = max({name})\n" if group else f"        y = {name}\n"
+    body = (
+        f"query q:\n    from items\n    let {name} = k * 2\n{group}    select:\n"
+        f"        d = {value}\n" + (shown if read else "")
+    )
+    assert [item for item in _found(tmp_path, body) if item[0] != "PIE-S2106"] == []
 
 
 def test_a_let_and_an_output_over_groups_never_share_a_name(tmp_path: Path) -> None:

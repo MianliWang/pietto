@@ -17,7 +17,6 @@ pub const _NULL_OPTION: &str = "A `None` option never matches: SQL tests `x == N
 /// py: `semantic/habit_warnings.py:46`
 pub const _NULL_NOT_IN_OPTION: &str = "A `None` option makes `not in` never true: SQL tests `x != None`, which is never true; write `x != \"a\" and x is not None`";
 
-use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -291,10 +290,8 @@ pub fn reads_sqlite(ast: &Ast, script: Id<Script>) -> bool {
 /// The expressions whose place decides which way works there.
 #[derive(Default)]
 struct Places<'a> {
-    /// The whole value of each SELECT item.
+    /// The whole value of each SELECT item that is written over the rows of one input.
     items: HashSet<NodeId>,
-    /// Every expression of a relation that joins.
-    joined: HashSet<NodeId>,
     /// The field behind each name in a SELECT item that a `let` of its relation binds to one.
     lets: HashMap<NodeId, String>,
     /// Each read of a header parameter, by its name or by that of a `let`.
@@ -322,7 +319,6 @@ impl Places<'_> {
             let values: Vec<NodeId> = (items.iter())
                 .map(|item| ast.get(*item).expression.raw())
                 .collect();
-            let own = LazyCell::new(|| own_nodes(ast, *node));
             if let Some(clause) = lets {
                 // A `let` reads only those before it.
                 let mut fields: HashMap<&str, &str> = HashMap::new();
@@ -358,16 +354,20 @@ impl Places<'_> {
                     }
                 }
                 if !headers.is_empty() {
-                    found.headers.extend(own.iter().filter(|node| {
-                        matches!(ast.node(**node), Node::NameExpr(item)
+                    let own = own_nodes(ast, *node).into_iter();
+                    found.headers.extend(own.filter(|node| {
+                        matches!(ast.node(*node), Node::NameExpr(item)
                             if headers.contains(item.name.as_str()))
                     }));
                 }
             }
-            if !joins.is_empty() {
-                found.joined.extend(own.iter());
+            if joins.is_empty() {
+                // What `having`, `qualify` or a window reads is an item at the place of the read.
+                let written =
+                    |item: &&SelectItem| item.span != *crate::py::span(ast, item.expression.raw());
+                let items = items.iter().map(|item| ast.get(*item)).filter(written);
+                (found.items).extend(items.map(|item| item.expression.raw()));
             }
-            found.items.extend(values);
         }
         found
     }
@@ -510,17 +510,13 @@ fn _warnings(
                 let call = ast.get(id);
                 if let NameOrDotted::NameExpr(callee) = call.callee
                     && ast.get(callee).name == "count"
-                    && let [argument] = call.arguments[..]
-                    && let Some(field) = match argument {
-                        Expr::NameExpr(name) => Some(NameOrDotted::NameExpr(name)),
-                        Expr::DottedNameExpr(name) => Some(NameOrDotted::DottedNameExpr(name)),
-                        _ => None,
-                    }
-                    && written_name(ast, argument).is_some()
+                    && let [argument @ (Expr::NameExpr(_) | Expr::DottedNameExpr(_))] =
+                        call.arguments[..]
+                    && let Some(written) = written_name(ast, argument)
                     && _is_bool(ast, types.get(&argument), expansions)
                     && !errors.contains(&span_key(span))
                 {
-                    let message = _count_bool(ast, field, id.raw(), places);
+                    let message = _count_bool(argument.raw(), &written, id.raw(), places);
                     found.push(_warning("PIE-S2388", &message, span));
                 }
             }
@@ -913,33 +909,20 @@ fn _int_division(
     )
 }
 
-/// py: `semantic/habit_warnings.py:157`; no generator reads the group of JOIN rows yet
-/// (PIE-S2334) nor the name of a `let` (PIE-S2102), and none stands beside another total
-/// (PIE-S2310).
-fn _count_bool(ast: &Ast, field: NameOrDotted, count: NodeId, places: &Places<'_>) -> String {
-    let (node, written) = match field {
-        NameOrDotted::NameExpr(id) => (id.raw(), ast.get(id).name.clone()),
-        NameOrDotted::DottedNameExpr(id) => (id.raw(), ast.get(id).parts.join(".")),
-    };
+/// py: `semantic/habit_warnings.py:157`; no generator stands in `having` (PIE-S2308) or beside a
+/// window (PIE-S2310), and none reads a path of a model (PIE-S2102). The conditional stands wherever
+/// the `count` does.
+fn _count_bool(field: NodeId, written: &str, count: NodeId, places: &Places<'_>) -> String {
     let name = written.rsplit('.').next().unwrap_or_default();
-    let joined = places.joined.contains(&count);
-    let read = match places.lets.get(&node) {
-        Some(field) if !joined => field,
-        _ => name,
-    };
-    let sum = format!("`sum(1 for o in group if o.{read})`");
-    let way = if joined {
-        format!(
-            "select {name} in a query that only joins, and {sum} by itself in one that reads it"
-        )
-    } else if places.items.contains(&count) {
-        format!("write {sum}")
+    let way = if places.items.contains(&count) {
+        let read = places.lets.get(&field).map_or(name, String::as_str);
+        format!("sum(1 for o in group if o.{read})")
     } else {
-        format!("select {sum} by itself and compute with it in a query that reads this one")
+        format!("sum(1 if {written} else 0)")
     };
     format!(
         "`count({written})` counts every row whose {name} is not None, False included; to count \
-         the rows where it is True, {way}"
+         the rows where it is True, write `{way}`"
     )
 }
 

@@ -352,6 +352,16 @@ impl PreparedEmission {
             )),
         }
     }
+
+    /// The sources that the query reads: a contract can bind more of the project's.
+    pub fn read_sources(&self) -> Vec<Arc<BoundSource>> {
+        let read: Vec<_> = (self.plan().iter())
+            .flat_map(|plan| &plan.sources)
+            .map(|source| source.source.owner())
+            .collect();
+        let is_read = |bound: &&Arc<BoundSource>| read.iter().any(|owner| bound.owner.is(owner));
+        self.sources.iter().filter(is_read).cloned().collect()
+    }
 }
 
 /// py: `_project/project_sql_emission_contract.py:163`

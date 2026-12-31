@@ -52,7 +52,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         let Some((Some(contract), file, snapshot)) = self._catalog(index, family) else { return Ok(None) };
         let (module, contract) = (path_of(module), PyStr::from(contract.as_str()));
         let (path, os_root) = (_join(root, &contract), os_path(root)?);
-        let exists = std::fs::symlink_metadata(os_path(&path)?).is_ok();
+        let found = std::fs::symlink_metadata(os_path(&path)?).ok();
+        let exists = found.is_some();
         // The open buffer is the contract: the client applies the edit to it.
         let open = match &self._uris(&path)[..] {
             [] => None,
@@ -62,10 +63,16 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             },
             _ => return Ok(None),
         };
-        if !exists && !((open.is_some() || self.creates_files) && creatable(&os_root, &contract)) {
+        // Its text replaces what the file holds, which is then not read. A link stays refused.
+        let saved = (exists && open.is_none()).then_some(&contract);
+        if saved.is_none()
+            && !((open.is_some() || self.creates_files)
+                && found.is_none_or(|found| found.is_file())
+                && creatable(&os_root, &contract))
+        {
             return Ok(None);
         }
-        let read = read_project(&os_root, exists.then_some(&contract), family, &self._overlays(index));
+        let read = read_project(&os_root, saved, family, &self._overlays(index));
         let Ok(project) = read else { return Ok(None) };
         let Ok(disk) = std::str::from_utf8(&project.context.contract_bytes) else { return Ok(None) };
         let written = open.unwrap_or(disk);
@@ -202,7 +209,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// whether each is a contract or else a snapshot.
     fn _named_files(&self, index: usize) -> Vec<(String, bool)> {
         let Ok(root) = os_path(&self.roots[index]) else { return Vec::new() };
-        let loaded = load_project_config(&PackageStrOrPath::Path(root), ENTRIES_FRAMES);
+        let loaded = load_project_config(&PackageStrOrPath::Path(root), _PASS_FRAMES);
         let families = loaded.config.iter().flat_map(|config| config.contracts.values());
         families
             .flat_map(|files| [(&files.emission_contract, true), (&files.snapshot, false)])
@@ -214,7 +221,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// snapshot's name.
     fn _catalog(&self, index: usize, family: &str) -> Option<(Option<String>, String, Snapshot)> {
         let root = os_path(&self.roots[index]).ok()?;
-        let loaded = load_project_config(&PackageStrOrPath::Path(root), ENTRIES_FRAMES);
+        let loaded = load_project_config(&PackageStrOrPath::Path(root), _PASS_FRAMES);
         let files = loaded.config.as_ref()?.contracts.get(family)?;
         let (name, pinned) = (files.snapshot.clone()?, loaded.pinned_root.as_ref()?);
         let file = _open_pinned_file(pinned, &pinned.canonical_path.join(&name)).ok()?;

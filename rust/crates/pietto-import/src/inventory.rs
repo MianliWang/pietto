@@ -36,7 +36,7 @@ pub fn outline(sql: &str, dialect: &str) -> R<Value> {
         let [Statement::Query(query)] = statements else {
             return Err("sql_multiple");
         };
-        let mut blocks = Vec::new();
+        let (mut blocks, mut ctes) = (Vec::new(), Vec::new());
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
                 let name = identifier(&cte.alias.name)?;
@@ -46,10 +46,14 @@ pub fn outline(sql: &str, dialect: &str) -> R<Value> {
                     .iter()
                     .map(|col| identifier(&col.name))
                     .collect::<R<Vec<_>>>()?;
-                blocks.push(block(&cte.query, dialect, Some(&name), labels)?);
+                if cte.query.with.is_some() {
+                    return Err("sql_unsupported");
+                }
+                blocks.push(block(&cte.query, dialect, &ctes, (Some(&name), labels))?);
+                ctes.push(name);
             }
         }
-        blocks.push(block(query, dialect, None, vec![])?);
+        blocks.push(block(query, dialect, &ctes, (None, vec![]))?);
         Ok(object([
             ("basis", string("normalized_ast")),
             ("original", string("original.sql")),
@@ -67,12 +71,23 @@ fn strings(items: impl IntoIterator<Item = String>) -> Value {
     Value::Array(items.into_iter().map(string).collect())
 }
 
-fn input(table: &TableFactor, dialect: &str, join: Option<(&str, &Expr)>) -> R<Value> {
+/// `ctes`: the names of those before this block, which are what a name without a schema means first.
+fn input(
+    table: &TableFactor,
+    dialect: &str,
+    ctes: &[String],
+    join: Option<(&str, &Expr)>,
+) -> R<Value> {
     let (name, alias) = plain_table(table)?;
-    // Only PostgreSQL local bindings can omit the namespace in this dialect.
-    // A bare DuckDB registration is a physical input.
     let cte = match &name.0[..] {
-        [id] if dialect == "postgres" => Some(identifier(id.as_ident().ok_or("sql_source")?)?),
+        [id] => {
+            let id = id.as_ident().ok_or("sql_source")?;
+            let own = identifier(id);
+            ctes.iter().map(String::as_str).find(|cte| match dialect {
+                "postgres" => own.as_deref() == Ok(*cte),
+                _ => cte.eq_ignore_ascii_case(&id.value),
+            })
+        }
         _ => None,
     };
     Ok(object([
@@ -85,12 +100,17 @@ fn input(table: &TableFactor, dialect: &str, join: Option<(&str, &Expr)>) -> R<V
     ]))
 }
 
-fn block(query: &Query, dialect: &str, cte: Option<&str>, columns: Vec<String>) -> R<Value> {
+fn block(
+    query: &Query,
+    dialect: &str,
+    ctes: &[String],
+    (cte, columns): (Option<&str>, Vec<String>),
+) -> R<Value> {
     let select = query.body.as_select().ok_or("sql_unsupported")?;
     let [from] = select.from.as_slice() else {
         return Err("sql_unsupported");
     };
-    let mut inputs = vec![input(&from.relation, dialect, None)?];
+    let mut inputs = vec![input(&from.relation, dialect, ctes, None)?];
     for join in &from.joins {
         let (kind, JoinConstraint::On(on)) = (match &join.join_operator {
             JoinOperator::Join(c) | JoinOperator::Inner(c) => ("inner", c),
@@ -99,7 +119,7 @@ fn block(query: &Query, dialect: &str, cte: Option<&str>, columns: Vec<String>) 
         }) else {
             return Err("sql_unsupported");
         };
-        inputs.push(input(&join.relation, dialect, Some((kind, on)))?);
+        inputs.push(input(&join.relation, dialect, ctes, Some((kind, on)))?);
     }
     let GroupByExpr::Expressions(group, _) = &select.group_by else {
         return Err("sql_unsupported");
@@ -115,7 +135,8 @@ fn block(query: &Query, dialect: &str, cte: Option<&str>, columns: Vec<String>) 
                 Some(OrderBySort::Desc) => true,
                 Some(OrderBySort::Using(_)) => return Err("sql_unsupported"),
             };
-            let first = key.options.nulls_first.unwrap_or(desc);
+            // DuckDB puts NULL last in both directions, unless its default_null_order is changed.
+            let first = (key.options.nulls_first).unwrap_or(desc && dialect == "postgres");
             order_by.push(object([
                 ("expr", string(key.expr.to_string())),
                 ("direction", string(if desc { "desc" } else { "asc" })),

@@ -238,13 +238,17 @@ class _Aggregates(_State):
             _need(self.family == "postgres", "the zero of a sum around its cast")
             self.take("syntax", "aggregate_zero_open", "COALESCE(", subject)
         # MySQL counts the NULL of an argument that it computes once: LEAST(COUNT(x),
-        # COUNT(DISTINCT x)) is 0 there (`misbefore`).
+        # COUNT(DISTINCT x)) is 0 there (`miscounted`). LEAST(COUNT(x), 1) stands where each
+        # row has the same arguments.
         before = []
         least = self.peek() == "aggregate_least_open"
         if least:
             _need(self.family == "mysql", "a LEAST of counts")
             self.take("syntax", "aggregate_least_open", "LEAST(", subject)
-            while self.lexical[self.cursor + 1][0]["role"] != "aggregate_distinct":
+            while (
+                self.peek() == "aggregate_open"
+                and self.lexical[self.cursor + 1][0]["role"] != "aggregate_distinct"
+            ):
                 self.take("syntax", "aggregate_open", "COUNT(", subject)
                 at, ranges = self.cursor, len(self.expected_ranges)
                 value = self.row_parse(block)
@@ -256,6 +260,23 @@ class _Aggregates(_State):
                     )
                 )
                 self.take("syntax", "aggregate_least_separator", "), ", subject)
+            if self.peek() == "aggregate_least_close":
+                self.take("syntax", "aggregate_least_close", "1)", subject)
+                argument, *extras = (value for value, _, _ in before)
+                end = self.lexical[self.cursor - 1][0]["end"]
+                self.expected_ranges.append(("aggregate", subject, start, end))
+                return {
+                    "aggregate": subject,
+                    "spelling": "COUNT(",
+                    "distinct": True,
+                    "argument": argument,
+                    "delimiter": None,
+                    "order_by": [],
+                    "result_cast": None,
+                    "argument_cast": None,
+                    "function": "count_distinct_tuple" if extras else "count_distinct",
+                    "extra_arguments": extras,
+                }
 
         texts: list[str] = []
 

@@ -39,6 +39,7 @@ use super::forge::{self, verify_store};
 use crate::_project::project_job_capture::{self as c, CaptureOwner};
 use crate::_project::project_job_collection as col;
 use crate::_project::project_job_delivery as d;
+use crate::_project::project_job_replay as r;
 use crate::_project::project_job_runtime as rt;
 use crate::_project::project_job_sink as k;
 use crate::_project::project_job_store as s;
@@ -774,6 +775,63 @@ fn a_worker_loads_a_job_of_a_deep_query() {
         rt::WORKER_STACK_BYTES,
         pietto_cli_core::cli::COMMAND_STACK_BYTES
     );
+}
+
+/// A limit of the address space counts a whole stack. A save has three at once: the command's,
+/// the control thread's and its worker's. Each thread that starts has a heap, and one that would
+/// not is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_that_start_in_a_limited_address_space_have_a_heap() {
+    use rustix::process::{Resource, Rlimit, setrlimit};
+    use std::sync::RwLock;
+    const CASE: &str = "PIETTO_TEST_ADDRESS_SPACE";
+    let Ok(case) = std::env::var(CASE) else {
+        // The limit holds for a whole process, so each case has its own.
+        let (_, module) = module_path!().split_once("::").expect("a module");
+        for case in ["400 0", "560 1", "1700 3"] {
+            let done = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .env(CASE, case)
+                .args(["--exact", "--nocapture"])
+                .arg(format!(
+                    "{module}::threads_that_start_in_a_limited_address_space_have_a_heap"
+                ))
+                .output()
+                .expect("a child process");
+            let said = String::from_utf8_lossy(&done.stdout);
+            assert!(said.contains("1 passed"), "{case}: {done:?}");
+        }
+        return;
+    };
+    let numbers = case.split(' ').map(|number| number.parse().expect("MiB"));
+    let [room, expected] = numbers.collect::<Vec<u64>>()[..] else {
+        panic!("{case}");
+    };
+    let status = std::fs::read_to_string("/proc/self/status").expect("status");
+    let (_, size) = status.split_once("VmSize:").expect("VmSize");
+    let size: u64 = (size.split_whitespace().next()).map_or(0, |kib| kib.parse().expect("KiB"));
+    let limit = Some((size << 10) + (room << 20));
+    let limit = Rlimit {
+        current: limit,
+        maximum: limit,
+    };
+    setrlimit(Resource::As, limit).expect("a limit");
+    let all = Arc::new(RwLock::new(()));
+    let held = all.write().expect("the lock");
+    let start = |_| {
+        let all = Arc::clone(&all);
+        rt::_start("worker".to_owned(), "", move || {
+            std::hint::black_box((0..40_000_u32).map(Box::new).collect::<Vec<_>>());
+            drop(all.read());
+        })
+        .ok()
+    };
+    let started: Vec<_> = (0..3).filter_map(start).collect();
+    assert_eq!(started.len() as u64, expected);
+    drop(held);
+    for worker in started {
+        worker.join().expect("the worker ends");
+    }
 }
 
 // --- overlap, isolation, same-job conflict ---------------------------------------------------
@@ -2175,6 +2233,41 @@ fn a_run_that_waits_for_its_cleanup_has_a_reason() {
     assert_eq!(later(&x, &operation).as_deref(), Some(reason));
 }
 
+/// A run that has to end while its owner cannot close, as where a cancel still waits for a server that
+/// does not answer, records that nobody saw the end of its attempt: the job takes another run.
+#[test]
+fn a_run_that_ends_before_its_owner_closes_frees_the_job() {
+    let Some(x) = setup("rt-unclosed") else {
+        return;
+    };
+    let opened = runtime(&x, policy());
+    let (held, item) = gate();
+    let planned = plan(&x.store.generation, vec![rows(1), item]);
+    cleanup(&planned, vec![Cleanup::Fail]);
+    let (operation, unit) = asked(&x);
+    let handle = (opened.submit(Arc::new(rt::Unit { seconds: 5, ..unit }))).expect("submit");
+    assert!(held.entered());
+    let state = terminal(&opened, &handle);
+    assert_eq!(terminal_of(&state), "STOPPED");
+    assert!(state.reason.is_some());
+    assert_eq!(later(&x, &operation), state.reason);
+    let ended = record(&x, &x.store.job);
+    assert_eq!(ended.attempts[0].terminal.as_deref(), Some("INTERRUPTED"));
+    assert_eq!(outcome(&ended, "transaction"), forge::str_json("UNKNOWN"));
+
+    let publisher =
+        s::claim_publisher(&x.store.workspace, &x.store.job, &forge::op()).expect("publisher");
+    let next = forge::generation(&publisher, &x.store.record, &x.store.binding);
+    publisher.close().expect("close");
+    plan(&next, vec![rows(1)]);
+    let unit = unit_at(&x, "CAPTURE", &next, &x.store.job);
+    let state = terminal(&opened, &opened.submit(unit).expect("submit"));
+    assert_eq!(terminal_of(&state), "COMPLETED", "{state:?}");
+    let ends = record(&x, &x.store.job).attempts;
+    assert_eq!(ends[1].terminal.as_deref(), Some("OUTCOME"));
+    verified(&x);
+}
+
 /// The only unit of its runtime waits for no room, which nothing can give it: it is refused at
 /// once, with that as its reason.
 #[test]
@@ -2212,12 +2305,14 @@ fn a_relay_that_its_sink_refuses_says_so_until_it_goes_on() {
         };
         let opened = runtime(&x, policy());
         let handle = sink(&x);
-        // The disk is full after three rows, until there is room.
+        // The disk is full after three rows, until there is room: for the row's own write, after which
+        // SQLite has ended the transaction, or before it.
         let freed = Arc::new(AtomicBool::new(false));
         let (seen, rows_in) = (Arc::clone(&freed), AtomicUsize::new(0));
         w::fault::install("_sink_admit", &handle.root, move |_| {
-            (rows_in.fetch_add(1, Ordering::SeqCst) >= 3 && !seen.load(Ordering::SeqCst))
-                .then(|| JobError::store("SINK_SPACE"))
+            let full = rows_in.fetch_add(1, Ordering::SeqCst) >= 3 && !seen.load(Ordering::SeqCst);
+            k::fault::FULL.set(full && room);
+            (full && !room).then(|| JobError::store("SINK_SPACE"))
         });
         plan(&x.store.generation, vec![rows(64), Item::Fail]);
         let (operation, unit) = asked(&x);
@@ -2330,6 +2425,185 @@ fn a_relay_that_ends_at_a_busy_sink_says_so() {
     }
 }
 
+/// The file `database` of `root` is deleted, or a copy of it takes its name.
+fn lose(root: &str, database: &str, how: &str) {
+    let (path, copy) = (format!("{root}/{database}"), format!("{root}.copy"));
+    if how == "replaced" {
+        std::fs::copy(&path, &copy).expect("copy");
+        return std::fs::rename(copy, path).expect("rename");
+    }
+    std::fs::remove_file(path).expect("remove");
+}
+
+/// SQLite goes on writing into a file that has lost its name. A run whose workspace loses its
+/// database so ends at its next step and does not say that it completed.
+#[test]
+fn a_run_whose_store_is_deleted_or_replaced_fails() {
+    for (mode, how) in [
+        ("CAPTURE", "deleted"),
+        ("CAPTURE", "replaced"),
+        ("RELAY", "deleted"),
+        ("RELAY", "replaced"),
+    ] {
+        let Some(x) = setup(&format!("rt-store-{mode}-{how}")) else {
+            return;
+        };
+        let opened = runtime(&x, policy());
+        let store = x.store.workspace.root.clone();
+        let running = if mode == "RELAY" {
+            let (handle, tried) = (sink(&x), AtomicUsize::new(0));
+            w::fault::install("_sink_admit", &handle.root, move |_| {
+                if tried.fetch_add(1, Ordering::SeqCst) == 3 {
+                    lose(&store, w::DATABASE, how);
+                }
+                None
+            });
+            opened.submit(relayed(&x, &handle, 600).1).expect("submit")
+        } else {
+            let (held, item) = gate();
+            plan(&x.store.generation, vec![rows(1), item, rows(1)]);
+            let running = opened.submit(unit(&x, "CAPTURE")).expect("submit");
+            assert!(held.entered());
+            lose(&store, w::DATABASE, how);
+            held.release();
+            running
+        };
+        let state = terminal(&opened, &running);
+        assert_eq!(
+            (terminal_of(&state), state.failure.as_deref()),
+            ("FAILED", Some("JobStoreError:WORKSPACE_OBJECT")),
+            "{state:?}"
+        );
+    }
+}
+
+/// The unit of a relay of 64 rows into `handle`, and the operation of the caller's that it is for.
+fn relayed(x: &X, handle: &k::Sink, seconds: i64) -> (String, Arc<rt::Unit>) {
+    plan(&x.store.generation, vec![rows(64)]);
+    let (operation, unit) = asked(x);
+    let unit = rt::Unit {
+        mode: "RELAY".to_owned(),
+        sink: Some(sink_target(handle)),
+        source: Some(source(&x.store.generation, 64)),
+        rows: 64,
+        seconds,
+        ..unit
+    };
+    (operation, Arc::new(unit))
+}
+
+/// Where no wait lets the sink take a row the relay ends at once, with that as its reason: after a
+/// commit whose answer was lost, also behind a row that a full disk refused, at a key that holds
+/// another row, where the database of the sink is deleted or replaced or its directory is gone, and
+/// after the end of the sink's retention. The last two can also come while the relay waits.
+#[test]
+fn a_relay_that_no_wait_helps_ends_with_the_cause() {
+    for (case, word, confirmed) in [
+        ("commit", "SINK_COMMIT_UNKNOWN", 3),
+        ("behind", "SINK_SPACE", 3),
+        ("key", "SINK_CONFLICT", 63),
+        ("deleted", "SINK_OBJECT", 0),
+        ("replaced", "SINK_OBJECT", 0),
+        ("gone", "SINK_OBJECT", 0),
+        ("gone-in-a-wait", "SINK_OBJECT", 0),
+        ("retention", "SINK_RETENTION_EXPIRED", 0),
+        ("wait", "RETENTION_EXPIRED", 0),
+    ] {
+        let Some(x) = setup(&format!("rt-reason-last-{case}")) else {
+            return;
+        };
+        let opened = runtime(&x, policy());
+        let handle = sink(&x);
+        if case == "key" {
+            (beside(&handle).connection)
+                .execute(
+                    "INSERT INTO effect VALUES (?, ?, 3, '', '', '', 'other', 1, 0)",
+                    [&x.store.workspace.identity, &x.store.generation],
+                )
+                .expect("another row");
+        }
+        // The relay's own thread, whose clock and commits these are, asks for room for each row.
+        let (ends, tried) = (handle.retained_until as f64, AtomicUsize::new(0));
+        let root = handle.root.clone();
+        w::fault::install("_sink_admit", &handle.root, move |_| {
+            match (case, tried.fetch_add(1, Ordering::SeqCst)) {
+                ("behind", 3) => k::fault::FULL.set(true),
+                ("commit", 3) | ("behind", 4) => {
+                    k::fault::FULL.set(false);
+                    k::fault::COMMIT_LOST.set(true);
+                }
+                ("deleted" | "replaced", 3) => lose(&root, k::DATABASE, case),
+                ("gone", 3) | ("gone-in-a-wait", 0) => {
+                    std::fs::rename(&root, format!("{root}.away")).expect("rename");
+                }
+                ("retention" | "wait", 0) => r::WALL.set(Some(ends)),
+                _ => return None,
+            }
+            case.ends_with("wait").then(|| JobError::store("SINK_BUSY"))
+        });
+        // As long as the sink's retention: nothing else ends the relay.
+        let (operation, unit) = relayed(&x, &handle, 86400);
+        let relay = opened.submit(unit).expect("submit");
+        if case.ends_with("wait") {
+            (opened.wait_activity(&relay, "WAITING_FOR_DOWNSTREAM", TIMEOUT)).expect("wait");
+            opened.resume(&relay).expect("resume");
+        }
+        let state = terminal(&opened, &relay);
+        let reason = format!("JobStoreError: {word} owner=false deadline=false cancelled=false");
+        assert_eq!(
+            (terminal_of(&state), state.reason.as_ref()),
+            ("FAILED", Some(&reason)),
+            "{state:?}"
+        );
+        assert_eq!(later(&x, &operation), Some(reason));
+        let seen = "SELECT count(*) FROM sink_observation";
+        assert_eq!(count(&x.store.workspace, seen, &[]), confirmed, "{case}");
+        verified(&x);
+    }
+}
+
+/// A relay whose seconds are over by the wall clock alone, as after a sleep of the host, ends with
+/// the refusal of the row that the sink refused: it does not wait for a try that could send nothing.
+/// The rows that the sink took in that step cannot be confirmed any more.
+#[test]
+fn a_refused_row_keeps_its_refusal_when_the_seconds_end() {
+    // The try at which the clock moves: the first row, the same row after a resume, a later row.
+    for (last, resumed, word, failure) in [
+        (0, false, "STOPPED", None),
+        (1, true, "STOPPED", None),
+        (3, false, "FAILED", Some("JobStoreError:ACCEPTANCE_EXPIRED")),
+    ] {
+        let Some(x) = setup(&format!("rt-reason-late-{last}")) else {
+            return;
+        };
+        let opened = runtime(&x, policy());
+        let (handle, tried) = (sink(&x), AtomicUsize::new(0));
+        w::fault::install("_sink_admit", &handle.root, move |_| {
+            let row = tried.fetch_add(1, Ordering::SeqCst);
+            if row == last {
+                r::WALL.set(Some(r::_wall() + 600.0));
+            }
+            (row == last || resumed).then(|| JobError::store("SINK_BUSY"))
+        });
+        let (operation, unit) = relayed(&x, &handle, 600);
+        let relay = opened.submit(unit).expect("submit");
+        if resumed {
+            (opened.wait_activity(&relay, "WAITING_FOR_DOWNSTREAM", TIMEOUT)).expect("wait");
+            opened.resume(&relay).expect("resume");
+        }
+        let state = terminal(&opened, &relay);
+        let busy = "JobStoreError: SINK_BUSY owner=false deadline=false cancelled=false";
+        assert_eq!(
+            (terminal_of(&state), state.failure.as_deref()),
+            (word, failure),
+            "{state:?}"
+        );
+        assert_eq!(state.reason.as_deref(), Some(busy), "{state:?}");
+        assert_eq!(later(&x, &operation).as_deref(), Some(busy));
+        verified(&x);
+    }
+}
+
 /// A sink without room keeps what it has: the relay ends with that, and waits for nothing.
 #[test]
 fn a_relay_into_a_sink_without_room_ends_with_that() {
@@ -2350,18 +2624,8 @@ fn a_relay_into_a_sink_without_room_ends_with_that() {
     (other.connection)
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
         .expect("checkpoint");
-    plan(&x.store.generation, vec![rows(64)]);
-    let (operation, unit) = asked(&x);
-    let relay = opened
-        .submit(Arc::new(rt::Unit {
-            mode: "RELAY".to_owned(),
-            sink: Some(sink_target(&handle)),
-            source: Some(source(&x.store.generation, 64)),
-            rows: 64,
-            ..unit
-        }))
-        .expect("submit");
-    let state = terminal(&opened, &relay);
+    let (operation, unit) = relayed(&x, &handle, 600);
+    let state = terminal(&opened, &opened.submit(unit).expect("submit"));
     let full = "JobStoreError: SINK_BUDGET owner=false deadline=false cancelled=false";
     assert_eq!(
         (terminal_of(&state), state.reason.as_deref()),

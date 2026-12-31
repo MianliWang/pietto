@@ -200,3 +200,37 @@ def test_existence_join_reading_its_name_as_the_row_migrates_byte_for_byte(
 
     assert result == _CANDIDATES + after + "    select rows.id\n"
     assert _check_errors(result) == []
+
+
+_UNREADABLE = (
+    "shape Row:\n    id: Int\n    {field}\n"
+    'source rows: Row = postgres.table("rows")\n'
+    "query q:\n    from rows\n    where {test}\n    select id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("field", "test", "column"),
+    [
+        # The reader of old source takes `None` and `for` for names, and the other one takes
+        # neither for a field: only the error of the condition is one.
+        pytest.param("label: Text | None", "id = 1", 14, id="modern"),
+        pytest.param(
+            "label: Text | None",
+            "any(r.id == 1 for r in rows) and id = 1",
+            47,
+            id="any",
+        ),
+        pytest.param("None: Int not null", "id = 1", 14, id="old"),
+    ],
+)
+def test_a_source_that_does_not_parse_has_the_errors_of_the_syntax_it_is_written_in(
+    tmp_path: Path, field: str, test: str, column: int
+) -> None:
+    path = cli_public.source(tmp_path, _UNREADABLE.format(field=field, test=test))
+
+    run = cli_public.run("migrate", path)
+
+    assert (run.code, run.text) == (1, "")
+    (line,) = run.err.decode("utf-8").splitlines()
+    assert line.startswith(f"{path}:7:{column} PIE-P1000 error: Unexpected '='; ")

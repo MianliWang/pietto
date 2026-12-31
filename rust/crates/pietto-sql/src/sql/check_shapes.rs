@@ -16,16 +16,21 @@ use std::sync::Arc;
 
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_ir::ir::model::{
-    DefinitionIR, ExpressionIR, FileRelationsIR, RelationIR, RelationSourceIR, RowFieldIR,
-    ScriptIR, SourceIR, StaticValue, SymbolId, TypeKindIR,
+    DefinitionIR, ExpressionIR, FieldRefIR, FileRelationsIR, RelationIR, RelationSourceIR,
+    RowFieldIR, ScriptIR, SourceIR, StaticValue, SymbolId, TypeKindIR,
 };
 use pietto_semantic::semantic::model::DeclaredDigits;
 
-use crate::sql::early_tests::Certain;
+use crate::sql::branch_guards::for_reader;
+use crate::sql::early_tests::{Certain, for_statement, simple};
+use crate::sql::filter_guards::reads_relation;
+use crate::sql::latest_rows::limit_first;
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
-use crate::sql::mysql_ctes::{declared, equalities_of_any};
+use crate::sql::mysql_ctes::{declared, equalities_of_any, map_fields};
 use crate::sql::mysql_durations::read_as_held;
-use crate::sql::mysql_expressions::{Facts, enum_labels, file_facts, with_facts};
+use crate::sql::mysql_expressions::{
+    Facts, enum_labels, fails_itself, file_facts, walk_steps, with_facts,
+};
 use crate::sql::mysql_nulls::Nulls;
 use crate::sql::mysql_pairs::{Operand, PairTest, again, bounded, pair_test};
 use crate::sql::mysql_relations::{
@@ -35,15 +40,15 @@ use crate::sql::mysql_relations::{
 };
 use crate::sql::mysql_render::DATE_IS_NULL;
 use crate::sql::mysql_texts::TextReader;
-use crate::sql::postgres::server_limit_reason;
+use crate::sql::postgres::{guarded, server_limit_reason};
 use crate::sql::relations::{
-    _postgres_table_name, Relations, Sources, casefold, needs_a_select, refuse_time_types,
-    refused_time, relation_expressions, render_file_relation, time_relations,
+    _postgres_table_name, _relation_dependencies, Relations, Sources, casefold, needs_a_select,
+    refuse_time_types, refused_time, relation_expressions, render_file_relation, time_relations,
 };
 use crate::sql::render::{SqlErrorKind, SqlResultOf, value_error};
 use crate::sql::sets::mysql_operands;
 use crate::sql::sqlite_relations::{File, holds, render_check_rows, table_name};
-use crate::sql::{mysql_render, render, sqlite_render};
+use crate::sql::{mysql_render, render, sqlite, sqlite_render};
 
 /// The count statement's one column.
 const VIOLATIONS: &str = "violations";
@@ -82,12 +87,14 @@ pub enum CheckBody {
         labels: Vec<String>,
     },
     /// A row of `source` with no `guarded` field NULL that matches no row of `parent`, where each
-    /// pair of `fields` is a field of `source` and the equal field of `parent`.
+    /// pair of `fields` is a field of `source` and the equal field of `parent`. `keyed`: the shape
+    /// of `parent` declares a key among these fields of it.
     References {
         source: Arc<SourceIR>,
         parent: Arc<SourceIR>,
         fields: Vec<(String, String)>,
         guarded: Vec<String>,
+        keyed: bool,
     },
     /// A row of the relation `rows`, which reads only `body` where that is given.
     Query {
@@ -145,12 +152,13 @@ pub fn emit_checks(
     let (mut nulls, mut facts) = (Nulls::default(), Facts::default());
     if let CheckTarget::MySql(digits, blocks) = target {
         hold_values(&mut sources, &relations, blocks);
-        mysql_operands(&mut sources, &mut relations);
+        mysql_operands(&mut sources, &mut relations, &declared(script_ir, &[]));
         read_as_held(&mut relations);
         nulls = Nulls::read_in(&mut relations);
         equalities_of_any(&mut relations);
         facts = file_facts(&relations, Some(digits));
         facts.enums = enum_labels(script_ir);
+        facts.steps = walk_steps(&relations, blocks);
     }
     let mut emission = Emission {
         target,
@@ -300,20 +308,47 @@ impl Emission<'_> {
                 parent,
                 fields,
                 guarded,
+                keyed,
             } => {
                 let mut tests = guarded
                     .iter()
                     .map(|field| Ok(format!("{} IS NOT NULL", target.column("s", field)?)))
                     .collect::<SqlResultOf<Vec<_>>>()?;
-                let equal = fields
-                    .iter()
-                    .map(|(child, of)| target.equal((parent, of), (source, child)))
+                let table = format!("{} AS {}", target.table(parent)?, target.quote("q")?);
+                let CheckTarget::Sqlite(..) = target else {
+                    let equal = (fields.iter())
+                        .map(|(child, of)| target.equal((parent, of), (source, child)))
+                        .collect::<SqlResultOf<Vec<_>>>()?;
+                    tests.push(format!(
+                        "NOT EXISTS (SELECT 1 FROM {table} WHERE {})",
+                        equal.join(" AND ")
+                    ));
+                    return target.rows_where(source, &tests);
+                };
+                // SQLite makes no index for a NOT EXISTS, and without one it reads the parent once
+                // for each row. The fixed statement of a project says which text is for which parent,
+                // and why (`project_check_emission`).
+                let columns = (fields.iter())
+                    .map(|(_, of)| target.column("q", of))
                     .collect::<SqlResultOf<Vec<_>>>()?;
+                let equal = (fields.iter())
+                    .map(|(child, of)| {
+                        let of = target.key("q", parent, of)?;
+                        Ok((of, target.key("s", source, child)?))
+                    })
+                    .collect::<SqlResultOf<Vec<_>>>()?;
+                if let (true, [first, _, ..]) = (*keyed, columns.as_slice()) {
+                    let on = equal.iter().map(|(of, child)| format!("{of} = +{child}"));
+                    let on = on.collect::<Vec<_>>().join(" AND ");
+                    let join = format!("\nLEFT JOIN {table} ON {on}");
+                    tests.push(format!("{first} IS NULL"));
+                    return target.joined_rows(source, &join, &tests);
+                }
+                let values: Vec<_> = equal.into_iter().map(|(_, child)| child).collect();
                 tests.push(format!(
-                    "NOT EXISTS (SELECT 1 FROM {} AS {} WHERE {})",
-                    target.table(parent)?,
-                    target.quote("q")?,
-                    equal.join(" AND ")
+                    "CASE WHEN ({}) IN (SELECT {} FROM {table}) THEN 0 ELSE 1 END",
+                    values.join(", "),
+                    columns.join(", ")
                 ));
                 target.rows_where(source, &tests)
             }
@@ -322,19 +357,42 @@ impl Emission<'_> {
                 Ok((target.count_of(&rows)?, rows))
             }
             CheckBody::Query { rows, body } => {
-                let rows = self.query(rows, body.as_ref())?;
-                let count = target.count_of(&rows)?;
-                // The count holds the rows and one SELECT more.
-                if let Some(reason) = server_limit_reason(target.name(), &count) {
-                    return Err(value_error(reason));
-                }
-                Ok((count, rows))
+                let sql = self.query(rows, body.as_ref())?;
+                // Below a COUNT SQLite can compute every row of a table or a JOIN first, and then fail for
+                // one that the rule leaves out. Behind a LIMIT it computes the rows as the other statement
+                // does. Over one source it does so without, in an index alone where one holds the fields.
+                let limit = match target {
+                    CheckTarget::Sqlite(..)
+                        if (sql.starts_with("WITH ") || !rows.joins.is_empty())
+                            && !Certain::new(&self.relations, holds).every_row(rows) =>
+                    {
+                        "\nLIMIT -1"
+                    }
+                    _ => "",
+                };
+                Ok((target.count_within(&format!("{sql}{limit}"))?, sql))
             }
         }
     }
 
+    /// `rows` and the relations that it reads with the rows of each page before its asof JOIN, as a query of
+    /// the file reads them (`limit_first`). None where `rows` reads no asof JOIN.
+    fn split(&self, rows: &Arc<RelationIR>, native: bool) -> Option<Relations> {
+        let below = _relation_dependencies(rows, &self.relations).ok()?;
+        let mut joins = below.iter().chain([rows]).flat_map(|item| &item.joins);
+        joins.any(|join| join.latest.is_some()).then(|| {
+            let read = below.iter().chain([rows]);
+            let mut split = read
+                .map(|item| (item.symbol.clone(), item.clone()))
+                .collect();
+            limit_first(&mut split, &self.sources, native);
+            split
+        })
+    }
+
     /// The SQL of the rows of `rows`, which reads `body` where that is given, as [`ROWS`] and
-    /// [`BODY`].
+    /// [`BODY`], with the guards that a query of the file has, but for some of those with which the server
+    /// would compute or read more rows than the rule asks for.
     fn query(
         &mut self,
         rows: &Arc<RelationIR>,
@@ -346,11 +404,22 @@ impl Emission<'_> {
         reader.name = ROWS.to_owned();
         let mut body = body.cloned();
         if let Some(body) = &mut body {
-            Arc::make_mut(body).name = BODY.to_owned();
+            let named = std::mem::replace(&mut Arc::make_mut(body).name, BODY.to_owned());
             reader.source = Arc::new(RelationSourceIR {
                 name: BODY.to_owned(),
                 ..(*reader.source).clone()
             });
+            // An `any(...)` over groups reads them by that name. SQLite has no SQL of such a rule yet.
+            if !matches!(self.target, CheckTarget::Sqlite(..)) {
+                *reader = map_fields(reader, &mut |read| {
+                    (read.qualifier == [named.as_str()]).then(|| {
+                        Arc::new(FieldRefIR {
+                            qualifier: vec![BODY.to_owned()],
+                            ..(**read).clone()
+                        })
+                    })
+                });
+            }
         }
         if let CheckTarget::MySql(..) = self.target {
             for relation in body.iter_mut().chain([&mut rows]) {
@@ -361,9 +430,25 @@ impl Emission<'_> {
         if let Some(body) = body {
             self.relations.insert(body.symbol.clone(), body);
         }
-        match self.target {
+        let target = self.target;
+        let fits = |rows: &SqlResultOf<String>| {
+            (rows.as_ref()).is_ok_and(|rows| target.count_within(rows).is_ok())
+        };
+        match target {
             CheckTarget::Postgres(blocks) => {
-                render_file_relation(&rows, &self.sources, &self.relations, true, blocks, None)
+                let write = |rows: &Arc<RelationIR>, relations: &Relations, fenced| {
+                    let blocks = &FileRelationsIR {
+                        fenced,
+                        ..blocks.clone()
+                    };
+                    render_file_relation(rows, &self.sources, relations, true, blocks, None)
+                };
+                let split = self.split(&rows, true);
+                let certain = Certain::new(split.as_ref().unwrap_or(&self.relations), simple);
+                let valued = &self.mysql.facts.declared.valued;
+                // Behind an `OFFSET 0` a table computes a quotient for each of its rows, also for one that
+                // `ensure price == 0 or share > 1` or a later `where` asks nothing of.
+                guarded(&rows, &certain, valued, false, fits, write)
             }
             CheckTarget::MySql(digits, _) => {
                 if let Some((one, other)) = _caseless_duplicate_outputs(&rows) {
@@ -377,9 +462,41 @@ impl Emission<'_> {
                     self.mysql.facts.clear();
                     self.facts.texts = texts;
                 }
-                let sql = with_facts(&mut self.facts, || {
+                let mut sql = with_facts(&mut self.facts, || {
                     render_mysql_statement(&rows, &self.sources, &self.relations, &mut self.mysql)
                 })?;
+                let split = self.split(&rows, false);
+                for item in split.iter().flat_map(|split| split.values()) {
+                    let known = self.relations.get(&item.symbol);
+                    if known.is_none_or(|known| !Arc::ptr_eq(known, item)) {
+                        self.facts.hold(&[item]);
+                    }
+                }
+                let all = split.as_ref().unwrap_or(&self.relations);
+                let own = all.get(&rows.symbol).unwrap_or(&rows);
+                let early = for_statement(own, &Certain::new(all, simple), |_| true);
+                let (own, all) = early.as_ref().map_or((own, all), |(own, all)| (own, all));
+                // MySQL stores a table that shows an `any(...)`, and then computes its values for each row. It
+                // merges each other one into its reader, which computes a value where it asks for it.
+                let stored = |item: &RelationIR| {
+                    let mut outputs = item.projections.iter();
+                    outputs.any(|output| reads_relation(&output.expression))
+                };
+                let guarded = with_facts(&mut self.facts, || {
+                    for_reader(own, all, fails_itself, stored)
+                });
+                if split.is_some() || guarded.is_some() {
+                    // Cached CTEs keep the guards of their own statement.
+                    let mut apart = MySqlEmission::new(false);
+                    apart.facts.declared = self.mysql.facts.declared.clone();
+                    let all = guarded.as_ref().unwrap_or(all);
+                    let apart = with_facts(&mut self.facts, || {
+                        render_mysql_statement(own, &self.sources, all, &mut apart)
+                    });
+                    if fits(&apart) {
+                        sql = apart?;
+                    }
+                }
                 if let Some(refusal) = refuse_wide_quantiles(&rows, &self.relations)? {
                     return Err(value_error(refusal.message.as_str().unwrap_or_default()));
                 }
@@ -391,16 +508,19 @@ impl Emission<'_> {
             CheckTarget::Sqlite(Some(constant), _) => Err(value_error(format!(
                 "SQLite single-file SQL reads no top-level constant yet, and this file declares constant {constant}"
             ))),
-            CheckTarget::Sqlite(None, blocks) => render_check_rows(
-                &rows,
-                File {
-                    sources: &self.sources,
-                    relations: &self.relations,
-                    blocks,
-                    unique: &self.mysql.facts.declared.unique,
-                    early: Certain::new(&self.relations, holds).statement(&rows),
-                },
-            ),
+            CheckTarget::Sqlite(None, blocks) => {
+                let certain = Certain::new(&self.relations, holds);
+                sqlite::guarded(&rows, &certain, true, |rows, relations, early| {
+                    let file = File {
+                        sources: &self.sources,
+                        relations,
+                        blocks,
+                        unique: &self.mysql.facts.declared.unique,
+                        early,
+                    };
+                    render_check_rows(rows, file)
+                })
+            }
         }
     }
 }
@@ -546,6 +666,16 @@ impl<'a> CheckTarget<'a> {
 
     /// The count and the rows of `source` where each of `tests` holds.
     fn rows_where(self, source: &SourceIR, tests: &[String]) -> SqlResultOf<(String, String)> {
+        self.joined_rows(source, "", tests)
+    }
+
+    /// The same with a `join` after the source, whose matches `tests` leave out.
+    fn joined_rows(
+        self,
+        source: &SourceIR,
+        join: &str,
+        tests: &[String],
+    ) -> SqlResultOf<(String, String)> {
         let output = |field: &Arc<RowFieldIR>| {
             let column = self.column("s", &field.name)?;
             Ok(format!("    {column} AS {}", self.quote(&field.name)?))
@@ -553,7 +683,7 @@ impl<'a> CheckTarget<'a> {
         let fields =
             (source.row_schema.fields.iter().map(output)).collect::<SqlResultOf<Vec<_>>>()?;
         let tail = format!(
-            "FROM {} AS {}\nWHERE {}",
+            "FROM {} AS {}{join}\nWHERE {}",
             self.table(source)?,
             self.quote("s")?,
             tests.join(" AND ")
@@ -577,12 +707,17 @@ impl<'a> CheckTarget<'a> {
                     item.type_ref.canonical_kind == TypeKindIR::Builtin
                         && item.type_ref.canonical_name == "Float"
                 });
-            // MySQL's key has one zero.
-            let zero = match self {
-                Self::Postgres(_) | Self::Sqlite(..) if float => render::FILE_ONE_ZERO,
-                _ => "",
+            let zero = render::FILE_ONE_ZERO;
+            let shown = match self {
+                Self::Postgres(_) if float => format!("{key}{zero}"),
+                // A column of a SQLite file may hold a text, which a sum would turn into a number.
+                Self::Sqlite(..) if float => {
+                    format!("CASE WHEN {key} = 0 THEN {key}{zero} ELSE {key} END")
+                }
+                // MySQL's key has one zero.
+                _ => key.clone(),
             };
-            outputs.push(format!("    {key}{zero} AS {}", self.quote(field)?));
+            outputs.push(format!("    {shown} AS {}", self.quote(field)?));
             present.push(format!("{} IS NOT NULL", self.column("s", field)?));
             keys.push(format!("    {key}"));
         }
@@ -612,5 +747,14 @@ impl<'a> CheckTarget<'a> {
             self.quote(VIOLATIONS)?,
             self.quote("d")?
         ))
+    }
+
+    /// The same, which holds one SELECT more than `rows`, where the server takes it.
+    fn count_within(self, rows: &str) -> SqlResultOf<String> {
+        let count = self.count_of(rows)?;
+        match server_limit_reason(self.name(), &count) {
+            Some(reason) => Err(value_error(reason)),
+            None => Ok(count),
+        }
     }
 }

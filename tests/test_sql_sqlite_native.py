@@ -4744,6 +4744,134 @@ def test_a_duration_check_runs_beside_a_none(
     assert str(failed.value).startswith("bad JSON path: 'Pietto Duration overflow:")
 
 
+_ASKED = "any(o.id == rows.id for o in rows)"
+
+
+@pytest.mark.parametrize(
+    ("form", "value"),
+    (
+        # The SQL reads `late` once more behind the operand with the subquery, without its check.
+        (f"months_between(late, ts if {_ASKED} else tn)", -1),
+        ("months_between(late, ts + (ts - ts) / 2)", -1),
+        (f"(ts if {_ASKED} else tn) - late", -29 * 86_400_000_000),
+        (f"hours(1 if {_ASKED} else 2) + late", "2024-02-29 11:00:00.000000"),
+        (f"add_months(late, 1 if {_ASKED} else 2)", "2024-03-29 10:00:00.000000"),
+        # One operand holds the check and the subquery, and the other one is NULL.
+        (f"months_between(tn, late if {_ASKED} else ts)", None),
+        (f"months_between(late if {_ASKED} else ts, tn)", None),
+        (f"add_months(tn, month(late) if {_ASKED} else 2)", None),
+        # So is a field in a row without a partner.
+        (f"months_between(r.ts, late if {_ASKED} else rows.ts)", None),
+        # SQLite does not see the first subquery, which stands behind the COLLATE of the `==`.
+        (
+            "months_between(add_months(ts if (scalar top.t) == ts else tn, n),"
+            f" ts if {_ASKED} else tn)",
+            -1,
+        ),
+        # `ts` itself is never NULL, so SQLite skips none of these checks.
+        (f"months_between(ts, late if {_ASKED} else ts)", 1),
+        (f"months_between(late if {_ASKED} else ts, ts)", -1),
+        (
+            f"add_months(ts, month(late) if {_ASKED} else 2)",
+            "2024-03-31 10:00:00.000000",
+        ),
+    ),
+)
+def test_a_time_check_runs_beside_a_subquery(
+    form: str, value: object, native: _Native, tmp_path: Path
+) -> None:
+    # A time past 9999 is NULL where no check runs, and beside a NULL SQLite skips an operand that
+    # holds a subquery, with the checks in it.
+    form = form.replace("late", "add_months(rows.ts, rows.n)")
+    join = "    let r = rows\n    left join r on r.id == rows.id + 1\n"
+    join = join if "r.ts" in form else ""
+    query = f"    from rows\n{join}    select id = rows.id, v = {form}\n"
+    entry = "query top:\n    from rows\n    select t = max(ts)\n\nquery result:"
+    sql = calls.project(tmp_path / "project", "sqlite", query, entry=entry)["sql"]
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE `rows` (`id`, `ts`, `tn`, `n`)")
+        connection.execute(
+            "INSERT INTO `rows` VALUES (1, '2024-01-31 10:00:00.000000', NULL, 1)"
+        )
+        rows = connection.execute(sql).fetchall()
+        connection.execute("UPDATE `rows` SET `n` = 1 << 40")
+        with pytest.raises(sqlite3.OperationalError) as failed:
+            connection.execute(sql).fetchall()
+    native.observe("time_beside_subquery", [sql, rows, str(failed.value)])
+    assert rows == [(1, value)]
+    assert str(failed.value).startswith("bad JSON path: 'Pietto Timestamp out of range")
+
+
+def _of_table(name: str, other: str) -> str:
+    return f"({name} if any(o.id == t.id for o in rows) else {other})"
+
+
+@pytest.mark.parametrize("project", (False, True), ids=("file", "project"))
+@pytest.mark.parametrize("place", ("select", "on"))
+@pytest.mark.parametrize(
+    ("form", "value", "failure"),
+    (
+        (f"t.dn - {_of_table('t.moved', 't.d')}", 86_400_000_000, "Date out of"),
+        (f"{_of_table('t.moved', 't.d')} - t.dn", -86_400_000_000, "Date out of"),
+        (f"t.m % 7 + {_of_table('month(t.late)', '1')}", 7, "Timestamp out of"),
+        (f"{_of_table('month(t.late)', '1')} * month(t.tn)", 2, "Timestamp out of"),
+        (f"t.m + {_of_table('t.square', '1')}", 6, "integer overflow"),
+        (f"Float({_of_table('t.square', '1')}) * Float(t.m)", 5.0, "integer over"),
+        # SQLite sees no subquery that comes in with a column, so it runs this check too.
+        ("t.dn - t.asked", 86_400_000_000, "Date out of"),
+    ),
+)
+def test_a_check_in_a_column_runs_beside_a_subquery_and_a_none(
+    form: str,
+    value: object,
+    failure: str,
+    place: str,
+    project: bool,
+    native: _Native,
+    tmp_path: Path,
+) -> None:
+    # The check stands in the SQL of the table alone. SQLite writes it into the query, and skips it
+    # there with the operand that holds the subquery.
+    entry = (
+        "table t:\n    from rows\n    select:\n        id\n        ts\n        tn\n        d\n"
+        "        dn\n        m\n        late = add_months(ts, n)\n        moved = add_months(d, n)\n"
+        f"        asked = add_months(d, n) if {_ASKED} else d\n        square = n * n\n\n"
+        "query result:"
+    )
+    query, answer = {
+        "select": (f"    select id = t.id, v = {form}\n", [(1, None), (2, value)]),
+        "on": (
+            "    let r = rows\n"
+            f"    inner join r on r.id == t.id and ({form}) is None\n    select id = t.id\n",
+            [(1,)],
+        ),
+    }[place]
+    query = f"    from t\n{query}"
+    if project:
+        sql = calls.project(tmp_path / "project", "sqlite", query, entry=entry)["sql"]
+    else:
+        sql = calls.file_sql(tmp_path, "sqlite", query, entry)
+    if not native.qualified:
+        return
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE `rows` (`id`, `ts`, `d`, `tn`, `dn`, `n`, `m`)"
+        )
+        times = ("2024-01-31 10:00:00.000000", "2024-01-31")
+        connection.executemany(
+            "INSERT INTO `rows` VALUES (?, ?, ?, ?, ?, 1, ?)",
+            ((1, *times, None, None, None), (2, *times, times[0], "2024-03-01", 5)),
+        )
+        rows = connection.execute(sql).fetchall()
+        connection.execute("UPDATE `rows` SET `n` = 1 << 40 WHERE `id` = 1")
+        with pytest.raises(sqlite3.OperationalError, match=failure) as failed:
+            connection.execute(sql).fetchall()
+    native.observe("column_beside_subquery", [sql, rows, str(failed.value)])
+    assert rows == answer
+
+
 @pytest.mark.parametrize(
     "form",
     (
@@ -6355,6 +6483,8 @@ _ORDERED = {
     "distinct table": "from short\n    select n = count_distinct(id, due)",
     "distinct rest": "from dated\n    where id < 3\n    select n = count_distinct(id, due)",
     "or": "from later\n    where tn - ts > days(9000) or y < 100\n    select id",
+    "or before check": "from rows\n    where ((id == 1 and tn > ts) or (n == 2 and tn > ts))"
+    " and n * 3 < 100\n    select id",
     "ors": "from later\n    where tn - ts > days(9000) or n < 0 or y < 100 or y < 200\n"
     "    select id",
     "quotient or": "from later\n    where n / 3.0 > 200.0 or y < 100\n    select id",
@@ -6508,7 +6638,68 @@ table few:
 """
 
 
-def _spread_alike(sql: str, native: _Native) -> None:
+def _spread_guards(connection: sqlite3.Connection, sql: str, form: str) -> None:
+    """A row may match both keys, yet contributes once per matching SELECT."""
+
+    def fails(message: str) -> None:
+        with pytest.raises(sqlite3.OperationalError, match=message):
+            connection.execute(sql).fetchall()
+
+    ts, tn = "2024-01-01 00:00:00.000000", "2024-01-01 03:00:00.000000"
+    late = "9999-12-31 22:30:00.000000"  # Only the second hour leaves the range.
+    expected = {
+        "alone": [(9,), (12,)],  # id == 12 admits the row even with NULL tn.
+        "alone flag": [(9,)],
+        "in": [],  # NULL m cannot match the set.
+        "scalar": [(9,)],
+        "output": [(9, 0)],
+        "limited": [(9,)],
+        "union": [(9,), (9,)],
+    }
+    for indexed in (False, True):
+        if indexed:
+            connection.execute("CREATE INDEX by_id ON rows(id, m, ts, tn, n)")
+            connection.execute("CREATE INDEX by_n ON rows(n, tn)")
+        connection.execute("DELETE FROM rows")
+        connection.executemany(
+            "INSERT INTO rows VALUES (?, ?, ?, ?, ?)",
+            [
+                (9, ts, tn, 5, None),
+                (12, ts, None, 1, 1),
+                (2, ts, None, 5, 1),
+                (1, late, tn, 1, 1),
+            ],
+        )
+        assert sorted(connection.execute(sql).fetchall()) == expected[form]
+        # Moving a late time fails when a key admits the row.
+        connection.execute("UPDATE rows SET ts = ?, n = 1, m = 3 WHERE id = 9", (late,))
+        fails("Timestamp out of range")
+        if form == "alone":
+            # The final id == 12 branch cannot skip a check in the n == 5 branch.
+            connection.execute("DELETE FROM rows")
+            connection.execute("INSERT INTO rows VALUES (12, ?, NULL, 5, 5)", (late,))
+            fails("Timestamp out of range")
+        elif form in ("in", "scalar"):
+            # A scan computes the sibling subquery even when neither key matches.
+            connection.execute("DELETE FROM rows")
+            connection.execute(
+                "INSERT INTO rows VALUES (1, ?, ?, 1, ?)", (ts, tn, 1 << 62)
+            )
+            if indexed:
+                assert connection.execute(sql).fetchall() == []
+            else:
+                fails("integer overflow")
+            connection.execute("UPDATE rows SET id = 9")
+            fails("integer overflow")
+            # A scan tests the empty IN set or NULL scalar before the time check.
+            connection.execute("UPDATE rows SET ts = ?, m = 1", (late,))
+            if indexed:
+                fails("Timestamp out of range")
+            else:
+                assert connection.execute(sql).fetchall() == []
+
+
+def _spread_alike(sql: str, native: _Native, guarded: str | None = None) -> None:
     """The rows of `sql` without an index are those with each of some sets."""
     found: list[list[tuple[int, ...]]] = []
     plans = []
@@ -6545,10 +6736,31 @@ def _spread_alike(sql: str, native: _Native) -> None:
             )
             for at in range(len(indexes)):
                 connection.execute(f"DROP INDEX i{at}")
-    native.observe("spread_tests", [sql, repr(found), plans])
-    assert found[0]
-    assert found == [found[0]] * len(found)
-    assert any("MULTI-INDEX OR" in step for plan in plans for step in plan)
+        native.observe("spread_tests", [sql, repr(found), plans])
+        assert found[0]
+        assert found == [found[0]] * len(found)
+        assert any("MULTI-INDEX OR" in step for plan in plans for step in plan)
+        if guarded is not None:
+            shifted = [(5,), (19,), (33,), (47,)]
+            early = [(5,), (12,), (19,), (26,), (33,), (40,), (47,)]
+            expected = {
+                "alone": [(5,), (12,), (19,), (33,), (47,)],
+                "alone flag": shifted,
+                "in": shifted,
+                "scalar": shifted,
+                "output": [(5, 0), (19, 1), (33, 0), (47, 1)],
+                "limited": shifted,
+                "union": sorted(shifted + early),
+            }
+            assert found[0] == expected[guarded]
+            if guarded == "union":
+                assert any(
+                    "UNION ALL" in plan
+                    and "MULTI-INDEX OR" in plan[: plan.index("UNION ALL")]
+                    and "MULTI-INDEX OR" in plan[plan.index("UNION ALL") + 1 :]
+                    for plan in plans
+                )
+            _spread_guards(connection, sql, guarded)
 
 
 @pytest.mark.parametrize("form", _SPREAD)
@@ -6568,7 +6780,7 @@ def test_a_computed_time_beside_an_or_found_by_two_indexes(
     )["sql"]
     if not native.qualified:
         return
-    _spread_alike(sql, native)
+    _spread_alike(sql, native, form if form in ("alone", "alone flag") else None)
 
 
 _TWO = "((id == 9 and tn > ts) or (n == 5 and tn > ts))"
@@ -6599,7 +6811,57 @@ def test_an_or_that_sqlite_joins_with_no_other_finds_its_rows_by_two_indexes(
         "table pair:\n    union all one, two\n\nquery result:",
     )["sql"]
     if native.qualified:
-        _spread_alike(sql, native)
+        _spread_alike(sql, native, form)
+
+
+@pytest.mark.parametrize("projected", [False, True], ids=("where", "flag"))
+def test_an_or_skips_the_second_time_check_only_when_the_first_arm_matches(
+    projected: bool, native: _Native, tmp_path: Path
+) -> None:
+    """Both indexes find the row. Only the second arm adds a full day."""
+    tables = """table late:
+    from rows
+    select id, n, tn, ts = ts + hours(1), tb = ts + hours(23)
+
+table later:
+    from late
+    select id, n, tn, ts = ts + hours(1), tb = tb + hours(1)
+
+"""
+    test = "(id == 9 and tn > ts) or (n == 5 and tn > tb)"
+    if projected:
+        tables += f"table flagged:\n    from later\n    select id, own = {test}\n\n"
+        query = "    from flagged\n    where own\n    select id\n"
+    else:
+        query = f"    from later\n    where {test}\n    select id\n"
+    sql = calls.project(
+        tmp_path / "project", "sqlite", query, entry=f"{tables}query result:"
+    )["sql"]
+    if not native.qualified:
+        return
+    found = []
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE rows (id INTEGER, n INTEGER, ts TEXT, tn TEXT) STRICT"
+        )
+        connection.execute(
+            "INSERT INTO rows VALUES (9, 5, '9999-12-31 10:00:00.000000', NULL)"
+        )
+        for indexed in (False, True):
+            if indexed:
+                connection.execute("CREATE INDEX by_id ON rows(id)")
+                connection.execute("CREATE INDEX by_n ON rows(n)")
+            connection.execute("UPDATE rows SET tn = '9999-12-31 20:00:00.000000'")
+            found.append(connection.execute(sql).fetchall())
+            connection.execute("UPDATE rows SET tn = NULL")
+            with pytest.raises(
+                sqlite3.OperationalError, match="Timestamp out of range"
+            ):
+                connection.execute(sql).fetchall()
+        plan = [row[3] for row in connection.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    native.observe("checked_or", [sql, found, plan])
+    assert found == [[(9,)]] * 2
+    assert any("MULTI-INDEX OR" in step for step in plan)
 
 
 @pytest.mark.parametrize(
@@ -7486,6 +7748,7 @@ class _Statement:
             position = match.end()
         self.at = 0
         self.tables: dict[str, str] = {}
+        self.binary: set[_Node] = set()  # the columns that an input gives the collation
         self.columns: list[tuple[str, str]] = []
         self.joins: list[tuple[str, _Node]] = []
         self.expect("SELECT")
@@ -7537,11 +7800,44 @@ class _Statement:
         return token[1:-1].replace("``", "`")
 
     def table(self) -> None:
+        inner = self.take("(")
+        fields: tuple[tuple[str, str | None], ...] = ()
+        if inner:
+            self.expect("SELECT")
+            fields = self.items(self.field)
+            self.expect("FROM")
         self.name()  # the schema
         self.expect(".")
         table = self.name()
         self.expect("AS")
-        self.tables[self.name()] = table
+        alias = self.name()
+        if inner:  # which names the table as the rest of the statement does
+            assert {scope for scope, _ in fields} == {alias}, self.sql
+            self.expect(")")
+            self.expect("AS")
+            assert self.name() == alias, self.sql
+        self.tables[alias] = table
+        self.binary |= {("column", alias, name) for _, name in fields if name}
+
+    def field(self) -> tuple[str, str | None]:
+        """The table of a column of an input's own SELECT, and the name of one that it gives the
+        collation."""
+        scope = self.name()
+        self.expect(".")
+        name = self.name()
+        if self.take("COLLATE") is None:
+            return scope, None
+        self.expect("BINARY")
+        self.expect("AS")
+        assert self.name() == name, self.sql
+        return scope, name
+
+    def by_bytes(self, node: _Node) -> bool:
+        """Whether a comparison writes its collation, or the column that decides it brings one: the
+        left one, or beside a value the right one."""
+        _tag, _operator, left, right, collate = node
+        beside = node[0] == "cmp" and left[0] != "column"
+        return collate or (right if beside else left) in self.binary
 
     def items(self, read: Callable[[], Any]) -> tuple[Any, ...]:
         found = [read()]
@@ -7704,7 +8000,8 @@ def test_every_join_form_has_a_native_cell(tmp_path: Path) -> None:
                     _TABLE_TYPES[statement.tables[alias]][name]
                     for _tag, alias, name in columns
                 }
-                assert len(kinds) == 1 and node[4] is (kinds == {"Text"}), node
+                assert len(kinds) == 1, node
+                assert statement.by_bytes(node) is (kinds == {"Text"}), node
                 forms.add(f"join {kind} {kinds.pop()}")
     assert forms == {
         f"join {kind} {key}" for kind in ("INNER", "LEFT") for key in _KEYS
@@ -8934,13 +9231,23 @@ def test_the_running_build_is_observed(
 
 
 _FORGED = (
-    (replace(QUALIFIED_SQLITE_BUILD, release="3.53.2"), "SQLITE_BUILD_RELEASE"),
+    (replace(QUALIFIED_SQLITE_BUILD, release="3.53.1"), "SQLITE_BUILD_RELEASE"),
     (
         replace(
             QUALIFIED_SQLITE_BUILD,
             source_id=QUALIFIED_SQLITE_BUILD.source_id[:-1] + "8",
         ),
         "SQLITE_BUILD_SOURCE",
+    ),
+    (
+        replace(
+            QUALIFIED_SQLITE_BUILD,
+            compile_options=tuple(
+                "COMPILER=gcc-15.2.0" if option.startswith("COMPILER=") else option
+                for option in QUALIFIED_SQLITE_BUILD.compile_options
+            ),
+        ),
+        "SQLITE_BUILD_OPTIONS",
     ),
     (
         replace(
@@ -9282,7 +9589,8 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
     bytes: each column, parameter, literal, comparison, NULL test,
     connective, aggregate and key with its clause and type. A `1` or `0` is a
     Bool literal where a Bool reads it. It asserts that `COLLATE BINARY` is
-    written exactly at each `Text` comparison and key."""
+    written exactly at each `Text` comparison and key, or for a comparison at
+    the column that decides it, in the SELECT around its table."""
 
     statement = _Statement(document["sql"])
     parameters = {
@@ -9290,6 +9598,8 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
         for use in document["parameter_uses"]
     }
     forms = {"limit"} if statement.limit is not None else set()
+    if statement.binary:
+        forms.add("collated input")
 
     def kind(node: _Node, hint: str | None = None) -> str:
         tag = node[0]
@@ -9366,9 +9676,9 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
         elif tag == "column":
             forms.add(f"{clause} {kind(node)}")
         elif tag == "list":
-            _tag, operator, value, items, collate = node
+            _tag, operator, value, items, _collate = node
             expected = kind(value)
-            assert collate is (expected == "Text"), node
+            assert statement.by_bytes(node) is (expected == "Text"), node
             forms.add(f"{expected} {operator}")
             walk(value, clause)
             for item in items:
@@ -9376,9 +9686,10 @@ def _project_forms(document: dict[str, Any]) -> set[str]:
                     assert kind(item, expected) == expected, node
                     walk(item, clause, expected)
         elif tag == "cmp":
-            _tag, operator, left, right, collate = node
+            _tag, operator, left, right, _collate = node
             types = (kind(left, kind(right)), kind(right, kind(left)))
-            assert types[0] == types[1] and collate is (types[0] == "Text"), node
+            assert types[0] == types[1], node
+            assert statement.by_bytes(node) is (types[0] == "Text"), node
             forms.add(f"{clause} {types[0]} {operator}")
             walk(left, clause, types[0])
             walk(right, clause, types[0])
@@ -9451,6 +9762,7 @@ _PROJECT_FORMS = {
     ),
     "order by aggregate",
     "having aggregate",
+    "collated input",
     *(f"having {kind} {test}" for kind in _KINDS for test in _COMPARISONS.values()),
     *(f"having Bool {connective}" for connective in _CONNECTIVES),
     "limit",
@@ -9524,8 +9836,15 @@ def test_every_emitted_form_has_a_native_cell(
         *_PROJECT_PREDICATES,
         *_NUMERIC_AGGREGATES,
     )
-    documents = (project_emit(cell) for cell in cells)
+    documents = [project_emit(cell) for cell in cells]
     assert _PROJECT_FORMS - set().union(*map(_project_forms, documents)) == set()
+    # A comparison of texts that has a collation from neither place is none of them.
+    for document in documents:
+        select, inner, rest = document["sql"].partition(" FROM (SELECT ")
+        bare = select + inner + re.sub(r" COLLATE BINARY AS `\w+`", "", rest)
+        if inner:
+            with pytest.raises(AssertionError, match=r"\('(cmp|list)', "):
+                _project_forms(document | {"sql": bare})
     for cell in _ALIASED_CELLS:
         statement = _Statement(project_emit(cell)["sql"])
         assert set(statement.tables.values()) == {_ALIASED_TABLE}

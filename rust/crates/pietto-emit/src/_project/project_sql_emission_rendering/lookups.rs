@@ -135,7 +135,7 @@ impl Route {
 }
 
 /// A table of a statement: the address of its source.
-type Table = usize;
+pub(super) type Table = usize;
 type Read = Relation<Table, Site>;
 /// The columns that conditions compare with known values, each with whether from below and from above;
 /// an equality does both.
@@ -1151,7 +1151,7 @@ fn columns(
 }
 
 /// The operands of an `and` tree.
-fn conjuncts<'v>(ast: &Ast, value: &'v RowValue) -> Vec<&'v RowValue> {
+pub(super) fn conjuncts<'v>(ast: &Ast, value: &'v RowValue) -> Vec<&'v RowValue> {
     match value {
         RowValue::SQLOperation(node)
             if node.kind == "logical" && node.original.operator(ast) == Some("and") =>
@@ -1255,7 +1255,10 @@ pub fn declared_access(request: &PreparedEmission) -> Vec<Access> {
             };
             let own = positions(child, &mut fields.iter().map(|(field, _)| field));
             let other = positions(parent, &mut fields.iter().map(|(_, field)| field));
-            if let (Some(fields), Some(other)) = (own, other) {
+            // A record names each field once. A relationship may name one twice, as in
+            // `p.home == q.id and p.work == q.id`: such a check chooses no text.
+            let once = |of: &Vec<i64>| of.iter().collect::<HashSet<_>>().len() == of.len();
+            if let (Some(fields), Some(other)) = (own.filter(once), other.filter(once)) {
                 found.push(Access {
                     source: child,
                     fields,
@@ -1267,8 +1270,61 @@ pub fn declared_access(request: &PreparedEmission) -> Vec<Access> {
     found
 }
 
+/// Whether the shape of a table declares an index that begins with these columns, in any order, or a
+/// key of them alone. A longer key has its fields in the order of the shape here, and not in that of
+/// its index, so it tells nothing.
+pub(super) fn begins_index(
+    declared: &Declared<Table>,
+    bound: &Arc<BoundSource>,
+    columns: &[&str],
+) -> bool {
+    let table = Arc::as_ptr(bound).addr();
+    let of = |found: &HashMap<Table, Vec<Vec<String>>>, whole: bool| {
+        (found.get(&table).into_iter().flatten()).any(|key| {
+            let first = key.get(..columns.len());
+            first.is_some_and(|first| first.iter().all(|field| columns.contains(&&**field)))
+                && (!whole || key.len() == columns.len())
+        })
+    };
+    of(&declared.indexes, false) || of(&declared.unique, true)
+}
+
+/// The edges of the recursive walks that MySQL finds in their table for each step: `begins_index`
+/// holds for the fields of the edge key, and each of them is an Int, or a Text of the collation by
+/// which the walk compares.
+pub(super) fn served_edges(request: WriterRequest<'_>, units: &[Unit]) -> HashSet<Unit> {
+    fn served(column: &RowColumn) -> Option<&str> {
+        let field = column.copied()?.field.as_ref()?;
+        let storage = rows::declared_storage(field)?;
+        let real = rows::field_realization(field)?;
+        let kept = match real.tag.as_str() {
+            "Int" => true,
+            "Text" => storage == "my_varchar" && !rows::own_collation(&real),
+            _ => false,
+        };
+        kept.then_some(&*field.column)
+    }
+    let mut found = setting::recursive_edges(units);
+    if found.is_empty() {
+        return found;
+    }
+    let declared = declared(request, units);
+    found.retain(|unit| {
+        let Unit::Row(rows) = unit else { return false };
+        let Scan::Source(scan) = &rows.scan else {
+            return false;
+        };
+        let width = rows.columns.len() / 2;
+        let key: Option<Vec<&str>> = (rows.columns.iter().skip(width).take(width))
+            .map(served)
+            .collect();
+        key.is_some_and(|key| begins_index(&declared, &scan.realization, &key))
+    });
+    found
+}
+
 /// What the program declares of the tables that `units` read.
-fn declared(request: WriterRequest<'_>, units: &[Unit]) -> Declared<Table> {
+pub(super) fn declared(request: WriterRequest<'_>, units: &[Unit]) -> Declared<Table> {
     let mut found = Declared::default();
     let columns = |bound: &BoundSource, positions: &mut dyn Iterator<Item = i64>| {
         let column = |position| {

@@ -1914,14 +1914,23 @@ EVENTS = (
         ("c in (1, 2) and c >= a", "b", True),
         ("c in (1, 2) and c % 2 == 1", "b", True),
         ("not (c not in (1, 2)) and c >= 2", "b", True),
-        # Of a text that a CHAR(1) column holds, or does not.
-        ('name in ("y", "n")', "b", False),
-        ('name == "yes"', "b", False),
+        # The collation of the column finds the keys of an equal text, and of no other test.
+        ('name == "yes"', "b", True),
+        ('"yes" == name and a > 1', "b", True),
+        ('name in ("y", "n")', "b", True),
+        ('name == "y" or name > "z"', "b", True),
+        ('same_value(name, "yes")', "b", True),
+        ('"yes" <= name <= "yes"', "b", True),
+        ('not (name != "yes")', "b", True),
+        ('name != "yes"', "b", False),
+        ('name not in ("y", "n")', "b", False),
         ('"abc" <= name <= "abd"', "b", False),
-        ('name in ("yes", "n")', "b", True),
-        ('name == "y" or name == " "', "b", True),
-        ('name in ("", ".")', "b", False),
-        ('name in ("\u00e9", "n")', "b", True),
+        # In an OR, a text that a CHAR(1) column holds, or does not.
+        ('name < "n" or name > "y"', "b", False),
+        ('name < "" or name > "."', "b", False),
+        ('name < "no" or name > "y"', "b", True),
+        ('name < " " or name > "y"', "b", True),
+        ('name < "\u00e9" or name > "y"', "b", True),
         # Of a number that a FLOAT column holds, or does not.
         ("x == 25.1", "x", False),
         ("x == -25.5 or x < -30", "x", False),
@@ -2052,7 +2061,22 @@ def test_mysql_an_unqualified_decimal_can_be_an_integer_column(tmp_path: Path) -
         ("b <= abs(-4.5)", True),
         ('at <= "2024-01-05 00:00:00.5"', True),
         ('"2024-01-05 00:00:00.4" <= at and a == 1', True),
-        ('name == "b "', True),
+        ('name < "b "', True),
+        # The collation of the column finds an equal text, which can be 'B' for 'b'.
+        ('name == "b"', True),
+        ('name in ("b",) and a != 1', True),
+        ('not (a == 1 or name != "b")', True),
+        # Under OR too: MySQL leaves out a side that it finds false before it reads a row, as over a column
+        # that is NOT NULL or UNSIGNED.
+        ('name == "b" or b is None', True),
+        ('b < 0 or name == "b"', True),
+        ('not (name != "b" and (b is not None or a == 1))', True),
+        ('name == "b" or any(o.id == 1 for o in others)', True),
+        ('not (name != "b" and any(o.a > 1 for o in others))', True),
+        ('name == "b" or coalesce(b is None, False)', True),
+        ('name == "b" or (name == "c" and name == "d")', True),
+        # An OR that stays gives MySQL no lookup, so the COALESCE costs nothing.
+        ('name == "b" or name == "c"', True),
         ("b <= (4.5 if any(o.id == 1 for o in others) else 0.5)", True),
         ("at > now()", True),
         ("day <= now()", True),
@@ -2093,7 +2117,13 @@ def test_mysql_an_unqualified_decimal_can_be_an_integer_column(tmp_path: Path) -
         ("0.0 <= x <= 25.5", False),
         ("-1 <= x < +4.5", False),
         ('"2024-01-05 00:00:00" <= at', False),
-        ('name == " b"', False),
+        # It looks no list up, nor a text by another test than an equality.
+        ('name in ("b", "c")', False),
+        ('name != "b"', False),
+        ('name != "b" or a == 1', False),
+        ('name < " b"', False),
+        ('name like "b"', False),
+        ('any(o.name == "b" for o in others)', False),
     ],
 )
 def test_mysql_reads_an_extreme_without_groups_from_the_rows_where_it_rounds_a_key(
@@ -2178,7 +2208,8 @@ def test_mysql_reads_an_extreme_from_the_rows_beside_a_constant_of_another_relat
         ('name == "b "', True),
         ('name < "2024-01-05 00:00:00.5"', True),
         ("4.1 > name", True),
-        ('name == "1.5"', False),
+        ('name == "1.5"', True),
+        ('name != "1.5"', False),
         ("name <= 4", False),
     ],
 )
@@ -2190,6 +2221,154 @@ def test_mysql_reads_an_extreme_from_the_rows_beside_a_field_of_no_stated_type(
     run = cli_public.emit_sql(tmp_path, source + text, "mysql", "--format", "json")
     assert run.code == 0, run.json
     assert ("MAX(COALESCE(`b`))" in run.json["artifacts"][-1]["sql"]) == rounded
+
+
+@pytest.mark.parametrize(
+    ("labels", "rounded"),
+    [
+        (["open", "Open"], True),
+        (["open", "closed"], False),
+    ],
+)
+def test_mysql_finds_another_label_only_where_a_collation_takes_two_for_one(
+    tmp_path: Path, labels: list[str], rounded: bool
+) -> None:
+    """A VARCHAR of the server's default collation can hold the labels of the enum."""
+    source = "enum State:\n" + "".join(f"    {label}\n" for label in labels) + EVENTS
+    text = (
+        'query result:\n    from events\n    where name == "open"\n'
+        "    select high = max(b)\n"
+        'query grouped:\n    from events\n    where name in ("open",)\n'
+        "    group by a\n    select a, high = max(b)\n"
+    )
+    run = cli_public.emit_sql(
+        tmp_path,
+        source.replace("name: Text\n", "name: State\n") + text,
+        "mysql",
+        "--format",
+        "json",
+    )
+    assert run.code == 0, run.json
+    for artifact in run.json["artifacts"]:
+        assert ("MAX(COALESCE(`b`))" in artifact["sql"]) == rounded
+
+
+@pytest.mark.parametrize(
+    ("join", "test", "coalesced"),
+    [
+        # MySQL knows `events.day` and writes it into the ON, which then links no column.
+        (
+            "inner join others on others.day <= events.day",
+            'events.name == "b" and events.day == "2024-01-02"',
+            True,
+        ),
+        (
+            'inner join others on others.a == events.a and events.name == "b"',
+            "others.a == 1",
+            True,
+        ),
+        ("cross join others", 'events.name == "b"', True),
+        ("left join others on others.a == events.a", 'events.name == "b"', True),
+        # The JOIN keeps the rows that the text does not find.
+        (
+            'left join others on others.a == events.a and events.name == "b"',
+            "events.a == 1",
+            False,
+        ),
+        (
+            "inner join others on others.a == events.a",
+            'events.name != "b" and events.a == 1',
+            False,
+        ),
+    ],
+)
+def test_mysql_reads_an_extreme_from_the_rows_of_a_join_beside_an_equal_text(
+    tmp_path: Path, join: str, test: str, coalesced: bool
+) -> None:
+    text = (
+        f"table joined:\n    from events\n    {join}\n    where {test}\n    select events.b\n"
+        f"query direct:\n    from events\n    {join}\n    where {test}\n"
+        "    select high = max(events.b)\n"
+        "query merged:\n    from joined\n    select high = max(b)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, EVENTS + text, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    for artifact in run.json["artifacts"][-2:]:
+        assert ("MAX(COALESCE(" in artifact["sql"]) == coalesced
+
+
+@pytest.mark.parametrize(
+    ("joins", "column", "test", "coalesced"),
+    [
+        # MySQL makes an inner JOIN of an outer one by a test that fails without its row.
+        ("left join others on {}", "others.id", "other is not None", True),
+        ("left join others on {}", "others.id", "not (other is None)", True),
+        ("left join others on {}", "others.id", "other > 5 or other == 1", True),
+        # By way of a second JOIN, and of one of two inputs that a RIGHT JOIN leaves out.
+        (
+            "left join others on {}\n    left join more on more.id == others.id",
+            "more.id",
+            "other is not None",
+            True,
+        ),
+        (
+            "inner join others on others.a > 0\n    right join more on {}",
+            "others.id",
+            "other is not None",
+            True,
+        ),
+        # These keep the rows that the text does not find.
+        ("left join others on {}", "others.id", "other is None", False),
+        ("left join others on {}", "events.a", "other is not None", False),
+        (
+            "left join others on {}\n    left join more on more.id == events.id",
+            "more.id",
+            "other is not None",
+            False,
+        ),
+        (
+            "inner join others on others.a > events.a\n    right join more on {}",
+            "more.id",
+            "other is not None",
+            False,
+        ),
+    ],
+)
+def test_mysql_reads_an_extreme_from_the_rows_where_a_test_drops_those_without_a_match(
+    tmp_path: Path, joins: str, column: str, test: str, coalesced: bool
+) -> None:
+    """The test can stand beside the JOIN or in a reader of its rows."""
+    joined = joins.format('events.name == "b"')
+    rows = f"    from events\n    let more = others\n    {joined}\n"
+    text = (
+        f"table rows:\n{rows}    select b = events.b, other = {column}\n"
+        "table read:\n    from rows\n    select b, other\n"
+        f"query direct:\n{rows}    let other = {column}\n    where {test}\n"
+        "    select high = max(events.b)\n"
+        f"query merged:\n    from rows\n    where {test}\n    select high = max(b)\n"
+        f"query twice:\n    from others\n    inner join read on {test.replace('other', 'read.other')}\n"
+        "    select high = max(read.b)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, EVENTS + text, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    for artifact in run.json["artifacts"][-3:]:
+        assert ("MAX(COALESCE(" in artifact["sql"]) == coalesced, artifact["name"]
+
+
+def test_mysql_reads_a_text_key_beside_an_equal_text_without_a_coalesce(
+    tmp_path: Path,
+) -> None:
+    """The COLLATE of the key keeps MySQL from the keys of an index."""
+    text = (
+        'query result:\n    from events\n    where name == "yes"\n    group by name\n'
+        "    select name, high = max(b)\n"
+        'query counted:\n    from events\n    where name == "yes"\n    group by a\n'
+        "    select a, names = count_distinct(name), high = max(b)\n"
+    )
+    run = cli_public.emit_sql(tmp_path, EVENTS + text, "mysql", "--format", "json")
+    assert run.code == 0, run.json
+    for artifact in run.json["artifacts"]:
+        assert "MAX(`b`)" in artifact["sql"]
 
 
 @pytest.mark.parametrize(("equal", "rounded"), [("one == 1", True), ("one > 1", False)])
@@ -7221,6 +7400,15 @@ def test_a_refused_relation_leaves_the_next_statement_as_it_is_alone(
             id="what places None beside another test for None",
         ),
         pytest.param(
+            "table named:\n    from users\n    select email, age\n"
+            "table minors:\n    from named\n    select email, age, minor = age < 18\n",
+            "    from users\n    inner join minors on minors.email == users.email\n"
+            "    select users.email, age = minors.age, minor = minors.minor\n"
+            "    order by not (users.age >= 18)\n",
+            "ORDER BY\n    NOT (`__pietto_input1`.`age` >= 18) ASC",
+            id="a key with a NOT, which stands in the comparison to MySQL",
+        ),
+        pytest.param(
             "table hidden:\n    from users\n    select:\n        __pietto_order_0 = age\n        email\n",
             "    from hidden\n    select:\n        email\n"
             "        n = count() window(order by __pietto_order_0)\n        m = nullif(email, email)\n"
@@ -7312,13 +7500,13 @@ query result:
             "note is None",
             "== True",
             "    `note` IS NULL AS `v`",
-            "    (`note` <=> NULL) AS `v`",
+            "    (LENGTH(`note`) <=> NULL) AS `v`",
         ),
         (
             "not (note is not None and paid)",
             "== True",
             "    NOT ((`note` IS NOT NULL) AND `paid`) AS `v`",
-            "    NOT ((NOT (`note` <=> NULL)) AND `paid`) AS `v`",
+            "    NOT ((NOT (LENGTH(`note`) <=> NULL)) AND `paid`) AS `v`",
         ),
         (
             "(note is not None)",
@@ -7330,7 +7518,7 @@ query result:
             "(1 if note is None else 2)",
             "> 1",
             "    CASE WHEN (`note` IS NULL) THEN 1 ELSE 2 END AS `v`",
-            "    CASE WHEN (`note` <=> NULL) THEN 1 ELSE 2 END AS `v`",
+            "    CASE WHEN (LENGTH(`note`) <=> NULL) THEN 1 ELSE 2 END AS `v`",
         ),
         # Such a value is there without the row.
         *(
@@ -7389,6 +7577,202 @@ def test_mysql_finds_a_computed_value_none_without_its_row(
         sql = run.json["artifacts"][-1]["sql"]
         assert output + "\nFROM" in sql
         assert EVERY_ROW not in sql
+
+
+@pytest.mark.parametrize(
+    ("below", "value", "written"),
+    [
+        ("", "b is None or {}", "(`b` <=> NULL)"),
+        ("", "not (b is not None) or {}", "(NOT (NOT (`b` <=> NULL)))"),
+        ("", "1 if b is None else (2 if {} else 3)", "(`b` <=> NULL)"),
+        (
+            "table below:\n    from rows\n    select id, no = b is None\n",
+            "no or {}",
+            None,
+        ),
+        # MySQL stores the table for each of these in any case.
+        ("", "b is not None and {}", "(`b` IS NOT NULL)"),
+        ("", "b is None or a > 5 or {}", "(`b` IS NULL)"),
+        ("", "b is None or any(r.id == rows.id for r in rows)", "(`b` IS NULL)"),
+    ],
+)
+def test_mysql_stores_a_table_with_an_any_beside_null_tests(
+    tmp_path: Path, below: str, value: str, written: str | None
+) -> None:
+    """MySQL takes `b IS NULL` for a constant where the database declares b NOT NULL. It then merged the
+    table, and `state` had a value for a row that the outer JOIN does not find."""
+    value = value.format("any(r.id == 1 for r in rows)")
+    sql = _read(
+        tmp_path,
+        f"{below}table states:\n    from {'below' if below else 'rows'}\n"
+        f"    select id, state = {value}\n"
+        "table q:\n    from rows\n    left join states on states.id == rows.a\n"
+        "    where states.state is None\n    select rows.id\n",
+    )
+    assert (written or "    (`b` <=> NULL) AS `no`") in sql, sql
+    assert EVERY_ROW not in sql
+
+
+@pytest.mark.parametrize(
+    ("value", "test"),
+    [
+        # MySQL refuses a comparison of a text of two collations (error 1267), also of a column of a view.
+        ("k", "(LENGTH(`label`) <=> NULL)"),
+        ("concat(k, Text(id))", "(LENGTH(`label`) <=> NULL)"),
+        ('coalesce(nullif(k, "x"), Text(id))', "(LENGTH(`label`) <=> NULL)"),
+        ("(k if p else Text(id))", "(LENGTH(`label`) <=> NULL)"),
+        ("trim(k)", "(LENGTH(`label`) <=> NULL)"),
+        ("a + 1", "(`label` <=> NULL)"),
+        ("d", "(`label` <=> NULL)"),
+    ],
+)
+@pytest.mark.parametrize("passed", [False, True])
+def test_mysql_tests_a_text_that_can_join_two_collations_by_its_length(
+    tmp_path: Path, value: str, test: str, passed: bool
+) -> None:
+    more = "table passed:\n    from named\n    select id, label\n" if passed else ""
+    sql = _read(
+        tmp_path,
+        f"table named:\n    from rows\n    select id, label = {value}\n{more}"
+        f"table states:\n    from {'passed' if passed else 'named'}\n"
+        "    select id, gone = label is None or any(r.id == 1 for r in rows)\n"
+        "table q:\n    from rows\n    left join states on states.id == rows.a\n"
+        "    where states.gone is None\n    select rows.id\n",
+    )
+    assert test in sql, sql
+
+
+@pytest.mark.parametrize(
+    ("body", "test"),
+    [
+        # MySQL can merge the table into the side of an outer JOIN.
+        (
+            "    from rows\n    left join named on named.id == rows.a\n"
+            "    where named.no is None\n    select rows.id\n",
+            "    (LENGTH(CONCAT(`k`, (CAST(`id` AS CHAR)))) <=> NULL) AS `no`",
+        ),
+        # A GROUPING names the key of a rollup.
+        (
+            "    from named\n    let none = named.label is None\n    group by rollup(none)\n"
+            "    select f = grouping(none), n = count()\n",
+            "(LENGTH(`named`.`label`) <=> NULL)",
+        ),
+        (
+            "    from both\n    let none = both.label is None\n    group by rollup(none)\n"
+            "    select f = grouping(none), n = count()\n",
+            "(LENGTH(`both`.`label`) <=> NULL)",
+        ),
+        (
+            "    from rows\n    let none = k is None\n    group by rollup(none)\n"
+            "    select f = grouping(none), n = count()\n",
+            "(LENGTH(`k`) <=> NULL)",
+        ),
+        # MySQL can fail to compute the key of these groups.
+        (
+            "    from rows\n    left join keyed on keyed.n == rows.id\n"
+            '    where keyed.label is None or keyed.label > "b"\n    select rows.id\n',
+            "(LENGTH(`keyed`.`label`) <=> NULL)",
+        ),
+    ],
+)
+def test_mysql_compares_no_text_of_two_collations_with_none(
+    tmp_path: Path, body: str, test: str
+) -> None:
+    tables = (
+        "table named:\n    from rows\n    select id, label = concat(k, Text(id)), "
+        "no = concat(k, Text(id)) is None\n"
+        "table short:\n    from rows\n    select label = k\n"
+        "table long:\n    from named\n    select label\n"
+        "table both:\n    union all:\n        from short\n        from long\n"
+        "table keyed:\n    from rows\n    let label = concat(k, Text(a * 1000))\n"
+        "    group by label\n    select label, n = max(id)\n"
+    )
+    sql = _read(tmp_path, f"{tables}table q:\n{body}")
+    assert test in sql, sql
+
+
+@pytest.mark.parametrize(
+    ("reader", "stored"),
+    [
+        (
+            "    from states\n    where id > 1\n    select id, state\n    order by id, state\n    limit 5\n",
+            False,
+        ),
+        ("    from states\n    select n = count(), top = max(a)\n", False),
+        (
+            "    from rows\n    where any(s.id == rows.a and s.state for s in states)\n    select id\n",
+            False,
+        ),
+        (
+            "    from rows\n    inner join states on states.id == rows.a\n    select rows.id\n",
+            True,
+        ),
+        ("    from states\n    group by state\n    select state, n = count()\n", True),
+        ("    from states\n    select n = count_distinct(state)\n", True),
+        ("    from states\n    select id, next = a + 1\n", True),
+    ],
+)
+def test_mysql_stores_a_table_with_an_any_only_where_a_row_can_change(
+    tmp_path: Path, reader: str, stored: bool
+) -> None:
+    """Over a merged table MySQL can use an index, and reads the same rows for a query without a JOIN,
+    groups, a `count_distinct` and a value that can fail."""
+    sql = _read(
+        tmp_path,
+        "table states:\n    from rows\n"
+        "    select id, a, state = b is None or any(r.id == 1 for r in rows)\n"
+        f"table q:\n{reader}",
+    )
+    assert ("(`b` <=> NULL)" in sql, "(`b` IS NULL)" in sql) == (stored, not stored), (
+        sql
+    )
+
+
+@pytest.mark.parametrize(
+    "through", ["", "table more:\n    from states\n    select a, state\n"]
+)
+@pytest.mark.parametrize(
+    ("condition", "coalesced"),
+    [
+        ('k == "x"', True),
+        ("a > -0.4", True),
+        ('k == "x" or b is None', True),
+        ("a <= 4", False),
+        ('k > "x"', False),
+    ],
+)
+def test_mysql_reads_an_extreme_from_the_rows_of_a_table_that_it_may_merge(
+    tmp_path: Path, through: str, condition: str, coalesced: bool
+) -> None:
+    """MySQL merges `states` where the database declares b NOT NULL. It then looked the MAX up by the
+    condition of `states`, and gave the value of a row with another text."""
+    sql = _read(
+        tmp_path,
+        f"table states:\n    from rows\n    where {condition}\n"
+        "    select a, state = b is None or any(r.id == 1 for r in rows)\n"
+        f"{through}table q:\n    from {'more' if through else 'states'}\n    select top = max(a)\n",
+    )
+    assert "(`b` IS NULL)" in sql
+    assert ("MAX(COALESCE(`a`))" in sql) == coalesced, sql
+
+
+@pytest.mark.parametrize("stored", ["", "    order by id\n    limit 9\n"])
+def test_mysql_writes_a_text_that_an_outer_join_can_lack_without_a_collate(
+    tmp_path: Path, stored: str
+) -> None:
+    """MySQL gives the row that a LEFT JOIN does not find NULL for a literal of a table that it merges,
+    but the value itself for one with a COLLATE."""
+    sql = _read(
+        tmp_path,
+        f'table labels:\n    from rows\n    select id, kind = "x"\n{stored}'
+        "table tagged:\n    from labels\n"
+        "    where any(r.k == labels.kind and r.a == labels.id for r in rows)\n"
+        "    select id, kind\n"
+        "table q:\n    from rows\n    left join tagged on tagged.id == rows.a\n"
+        "    where tagged.kind is None\n    select rows.id\n",
+    )
+    collate = " COLLATE utf8mb4_0900_bin" if stored else ""
+    assert f"    'x'{collate} AS `kind`\n" in sql, sql
 
 
 @pytest.mark.parametrize("kind", ["inner", "left"])

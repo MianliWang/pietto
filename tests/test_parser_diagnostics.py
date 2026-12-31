@@ -264,7 +264,8 @@ _SHAPE = 'shape R:\n    a: Int\nsource r: R = postgres.table("r")\n'
 _SUBQUERY = (
     "A subquery is not written in parentheses: declare it as a relation let "
     "`let x:` at the start of the body and read it with `in x`, `exists x` or "
-    "`scalar x.c` (EXPLICIT_MODULES projects)."
+    "`scalar x.c` (EXPLICIT_MODULES projects). A test that also reads the outer row is "
+    "`any(u.id == o.id for u in users)`, in a single file too."
 )
 _QUALIFY_BLOCK = "Write the `qualify:` condition in an indented block on the next line."
 _GROUP_BY = (
@@ -277,11 +278,26 @@ _SUBTOTALS = (
 )
 _FROM = (
     "A FROM reads a named relation: declare a subquery as a relation let `let x:` "
-    "at the start of the body and write `from x` (EXPLICIT_MODULES projects)."
+    "at the start of the body and write `from x`."
 )
 
 
 _COLLECT = "A Collect read is a whole select item: `name = collect relation`."
+_TESTED = (
+    "The test of a generator is an `if` behind its source, as in "
+    "`sum(o.m for o in group if o.b)`."
+)
+_COMPARE = (
+    "Compare with `==`; `=` only names a select output, a let binding or a type "
+    "argument."
+)
+_CHANGE = "expected 'create', 'alter', 'drop', 'insert', 'update' or 'delete'."
+_NOT_NULL = "Write 'T' instead of 'T not null'; a bare type is never None."
+_ITEMS = (
+    "Names come from a file of the project, each with its kind: "
+    '`from "file.pietto" import (source name)`.'
+)
+_LINE_BREAK = "A line break ends the clause unless it is inside parentheses."
 
 
 def _query(body: str) -> str:
@@ -342,6 +358,21 @@ PRESENTATION_CASES = {
             ),
             (12, 19, "Unexpected 'as'; expected ':'."),
             (16, 12, "Unexpected 'as'. Use `from r` directly."),
+        ],
+    ),
+    # SQL's LATERAL and ONLY name no relation, but a relation can have such a name.
+    "lateral_and_only_are_no_relation": (
+        "query q:\n    from r\n    left join lateral orders on True\n    select id\n"
+        "query q2:\n    from r\n    inner join ONLY orders on True\n    select id\n"
+        "query q3:\n    from r\n    inner join lateral as o on True\n    select id\n",
+        [
+            (3, 23, "Unexpected 'orders'."),
+            (7, 21, "Unexpected 'orders'."),
+            (
+                11,
+                24,
+                "Unexpected 'as'. First `let o = lateral`, then `inner join o on ...`.",
+            ),
         ],
     ),
     # Build-time messages come in source order, also within one clause.
@@ -503,7 +534,7 @@ PRESENTATION_CASES = {
                 "Unknown clause 'with'; "
                 + _ORDER
                 + " Write a relation let `let x:` at the start of the body instead "
-                "of WITH (EXPLICIT_MODULES projects).",
+                "of WITH.",
             )
         ],
     ),
@@ -533,6 +564,57 @@ PRESENTATION_CASES = {
     "expected_block": (
         "enum Status:\ndraft\n",
         [(2, 1, "Expected an indented block after ':'.")],
+    ),
+    # The clauses of a relation body without its indentation are not out of their order.
+    "expected_relation_block": (
+        "table t:\nquery q:\n    let x:\n        from r\n        select a\n"
+        "    from x\n    select a\n"
+        "query q2:\n    let x:\n    from r\n    select a\n    from x\n    select a\n"
+        "query q3:\nfrom r\n",
+        [
+            (2, 1, "Expected an indented block after ':'."),
+            (10, 5, "Expected an indented block after ':'."),
+            (15, 1, "Expected an indented block after ':'."),
+        ],
+    ),
+    # The parser goes on at a word inside a line that broke off, as at `table` or `import`. The
+    # declaration behind the line shows its own first error, or none.
+    "a_line_that_breaks_off": (
+        'source a: R == postgres.table("a")\n'
+        'source b: R as postgres.table("b")\n'
+        "query q:\n    from r\n    where a = 1\n    select a\n"
+        'from "b.pietto" import r\n'
+        "shape S:\n    a: Int\n"
+        "import a.b\n"
+        "import c.d\n"
+        "query q2:\n    from r\n    select a\n",
+        [
+            (1, 13, "Unexpected '=='; expected 'is' or '='."),
+            (2, 13, "Missing 'is' or '=' before 'as'."),
+            (5, 13, "Unexpected '='; expected end of line. " + _COMPARE),
+            (7, 24, "Unexpected 'r'."),
+            (10, 8, "Unexpected 'a'; expected a string. " + _ITEMS),
+            (11, 8, "Unexpected 'c'; expected a string. " + _ITEMS),
+        ],
+    ),
+    # Two of them in a row, and lines that end before their value or name.
+    "lines_that_break_off_before_a_right_one": (
+        'from "b.pietto" import r\n'
+        'from "b.pietto" import s\n'
+        "query q:\n    from r\n    select a\n"
+        "source a: R =\n"
+        'source b: R = postgres.table("b")\n'
+        'from "b.pietto" import source\n'
+        "def f(x: Int) -> Int: return x + 1\n"
+        "cutoff: Int =\n"
+        "query q2:\n    from r\n    select a\n"
+        "type T = Int\n",
+        [
+            (1, 24, "Unexpected 'r'."),
+            (6, 14, "Unexpected end of line; expected an expression. " + _LINE_BREAK),
+            (8, 30, "Unexpected end of line; expected a name."),
+            (10, 14, "Unexpected end of line; expected an expression. " + _LINE_BREAK),
+        ],
     ),
     "missing_colon": (
         "query q\n    from r\n    select a\n",
@@ -692,6 +774,333 @@ PRESENTATION_CASES = {
             )
         ],
     ),
+    # `=` between two values compares wherever they stand. After a type, the name of an argument
+    # or of a window, or the word of a clause it does not.
+    "a_single_equals_sign_between_two_values": (
+        _query("    where any(s.a = r.a for s in r)\n    select a\n")
+        + "query q2:\n    from r\n    group by a\n"
+        "    select a, n = sum(o.a for o in group if o.a = 1)\n"
+        "query q3:\n    from r\n    where (a = 1)\n    select a\n"
+        "query q4:\n    from r\n    select n = round(1.5, digits = 1)\n"
+        "def f(x: Int = 3) -> Int: return x\n"
+        "query q5(x: Int = 3):\n    from r\n    select a\n"
+        "query q6:\n    from r\n    select a\n    order by (a = 1)\n"
+        "query q7:\n    from r\n    select n = count()\n    having (n = 1)\n"
+        "query q8:\n    from r\n    select a\n    qualify (a = 1)\n"
+        "query q9:\n    from r\n    select a\n"
+        "    qualify rank() window(order by a = 1) == 1\n"
+        "query q10:\n    from r\n    select distinct (a = 1)\n"
+        "query q11:\n    from r\n    where a like (a = 1)\n    select a\n"
+        "query q12:\n    from r\n    let w = window(order by a = 1)\n    select a\n"
+        "model r:\n    paid = a = 1\n"
+        "shape S:\n    a: Int\n    k = check(a > 0 and a = 1)\n"
+        "derive d(x: Int) -> Bool:\n    return (x = 1)\n"
+        "query q13:\n    from r\n    select = a\n"
+        "query q14:\n    from r\n    let w = window first = second\n    select a\n"
+        "query q15:\n    from r\n    select (a = 1)\n"
+        "shape S2:\n    a: Bool derive (a = 1)\n",
+        [
+            (6, 19, "Unexpected '='. " + _COMPARE),
+            (11, 49, "Unexpected '='; expected ')'. " + _COMPARE),
+            (14, 14, "Unexpected '='; expected ')'. " + _COMPARE),
+            (
+                18,
+                34,
+                "Unexpected '='. The arguments of a function have no names, as in "
+                "`round(d, 1)`; `==` compares.",
+            ),
+            (19, 14, "Unexpected '='."),
+            (20, 17, "Unexpected '='; expected ')'."),
+            (26, 17, "Unexpected '='; expected ')'. " + _COMPARE),
+            (30, 15, "Unexpected '='; expected ')'. " + _COMPARE),
+            (34, 16, "Unexpected '='; expected ')'. " + _COMPARE),
+            (38, 38, "Unexpected '='; expected ')'. " + _COMPARE),
+            (41, 24, "Unexpected '='. " + _COMPARE),
+            (44, 21, "Unexpected '='; expected ')'. " + _COMPARE),
+            (48, 31, "Unexpected '='; expected ')'. " + _COMPARE),
+            (51, 14, "Unexpected '='. " + _COMPARE),
+            (54, 27, "Unexpected '='; expected ')'. " + _COMPARE),
+            (56, 15, "Unexpected '='. " + _COMPARE),
+            (
+                59,
+                12,
+                "Unexpected '='. A clause lists its items on its header line, or in an "
+                "indented block after ':'.",
+            ),
+            (62, 26, "Unexpected '='."),
+            (66, 15, "Unexpected '='; expected ')'. " + _COMPARE),
+            (68, 23, "Unexpected '='; expected ')'. " + _COMPARE),
+        ],
+    ),
+    # `=<` and `=>` turn a comparison round, but for SQL's `name => value` in a call.
+    "a_comparison_turned_round": (
+        _query("    where a =< 1\n    select a\n")
+        + "query q2:\n    from r\n    select n = 1 if a => 1 else 0\n"
+        "query q3:\n    from r\n    where any(s.a =< r.a for s in r)\n    select a\n"
+        "query q4:\n    from r\n    select n = coalesce(a =< 1, False)\n"
+        "query q5:\n    from r\n    select n = round(1.5, digits => 1)\n"
+        "change c:\n    delete from t:\n        where a =< 1\n",
+        [
+            (6, 13, "Unexpected '='; expected end of line. Write `<=`."),
+            (10, 23, "Unexpected '='; expected 'else'. Write `>=`."),
+            (13, 19, "Unexpected '='. Write `<=`."),
+            (17, 27, "Unexpected '='. Write `<=`."),
+            (
+                20,
+                34,
+                "Unexpected '='. The arguments of a function have no names, as in "
+                "`round(d, 1)`; `==` compares.",
+            ),
+            (
+                23,
+                17,
+                "Unexpected '='; expected 'is' or '=='. Use `==` to compare a column "
+                "with a value.",
+            ),
+        ],
+    ),
+    # The test of `x if test else y` is told its slip as every condition is. Only a value that
+    # ends without its `else` is told that one is missing.
+    "a_slip_in_the_test_of_a_conditional": (
+        _query("    select n = 1 if a > 1 AND a < 9 else 0\n")
+        + "query q2:\n    from r\n    select n = 1 if a = 1 else 0\n"
+        "query q3:\n    from r\n    select n = 1 if a > 1 ELSE 0\n"
+        'query q4:\n    from r\n    select n = 1 if a ILIKE "b" else 0\n'
+        "query q5:\n    from r\n    select n = 1 if a > 1 && a < 9 else 0\n"
+        "query q6:\n    from r\n    select n = 1 if a > 1 then 2\n"
+        "query q7:\n    from r\n    select n = 1 if a > 1 2\n"
+        "query q8:\n    from r\n    select n = 1 if a > 1\n        else 0\n"
+        "query q9:\n    from r\n    select n = (1 if a > 1) else 0\n"
+        "query q10:\n    from r\n    select a, n = max(1 if a > 1, 2)\n"
+        "query q11:\n    from r\n    select a\n    order by a if a > 1 desc\n"
+        "query q12:\n    from r\n    group by a\n"
+        "    select a, n = sum(o.a if o.a > 1 for o in group)\n",
+        [
+            (
+                6,
+                27,
+                "Unexpected 'AND'; expected 'else'. Keywords are lowercase: write `and`.",
+            ),
+            (9, 23, "Unexpected '='; expected 'else'. " + _COMPARE),
+            (
+                12,
+                27,
+                "Unexpected 'ELSE'; expected 'else'. Keywords are lowercase: write "
+                "`else`.",
+            ),
+            (
+                15,
+                23,
+                "Unexpected 'ILIKE'; expected 'else'. For a match without case, write "
+                '`lower(x) like "%text%"`.',
+            ),
+            (
+                18,
+                27,
+                "Unexpected '&'; expected 'else'. Pietto has no `&`: write `and` between "
+                "two tests; `1 % 2` is the last bit of a number that is not negative.",
+            ),
+            (21, 27, "Unexpected 'then'; expected 'else'."),
+            (24, 27, "Missing 'else' before '2'."),
+            (
+                27,
+                26,
+                "Unexpected end of line; expected 'else'. A line break ends the clause "
+                "unless it is inside parentheses.",
+            ),
+            (31, 27, "Unexpected ')'; expected 'else'."),
+            (
+                34,
+                33,
+                "Unexpected ','; expected 'else'. Every `if` has its `else`: write "
+                "`1 if a > 1 else None`.",
+            ),
+            (
+                38,
+                25,
+                "Missing 'else' before 'desc'. Every `if` has its `else`: write "
+                "`... else None`.",
+            ),
+            (
+                42,
+                38,
+                "Unexpected 'for'; expected 'else'. " + _TESTED,
+            ),
+        ],
+    ),
+    # The parser reads `any(...)` as far as it can and then stops at a word before the fault: the
+    # place is there, and the message names the fault. A token that is no word is not told as one.
+    "a_slip_in_a_generator": (
+        _query("    where any(s.a == r.a for s IN r)\n    select a\n")
+        + "query q2:\n    from r\n"
+        "    select n = 1 if any(s.a == r.a for s IN r) else 0\n"
+        "query q3:\n    from r\n    where any(s.a == r.a for s in r IF s.a > 1)\n"
+        "    select a\n"
+        "query q4:\n    from r\n    group by a\n"
+        "    select a, n = sum(o.a for o IN group)\n"
+        "query q5:\n    from r\n    where any(s.a == r.a for s of r)\n    select a\n"
+        "query q6:\n    from r\n    where any((s.a == r.a) for s IN r)\n    select a\n"
+        "query q7:\n    from r\n"
+        "    where any((s.a == r.a) and s.a in [1, 2] for s in r)\n    select a\n"
+        "query q8:\n    from r\n    where any(\n        (s.a == r.a)\n"
+        "        for s IN r\n    )\n    select a\n"
+        "query q9:\n    from r\n    where any(s.a == r.a for \u202e IN r)\n    select a\n"
+        "query q10:\n    from r\n    where any(s.a == r.a for s in r WHERE s.a > 1)\n"
+        "    select a\n",
+        [
+            (6, 26, "Unexpected 'IN'. Keywords are lowercase: write `in`."),
+            (10, 36, "Unexpected 'IN'. Keywords are lowercase: write `in`."),
+            (13, 26, "Unexpected 'IF'. Keywords are lowercase: write `if`."),
+            (
+                18,
+                33,
+                "Unexpected 'IN'; expected 'in'. Keywords are lowercase: write `in`.",
+            ),
+            (21, 26, "Unexpected 'of'."),
+            (25, 26, "Unexpected 'IN'. Keywords are lowercase: write `in`."),
+            (
+                29,
+                26,
+                "Unexpected '['. Write the values in parentheses, `s.a in (1, 2)`.",
+            ),
+            (34, 20, "Unexpected 'IN'. Keywords are lowercase: write `in`."),
+            (40, 26, "Unexpected '\\u202e'. Names use ASCII letters, digits and `_`."),
+            (44, 26, "Unexpected 'WHERE'. " + _TESTED),
+        ],
+    ),
+    # The same hint where the parser expects no word, and none where the test is behind the source.
+    "a_test_in_front_of_a_generator": (
+        _query(
+            "    group by a\n    select:\n        a\n"
+            "        n = sum(o.a if o.a > 1 for o in group)\n"
+            "        m = max(o.a if o.a > 1 else 0 if o.b for o in group)\n"
+        )
+        + "query q2:\n    from r\n    where any(s.a == r.a if s.a > 1 for s in r)\n"
+        "    select a\n"
+        "query q3:\n    from r\n    group by a\n    select:\n        a\n"
+        "        n = sum(o.a for o in group if o.a > 1 for p in r)\n"
+        "query q4:\n    from r\n    group by a\n    select:\n        a\n"
+        "        n = sum(o.a, 1 for o in group)\n",
+        [
+            (9, 32, "Unexpected 'for'. " + _TESTED),
+            (13, 37, "Unexpected 'for'. " + _TESTED),
+            (20, 47, "Unexpected 'for'; expected ')'."),
+            (26, 24, "Unexpected 'for'."),
+        ],
+    ),
+    # A word of a change is a keyword there alone, and is shown and told as every other.
+    "the_words_of_a_change": (
+        "change c:\n    INSERT INTO t:\n        id = 1\n"
+        "change c2:\n    insert INTO t:\n        id = 1\n"
+        "change c3:\n    update t:\n        id = 1\n"
+        "change c4:\n    rename t\n"
+        "CHANGE c5:\n    drop table t\n",
+        [
+            (
+                2,
+                5,
+                f"Unexpected 'INSERT'; {_CHANGE} Keywords are lowercase: write "
+                "`insert`.",
+            ),
+            (
+                5,
+                12,
+                "Unexpected 'INTO'; expected 'into'. Keywords are lowercase: write "
+                "`into`.",
+            ),
+            (9, 9, "Missing 'set' before 'id'."),
+            (11, 5, f"Unexpected 'rename'; {_CHANGE}"),
+            (
+                12,
+                1,
+                "Unexpected 'CHANGE'; expected a declaration, end of file or end of "
+                "line. Keywords are lowercase: write `change`.",
+            ),
+        ],
+    ),
+    # A token that the parser alone names is no keyword.
+    "a_name_of_the_parser": (
+        "Constant_Name x: Int = 3\n",
+        [
+            (
+                1,
+                1,
+                "Unexpected 'Constant_Name'; expected a declaration, end of file or end "
+                "of line.",
+            )
+        ],
+    ),
+    # A text of a change stands between `"` and holds no backslash, so some have no spelling.
+    "texts_of_a_change": (
+        "change c:\n    insert into t:\n        name = 'O''Brien'\n"
+        "change c2:\n    insert into t:\n        name = 'a' 'b'\n"
+        "change c3:\n    delete from t:\n        where name == 'O''Brien'\n"
+        'change c4:\n    insert into t:\n        name = "say ""hi"""\n'
+        "change c5:\n    insert into t:\n        name = 'a' '\"b\"'\n",
+        [
+            (
+                3,
+                19,
+                "Unexpected ''Brien''; expected end of line. A quote in a text is not "
+                'doubled: write `"O\'Brien"`.',
+            ),
+            (
+                6,
+                20,
+                "Unexpected ''b''; expected end of line. Write one text, `\"ab\"`.",
+            ),
+            (
+                9,
+                26,
+                "Unexpected ''Brien''; expected end of line. A quote in a text is not "
+                'doubled: write `"O\'Brien"`.',
+            ),
+            (12, 22, "Unexpected '\"hi\"'; expected end of line."),
+            (15, 20, "Unexpected ''\"b\"''; expected end of line."),
+        ],
+    ),
+    # SQL's `NOT NULL` and `NULL` behind a type, in any case. In an expression `NOT` is `not`.
+    "null_behind_a_type": (
+        "change c:\n    create table t:\n        a: Int NOT NULL\n"
+        "change c2:\n    create table t:\n        a: Int not NULL\n"
+        "change c3:\n    create table t:\n        a: Decimal(5, 2) NULL\n"
+        "shape S:\n    a: Int NOT NULL\n"
+        "shape S2:\n    a: Int not None\n"
+        "shape S3:\n    a: Int null\n"
+        "shape S4:\n    a: Int | NULL\n"
+        "shape S5:\n    a: Int ensure a NOT IN (1, 2)\n"
+        "shape S6:\n    a: Int | None not null\n",
+        [
+            (3, 16, f"Unexpected 'NOT'; expected end of line. {_NOT_NULL}"),
+            (6, 20, f"Unexpected 'NULL'; expected 'null'. {_NOT_NULL}"),
+            (9, 26, "Unexpected 'NULL'; expected end of line. Write `T | None`."),
+            (
+                11,
+                12,
+                "Unexpected 'NOT'; expected 'derive', 'ensure', '@' or end of line. "
+                + _NOT_NULL,
+            ),
+            (13, 16, f"Unexpected 'None'; expected 'null'. {_NOT_NULL}"),
+            (
+                15,
+                12,
+                "Unexpected 'null'; expected 'derive', 'ensure', '@' or end of line. "
+                "Write `T | None`.",
+            ),
+            (17, 14, "Unexpected 'NULL'; expected 'None'. Write `None`."),
+            (
+                19,
+                21,
+                "Unexpected 'NOT'; expected 'ensure', '@' or end of line. Keywords are "
+                "lowercase: write `not`.",
+            ),
+            (
+                21,
+                19,
+                "Unexpected 'not'; expected 'derive', 'ensure', '@' or end of line.",
+            ),
+        ],
+    ),
     "uppercase_keyword": (
         _query("    where a > 1 AND a < 9\n    select a\n"),
         [
@@ -701,6 +1110,104 @@ PRESENTATION_CASES = {
                 "Unexpected 'AND'; expected end of line. Keywords are lowercase: "
                 "write `and`.",
             )
+        ],
+    ),
+    # SQL in capitals is told the way at once, where the lowercase word is refused too.
+    "sql_in_capitals": (
+        _query("    select a * 2 AS b\n")
+        + "query q2:\n    from r AS s\n    select a\n"
+        + "query q3:\n    from r\n    left join r AS s on s.a == r.a\n    select r.a\n"
+        + "query q4:\n    from r\n    left join r s ON s.a == r.a\n    select r.a\n"
+        + "query q5:\n    from r\n    cross join r AS s\n    select r.a\n"
+        + "query q6:\n    from r\n    asof left join r AS s on r.a >= s.a\n"
+        "    select r.a\n"
+        + "query q7:\n    from r\n    JOIN r ON r.a == r.a\n    select r.a\n"
+        + "query q8:\n    from r\n    left JOIN r on r.a == r.a\n    select r.a\n"
+        + "query q9:\n    from r\n    select n = EXTRACT(YEAR FROM a)\n"
+        + "query q10:\n    from r\n    select n = COUNT(DISTINCT a)\n"
+        + "query q11:\n    from r\n    select n = SUBSTRING(a FROM 1 FOR 2)\n"
+        + "export CONSTANT most\n"
+        + 'from "b.pietto" import MODEL r\n',
+        [
+            (
+                6,
+                18,
+                "Unexpected 'AS'; expected ',' or end of line. Name a select output with "
+                "`name = expression`.",
+            ),
+            (8, 12, "Unexpected 'AS'. First `let s = r`, then `from s`."),
+            (
+                12,
+                17,
+                "Unexpected 'AS'. First `let s = r`, then `left join s on ...`.",
+            ),
+            (16, 17, "Unexpected 's'. First `let s = r`, then `left join s on ...`."),
+            (20, 18, "Unexpected 'AS'. First `let s = r`, then `cross join s`."),
+            (
+                24,
+                22,
+                "Unexpected 'AS'; expected 'on' or end of line. First `let s = r`, then "
+                "`asof left join s on ...`.",
+            ),
+            (
+                28,
+                5,
+                "Unknown clause 'JOIN'; "
+                + _ORDER
+                + " A JOIN starts with its kind: `inner`, `left`, `cross`, `right` "
+                "or `full`.",
+            ),
+            (32, 10, "Unexpected 'JOIN'. Keywords are lowercase: write `join`."),
+            (36, 29, "Unexpected 'FROM'. Write `year(x)` instead of EXTRACT."),
+            (
+                39,
+                31,
+                "Unexpected 'a'. Write `count_distinct(x)` for COUNT(DISTINCT x), "
+                "or `count_distinct(x, y)` for several columns.",
+            ),
+            (
+                42,
+                28,
+                "Unexpected 'FROM'. A part of a Text is `substr(x, start, count)`, whose "
+                "first character is at 1.",
+            ),
+            (43, 8, "Unexpected 'CONSTANT'. Keywords are lowercase: write `constant`."),
+            (44, 24, "Unexpected 'MODEL'. Keywords are lowercase: write `model`."),
+        ],
+    ),
+    # `NOT` is a name, so the word after it is one too many.
+    "uppercase_not": (
+        _query("    where NOT a\n    select a\n")
+        + "query q2:\n    from r\n    where note a\n    select a\n",
+        [
+            (
+                6,
+                15,
+                "Unexpected 'a'; expected end of line. Keywords are lowercase: "
+                "write `not`.",
+            ),
+            (10, 16, "Unexpected 'a'; expected end of line."),
+        ],
+    ),
+    # `null` is retired, so no message offers it.
+    "is_a_word": (
+        _query("    where a is TRUE\n    select a\n")
+        + "query q2:\n    from r\n    where a is not false\n    select a\n"
+        + "query q3:\n    from r\n    where a is b\n    select a\n",
+        [
+            (
+                6,
+                16,
+                "Unexpected 'TRUE'; expected 'not' or 'None'. `is` tests None only: "
+                "write `coalesce(a, 0) != 0`.",
+            ),
+            (
+                10,
+                20,
+                "Unexpected 'false'; expected 'None'. `is` tests None only: "
+                "write `coalesce(a, 1) != 0`.",
+            ),
+            (14, 16, "Unexpected 'b'; expected 'not' or 'None'."),
         ],
     ),
     "star_count_distinct_over_case_as": (
@@ -741,6 +1248,15 @@ PRESENTATION_CASES = {
                 "Unexpected 'as'; expected ',' or end of line. Name a select output with "
                 "`name = expression`.",
             ),
+        ],
+    ),
+    # Only the count of the different values has a function.
+    "distinct_in_another_aggregate": (
+        _query("    select n = SUM(DISTINCT a)\n")
+        + "query q2:\n    from r\n    select n = max(distinct a)\n",
+        [
+            (6, 29, "Unexpected 'a'."),
+            (9, 29, "Unexpected 'a'."),
         ],
     ),
     "count_distinct_of_a_tuple": (
@@ -878,7 +1394,7 @@ PRESENTATION_CASES = {
                 "Unknown clause 'with'; "
                 + _ORDER
                 + " Write a relation let `let x:` at the start of the body instead "
-                "of WITH (EXPLICIT_MODULES projects).",
+                "of WITH.",
             ),
             (9, 10, "Missing a name before '('. " + _FROM),
             (13, 24, "Unexpected 'a'; expected ')' or ','. " + _SUBQUERY),
@@ -888,7 +1404,7 @@ PRESENTATION_CASES = {
                 13,
                 "Unexpected '1'; expected a name. A VALUES body has a typed header, "
                 "`values(id: Int, label: Text | None):`, and one row per "
-                "line below it (EXPLICIT_MODULES projects).",
+                "line below it.",
             ),
         ],
     ),
@@ -1316,6 +1832,18 @@ _ASOF_ON = (
             "lowercase: write `left`.",
         ),
         (
+            f"asof JOIN price on {_ASOF_ON}",
+            (7, 10),
+            "Unexpected 'JOIN'; expected 'inner' or 'left'. Write `asof left join` or "
+            "`asof inner join`.",
+        ),
+        (
+            f"asof LEFT JOIN price ON {_ASOF_ON}",
+            (7, 10),
+            "Unexpected 'LEFT'; expected 'inner' or 'left'. Keywords are "
+            "lowercase: write `left`.",
+        ),
+        (
             f"asof left join prices as p on {_ASOF_ON}",
             (7, 27),
             "Unexpected 'as'; expected 'on' or end of line. First `let p = "
@@ -1362,6 +1890,8 @@ _ASOF_ON = (
         "no_kind",
         "unknown_kind",
         "capital_kind",
+        "no_kind_in_capitals",
+        "capital_kind_and_join",
         "as_alias",
         "by_keys",
         "break_after_and",

@@ -299,12 +299,15 @@ def test_a_private_relationship_is_no_call_and_a_private_source_no_table(
     (root / "reports" / "report.pietto").unlink()
     hidden = (root / "model" / "binding.pietto").read_text(encoding="utf-8")
     hidden = hidden.replace("source orders, ", "", 1)
-    (root / "model" / "binding.pietto").write_text(hidden, encoding="utf-8")
-    run = convert(tmp_path, root, "postgres", Q12, "--output", "second")
-    assert run.code == 1, run.text
-    [finding] = run.json["diagnostics"]
-    assert (finding["code"], finding["detail"]) == ("PIE-M1003", "sql_table_missing")
-    assert finding["suggestion"] == "export the source orders from its module"
+    # The export of its model exports no source.
+    model = "\nmodel orders:\n    n = count()\n\nexport model orders\n"
+    for text in (hidden, hidden + model):
+        (root / "model" / "binding.pietto").write_text(text, encoding="utf-8")
+        run = convert(tmp_path, root, "postgres", Q12, "--output", "second")
+        assert run.code == 1, run.text
+        [found] = run.json["diagnostics"]
+        assert (found["code"], found["detail"]) == ("PIE-M1003", "sql_table_missing")
+        assert found["suggestion"] == "export the source orders from its module"
 
 
 @pytest.mark.parametrize("dialect", DATABASE)
@@ -356,9 +359,9 @@ def test_the_sql_is_the_one_of_the_project_with_its_whole_contract(tmp_path: Pat
     sql = "SELECT max(o_orderkey) AS last FROM @orders WHERE o_custkey > 5"
     run = convert(tmp_path, root, "mysql", sql)
     assert run.code == 0, run.text
-    # A char(n) column of a table that the statement does not read changes this text.
+    # A char(n) column of a table that the statement does not read changes nothing.
     generated = (tmp_path / "review" / "generated.sql").read_text("utf-8")
-    assert "MAX(COALESCE(" in generated
+    assert "MAX(" in generated and "COALESCE" not in generated
     assert emitted(root, "mysql") == generated
 
 

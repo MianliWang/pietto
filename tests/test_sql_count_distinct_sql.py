@@ -301,8 +301,14 @@ source u: Row = mysql.table("u")
 @pytest.mark.parametrize(
     ("value", "counted", "expected"),
     [
-        # MySQL computes each of these once, before it knows that it is NULL.
-        ("1 if any(z.id == 3 for z in u) else None", "k", "LEAST(COUNT({k}), {all})"),
+        # MySQL computes each of these once, before it knows that it is NULL. Each row has the same one.
+        ("1 if any(z.id == 3 for z in u) else None", "k", "LEAST(COUNT({k}), 1)"),
+        ("1 if any(z.id == 3 for z in u) else 0", "k", "LEAST(COUNT({k}), 1)"),
+        (
+            "any(z.id == 3 for z in u)",
+            "k, fixed",
+            "LEAST(COUNT(`k`), COUNT(`fixed`), 1)",
+        ),
         (
             "code if not any(z.id == 3 for z in u) else None",
             "k",
@@ -311,7 +317,7 @@ source u: Row = mysql.table("u")
         (
             "1 if any(z.id == 3 for z in u) else None",
             "k if k > 0 else None",
-            "LEAST(COUNT({k}), {all})",
+            "LEAST(COUNT({k}), 1)",
         ),
         (
             "1 if any(z.id == 3 for z in u) else None",
@@ -321,19 +327,17 @@ source u: Row = mysql.table("u")
         (
             '1 if now() < "2020-01-01 00:00:00" else None',
             "k",
-            "LEAST(COUNT({k}), {all})",
+            "LEAST(COUNT({k}), 1)",
         ),
-        # It folds the null test of a NOT NULL column.
+        # It folds the null test of a NOT NULL column, which differs by row where the column is not.
         (
             "None if id is None else (1 if any(z.id == 3 for z in u) else None)",
             "k",
             "LEAST(COUNT({k}), {all})",
         ),
-        # It knows a constant when it reads the statement, computes a value of a row for each,
-        # and a value that is never None counts.
+        # It knows a constant when it reads the statement, and computes a value of a row for each.
         ("nullif(1, 1)", "k", "{all}"),
         ("1 if any(z.id == r.id for z in u) else None", "k", "{all}"),
-        ("1 if any(z.id == 3 for z in u) else 0", "k", "{all}"),
         (
             "1 if any(z.id == 3 for z in u) else None",
             "k if id > 2 else None",
@@ -345,15 +349,16 @@ source u: Row = mysql.table("u")
 def test_count_distinct_on_mysql_counts_no_null_of_a_value_computed_once(
     value: str, counted: str, expected: str, through: bool, tmp_path: Path
 ) -> None:
-    """COUNT(DISTINCT x) of a NULL that no row changes is 1 on MySQL 8.4.12 and 8.4.13.1."""
+    """COUNT(DISTINCT x) of a NULL that no row changes is 1 on MySQL 8.4.12 and 8.4.13.1, and with
+    `big_tables=on` that of any value that no row changes is the number of the rows."""
     source = _LATE + (
         "table low:\n    from r\n    select:\n        id\n        n\n"
-        f"        k = {value}\n"
+        f"        k = {value}\n        fixed = 5\n"
     )
     if through:
         source += (
             "table mid:\n    from low\n    where id > 1\n"
-            "    select:\n        id\n        n\n        k\n"
+            "    select:\n        id\n        n\n        k\n        fixed\n"
         )
     source += (
         f"query q:\n    from {'mid' if through else 'low'}\n"
@@ -372,6 +377,76 @@ def test_count_distinct_on_mysql_counts_no_null_of_a_value_computed_once(
 
 
 @pytest.mark.parametrize(
+    ("reader", "counted", "expected"),
+    [
+        ("from low", "low.k", "LEAST(COUNT(`low`.`k`), 1)"),
+        # One without a match has no value.
+        (
+            "from r\n    left join low on low.id == r.id",
+            "low.k",
+            "LEAST(COUNT(`low`.`k`), 1)",
+        ),
+        (
+            "from r\n    left join low on low.id == r.id",
+            "low.k, low.j",
+            "LEAST(COUNT(`low`.`k`), COUNT(`low`.`j`), "
+            "COUNT(DISTINCT `low`.`k`, `low`.`j`))",
+        ),
+        ("from filled", "filled.z", "COUNT(DISTINCT `filled`.`z`)"),
+        # The JOIN keeps each row of `low`.
+        ("from kept", "kept.k", "LEAST(COUNT(`kept`.`k`), 1)"),
+        (
+            "from kept",
+            "kept.t, kept.k",
+            "LEAST(COUNT(`kept`.`t`), COUNT(`kept`.`k`), 1)",
+        ),
+        (
+            "from low\n    left join u on u.id == low.id",
+            "1 if low.j else 2",
+            "LEAST(COUNT((CASE WHEN `low`.`j` THEN 1 ELSE 2 END)), 1)",
+        ),
+        # The JOINs after a FULL JOIN stand in a SELECT of their own.
+        (
+            "from r\n    let a = u\n    let b = u\n    let c = u\n"
+            "    full join a on a.id == r.id\n    inner join b on b.id == r.n\n"
+            "    inner join c on c.id == b.id\n    left join low on low.id == c.id",
+            "1 if low.j is None else 2",
+            "COUNT(DISTINCT (CASE WHEN (`low`.`j` IS NULL) THEN 1 ELSE 2 END))",
+        ),
+        # MySQL stores the values of this one.
+        ("from few", "few.k", "LEAST(COUNT(`few`.`k`), COUNT(DISTINCT `few`.`k`))"),
+        # It merges this one if the database declares `n` NOT NULL.
+        ("from tested", "tested.k", "LEAST(COUNT(`tested`.`k`), 1)"),
+        (
+            "from tested",
+            "tested.j",
+            "LEAST(COUNT(`tested`.`j`), COUNT(DISTINCT `tested`.`j`))",
+        ),
+    ],
+)
+def test_a_file_counts_what_an_outer_join_or_a_limit_makes_a_column(
+    reader: str, counted: str, expected: str, tmp_path: Path
+) -> None:
+    source = _LATE + (
+        "table low:\n    from r\n    select:\n        id\n"
+        "        k = 1 if any(z.id == 3 for z in u) else None\n"
+        "        j = any(z.id == 4 for z in u)\n"
+        "table filled:\n    from r\n    left join low on low.id == r.id\n"
+        "    select:\n        r.id\n        z = coalesce(low.j, False)\n"
+        "table kept:\n    from low\n    left join u on u.id == low.id\n"
+        "    select:\n        low.id\n        low.k\n        t = 1 if low.j else 2\n"
+        "table few:\n    from low\n    select:\n        id\n        k\n"
+        "    order by id\n    limit 9\n"
+        "table tested:\n    from r\n    select:\n        id\n"
+        "        k = 1 if any(z.id == 3 for z in u) else None\n"
+        "        j = None if n is None else any(z.id == 4 for z in u)\n"
+        f"query q:\n    {reader}\n    select:\n        c = count_distinct({counted})\n"
+    )
+    sql = _tuple_sql(tmp_path, source, "mysql")[-1]
+    assert f" {expected} AS `c`" in sql
+
+
+@pytest.mark.parametrize(
     ("entry", "body", "arguments", "expected"),
     [
         (
@@ -380,7 +455,35 @@ def test_count_distinct_on_mysql_counts_no_null_of_a_value_computed_once(
             "query result:",
             "    from low\n    select:\n        c = count_distinct(k)\n",
             [],
-            "LEAST(COUNT(`s1`.`c1`), COUNT(DISTINCT `s1`.`c1`))",
+            "LEAST(COUNT(`s1`.`c1`), 1)",
+        ),
+        (
+            "table low:\n    from rows\n    select:\n        id\n"
+            "        k = any(z.id == 3 for z in rows)\n"
+            "        j = any(z.id == 4 for z in rows)\n"
+            "query result:",
+            "    from low\n    select:\n        c = count_distinct(k, j)\n",
+            [],
+            "LEAST(COUNT(`s1`.`c1`), COUNT(`s1`.`c2`), 1)",
+        ),
+        # A row of `low` without a match has False, and MySQL stores the rows under a LIMIT.
+        (
+            "table low:\n    from rows\n    select:\n        id\n"
+            "        k = any(z.id == 3 for z in rows)\n"
+            "table filled:\n    from rows\n    left join low on low.id == rows.id\n"
+            "    select:\n        k = coalesce(low.k, False)\n"
+            "query result:",
+            "    from filled\n    select:\n        c = count_distinct(k)\n",
+            [],
+            "SELECT COUNT(DISTINCT `s3`.`c0`)",
+        ),
+        (
+            "table low:\n    from rows\n    select:\n        id\n"
+            "        k = any(z.id == 3 for z in rows)\n    order by id\n    limit 9\n"
+            "query result:",
+            "    from low\n    select:\n        c = count_distinct(k)\n",
+            [],
+            "SELECT COUNT(DISTINCT `s1`.`c1`)",
         ),
         (
             "table low:\n    from rows\n    select:\n        id\n"
@@ -404,7 +507,7 @@ def test_count_distinct_on_mysql_counts_no_null_of_a_value_computed_once(
             "query result:",
             "    from low\n    select:\n        c = count_distinct(k)\n",
             [],
-            "LEAST(COUNT(`s1`.`c1`), COUNT(DISTINCT `s1`.`c1`))",
+            "LEAST(COUNT(`s1`.`c1`), 1)",
         ),
         (
             "table low:\n    from rows\n    select:\n        id\n"
@@ -438,6 +541,9 @@ def test_count_distinct_on_mysql_counts_no_null_of_a_value_computed_once(
     ],
     ids=[
         "any",
+        "two values",
+        "left join",
+        "limit",
         "correlated any",
         "parameter",
         "now",

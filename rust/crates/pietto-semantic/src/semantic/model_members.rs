@@ -38,29 +38,35 @@ use pyvalue::{PyInt, PyStr};
 
 use crate::py::span as span_of;
 use crate::semantic::aggregates::{
-    child_expressions, is_semantic_aggregate_call, semantic_aggregate_call_name,
+    child_expressions, is_semantic_aggregate_call, semantic_aggregate_call_name, simple_callee,
 };
 use crate::semantic::analyzer::{_diagnostic_order, _within};
 use crate::semantic::constants::ConstantRead;
 use crate::semantic::data_rules::{
     EMISSION_WARNING, RECURSION_LIMIT, after, marker, relation, zero_width,
 };
-use crate::semantic::expressions::{Diags, expression_text, near_name, near_name_hint};
+use crate::semantic::decimal_quotients::{Part, fraction};
+use crate::semantic::expressions::{
+    _decimal_part, Diags, expression_text, near_name, near_name_hint,
+};
 use crate::semantic::generators::GROUP_SOURCE;
 use crate::semantic::inline_functions::{
     _MAX_EXPANSION_DEPTH, _MAX_EXPANSION_NODES, _Size, _expands, _expression_children, _rebuild,
     _size_diagnostic, _total_diagnostic, _tree_nodes, _two_value_extremum,
 };
 use crate::semantic::joins::UNKNOWN_ROW;
+use crate::semantic::known_values::rounds_an_average;
 use crate::semantic::models::{
     MEASURE_FUNCTION_NAMES, MemberFact, MemberRead, ModelFact, ModelModule, ModelRows,
     NESTED_TOTAL, PathFact, diagnostic, exported_models, name_refusals,
 };
 use crate::semantic::total_order::{RowFacts, requires_a_match};
+use crate::semantic::window_stages::leaves;
 
 const UNKNOWN_FIELD: &str = "PIE-S2102";
 /// A model, or a member of one, that the analysis refuses for no reason it can place.
 const MODEL_REFUSED: &str = "PIE-S2901";
+const ROUNDED_TWICE: &str = "PIE-S2115";
 const NAMED_AS_A_FIELD: &str = "PIE-S2903";
 const PATH_REFUSED: &str = "PIE-S2904";
 const MANY_ROWS: &str = "PIE-S2906";
@@ -230,9 +236,28 @@ fn output(names: &[&str]) -> String {
 
 /// The aggregates and group tests of `expression` that stand in no other.
 fn aggregates(ast: &Ast, expression: Expr) -> Vec<Expr> {
+    outermost(ast, expression, |value| is_aggregate(ast, value))
+}
+
+/// The same, but each `round` that computes with an average is whole where one query has all that it
+/// reads: that rounds the exact value once, as a query over the model does.
+fn aggregates_and_rounds(ast: &Ast, expression: Expr) -> Vec<Expr> {
+    let of_one_query = |leaf| match leaf {
+        // What a path reads is an output of another query, and so is what `first` and `last` take.
+        Expr::NameExpr(id) => !ast.get(id).name.starts_with('$'),
+        leaf => !is_ordered(ast, leaf),
+    };
+    outermost(ast, expression, |value| {
+        is_aggregate(ast, value)
+            || rounds_an_average(ast, value) && leaves(ast, value).all(of_one_query)
+    })
+}
+
+/// The expressions of `expression` for which `wanted` holds and that stand in no other such one.
+fn outermost(ast: &Ast, expression: Expr, wanted: impl Fn(Expr) -> bool) -> Vec<Expr> {
     let (mut found, mut pending) = (Vec::new(), vec![expression]);
     while let Some(expression) = pending.pop() {
-        if is_aggregate(ast, expression) {
+        if wanted(expression) {
             found.push(expression);
         } else {
             pending.extend(child_expressions(ast, expression).into_iter().rev());
@@ -1488,7 +1513,7 @@ impl Writer {
             .collect();
         found.models[model].outputs.extend(through);
         let calls = if measure {
-            aggregates(ast, expression)
+            aggregates_and_rounds(ast, expression)
         } else {
             Vec::new()
         };
@@ -1981,13 +2006,14 @@ impl HiddenModels {
             misnamed,
             misread,
             unread,
+            rounded,
         } = self.fields_and_paths(ast, rows, (&facts, &unmatched), &mut kept);
         for (cycle, refusal) in &self.cycles {
             if !cycle.iter().any(|member| misnamed.contains(member)) {
                 kept.insert(Arc::clone(refusal));
             }
         }
-        let unplaced = self.place(ast, found, own, &unread, &mut kept);
+        let unplaced = self.place(ast, found, own, &unread, &rounded, &mut kept);
         let error = |item: &Arc<Diagnostic>| item.severity == Severity::Error;
         if !own.iter().any(error) {
             // No error of the analysis is dropped: one that no text has a place for refuses its
@@ -2206,8 +2232,16 @@ impl HiddenModels {
                 let misses = |field: &String| {
                     fields.is_some_and(|rows| !rows.open && !rows.fields.contains_key(field))
                 };
+                let is_rounded = |field: &String| {
+                    let found = fields.and_then(|rows| rows.fields.get(field));
+                    found.is_some_and(|field| field.digits.1)
+                };
                 let name = match &read.to {
                     To::Field(name) if misses(name) => name,
+                    To::Field(name) if is_rounded(name) => {
+                        errors.rounded.insert(read.node);
+                        continue;
+                    }
                     To::Beyond(name) => name,
                     _ => continue,
                 };
@@ -2406,6 +2440,7 @@ impl HiddenModels {
         found: &[Arc<Diagnostic>],
         own: &[Arc<Diagnostic>],
         unread: &HashSet<usize>,
+        rounded: &HashSet<NodeId>,
         kept: &mut IndexSet<Arc<Diagnostic>>,
     ) -> Vec<(Option<Item>, Arc<Diagnostic>)> {
         let known: HashSet<&Diagnostic> = own.iter().map(|item| &**item).collect();
@@ -2447,7 +2482,11 @@ impl HiddenModels {
                     if error {
                         told.insert(holder);
                     }
-                    if item.code != EMISSION_WARNING && !refused.contains(&at) {
+                    if item.code != EMISSION_WARNING
+                        && !refused.contains(&at)
+                        && !(item.code == ROUNDED_TWICE
+                            && self.rounds_once(ast, holder, &at, rounded))
+                    {
                         placed.push((holder, item));
                     }
                 }
@@ -2517,6 +2556,38 @@ impl HiddenModels {
         (unplaced.into_iter())
             .map(|(holder, item)| (holder, self.shown(ast, &names, item)))
             .collect()
+    }
+
+    /// Whether the `round` at `at` in the text of `item` rounds one quotient or average, the measures
+    /// that it reads through paths written out as a query over the model has them. Its own hidden query
+    /// reads those as columns, which are rounded already. So are the fields at the reads `rounded`.
+    fn rounds_once(&self, ast: &Ast, item: Item, at: &Place, rounded: &HashSet<NodeId>) -> bool {
+        let Item::Member(member) = item else {
+            return false;
+        };
+        let text = |member: usize| ast.get(self.members[member].node).expression;
+        let read: HashMap<NodeId, usize> = (0..self.members.len())
+            .flat_map(|member| self.read_by(member))
+            .map(|(to, read)| (read.node, to))
+            .collect();
+        let part = |value: &Expr| match *value {
+            _ if let Some(&to) = read.get(&value.raw()) => Part::Signed(text(to)),
+            _ if rounded.contains(&value.raw()) => Part::Rounded,
+            // Each of these gives a value of its argument, rounded as that is.
+            Expr::CallExpr(id)
+                if let Some("min" | "max" | "first" | "last" | "median" | "quantile") =
+                    semantic_aggregate_call_name(ast, *value).as_deref() =>
+            {
+                Part::Of(ast.get(id).arguments.clone())
+            }
+            value => _decimal_part(ast, value),
+        };
+        (_tree_nodes(ast, text(member).raw()).into_iter())
+            .filter_map(|node| ast.cast::<CallExpr>(node))
+            .filter(|round| start(&ast.get(*round).span) == *at)
+            .filter(|round| simple_callee(ast, *round) == Some("round"))
+            .filter_map(|round| ast.get(round).arguments.first().copied())
+            .any(|value| fraction(value, &part).divides())
     }
 
     /// Whether a relation that `item` reads, or one behind it, has an error in `own`: it has no type
@@ -2687,7 +2758,7 @@ fn by_a_dimension(advice: &str) -> Option<String> {
     ))
 }
 
-/// What the names of a model's items and reads refuse.
+/// What the names of a model's items and reads refuse, and what the rows say of the fields read.
 #[derive(Default)]
 struct NameErrors {
     /// The members that have the name of a field.
@@ -2696,6 +2767,8 @@ struct NameErrors {
     misread: HashSet<usize>,
     /// The members that read such a name, through a path or not.
     unread: HashSet<usize>,
+    /// The reads of a field that holds a quotient or an average, which its relation has rounded.
+    rounded: HashSet<NodeId>,
 }
 
 /// A path, a line and a column.

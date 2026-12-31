@@ -52,8 +52,8 @@ pietto export-dbt --project ROOT --emission-contract FILE --prefix NAME --output
   extra queries for a model's rows. It builds no batch JSON and
   takes no `--format`, `--dialect` or `--literal-policy`. `--set` changes a
   [constant](../language.md#constants-in-projects) as it does for
-  `emit-sql --project`; the models hold the value in their SQL, and no other
-  file of the package names it.
+  `emit-sql --project`; the models and the [data tests](#source-data-tests)
+  hold the value in their SQL, and no other file of the package names it.
 - `--prefix` is required. It names the dbt project and prefixes every model
   and every source ([names](#names)).
 - In an ordinary export, a model goes with its selected table or query. A model of a source goes
@@ -152,7 +152,7 @@ A fixed report stores its `request` as a JSON flow mapping, including
 the request digest. The tree contains no build timestamp, local project
 root path or Pietto version. YAML strings are double-quoted with only
 `\"` and `\\` escaped. Characters that YAML or
-dbt's Jinja would read otherwise are refused, never escaped (R11). Two runs
+dbt's Jinja would read otherwise are refused, never escaped (R5, R11). Two runs
 over the same inputs write the same bytes.
 
 **`dbt_project.yml`** holds two keys and no `profile`:
@@ -313,6 +313,11 @@ reading query asks for, and a `table` stores them unordered.
   contract declares another one for the column, while a `table` model's text
   columns take the database's default collation, so a reader of a table writes
   `COLLATE "C"`.
+- For a key that is an `enum`, neither the `description` nor `order_by` gives the
+  order of the SQL, which sorts the labels as the type declares them. With
+  `enum Status: queued, active, done` the SQL begins with `queued`, but sorted as
+  the texts that the model's column holds, `active` comes first. Sort by the place
+  of the label: `ORDER BY array_position(ARRAY['queued', 'active', 'done'], status)`.
 - A LIMIT keeps the same rows at each build, as
   [no ties can change them](../language.md#rows-that-tie-in-an-order). One
   without ORDER BY keeps every row, none, or some of rows that are all alike, and
@@ -343,7 +348,11 @@ a sum across levels can count an input row more than once. The SQL stays as it i
 
 - **Prefix.** `--prefix` names the dbt project and prefixes every model and
   source, so the package does not clash with the user's own names, which
-  Pietto cannot see.
+  Pietto cannot see. The [labels of metrics](#metric-labels) have no prefix and
+  can clash. Choose a lowercase snake-case name. dbt Core 1.12
+  reserves project names such as `source`, `ref` and `model`, and the built-in
+  packages already use `dbt` and `dbt_postgres`. The restriction applies to
+  the whole prefix (R7c). For example, `source_report` is allowed.
 - **Models** are named `<prefix>_<name>` and must match
   `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` and be at most 51 bytes: lowercase, no
   `__`, never quoted downstream. Another name is refused, never folded or
@@ -374,10 +383,10 @@ checks, the project, the contract or the selectors), that step's failure and
 nothing else; otherwise the contract's refusals, then each selected
 statement in authority order: a statement that is not VERIFIED prints its
 presentation, and a VERIFIED one its refusals in rule order; then, with
-`--data-tests`, R15 for each rule, and R16 and R17. A relation that a selected
-check reads is a read relation, as those of the models are. The rules
-below judge the models that VERIFIED statements would become; the tree
-limit and the writer come last. A refusal tied to a statement is
+`--data-tests`, R15 for each rule, and R5, R16 and R17 for each test. A
+relation that a selected check reads is a read relation, as those of the
+models are. The rules below judge the models that VERIFIED statements would
+become; the tree limit and the writer come last. A refusal tied to a statement is
 `dbt_statement`, exit `1`, naming it as `<kind> <name> in <module>`; one
 tied to `--prefix` or the emission contract is `dbt_input`, exit `2`. When
 both classes occur the exit is `2`.
@@ -388,10 +397,11 @@ both classes occur the exit is `2`.
 | R2 | A final ORDER BY key identified with no output column, or with several | `dbt_statement` | 1 | `<kind> <name> in <module> orders by a key that is not exactly one of its output columns, which a dbt model cannot name.` |
 | R3 | A `collect` column, whose `pg_column_arrays_v1` carrier spans several SQL columns that only Pietto reassembles | `dbt_statement` | 1 | `<kind> <name> in <module> has collect column <label>, whose carrier only Pietto reassembles.` |
 | R4 | A column storage that no spelling above qualifies (`pg_uuid`) | `dbt_statement` | 1 | `<kind> <name> in <module> has column <label> of storage <storage>, which export-dbt does not qualify.` |
-| R5 | `{{`, `{%` or `{#` in the SQL. A PostgreSQL Text constant with a brace is an octal `E'...'` string and labels are ASCII identifiers, so an opener reaches the SQL only through a physical name, which R8b and R11b refuse too | `dbt_statement` | 1 | `<kind> <name> in <module> has a Jinja opener in its SQL.` |
+| R5 | `{{`, `{%` or `{#` in the SQL of a model or of a data test. A PostgreSQL Text constant with a brace is an octal `E'...'` string and labels are ASCII identifiers, so an opener reaches the SQL only through a name in the contract: a physical one, which R8b and R11b refuse too, that of the type of an `enum`, or that of a collation | `dbt_statement` | 1 | `<kind> <name> in <module> has a Jinja opener in its SQL.` |
 | R6 | The relations named in the SQL differ from those that the statement reads (an internal fault). A source that [only left-out columns read](../language.md#columns-that-nothing-reads) is none of them, nor of the model's sources | `dbt_statement` | 1 | `<kind> <name> in <module>: the relations its SQL names differ from the sources its plan reads.` |
 | R7a | The model name `<prefix>_<name>` fails `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` | `dbt_statement` | 1 | `<kind> <name> in <module> becomes model <model>, which is not a lowercase snake-case name.` |
 | R7b | `--prefix`, or the source name `<prefix>_<namespace>` of a read namespace, fails it | `dbt_input` | 2 | `prefix <value> is not a lowercase snake-case name.` / `source name <value> is not a lowercase snake-case name.` |
+| R7c | A prefix that passes R7b is a reserved project name in dbt Core 1.12 or equals `dbt` or `dbt_postgres` | `dbt_input` | 2 | `prefix <value> is reserved by dbt.` |
 | R8a | A label is not an ASCII identifier, or equals another label of its statement under ASCII case folding | `dbt_statement` | 1 | `<kind> <name> in <module> has label <label>, which is not an ASCII identifier.` / `<kind> <name> in <module> has labels <label> and <other>, equal under case folding.` |
 | R8b | A physical name of a read relation (its namespace, its name, or a column the contract names for it) is not an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`), or equals another of its scope under ASCII case folding | `dbt_input` | 2 | `<what> <value> is not an ASCII identifier.` / `<what> <value> equals <other> under case folding.` |
 | R9 | Two or more VERIFIED statements give one model name | `dbt_statement` | 1 | `<kind> <name> in <module>, ... all become model <model>.` |
@@ -460,7 +470,8 @@ where applicable.
   A nullable right-hand column of a left join remains nullable.
 - `unique` covers a directly projected integer grouping key in a single
   aggregation owned by the selected statement. The key must stand alone.
-  The rule excludes sets and unnest. If two aliases directly project
+  The statement, with the relations that it reads, holds no other aggregation,
+  set operation or unnest. If two aliases directly project
   the same key, both get the test under their own names. A composite
   key says nothing about either column alone.
 
@@ -477,8 +488,8 @@ With `--data-tests` the package tests the source tables by the
 
 - The rules that the declarations of a source imply, for each source that a
   model or one of the checks below reads: its fields without `| None`, its
-  `unique(...)` keys, its shape's `check(...)` items, the `ensure`s of its types
-  and the domains that the contract narrows. Among them are
+  `unique(...)` keys, its shape's `check(...)` items, the `ensure`s of its types,
+  the labels of its `enum`s and the domains that the contract narrows. Among them are
   [the facts that the models rely on](../language.md#the-rules-that-a-query-relies-on).
 - The `check` blocks that `emit-sql --all` takes with the same selectors: those
   of the root package's modules or of `--module`, with `--name` only one of that
@@ -584,8 +595,10 @@ default byte changes: the option only adds a `config` to each column and
 ```
 
 - `values` and `rows` are those of the column's
-  [output object](lineage-v1.md#output-object), without hops and locations;
-  entries that are then alike are one, at the first one's place.
+  [output object](lineage-v1.md#output-object), without hops and locations. A
+  row has no details of its [role](lineage-v1.md#row-roles) either: no
+  `join_kind`, `relationship`, `row_preservation` or `grouping_sets`. Entries
+  that are then alike are one, at the first one's place.
 - `module` is the project-relative path of the module that declares the
   source, a dependency package's included, and `source` and `field` are its
   declared names, not the physical ones.
@@ -700,6 +713,18 @@ Each semantic model's `config.meta.pietto` records its `module`, `name` and
   Reserved names such as `year` and `metric_time`, names over 61 bytes,
   conflicting metric names and dimensions with conflicting kinds are left
   out. Check names against the rest of your dbt project too.
+- <a id="metric-labels"></a>The label of a metric is `<model>.<measure>`, such as
+  `orders.order_total`, without the prefix. dbt refuses the whole project where two
+  metrics have one label, as in two packages that both have a `model orders:` with a
+  measure `order_total`. Give the measure another name in one of them, or turn the
+  metrics of one package off in the root `dbt_project.yml`, here those of the
+  package `us`:
+
+  ```yaml
+  metrics:
+    us:
+      +enabled: false
+  ```
 - A generated column without PostgreSQL SQL or a qualified dbt storage is
   listed with its dependents. The relation must still have a VERIFIED
   representation. An unsupported statement selected for export still
@@ -712,8 +737,7 @@ format and determines which groups exist across models. Run `mf` from
 
 ## Not exported
 
-- No test of an enum's labels, which the type of the source's PostgreSQL column holds, and none of a declared
-  relationship, which does not promise a match: declare a
+- No test of a declared relationship, which does not promise a match: declare a
   [`check`](../language.md#data-rules) that does.
 - No materialization, index, constraint, grant or profile configuration.
 - No substitution of a materialized dbt model into a query body.
@@ -774,6 +798,10 @@ These hold and are documented, not refused.
   values and equality stay the same under a deterministic collation, but
   ordering and `<`, `>`, `min` and `max` over such a column follow the
   default collation unless the reader writes `COLLATE "C"`.
+- **System columns.** A model with an output named `ctid`, `tableoid`, `xmin`,
+  `xmax`, `cmin` or `cmax` builds as a `view` only. As a `table` it fails, since
+  every table of PostgreSQL has these columns already. Give the output another
+  name, as in `smallest = min(id)`.
 - **Run modes.** `--empty` and `--sample` limit only relations that
   `ref()` and `source()` render. These models name their physical relations
   in their SQL, so such a run scans the full sources and `table` writes full

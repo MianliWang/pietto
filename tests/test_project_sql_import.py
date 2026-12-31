@@ -5,12 +5,14 @@ import _thread
 from collections.abc import Callable
 import contextlib
 from decimal import Decimal
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -71,9 +73,17 @@ def add_decimal(
 class Space:
     """A directory with `report.sql` and `contract.json`; conversions go to `converted`."""
 
-    def __init__(self, root: Path, dialect: str, contract: Any = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        dialect: str,
+        contract: Any = None,
+        *,
+        source: str | None = None,
+    ) -> None:
         self.root = root
         self.dialect = dialect
+        self.source = source or dialect
         self.contract = example(dialect) if contract is None else contract
 
     @property
@@ -85,7 +95,7 @@ class Space:
         (self.root / "contract.json").write_text(json.dumps(self.contract), "utf-8")
         named = DATABASE.get(self.dialect) if database == "" else database
         return cli.run(
-            *("import", "convert", "report.sql", "--dialect", self.dialect),
+            *("import", "convert", "report.sql", "--dialect", self.source),
             *("--emission-contract", "contract.json"),
             *("--name", "report", "--output", "converted"),
             *(() if named is None else ("--database", named)),
@@ -123,8 +133,17 @@ class Space:
         run = self.run(sql, "--format", "json", *options)
         assert (run.code, run.err) == (0, b""), (sql, run.text)
         assert run.json["ok"] and run.json["emission"] == "VERIFIED"
-        names = "contract.json generated.sql main.pietto original.sql pietto.toml review.json"
-        assert sorted(os.listdir(self.output)) == names.split()
+        names = "contract.json generated.sql main.pietto original.sql pietto.toml review.json".split()
+        if self.source == "tsql":
+            assert run.json["source_dialect"] == self.source
+            assert run.json["target_dialect"] == self.dialect
+            assert run.json["intermediate"] == "normalized.sql"
+            assert (run.json["review"], run.json["equivalence"]) == (
+                "pending",
+                "unknown",
+            )
+            names.append("normalized.sql")
+        assert sorted(os.listdir(self.output)) == sorted(names)
         assert cli.run("check", "--project", self.output).code == 0
         emitted = cli.run(
             *("emit-sql", "--project", self.output, "--module", "main.pietto"),
@@ -135,7 +154,8 @@ class Space:
         assert emitted["sql"].encode() == self.bytes("generated.sql")
         assert self.bytes("original.sql") == sql.encode()
         assert self.bytes("contract.json") == (self.root / "contract.json").read_bytes()
-        review = json.loads(self.bytes("review.json"))
+        document = json.loads(self.bytes("review.json"))
+        review = document["target_review"] if self.source == "tsql" else document
         assert review["target"] == emitted["target"]
         assert (review["check"], review["emission"]) == ("passed", "VERIFIED")
         assert (review["review"], review["equivalence"]) == ("pending", "unknown")
@@ -146,7 +166,7 @@ class Space:
             (column["logical_type"], column["nullable"])
             for column in emitted["columns"]
         ]
-        return review
+        return document
 
     def bytes(self, name: str) -> bytes:
         return (self.output / name).read_bytes()
@@ -158,6 +178,430 @@ class Space:
             path.unlink()
         self.output.rmdir()
         return text
+
+
+@pytest.mark.parametrize(
+    ("dialect", "table", "column"),
+    [
+        ("postgres", "[app].[lines]", "[order_id]"),
+        ("mysql", "[app].[entries]", "[seq]"),
+        ("duckdb", "[visits]", "[wait_minutes]"),
+        ("sqlite", "[events]", "[id]"),
+    ],
+)
+def test_tsql_review_distinguishes_the_source_from_the_checked_target(
+    tmp_path: Path, dialect: str, table: str, column: str
+) -> None:
+    space = Space(tmp_path, dialect, source="tsql")
+    sql = (
+        "\ufeff-- 旧报表\r\n"
+        f"SELECT {column} AS [item], COUNT_BIG(*) AS [n] FROM {table}\r\n"
+        f"WHERE {column} >= 183759 OR {column} IS NULL\r\n"
+        f"GROUP BY {column} ORDER BY [item];\r\nGO -- end\r\n"
+    )
+    review = space.converts(sql, "item", "n", options=("--target", dialect))
+    assert review["format"] == "pietto.import.tsql.v1"
+    assert (review["source_dialect"], review["target_dialect"]) == ("tsql", dialect)
+    assert review["review"] == "pending"
+    for key in ("source_execution", "target_execution", "equivalence", "policy"):
+        assert review[key] == "unknown"
+    for key, path in [
+        ("original", "original.sql"),
+        ("normalized", "normalized.sql"),
+        ("pietto", "main.pietto"),
+        ("generated", "generated.sql"),
+    ]:
+        assert review[key + "_sha256"] == sha256(space.bytes(path)).hexdigest()
+    assert review["change_source"] == "original.sql"
+    assert review["certificate_source"] == "normalized.sql"
+    checked = review["target_review"]
+    assert checked["source"]["sql_sha256"] == review["normalized_sha256"]
+    assert checked["generated_sha256"] == review["generated_sha256"]
+    assert checked["outline"] is None
+    assert b"183759" not in space.bytes("review.json")
+    [count] = [c for c in review["changes"] if c["rule"] == "count_big"]
+    line, start = count["sql"]["start"]
+    assert line == 2 and sql.splitlines()[line - 1][start - 1 :].startswith("COUNT_BIG")
+    assert b"COUNT_BIG" not in space.bytes("normalized.sql")
+
+
+def test_tsql_counts_preserve_null_order_and_duplicates_on_sqlite(
+    tmp_path: Path,
+) -> None:
+    space = Space(tmp_path, "sqlite", source="tsql")
+    space.contract["sources"][0]["fields"][0]["representation"]["nullable"] = True
+    sql = (
+        "\ufeffSELECT [id], COUNT_BIG(*) AS [n] FROM [events] "
+        "GROUP BY [id] ORDER BY [id]"
+    )
+    review = space.converts(sql, "id", "n", options=("--target", "sqlite"))
+    [count] = [c for c in review["changes"] if c["rule"] == "count_big"]
+    assert count["sql"]["start"] == [
+        1,
+        sql.removeprefix("\ufeff").index("COUNT_BIG") + 1,
+    ]
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE events (id INTEGER, occurred_at TEXT)")
+        db.executemany(
+            "INSERT INTO events VALUES (?, '2026-01-01 00:00:00.000000')",
+            [(4,), (None,), (4,), (-2,), (None,), (4,)],
+        )
+        for path in ("normalized.sql", "generated.sql"):
+            rows = db.execute(space.bytes(path).decode())
+            assert [col[0] for col in rows.description] == ["id", "n"]
+            assert rows.fetchall() == [(None, 2), (-2, 1), (4, 3)]
+
+
+SIDES = "SELECT a.id, b.id AS m FROM events AS a {} JOIN events AS b ON a.id = b.id AND b.id > 1 ORDER BY a.id, b.id"
+
+
+@pytest.mark.parametrize(
+    ("source", "sql", "rows"),
+    [
+        *(
+            (source, SIDES.format(side), rows)
+            for source in ("sqlite", "tsql")
+            for side, rows in [
+                ("LEFT", [(1, None), (2, 2), (3, 3)]),
+                ("RIGHT", [(None, 1), (2, 2), (3, 3)]),
+                ("FULL", [(None, 1), (1, None), (2, 2), (3, 3)]),
+            ]
+        ),
+        # A row that the JOIN pads counts nothing, though the column is NOT NULL.
+        (
+            "sqlite",
+            "SELECT b.id, count(a.id) AS m FROM events AS a RIGHT JOIN events AS b "
+            "ON a.id = b.id AND b.id > 1 GROUP BY b.id ORDER BY b.id",
+            [(1, 0), (2, 1), (3, 1)],
+        ),
+        ("tsql", "SELECT id FROM events WHERE id NOT IN (1) ORDER BY id", [(2,), (3,)]),
+        (
+            "tsql",
+            "SELECT id FROM events WHERE id BETWEEN 1 AND 2 ORDER BY id",
+            [(1,), (2,)],
+        ),
+        ("tsql", "SELECT id FROM events WHERE id NOT BETWEEN 1 AND 2", [(3,)]),
+        ("tsql", "SELECT MIN(id) AS id, MAX(id) AS m FROM events", [(1, 3)]),
+    ],
+)
+def test_a_form_keeps_its_rows(
+    tmp_path: Path, source: str, sql: str, rows: list[tuple[int | None, ...]]
+) -> None:
+    space = Space(tmp_path, "sqlite", source=source)
+    schema = "CREATE TABLE events (id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL);"
+    (tmp_path / "schema.sql").write_text(schema, "utf-8")
+    target = ("--target", "sqlite") if source == "tsql" else ()
+    labels = ("id", "m")[: len(rows[0])]
+    space.converts(sql, *labels, options=("--from", "schema.sql", *target))
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute(schema)
+        db.executemany(
+            "INSERT INTO events VALUES (?, '2026-01-01 00:00:00.000000')",
+            [(1,), (2,), (3,)],
+        )
+        generated = space.bytes("generated.sql").decode()
+        assert db.execute(generated).fetchall() == rows
+
+
+def test_a_tsql_inventory_locates_every_batch_without_echoing_sql(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy.sql"
+    path.write_bytes(
+        b"\xef\xbb\xbfSET NOCOUNT ON\r\nGO\r\n"
+        b"SELECT 'private\r\nGO\r\nnote' AS [title]\r\nGO\r\n"
+        b"SELECT [qty] INTO [copy] FROM [app].[lines]\r\nGO\r\n"
+        b"SELECT [qty] FROM [app].[lines]\r\nSELECT 1 AS n\r\nGO\r\n"
+        b"-- private\r\n"
+    )
+    run = cli.run("import", "scan", path, "--dialect", "tsql", "--format", "json")
+    assert (run.code, run.err) == (0, b"")
+    assert b"private" not in run.out and b"[copy]" not in run.out
+    [file] = run.json["files"]
+    assert (file["status"], file["queries"]) == ("sql_not_query", None)
+    assert file["sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert [
+        (b["ordinal"], b["start_line"], b["end_line"], b["status"], b["construct"])
+        for b in file["batches"]
+    ] == [
+        (1, 1, 1, "sql_not_query", "session statement"),
+        (2, 3, 5, "parsed_unbound", None),
+        (3, 7, 7, "sql_not_query", "SELECT INTO"),
+        (4, 9, 10, "sql_multiple", None),
+        (5, 12, 12, "sql_empty", None),
+    ]
+    assert [b["queries"] for b in file["batches"]] == [None, 1, None, 2, 0]
+
+
+def test_a_tsql_scan_stops_past_its_batches(tmp_path: Path) -> None:
+    # The scan refuses a PRINT before it starts a parser.
+    for name in range(156):
+        (tmp_path / f"{name}.sql").write_text("PRINT 1\nGO\n" * 128, "utf-8")
+    last = tmp_path / "last.sql"
+    last.write_text("PRINT 1\nGO\n" * 32, "utf-8")
+    scan = ("import", "scan", tmp_path, "--dialect", "tsql", "--format", "json")
+    run = cli.run(*scan)
+    assert run.code == 0, run.text[:400]
+    assert sum(len(file["batches"]) for file in run.json["files"]) == 20_000
+    last.write_text("PRINT 1\nGO\n" * 33, "utf-8")
+    run = cli.run(*scan)
+    [error] = run.json["errors"]
+    assert (run.code, error["kind"]) == (2, "input_path")
+    assert "more than 20000 T-SQL batches" in error["message"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the page is for a Linux shell")
+def test_the_tsql_example_page_runs_as_it_says(tmp_path: Path) -> None:
+    root = EXAMPLES.parents[1]
+    page = (root / "examples/import/tsql/README.md").read_text("utf-8")
+    blocks = re.findall(r"^```sh\n(.*?)^```$", page, re.MULTILINE | re.DOTALL)
+    commands = os.pathsep.join([os.path.dirname(sys.executable), os.environ["PATH"]])
+    done = subprocess.run(
+        ["bash", "-eu", "-c", "".join(blocks)],
+        cwd=root,
+        env={**os.environ, "PATH": commands, "TMPDIR": os.fspath(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert blocks and done.returncode == 0, done.stdout + done.stderr
+    # The page's own `test` commands check the refused report and the missing row.
+    assert "only in A: order_id=7101" in done.stdout
+    assert done.stdout.endswith("equal: 3 rows\n")
+
+
+def test_tsql_conversion_requires_one_read_only_report_and_a_target(
+    tmp_path: Path,
+) -> None:
+    space = Space(tmp_path, "postgres", source="tsql")
+    target = ("--target", "postgres")
+    sql = "SELECT [qty] FROM [app].[lines]"
+    space.input_error(sql, "usage", "--target")
+    space.input_error(
+        sql, "emission_contract_read", "no emission contract", "--target", "mysql"
+    )
+    for banned in [
+        ("--draft",),
+        ("--parameter-types", "int8"),
+        ("--project", "."),
+        ("--module", "other.pietto"),
+    ]:
+        space.input_error(sql, "usage", banned[0], *target, *banned)
+    Space(tmp_path, "postgres").input_error(REPORT, "usage", "--dialect tsql", *target)
+    for statement, part, line in [
+        (sql + "\nGO\nDELETE FROM app.lines", "second batch", 3),
+        (sql + "\nSELECT [order_id] FROM [app].[lines]", "second statement", 2),
+        (sql + "\nOPTION (MAXDOP 1)", "query hint", 2),
+        (sql + "\nGO 2\n", "GO arguments", 2),
+        (sql + ";\nEXEC MakeReport", "EXECUTE", 2),
+        (sql + ";\nUPDATE app.lines SET qty = 3", "DML", 2),
+        ("SELECT qty INTO backup FROM app.lines", "SELECT INTO", 1),
+        ("SELECT TOP (1) WITH TIES qty FROM app.lines ORDER BY qty", "TOP", 1),
+    ]:
+        diagnostic = space.refusal(statement, *target)
+        assert (diagnostic["construct"], diagnostic["line"]) == (part, line)
+
+
+def test_tsql_distinguishes_case_collisions_from_missing_columns(
+    tmp_path: Path,
+) -> None:
+    space = Space(tmp_path, "postgres", source="tsql")
+    fields = space.contract["sources"][0]["fields"]
+    target = ("--target", "postgres")
+    sql = "SELECT l.[Key] FROM app.lines AS l"
+    assert space.refusal(sql, *target)["detail"] == "sql_column_missing"
+    for left, right in [("Key", "KEY"), ("KEY", "Key")]:
+        fields[0]["column"], fields[1]["column"] = left, right
+        found = space.refusal(sql, *target)
+        assert (found["code"], found["detail"]) == ("PIE-M1003", "sql_column_conflict")
+        assert "collation" in found["suggestion"]
+    found = space.refusal("SELECT L.[unit_cents] FROM app.lines AS l", *target)
+    assert (found["detail"], found["column"]) == ("sql_table_missing", 8)
+    assert "same letters" in found["suggestion"]
+    for name in ("level", '"unit_cents"'):
+        found = space.refusal(f"SELECT {name} FROM app.lines", *target)
+        assert (found["construct"], found["column"]) == ("identifier", 8)
+        assert "in brackets, as in [level]" in found["suggestion"]
+
+
+def test_tsql_top_needs_a_proven_order_on_the_target(tmp_path: Path) -> None:
+    space = Space(tmp_path, "postgres", source="tsql")
+    sql = (
+        "-- old report\nSELECT TOP (1) [order_id], [qty]\n"
+        "FROM [app].[lines] ORDER BY [order_id]"
+    )
+    target = ("--target", "postgres")
+    run = space.run(sql, *target, "--format", "json")
+    assert run.code == 1 and not space.output.exists(), run.text
+    [finding] = run.json["diagnostics"]
+    assert finding["code"] == "PIE-S2389"
+    assert finding["path"] == "normalized.sql" and finding["line"] == 1
+    assert finding["message"].startswith(
+        "Checking normalized.sql for postgres after T-SQL normalization, "
+        'at `"order_id"`. '
+    )
+    total = "SELECT SUM(DISTINCT [qty]) AS [n] FROM [app].[lines]"
+    [finding] = space.run(total, *target, "--format", "json").json["diagnostics"]
+    assert finding["path"] == "normalized.sql"
+    assert ', at `SUM(DISTINCT "qty")`. ' in finding["message"]
+    schema = tmp_path / "table.sql"
+    options = (*target, "--from", schema.name)
+    key = "order_id bigint PRIMARY KEY"
+    values = ", qty bigint NOT NULL, unit_cents bigint NOT NULL"
+    for columns in [
+        key,
+        "order_id text PRIMARY KEY" + values,
+        key + values.replace("qty bigint", "qty text"),
+        key + values.replace("qty bigint NOT NULL", "qty bigint"),
+    ]:
+        schema.write_text(f"CREATE TABLE app.lines ({columns});", "utf-8")
+        space.input_error(sql, "emission_contract_read", "--from", *options)
+    schema.write_text(f"CREATE TABLE app.lines ({key}{values});", "utf-8")
+    review = space.converts(sql, "order_id", "qty", options=options)
+    assert "top_limit" in [c["rule"] for c in review["changes"]]
+    assert set(review["assumptions"].values()) == {"unverified"}
+    assert {"source_bindings", "source_keys"} <= set(review["assumptions"])
+    assert b"NULLS FIRST LIMIT 1" in space.bytes("normalized.sql")
+    assert b"unique(order_id)" in space.bytes("main.pietto")
+
+
+def test_import_only_uses_keys_fully_mapped_in_the_same_schema(tmp_path: Path) -> None:
+    space = Space(tmp_path, "postgres")
+    schema = tmp_path / "schema.sql"
+    options = ("--from", schema.name)
+    sql = "SELECT order_id, qty FROM app.lines"
+    schema.write_text("CREATE TABLE app.lines (order_id bigint PRIMARY KEY);", "utf-8")
+    space.input_error(sql, "emission_contract_read", "--from", *options)
+    schema.write_text(
+        "CREATE TABLE app.lines (order_id bigint NOT NULL, qty bigint NOT NULL, other bigint NOT NULL, "
+        "PRIMARY KEY (order_id, other));",
+        "utf-8",
+    )
+    space.converts(sql, "order_id", "qty", options=options)
+    assert "unique(" not in space.program()
+    found = space.refusal(sql + " ORDER BY order_id LIMIT 1", *options)
+    assert found["code"] == "PIE-S2389"
+
+
+def test_a_key_needs_the_storage_and_the_not_null_of_the_contract(
+    tmp_path: Path,
+) -> None:
+    space = Space(tmp_path, "postgres")
+    schema = tmp_path / "schema.sql"
+    options = ("--from", schema.name)
+    sql = "SELECT order_id, qty FROM app.lines"
+    for columns, part in [
+        ("order_id text PRIMARY KEY, qty bigint NOT NULL", "field order_id"),
+        ("order_id bigint PRIMARY KEY, qty bigint", "field qty"),
+    ]:
+        text = f"CREATE TABLE app.lines ({columns}, unit_cents bigint NOT NULL);"
+        schema.write_text(text, "utf-8")
+        space.input_error(sql, "emission_contract_read", part, *options)
+    # The type of a column outside the keys stays the user's to check.
+    schema.write_text(
+        "CREATE TABLE app.lines (order_id bigint PRIMARY KEY, qty text NOT NULL, "
+        "unit_cents bigint NOT NULL);",
+        "utf-8",
+    )
+    space.converts(sql, "order_id", "qty", options=options)
+    assert "unique(order_id)" in space.program()
+
+
+@pytest.mark.parametrize("labels", ["'ok', 'sad'", "'sad', 'ok', 'new'"])
+def test_a_key_of_an_enum_needs_the_labels_of_the_contract(
+    tmp_path: Path, labels: str
+) -> None:
+    space = Space(tmp_path, "postgres")
+    field = space.contract["sources"][0]["fields"][0]["representation"]
+    field["storage"] = {"kind": "pg_enum", "schema": "app", "name": "mood"}
+    field["domain"] = {"kind": "enum", "labels": ["sad", "ok"]}
+    schema = tmp_path / "schema.sql"
+    options = ("--from", schema.name)
+    table = (
+        "CREATE TABLE app.lines (order_id app.mood PRIMARY KEY, qty bigint NOT NULL, "
+        "unit_cents bigint NOT NULL);"
+    )
+    sql = "SELECT order_id, qty FROM app.lines"
+    mood = "CREATE TYPE app.mood AS ENUM ('sad', 'ok');\n"
+    schema.write_text(mood + table, "utf-8")
+    space.converts(sql, "order_id", "qty", options=options)
+    space.program()
+    mood = f"CREATE TYPE app.mood AS ENUM ({labels});\n"
+    schema.write_text(mood + table, "utf-8")
+    space.input_error(sql, "emission_contract_read", "field order_id", *options)
+
+
+@pytest.mark.parametrize(
+    ("column", "index"),
+    [
+        ("", "CREATE INDEX recent ON events (occurred_at) WHERE id > 100;"),
+        ("", "CREATE UNIQUE INDEX late ON events (occurred_at) WHERE id > 100;"),
+        ("", "CREATE UNIQUE INDEX days ON events (substr(occurred_at, 1, 10));"),
+        (", day TEXT AS (substr(occurred_at, 1, 10))", ""),
+    ],
+)
+@pytest.mark.parametrize("source", ["sqlite", "tsql"])
+def test_a_sqlite_table_keeps_its_key_beside_what_proves_none(
+    tmp_path: Path, source: str, column: str, index: str
+) -> None:
+    space = Space(tmp_path, "sqlite", source=source)
+    schema = tmp_path / "schema.sql"
+    schema.write_text(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL"
+        f"{column});\n{index}\n",
+        "utf-8",
+    )
+    options = ("--from", schema.name)
+    sql = "SELECT id FROM events ORDER BY id LIMIT 1"
+    if source == "tsql":
+        options += ("--target", "sqlite")
+        sql = "SELECT TOP (1) id FROM events ORDER BY id"
+    space.converts(sql, "id", options=options)
+    assert space.program().count("unique(") == 1
+
+
+@pytest.mark.parametrize("source", ["duckdb", "tsql"])
+def test_a_duckdb_key_can_register_in_a_wider_type(tmp_path: Path, source: str) -> None:
+    """The contract describes the Arrow column, and the file the table in the database."""
+    space = Space(tmp_path, "duckdb", source=source)
+    [key] = space.contract["sources"][0]["fields"]
+    number = key["representation"]
+    number["nullable"] = False
+    text: Any = {
+        "storage": {"kind": "arrow_string"},
+        "nullable": False,
+        "domain": {
+            **{"kind": "text", "max_characters": 36, "encoding": "UTF8"},
+            **{"collation": "C", "padding": "NO PAD"},
+        },
+    }
+    uuid: Any = {
+        "storage": {"kind": "arrow_uuid_fixed_size_binary_16"},
+        "nullable": False,
+        "domain": {"kind": "uuid", "encoding": "standard_bytes"},
+    }
+    schema = tmp_path / "schema.sql"
+    options = ("--from", schema.name)
+    options += ("--target", "duckdb") if source == "tsql" else ()
+    sql = "SELECT wait_minutes FROM visits"
+    for declared, representation in [
+        *((name, number) for name in ("BIGINT", "INTEGER", "smallint", "TINYINT")),
+        *(("UUID", held) for held in (text, uuid)),
+    ]:
+        key["representation"] = representation
+        schema.write_text(
+            f"CREATE TABLE visits (wait_minutes {declared} PRIMARY KEY);", "utf-8"
+        )
+        space.converts(sql, "wait_minutes", options=options)
+        assert "unique(wait_minutes)" in space.program()
+    for declared, representation in [
+        *((name, number) for name in ("VARCHAR", "HUGEINT", "UBIGINT")),
+        ("INTEGER", text),
+    ]:
+        key["representation"] = representation
+        schema.write_text(
+            f"CREATE TABLE visits (wait_minutes {declared} PRIMARY KEY);", "utf-8"
+        )
+        space.input_error(sql, "emission_contract_read", "field wait_minutes", *options)
 
 
 def test_the_group_names_its_four_subcommands() -> None:
@@ -340,6 +784,22 @@ def test_a_hint_is_about_the_statement(tmp_path: Path) -> None:
     space.converts(rows, "order_id", "n")
 
 
+def test_a_hint_names_the_form_that_converts(tmp_path: Path) -> None:
+    report = "SELECT COUNT({}) {} AS n FROM app.lines"
+    space = Space(tmp_path, "postgres")
+    found = space.refusal(report.format("*", "FILTER (WHERE qty > 0)"))
+    assert found["construct"] == "FILTER"
+    assert "COUNT(CASE WHEN qty > 0 THEN 1 END)" in found["suggestion"]
+    space.converts(report.format("CASE WHEN qty > 0 THEN 1 END", ""), "n")
+    space.program()
+    space = Space(tmp_path, "postgres", source="tsql")
+    target = ("--target", "postgres")
+    found = space.refusal("SELECT total = qty FROM app.lines", *target)
+    assert (found["construct"], found["column"]) == ("label before its value", 8)
+    assert "qty AS total" in found["suggestion"]
+    space.converts("SELECT qty AS total FROM app.lines", "total", options=target)
+
+
 def test_an_exists_stands_beside_another_subquery(tmp_path: Path) -> None:
     space = Space(tmp_path, "postgres")
     add_source(space.contract, "extras", 0)
@@ -410,6 +870,69 @@ def test_a_column_that_the_contract_leaves_out_is_no_other_column(
     space.converts(exists.replace("AND status", "AND o.status"), "qty")
 
 
+@pytest.mark.parametrize(
+    ("dialect", "subquery", "rows"),
+    [
+        # A part of the JSON column `o`, which the contract leaves out.
+        ("duckdb", "SELECT 1 FROM lines AS l WHERE o.n = 1", [(1,), (2,)]),
+        # The row of the table `n`, which is never NULL.
+        ("duckdb", "SELECT 1 FROM lines AS n WHERE n IS NULL", []),
+        *(
+            (dialect, "SELECT 2 AS n FROM lines AS l WHERE n = 1", [])
+            for dialect in ("duckdb", "sqlite")
+        ),
+    ],
+)
+def test_a_name_that_an_exists_reads_is_no_column_of_the_query_around_it(
+    tmp_path: Path, dialect: str, subquery: str, rows: list[tuple[int]]
+) -> None:
+    space = Space(tmp_path, dialect)
+    add_source(space.contract, "orders", 0)
+    space.contract["sources"][1]["selector"]["name"] = "lines"
+    space.contract["sources"][1]["relation"]["name"] = "lines"
+    integer = space.contract["sources"][0]["fields"][0]
+    integer["representation"]["nullable"] = True
+    for source, names in zip(space.contract["sources"], (("id", "n"), ("id",))):
+        source["fields"] = [
+            {**integer, "ordinal": ordinal, "name": name, "column": name}
+            for ordinal, name in enumerate(names)
+        ]
+    parts = ", o JSON" if dialect == "duckdb" else ""
+    schema = (
+        "CREATE TABLE orders (id BIGINT, n BIGINT);\n"
+        f"CREATE TABLE lines (id BIGINT{parts});\n"
+    )
+    (tmp_path / "schema.sql").write_text(schema, "utf-8")
+    sql = f"SELECT id FROM orders AS o WHERE EXISTS ({subquery})"
+    found = space.refusal(sql, "--from", "schema.sql")
+    assert (found["code"], found["detail"]) == ("PIE-M1003", "sql_column_missing")
+    # The way that the refusal names: the table before the column, under a name of its own.
+    named = sql.replace("orders AS o ", "orders AS x ").replace("o.n", "n")
+    named = re.sub(r"\bWHERE n\b", "WHERE x.n", named)
+    space.converts(named, "id", options=("--from", "schema.sql"))
+    if dialect == "duckdb":
+        duckdb = pytest.importorskip("duckdb", reason="it runs both queries")
+        connection = duckdb.connect()
+    else:
+        connection = sqlite3.connect(":memory:")
+    with contextlib.closing(connection) as db:
+        for statement in schema.split(";")[:2]:
+            db.execute(statement)
+        db.execute("INSERT INTO orders VALUES (1, 1), (2, NULL)")
+        value = """, '{"n": 1}'""" if parts else ""
+        db.execute(f"INSERT INTO lines VALUES (5{value})")
+        assert sorted(db.execute(sql).fetchall()) == rows
+        if parts:
+            for index, columns in enumerate(("orders", "lines")):
+                layout = "id AS c0, n AS c1" if columns == "orders" else "id AS c2"
+                db.execute(
+                    f"CREATE TEMP VIEW pietto_arrow_{index} AS SELECT {layout} FROM {columns}"
+                )
+        generated = space.bytes("generated.sql").decode()
+        meant = db.execute(named).fetchall()
+        assert db.execute(generated).fetchall() == meant != rows
+
+
 def test_a_collation_that_a_file_states_goes_before_the_contracts(
     tmp_path: Path,
 ) -> None:
@@ -445,6 +968,14 @@ def test_a_collation_that_a_file_states_goes_before_the_contracts(
             for p in c["premises"]
         ]
         assert named == about
+
+
+def test_a_replaced_sqlite_release_refuses_conversion(tmp_path: Path) -> None:
+    space = Space(tmp_path, "sqlite")
+    space.contract["target"]["release"] = "3.53.1"
+    space.input_error(
+        "SELECT id FROM main.events", "emission_contract_read", "for the release"
+    )
 
 
 def test_an_input_error_exits_2_and_writes_nothing(tmp_path: Path) -> None:
@@ -747,6 +1278,23 @@ def test_a_drafted_contract_converts_beside_every_text_column(
         )
         assert found["column"] == sql.rindex(" ") + 2
     space.converts(ordered.removesuffix(", maker"), "id", "maker")
+
+
+@pytest.mark.parametrize("source", ["postgres", "tsql"])
+def test_a_table_can_have_more_columns_than_a_contract_sources(
+    tmp_path: Path, source: str
+) -> None:
+    target = ("--target", "postgres") if source == "tsql" else ()
+    space = Space(tmp_path, "postgres", source=source)
+    fields = space.contract["sources"][0]["fields"]
+    for n in range(len(fields), 300):
+        fields.append({**fields[0], "ordinal": n, "name": f"c{n}", "column": f"c{n}"})
+    sql = "SELECT order_id, c299 FROM app.lines"
+    space.converts(sql, "order_id", "c299", options=target)
+    assert "    c299: Int\n" in space.program()
+    # Past any count a field still needs its place.
+    fields[299]["ordinal"] = 300
+    space.input_error(sql, "emission_contract_read", "field c299.", *target)
 
 
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
@@ -1166,7 +1714,7 @@ def test_postgres_guarded_sums_check_both_operands_and_the_order(
         "ELSE COALESCE(SUM(qty), 0) END AS total FROM app.lines GROUP BY 1"
     )
     for old, new, construct in [
-        ("MAX(qty) IS", "MAX(qty) FILTER (WHERE qty > 0) IS", "function call"),
+        ("MAX(qty) IS", "MAX(qty) FILTER (WHERE qty > 0) IS", "FILTER"),
         ("MAX(qty)", "MAX(qty ORDER BY order_id)", "function call"),
         ("MAX(qty)", "{fn MAX(qty)}", "function call"),
         ("SUM(qty)", "SUM(qty ORDER BY order_id DESC)", "function call"),
@@ -1212,6 +1760,16 @@ def test_postgres_parameters_are_declared_in_their_order(tmp_path: Path) -> None
     swapped = sql.replace("$1", "$3").replace("$2", "$1").replace("$3", "$2")
     space.input_error(swapped, "usage", "$1, $2", *types)
     space.input_error(sql, "usage", "$1, $2", "--parameter-types", "int8,int8,int8")
+    # The compiler takes no more than 64.
+    tests = [f"qty = ${number}" for number in range(1, 66)]
+    for count in (64, 65):
+        many = "SELECT order_id FROM app.lines WHERE " + " OR ".join(tests[:count])
+        given = ("--parameter-types", ",".join(["int8"] * count))
+        if count == 64:
+            space.converts(many, "order_id", options=given)
+            space.program()
+        else:
+            space.input_error(many, "usage", "at most 64", *given)
     space.contract["sources"][0]["fields"][2]["name"] = "arg1"
     space.input_error(sql, "usage", "arg1 for $1", *types)
     space.contract = example("postgres")
@@ -1296,6 +1854,56 @@ def test_a_mysql_query_that_pietto_wrote_reads_as_without_its_hint(
     space.converts(
         "SELECT delta_cents /* a note */ FROM app.entries -- b", "delta_cents"
     )
+
+
+@pytest.mark.parametrize(
+    ("dialect", "table", "column", "nulls"),
+    [
+        ("postgres", "app.lines", "qty", "first"),
+        ("duckdb", "visits", "wait_minutes", "last"),
+    ],
+)
+def test_the_outline_places_null_where_the_dialect_does(
+    tmp_path: Path, dialect: str, table: str, column: str, nulls: str
+) -> None:
+    sql = f"SELECT {column} FROM {table} ORDER BY {column} DESC"
+    review = Space(tmp_path, dialect).converts(sql, column)
+    [key] = review["outline"]["blocks"][0]["order_by"]
+    assert (key["nulls"], key["nulls_explicit"]) == (nulls, False)
+
+
+@pytest.mark.parametrize(
+    ("dialect", "table", "column"),
+    [
+        ("postgres", "app.lines", "qty"),
+        ("mysql", "app.entries", "seq"),
+        ("duckdb", "visits", "wait_minutes"),
+        ("sqlite", "events", "id"),
+    ],
+)
+def test_the_outline_tells_a_cte_from_a_table(
+    tmp_path: Path, dialect: str, table: str, column: str
+) -> None:
+    space = Space(tmp_path, dialect)
+    block = f"SELECT {column} FROM {table}"
+    # Only MySQL tells the letters of the two names apart.
+    name = "picked" if dialect == "mysql" else "Picked"
+    sql = (
+        f"WITH {name} AS ({block}) SELECT p.{column} FROM picked AS p "
+        f"JOIN {table} AS t ON t.{column} = p.{column}"
+    )
+    source = ("source", table, None)
+    for text, inputs in (
+        (sql, [[source], [("cte", "picked", "picked"), source]]),
+        (f"WITH a AS (WITH b AS ({block}) SELECT * FROM b) SELECT * FROM a", None),
+    ):
+        outline = space.converts(text, column)["outline"]
+        found = outline and [
+            [(read["kind"], read["name"], read["cte"]) for read in part["inputs"]]
+            for part in outline["blocks"]
+        ]
+        assert found == inputs, text
+        space.program()
 
 
 def test_duckdb_counts_keep_nullable_keys_and_an_explicit_order(tmp_path: Path) -> None:
@@ -1508,6 +2116,38 @@ def test_a_scan_lists_every_sql_file_and_shows_no_sql(tmp_path: Path) -> None:
         run = cli.run("import", "scan", tmp_path / refused)
         assert (run.code, run.out) == (2, b"")
         assert run.err.startswith(b"pietto import scan: error: input_path: ")
+
+
+def test_a_scan_refuses_a_comment_that_duckdb_ends_at_a_carriage_return(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "report.sql"
+    for ending, dialect, status, queries, places in [
+        ("\r", "duckdb", "sql_conditional_comment", None, [("PIE-M1002", 1, 11)]),
+        ("\r\n", "duckdb", "sql_multiple", 2, []),
+        ("\r", "postgres", "sql_multiple", 2, []),
+    ]:
+        path.write_bytes(f"SELECT 1; -- note{ending}SELECT 2".encode())
+        run = cli.run(
+            *("import", "scan", path, "--dialect", dialect, "--format", "json")
+        )
+        [file] = run.json["files"]
+        assert (file["status"], file["queries"]) == (status, queries)
+        found = run.json["diagnostics"]
+        assert [(d["code"], d["line"], d["column"]) for d in found] == places
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux enforces RLIMIT_AS")
+def test_a_scan_ends_with_its_answer_in_a_limited_address_space(tmp_path: Path) -> None:
+    """The parser asks for a stack of 32 MiB, and the limit counts it whole. A stack that
+    takes nearly all the room leaves its thread no heap, and the process ends."""
+    (tmp_path / "long.sql").write_text(f"SELECT qty{' + 1' * 1015} FROM app.lines")
+    scan = ("import", "scan", tmp_path, "--dialect", "postgres")
+    done = subprocess.run(
+        [sys.executable, "-c", cli.in_room(40), *scan], capture_output=True
+    )
+    assert (done.returncode, done.stderr) == (0, b"")
+    assert done.stdout.startswith(b"long.sql: ")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux takes any bytes as a name")
@@ -2585,6 +3225,26 @@ def test_a_limit_over_a_primary_key_names_both_ways_to_it(tmp_path: Path):
     assert run.code == 0, run.text
 
 
+def test_a_proposed_key_has_no_field_that_can_be_none(tmp_path: Path) -> None:
+    """The rows without a day tie in a key with the day."""
+    space = Space(tmp_path, "sqlite")
+    fields = space.contract["sources"][0]["fields"]
+    fields.append(json.loads(json.dumps(fields[1])))
+    fields[2].update(ordinal=2, name="noted_at", column="noted_at")
+    fields[1]["representation"]["nullable"] = True
+    sql = "SELECT noted_at FROM events ORDER BY occurred_at, id LIMIT 3"
+    run = space.run(sql, "--draft", "--format", "json")
+    [found] = run.json["diagnostics"]
+    assert found["code"] == "PIE-S2389"
+    assert "knows no unique key over id of events:" in found["suggestion"]
+    module = space.output / "main.pietto"
+    text = module.read_text("utf-8")
+    key = "imported_key = unique(id)\n"
+    assert f"    # {key}" in text
+    module.write_text(text.replace(f"# {key}", key), "utf-8")
+    assert cli.run("check", "--project", space.output).code == 0
+
+
 def test_a_key_that_the_schema_does_not_have_is_named_so(tmp_path: Path):
     """With --from the hint names neither --from again nor a comment that no draft has."""
     for sql, key in (
@@ -2672,6 +3332,35 @@ def test_a_statement_too_deep_for_the_compiler_is_no_fault_of_the_contract(
     assert "# pietto import: unconverted 1:1 query PIE-S2006\n" in module
 
 
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "duckdb"])
+def test_a_sum_and_its_count_are_refused_once(tmp_path: Path, dialect: str) -> None:
+    """The module counts the values of a sum that can be NULL, and the SQL has no such count."""
+    sql = "select sum(round(o_totalprice, 1)) as s from @orders"
+    run = convert_tpch(tmp_path, dialect, sql, "--draft")
+    [found] = run.json["diagnostics"]
+    assert (found["code"], found["construct"]) == ("PIE-S2315", "function call")
+    assert "Aggregate function sum takes" in found["message"]
+    module = (tmp_path / "converted" / "main.pietto").read_text("utf-8")
+    assert module.count("# pietto import: unconverted 1:8 function call PIE-S2315") == 1
+    two = sql.replace(" from", ", sum(round(o_totalprice, 0)) as t from")
+    found = convert_tpch(tmp_path, dialect, two).json["diagnostics"]
+    assert [(d["code"], d["column"]) for d in found] == [
+        ("PIE-S2315", 8),
+        ("PIE-S2315", two.index("sum(round(o_totalprice, 0") + 1),
+    ]
+
+
+def test_a_refused_total_is_refused_without_its_round(tmp_path: Path) -> None:
+    """The module rounds the total of a quotient to MySQL's places, and the SQL has no `round`."""
+    sql = "select sum(o_totalprice / 2) as s from @orders"
+    [found] = convert_tpch(tmp_path, "mysql", sql).json["diagnostics"]
+    assert (found["code"], found["construct"]) == ("PIE-S2315", "function call")
+    own = "select round(sum(o_totalprice / 2), 2) as s, abs(sum(o_custkey)) as t from @orders"
+    [found] = convert_tpch(tmp_path, "mysql", own).json["diagnostics"]
+    place = ("PIE-S2315", own.index("sum(o_total") + 1)
+    assert (found["code"], found["column"]) == place
+
+
 def test_equal_refusals_are_printed_once(tmp_path: Path):
     one = "select o_custkey as k, o_clerk as c from @orders"
     run = convert_tpch(tmp_path, "postgres", " union all ".join([one] * 40))
@@ -2753,6 +3442,13 @@ def test_equal_refusals_are_printed_once(tmp_path: Path):
             "select o_custkey from @orders o where exists (select o.o_orderkey as "
             "o_custkey from @customer where c_custkey = o.o_custkey)",
             {"base_table": "tpch.orders"},
+        ),
+        # Over a view that computes the key, HAVING would compare the constant.
+        (
+            "mysql",
+            "select 'o_custkey', count(*) as n from @orders group by o_custkey "
+            "having o_custkey > 1",
+            {"base_table": "tpch.orders", "output_label": "column_1"},
         ),
         # The connection's collation can hold the two keys equal.
         (
@@ -3065,6 +3761,13 @@ def written(tmp_path: Path, dialect: str, sql: str, **options) -> str:
             "select cast(o_custkey as bigint) as k, count(*) as n from @orders group by 1",
             "    let k = o_custkey\n    group by k\n    select:\n        k\n",
         ),
+        # M14: each part of a day has its own function.
+        (
+            "postgres",
+            "select extract(year from o_orderdate) as y, extract(month from o_orderdate) as m, "
+            "extract(day from o_orderdate) as d from @orders",
+            "        y = year(o_orderdate)\n        m = month(o_orderdate)\n        d = day(o_orderdate)\n",
+        ),
         # A label that is also a field of an input: the order reads the output's own value.
         (
             "postgres",
@@ -3226,6 +3929,19 @@ def test_each_rule_writes_its_form(tmp_path: Path, dialect: str, sql: str, line:
             "sql_construct_not_admitted",
             "scalar subquery in an EXISTS",
         ),
+        # MySQL makes a text of it, and rounds the text of a time where it reads its year.
+        (
+            "mysql",
+            "select nullif(l_shipdate, l_commitdate) as d from @lineitem",
+            "sql_construct_not_admitted",
+            "function call",
+        ),
+        (
+            "mysql",
+            "select p_size from @part where p_size > 1 and p_name regexp '^a'",
+            "sql_construct_not_admitted",
+            "REGEXP",
+        ),
         # To MySQL these are one key.
         (
             "mysql",
@@ -3293,7 +4009,10 @@ def premises(tmp_path: Path) -> set[tuple[str, str]]:
     }
 
 
-ZERO_DUCKDB = ("zero_divisor", "DuckDB gives an infinity or NULL, Pietto's SQL fails")
+ZERO_DUCKDB = (
+    "zero_divisor",
+    "DuckDB gives an infinity or NaN for / and fails for //, Pietto's SQL fails",
+)
 ZERO_SQLITE = ("zero_divisor", "SQLite gives NULL, Pietto's SQL fails")
 BINARY64 = (
     "binary64_arithmetic",
@@ -3322,12 +4041,6 @@ BINARY64 = (
             "select 1 / 3 as x, p_size // 2 as h from @part",
             "        x = Float(1) / 3\n        h = p_size / 2\n",
             ZERO_DUCKDB,
-        ),
-        (
-            "sqlite",
-            "select p_size / p_partkey as h from @part",
-            "        h = p_size / p_partkey\n",
-            ZERO_SQLITE,
         ),
         (
             "sqlite",
@@ -3499,7 +4212,7 @@ BINARY64 = (
                 dialect,
                 "select -P_SIZE as P_Size from @part order by p_size",
                 "        P_Size = -p_size\n    order by P_Size\n",
-                None,
+                ("number_range", "signed 64 bits") if dialect == "sqlite" else None,
             )
             for dialect in ("mysql", "duckdb", "sqlite")
         ),
@@ -3511,6 +4224,339 @@ def test_a_dialect_has_forms_of_its_own(
     assert line in written(tmp_path, dialect, sql)
     found = {p for p in premises(tmp_path) if p[0] not in ("null_order", "total_range")}
     assert premise in found if premise else not found
+
+
+def test_a_sqlite_time_that_is_kept_as_an_integer_is_no_output(tmp_path: Path) -> None:
+    space = Space(tmp_path, "sqlite")
+    space.contract["sources"][0]["fields"][1]["representation"] = {
+        "storage": {"kind": "sqlite_instant_integer_us"},
+        "domain": {"kind": "instant"},
+        "nullable": False,
+    }
+    found = space.refusal("SELECT id, occurred_at FROM events")
+    assert (found["code"], found["column"]) == ("PIE-M1004", 12)
+    assert found["detail"] == "sql_type_unrepresentable"
+    sql = "SELECT id FROM events ORDER BY occurred_at DESC"
+    space.converts(sql, "id")
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE events (id INTEGER, occurred_at INTEGER)")
+        rows = [(1, 1706743800000000), (2, 1706743900000000), (3, -5)]
+        db.executemany("INSERT INTO events VALUES (?, ?)", rows)
+        assert db.execute("SELECT id, occurred_at FROM events").fetchall() == rows
+        converted = space.bytes("generated.sql").decode()
+        assert db.execute(converted).fetchall() == db.execute(sql).fetchall()
+
+
+def test_sqlite_can_sort_a_union_by_another_output_than_the_first_querys(
+    tmp_path: Path,
+) -> None:
+    space = Space(tmp_path, "sqlite")
+    # Two tables of the first query have an `id`, so SQLite takes that of the second query.
+    sql = (
+        "SELECT a.id, 10 * b.id AS n FROM events AS a JOIN events AS b ON a.id = b.id "
+        "UNION ALL SELECT 4 - id, id FROM events ORDER BY id"
+    )
+    found = space.refusal(sql)
+    assert (found["code"], found["construct"]) == ("PIE-M1002", "ORDER BY item")
+    assert found["column"] == sql.rindex("id") + 1
+    labelled = sql.replace("a.id,", "a.id AS id,")
+    space.converts(labelled, "id", "n")
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE events (id INTEGER, occurred_at TEXT)")
+        db.execute("INSERT INTO events VALUES (1, ''), (2, ''), (3, '')")
+        assert [n for _, n in db.execute(sql)] == [1, 2, 3, 10, 20, 30]
+        for text in (labelled, space.bytes("generated.sql").decode()):
+            assert [key for key, _ in db.execute(text)] == [1, 1, 2, 2, 3, 3]
+
+
+def test_sqlite_reads_a_cte_in_its_own_query_and_in_those_before_it(
+    tmp_path: Path,
+) -> None:
+    space = Space(tmp_path, "sqlite")
+    add_source(space.contract, "archive", 1)
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        for table, keys in (("events", (1, 2, 3)), ("archive", (1, 7))):
+            db.execute(f"CREATE TABLE {table} (id INTEGER, occurred_at TEXT)")
+            rows = [(key,) for key in keys]
+            db.executemany(f"INSERT INTO {table} VALUES (?, '')", rows)
+        for sql, original, meant in (
+            (
+                "WITH events AS (SELECT id FROM archive UNION SELECT id FROM events) "
+                "SELECT id FROM events ORDER BY id",
+                [1, 7],
+                [1, 2, 3, 7],
+            ),
+            (
+                "WITH a AS (SELECT id FROM events), events AS (SELECT id FROM archive) "
+                "SELECT a.id FROM a JOIN events AS e ON e.id = a.id ORDER BY a.id",
+                [1, 7],
+                [1],
+            ),
+        ):
+            found = space.refusal(sql)
+            assert (found["code"], found["construct"]) == ("PIE-M1002", "table")
+            assert found["column"] == sql.index("events)") + 1
+            assert "main." in found["suggestion"]
+            assert [key for (key,) in db.execute(sql)] == original
+            table = sql.replace("FROM events)", "FROM main.events)")
+            space.converts(table, "id")
+            for text in (table, space.bytes("generated.sql").decode()):
+                assert [key for (key,) in db.execute(text)] == meant
+            space.program()
+
+
+def test_duckdb_groups_by_each_spelling_of_a_key(tmp_path: Path) -> None:
+    duckdb = pytest.importorskip("duckdb", reason="it runs both queries")
+    space = Space(tmp_path, "duckdb")
+    source = space.contract["sources"][0]
+    del source["fields"][1:]
+    add_decimal(space.contract, "amount", 12, 2)
+    table, key = source["relation"]["name"], source["fields"][0]["column"]
+    sql = (
+        f"SELECT {key} AS k, count(*) AS n FROM {table} AS v "
+        f"GROUP BY GROUPING SETS (({key}), (v.{key}, amount))"
+    )
+    found = space.refusal(sql)
+    assert found["construct"] == "ambiguous subtotal key"
+    assert found["column"] == sql.index(f"v.{key}") + 1
+    alike = sql.replace(f"v.{key}", key)
+    space.converts(alike, "k", "n")
+    with contextlib.closing(duckdb.connect()) as db:
+        db.execute(f"CREATE TABLE {table} ({key} BIGINT, amount DECIMAL(12, 2))")
+        layout = f"SELECT {key} AS c0, amount AS c1 FROM {table}"
+        db.execute(f"CREATE TEMP VIEW pietto_arrow_0 AS {layout}")
+        db.execute(f"INSERT INTO {table} VALUES (4, 1), (4, 2)")
+        generated = space.bytes("generated.sql").decode()
+        rows = [(4, 1), (4, 1), (4, 2)]
+        apart = [(4, 1), (4, 1), (None, 2)]
+        for text, expected in ((sql, apart), (alike, rows), (generated, rows)):
+            assert sorted(db.execute(text).fetchall(), key=str) == expected
+
+
+def test_a_total_of_duckdb_leaves_no_place_for_a_finer_value(tmp_path: Path) -> None:
+    duckdb = pytest.importorskip("duckdb", reason="it runs both queries")
+    space = Space(tmp_path, "duckdb")
+    source = space.contract["sources"][0]
+    del source["fields"][1:]
+    add_decimal(space.contract, "amount", 12, 2)
+    table = source["relation"]["name"]
+    with contextlib.closing(duckdb.connect()) as db:
+        db.execute(f"CREATE TABLE {table} (k BIGINT, amount DECIMAL(12, 2))")
+        layout = f"SELECT k AS c0, amount AS c1 FROM {table}"
+        db.execute(f"CREATE TEMP VIEW pietto_arrow_0 AS {layout}")
+        # A total that no row reads gives the type too.
+        for values in ("sum(amount), 0.125", "0.125, sum(amount)"):
+            sql = f"SELECT coalesce({values}) AS v FROM {table}"
+            found = space.refusal(sql)
+            assert (found["code"], found["column"]) == ("PIE-M1002", 8)
+            assert "CAST(SUM(amount) AS DECIMAL(18, 2))" in found["suggestion"]
+            cast = sql.replace("sum(amount)", "CAST(SUM(amount) AS DECIMAL(18, 2))")
+            space.converts(cast, "v")
+            converted = space.bytes("generated.sql").decode()
+            for text, value in ((sql, "0.13"), (cast, "0.125"), (converted, "0.125")):
+                assert db.execute(text).fetchall() == [(Decimal(value),)]
+            space.program()
+
+
+@pytest.mark.parametrize("dialect", BARE)
+def test_a_label_has_the_letters_that_the_engine_shows(
+    tmp_path: Path, dialect: str
+) -> None:
+    """The statement shows the letters of the table, and SQLite those of a query within."""
+    space = Space(tmp_path, dialect)
+    table = space.contract["sources"][0]["relation"]["name"]
+    column = space.contract["sources"][0]["fields"][0]["column"]
+    upper = column.upper()
+    if dialect == "duckdb":
+        duckdb = pytest.importorskip("duckdb", reason="it runs both queries")
+        connection = duckdb.connect()
+    else:
+        connection = sqlite3.connect(":memory:")
+    with contextlib.closing(connection) as db:
+        db.execute(f"CREATE TABLE {table} ({column} INTEGER)")
+        if dialect == "duckdb":
+            layout = f"SELECT {column} AS c0 FROM {table}"
+            db.execute(f"CREATE TEMP VIEW pietto_arrow_0 AS {layout}")
+        for sql in (
+            f"SELECT {upper} FROM {table}",
+            f"SELECT q.{column} FROM (SELECT {upper} FROM {table}) AS q",
+            f"WITH q AS (SELECT {upper} FROM {table}) SELECT * FROM q",
+            f"SELECT KEY_ FROM (SELECT {column} AS key_ FROM {table}) AS q",
+        ):
+            label = db.execute(sql).description[0][0]
+            space.converts(sql, label)
+            generated = space.bytes("generated.sql").decode()
+            assert db.execute(generated).description[0][0] == label, sql
+            space.program()
+
+
+@pytest.mark.parametrize("dialect", ("postgres", "mysql", "duckdb", "sqlite"))
+def test_a_byte_order_mark_is_no_part_of_the_sql(tmp_path: Path, dialect: str) -> None:
+    space = Space(tmp_path, dialect)
+    source = space.contract["sources"][0]
+    parts = [source["relation"]["namespace"], source["relation"]["name"]]
+    table = ".".join(parts[dialect in BARE :])
+    column = source["fields"][0]["column"]
+    sql = f"\ufeffSELECT {column} FROM {table}"
+    review = space.converts(sql, column)
+    assert review["source"]["sql_sha256"] == sha256(sql.encode()).hexdigest()
+    assert review["outline"]["blocks"][0]["select"] == [column]
+    [first] = [c for c in review["certificates"] if c["construct"] == "SELECT item"]
+    assert first["sql"]["start"] == [1, 8]
+    space.program()
+    found = space.refusal(sql + f" WHERE {column} % 2 = 1")
+    assert found["construct"] == "operator"
+    assert found["column"] == len(sql) + len(" WHERE ")
+    # One within the text is no such mark.
+    space.refuses(sql.replace("FROM", "\ufeffFROM"), "SQL text", "PIE-M1001")
+    scan = cli.run(
+        *("import", "scan", tmp_path / "report.sql"),
+        *("--dialect", dialect, "--format", "json"),
+    )
+    assert scan.json["files"][0]["status"] == "sql_syntax"
+    (tmp_path / "report.sql").write_bytes(sql.encode())
+    scan = cli.run(
+        *("import", "scan", tmp_path / "report.sql"),
+        *("--dialect", dialect, "--format", "json"),
+    )
+    [file] = scan.json["files"]
+    assert (file["status"], file["queries"]) == ("parsed_unbound", 1)
+    assert file["sha256"] == sha256(sql.encode()).hexdigest()
+
+
+def test_the_importer_takes_no_name_that_the_contract_has(tmp_path: Path) -> None:
+    space = Space(tmp_path, "sqlite")
+    source = space.contract["sources"][0]
+    source["selector"]["name"] = "ImportedRow1"
+    source["fields"][1].update(name="imported_key", column="imported_key")
+    source["fields"][1]["representation"] = source["fields"][0]["representation"]
+    (tmp_path / "schema.sql").write_text(
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, imported_key INTEGER NOT NULL);",
+        "utf-8",
+    )
+    sql = "SELECT imported_key FROM events ORDER BY id LIMIT 3"
+    space.converts(sql, "imported_key", options=("--from", "schema.sql"))
+    module = space.program()
+    assert "    imported_key: Int\n    imported_key_2 = unique(id)\n" in module
+    assert "source ImportedRow1: ImportedRow2 = " in module
+    # A draft proposes such a name as well.
+    run = space.run(sql, "--draft", "--format", "json")
+    assert run.code == 1, run.text
+    key = "imported_key_2 = unique(id)\n"
+    assert f"    # {key}" in space.bytes("main.pietto").decode()
+
+
+INT64 = ("number_range", "signed 64 bits")
+UNITS = ("number_range", "signed 64 bits in units of the last decimal place")
+PARTS = ("number_range", "a whole part up to 4 * 10^18")
+FINITE = "the finite numbers of binary64"
+NONZERO = "the finite numbers that binary64 does not round to 0"
+
+
+@pytest.mark.parametrize(
+    ("dialect", "value", "rows", "premise"),
+    [
+        *(
+            ("duckdb", value, [(-(2**63), 1.0)], INT64)
+            for value in ("-sum(n)", "abs(sum(n))", "sum(n) // -1")
+        ),
+        *(("sqlite", value, [(-(2**63), 1.0)], INT64) for value in ("-n", "n / -1")),
+        *(
+            ("sqlite", value, [(10**18, 1.0)], UNITS)
+            for value in (
+                "coalesce(n, 0.5)",
+                "nullif(n, 0.5)",
+                "CASE WHEN n > 0 THEN n ELSE 0.5 END",
+                "CASE WHEN max(n) > sum(p) THEN 1 ELSE 0 END",
+                "CASE WHEN n IN (p, 9223372036854775807) THEN 1 ELSE 0 END",
+            )
+        ),
+        *(
+            ("sqlite", value, [(5 * 10**18, 1.0)], PARTS)
+            for value in (
+                "CASE WHEN n > p / 3 THEN 1 ELSE 0 END",
+                "CASE WHEN n > 9 THEN n ELSE p / 3 END",
+                "nullif(p / 3, n)",
+            )
+        ),
+        *(
+            (dialect, value, [(1, 1e308), (2, 1e308)], premise)
+            for dialect in BARE
+            for value, premise in [
+                ("max(f) * max(f)", ("number_range", NONZERO)),
+                ("sum(f)", ("total_range", FINITE)),
+                ("avg(f)", ("total_range", FINITE)),
+            ]
+        ),
+        *(
+            (dialect, value, [(1, 5e-324)], ("number_range", NONZERO))
+            for dialect in BARE
+            for value in ("max(f) * max(f)", "max(f) / 4")
+        ),
+    ],
+)
+def test_a_range_ends_where_the_engine_goes_on_and_pietto_fails(
+    tmp_path: Path,
+    dialect: str,
+    value: str,
+    rows: list[tuple[int, float]],
+    premise: tuple[str, str],
+) -> None:
+    space = Space(tmp_path, dialect)
+    source = space.contract["sources"][0]
+    number = source["fields"][0]["representation"]
+    real = {
+        "storage": {"kind": "arrow_float64" if dialect == "duckdb" else "sqlite_real"},
+        "nullable": False,
+        "domain": {"kind": "finite_float", "format": "binary64"},
+    }
+    digits = {"precision": 12, "scale": 2}
+    amount = {
+        "storage": {"kind": "arrow_decimal128", **digits}
+        if dialect == "duckdb"
+        else {"kind": "sqlite_decimal_real"},
+        "nullable": False,
+        "domain": {"kind": "decimal", **digits},
+    }
+    columns = [("n", number), ("f", real), ("p", amount)]
+    source["fields"] = [
+        {"ordinal": ordinal, "name": name, "column": name, "representation": held}
+        for ordinal, (name, held) in enumerate(columns)
+    ]
+    table = source["relation"]["name"]
+    original = f"SELECT {value} AS v FROM {table}"
+    space.converts(original, "v")
+    assert premise in premises(tmp_path)
+    converted = space.bytes("generated.sql").decode()
+    if dialect == "duckdb":
+        duckdb = pytest.importorskip("duckdb", reason="it runs both queries")
+        connection, failure = duckdb.connect(), duckdb.Error
+    else:
+        connection, failure = sqlite3.connect(":memory:"), sqlite3.Error
+    with contextlib.closing(connection) as db:
+        stored = "DECIMAL(12, 2)" if dialect == "duckdb" else "REAL"
+        db.execute(f"CREATE TABLE {table} (n BIGINT, f DOUBLE, p {stored})")
+        if dialect == "duckdb":
+            layout = f"SELECT n AS c0, f AS c1, p AS c2 FROM {table}"
+            db.execute(f"CREATE TEMP VIEW pietto_arrow_0 AS {layout}")
+        db.execute(f"INSERT INTO {table} VALUES (3, 0.5, 3)")
+        both = (db.execute(text).fetchall() for text in (original, converted))
+        [(left,)], [(right,)] = both
+        assert Decimal(str(left)) == Decimal(str(right))
+        db.execute(f"DELETE FROM {table}")
+        db.executemany(f"INSERT INTO {table} VALUES (?, ?, 3)", rows)
+        [(kept,)] = db.execute(original).fetchall()
+        assert kept is not None
+        with pytest.raises(failure, match="overflow|underflow|Conversion Error"):
+            db.execute(converted).fetchall()
+
+
+def test_sqlite_integer_division_requires_a_nonzero_divisor_and_in_range_result(
+    tmp_path: Path,
+) -> None:
+    sql = "select p_size / p_partkey as h from @part"
+    assert "        h = p_size / p_partkey\n" in written(tmp_path, "sqlite", sql)
+    assert {ZERO_SQLITE, INT64} <= premises(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -3627,20 +4673,22 @@ def test_a_form_that_has_another_value_there_is_refused(
 
 
 @pytest.mark.parametrize(
-    ("dialect", "clause", "named"),
+    ("dialect", "declared", "named"),
     [
-        ("duckdb", "", "(not stated)"),
-        ("duckdb", " COLLATE NOCASE.NOACCENT", "NOCASE.NOACCENT"),
-        ("sqlite", "", "(not stated)"),
-        ("sqlite", " COLLATE NOCASE", "NOCASE"),
+        ("duckdb", "TEXT", "(not stated)"),
+        ("duckdb", "TEXT COLLATE NOCASE.NOACCENT", "NOCASE.NOACCENT"),
+        # DuckDB compares its value, however a constant spells it.
+        ("duckdb", "UUID", "UUID"),
+        ("sqlite", "TEXT", "(not stated)"),
+        ("sqlite", "TEXT COLLATE NOCASE", "NOCASE"),
     ],
 )
 def test_a_comparison_rests_on_the_collation_that_the_schema_declares(
-    tmp_path: Path, dialect: str, clause: str, named: str
+    tmp_path: Path, dialect: str, declared: str, named: str
 ):
     sql = "select p_size from @part where p_brand = 'Brand#12'"
     schema = tpch_schema(dialect, ["part"]).replace("p_brand TEXT", "p_brand text")
-    schema = schema.replace("p_brand text", f"p_brand TEXT{clause}")
+    schema = schema.replace("p_brand text", f"p_brand {declared}")
     (tmp_path / "declared.sql").write_text(schema, encoding="utf-8")
     run = convert_tpch(tmp_path, dialect, sql, "--from", "declared.sql", keys=False)
     assert run.code == 0, run.text
@@ -3912,6 +4960,23 @@ def test_subtotals_keep_their_form(tmp_path: Path, dialect: str, sql: str, line:
             "function call",
             None,
         ),
+        # DuckDB takes the two for two keys, and PostgreSQL two outputs that show one column.
+        (
+            "duckdb",
+            "select p_brand, count(*) as n from @part p "
+            "group by grouping sets ((p_brand), (p.p_brand, p_type))",
+            "PIE-M1002",
+            "ambiguous subtotal key",
+            "repeat the key exactly",
+        ),
+        (
+            "postgres",
+            "select p_brand as a, p_brand as b, count(*) as n from @part "
+            "group by grouping sets ((1), (2, p_type))",
+            "PIE-M1002",
+            "ambiguous subtotal key",
+            "repeat the key exactly",
+        ),
         # In HAVING the server knows no key that is an expression.
         (
             "mysql",
@@ -3946,3 +5011,12 @@ def test_a_review_names_the_rows_that_mysql_computes_wrongly(tmp_path: Path):
     )
     premise = ("rollup_values", "a key and a total in one expression")
     assert premise in premises(tmp_path)
+    count = tmp_path / "count"
+    count.mkdir()
+    written(
+        count,
+        "mysql",
+        "select p_size, count(p_size) over (partition by p_size) as n from @part "
+        "group by p_size with rollup",
+    )
+    assert premises(count) == {("rollup_values", "a count of a key in a window")}

@@ -245,9 +245,14 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
         w.equated = equated_types(w.ast, units);
         w.late = late_arguments(units);
         w.single = single_operands(w.ast, units);
+        w.listed = listed_texts(w.ast, units);
         let windowed = |unit: &Unit| {
             matches!(unit, Unit::Join(join) if join.latest.is_some()) && !w.tested.contains(unit)
         };
+        w.edges = setting::recursive_edges(units);
+        let served = lookups::served_edges(w.request, units);
+        w.edges.retain(|unit| !served.contains(unit));
+        let steps = setting::walk_steps(units);
         loop {
             (w.markers, w.stored, w.apart) = null_extensions(
                 w.ast,
@@ -260,7 +265,7 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
             );
             w.stored
                 .extend(units.iter().filter(|u| has_sets(u)).cloned());
-            w.stored.extend(setting::recursive_edges(units));
+            w.stored.extend(w.edges.union(&steps).cloned());
             let read = |unit: &Unit| {
                 Reading::of(unit, w.apart.contains_key(unit), w.stored.contains(unit))
             };
@@ -309,14 +314,13 @@ fn render_units(w: &mut _Writer<'_>, units: &[Unit]) -> Raises<()> {
     }
     if !cte_units.is_empty() {
         let scope = w.scope()?;
-        let mut picked = partner_groups(w.ast, units);
+        let picked = partner_groups(w.ast, units);
         let recursive = setting::recursive_edges(cte_units);
         let opening = if recursive.is_empty() {
             "WITH "
         } else {
             "WITH RECURSIVE "
         };
-        picked.extend(recursive);
         w.syntax(opening, "with", &scope)?;
         for (index, unit) in cte_units.iter().enumerate() {
             let reference = unit_subject(unit)?;

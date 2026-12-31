@@ -554,6 +554,24 @@ def test_a_value_that_fails_in_a_row_left_out_fails_no_list(tmp_path, body) -> N
     assert _result(query, parents, children, resources=resources).num_rows == 15
 
 
+def test_the_total_of_a_list_is_tested_only_after_the_tests_before_it(tmp_path) -> None:
+    body = LISTED.format(fields="n", order="cid") + (
+        "query result:\n    from listed\n"
+        "    where k == 1 and sum(x.n for x in listed.xs) > 3\n    select id\n"
+    )
+    query = _query(tmp_path / "p", body)
+    assert " THEN (CAST(coalesce(list_sum(" in json.loads(query.emission or "")["sql"]
+    parents = [{"id": i, "k": i % 3 or None, "u": _uuid(i)} for i in range(9)]
+    # The total of the lists of 2 leaves the range of an Int.
+    children = [{"cid": i, "pid": i % 3, "n": 2 ** (31 * (i % 3))} for i in range(12)]
+    kept = _result(query, parents, children).column("id").to_pylist()
+    assert sorted(kept) == [1, 4, 7]
+    children += [{"cid": i, "pid": 1, "n": 2**62} for i in (12, 13)]
+    with pytest.raises(execution.AttemptFailed) as failed:
+        _result(query, parents, children)
+    assert failed.value.code == "PIE-R3003"
+
+
 @pytest.mark.parametrize("limit", ("most", "2"), ids=("parameter", "literal"))
 def test_a_limit_bounds_the_lists_that_memory_bytes_must_hold(tmp_path, limit) -> None:
     body = LISTED.format(fields="cid, t", order=f"cid\n        limit {limit}")
@@ -713,6 +731,37 @@ def test_unnest_reads_each_row_of_a_list(tmp_path, join: str, expected) -> None:
     )
     rows = _result(_query(tmp_path / "p", body), PARENTS[:1] + PARENTS[2:]).to_pylist()
     assert [tuple(row.values()) for row in rows] == expected
+
+
+@pytest.mark.parametrize(
+    ("read", "found"),
+    (
+        (
+            "let o = unnest(listed.xs)\n    inner join o on o.b and 100 / o.n > 8\n"
+            "    select n = o.cid",
+            1,
+        ),
+        (
+            "let o = unnest(listed.xs)\n    left join o on o.b and 100 / o.n > 8\n"
+            "    select n = o.cid",
+            1,
+        ),
+        ("select n = any(o.b and 100 / o.n > 8 for o in listed.xs)", True),
+        ("select n = sum(1 for o in listed.xs if o.b and 100 / o.n > 8)", 1),
+    ),
+)
+def test_a_none_in_a_test_of_a_list_leaves_its_row_out_of_a_later_test(
+    tmp_path, read: str, found: object
+) -> None:
+    body = LISTED.format(fields="cid, n, b", order="cid")
+    body += f"query result:\n    from listed\n    {read}\n"
+    query = _query(tmp_path / "p", body)
+    children = [_child(2, 10, n=0), _child(3, 10, n=0, b=False)]
+    good = [_child(1, 10, n=5, b=True), *children]
+    assert _result(query, PARENTS[:1], good).to_pylist() == [{"n": found}]
+    with pytest.raises(execution.AttemptFailed) as failed:
+        _result(query, PARENTS[:1], [_child(1, 10, n=0, b=True), *children])
+    assert failed.value.failure.code == "PIE-R3003"
 
 
 @pytest.mark.parametrize(
@@ -902,7 +951,7 @@ def test_the_other_targets_name_the_flat_way(tmp_path, dialect: str) -> None:
     document = contract(*entries)
     document["target"] = {
         "family": dialect,
-        "release": {"mysql": "8.4.13", "sqlite": "3.53.1"}[dialect],
+        "release": {"mysql": "8.4.13", "sqlite": "3.53.2"}[dialect],
     }
     body = LISTED.format(fields="n", order="cid").replace(
         "query listed", "query result"

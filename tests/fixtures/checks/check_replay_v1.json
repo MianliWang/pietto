@@ -54,7 +54,16 @@
       {"module": "main.pietto", "name": "boxed_timestamp.value.domain", "sql_sha256": "70c9c8440f123398e4827d4e69a15b2e51d04b21d9fe32a540cb9b81ff3eac32", "count": 4, "rows_sql_sha256": "89a803de35fc63f9f157f88512339cf7ebdc9456a70d2e19efaebe9608217624", "rows": [[2, "9999-12-31 23:59:59.5"], [3, "0999-12-31 23:59:59.999999"], [4, "infinity"], [5, "-infinity"]]},
       {"module": "main.pietto", "name": "boxed_decimal.value.domain", "sql_sha256": "be3261ff1a5042ff2b195fe297bf648deabb981360c63d555f46b20e5b24a19e", "count": 7, "rows_sql_sha256": "354cc8d776205eaba39ae6d0ec90232ace51005f1ee77d5ce72ff72119c2615c", "rows": [[3, "10000"], [4, "-10000"], [5, "1.005"], [6, "9999.991"], [7, "NaN"], [8, "Infinity"], [9, "-Infinity"]]}
     ],
-    "keys": {"module": "main.pietto", "name": "rated", "sql_sha256": "d56c5be42b87b0dc87d24f43b12ca1db9279463cfcb6096dbed4e807b1dc6636", "count": 2, "rows_sql_sha256": "7c88095b4d6a3e95fa96772926d634ea8fd09cf227ac091c09c181f80e39ff6f", "rows": [["25000000000.00"], ["9999999999.99"]]}
+    "keys": {"module": "main.pietto", "name": "rated", "sql_sha256": "d56c5be42b87b0dc87d24f43b12ca1db9279463cfcb6096dbed4e807b1dc6636", "count": 2, "rows_sql_sha256": "7c88095b4d6a3e95fa96772926d634ea8fd09cf227ac091c09c181f80e39ff6f", "rows": [["25000000000.00"], ["9999999999.99"]]},
+    "chars": {
+      "image": "postgres@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774",
+      "version": "PostgreSQL 18.7 (Debian 18.7-1.pgdg12+5) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit",
+      "rules": [
+        {"module": "main.pietto", "name": "labels.label_key", "sql_sha256": "f93852a68900fa709e68905e244251a57dd37fb32540b7a65fa0421a25c929a0", "count": 1, "rows_sql_sha256": "78c98a8d725c1bce029c94ddabac4e8104fe272a85578f25610776dc7b35621a", "rows": [["ab", 2]]},
+        {"module": "main.pietto", "name": "printed", "sql_sha256": "bec09c0cc213af462b43e4128a1e1dd46aaeda34861ea617c2c2e063bc6f35d6", "count": 3, "rows_sql_sha256": "e2048558fc25dbae78e71bb43b209cb13e10fd51b5f6effbd2a57fa1bc0a1068", "rows": [[""], ["ef"], ["x"]]},
+        {"module": "main.pietto", "name": "labelled", "sql_sha256": "44f73bde72cd32e6edd8c12ef9a9de70b66414693a619a30267339947ca5a561", "count": 3, "rows_sql_sha256": "f6bee72c75c3ce26f401996afa0e48ff7cd756fe3a23a1f3b67795e63511a193", "rows": [[" "], ["ab "], ["ef "]]}
+      ]
+    }
   },
   "mysql": {
     "image": "container-registry.oracle.com/mysql/community-server@sha256:7dcc4add9183664de3a214daf85a50c3ba6cccfd7534f700b6561bf5b41885be",
@@ -107,6 +116,15 @@
       {"module": "main.pietto", "name": "boxed_date.value.domain", "sql_sha256": "ac31519755c7a1711d1f4e093f1408c77802e22a8c8b77a986876653984a58ac", "count": 7, "rows_sql_sha256": "daa8bd6a583b84c9aa064b528ffce066873bf7ff4291f5bb524f643ca1ca87c8", "rows": [[3, "0999-12-31"], [4, "0000-00-00"], [5, "2024-00-01"], [6, "2024-01-00"], [7, "2024-00-00"], [8, "2023-02-29"], [9, "2024-04-31"]]},
       {"module": "main.pietto", "name": "boxed_timestamp.value.domain", "sql_sha256": "aa0fe62182614ffeb8edcbc1f217d49c679b3f2f1d40ab7a97eae8ff486390ae", "count": 6, "rows_sql_sha256": "3f521014345f9cb008e201fb41e3b8019ead82f3453febc4037f3262cdc5b4ee", "rows": [[2, "9999-12-31 23:59:59.500000"], [3, "0999-12-31 23:59:59.999999"], [4, "0000-00-00 00:00:00.000000"], [5, "2024-00-01 01:00:00.000000"], [6, "2024-01-00 01:00:00.000000"], [7, "2023-02-29 23:59:59.999999"]]}
     ],
-    "keys": {"module": "main.pietto", "name": "rated", "sql_sha256": "ff27593590a7657ea0e5a4a3649ecd13992a798926ff99c1035cb186e9795ee4", "count": 2, "rows_sql_sha256": "d7fd6fe3b29747af0d0f306a4dd699cd1c88f971f1e386028db04bf8f7eee72a", "rows": [["25000000000.00"], ["9999999999.99"]]}
+    "keys": {"module": "main.pietto", "name": "rated", "sql_sha256": "ff27593590a7657ea0e5a4a3649ecd13992a798926ff99c1035cb186e9795ee4", "count": 2, "rows_sql_sha256": "d7fd6fe3b29747af0d0f306a4dd699cd1c88f971f1e386028db04bf8f7eee72a", "rows": [["25000000000.00"], ["9999999999.99"]]},
+    "chars": {
+      "image": "container-registry.oracle.com/mysql/community-server@sha256:c01dbe11c31f1a0c417eac202afbfba98b2a6fdbfd023eabe4f50c326f1ff55c",
+      "version": "8.4.13",
+      "rules": [
+        {"module": "main.pietto", "name": "labels.label_key", "sql_sha256": "b3485b7bb1682bdb72aa7f723471ed30eae54e4d4c5d0ff02b60b84f816e0a2f", "count": 1, "rows_sql_sha256": "588056d3f00270b77cfbaf96b7ea2e6783ae3d19c7ce8df7f3c7687b8f0ba99a", "rows": [["ab", 2]]},
+        {"module": "main.pietto", "name": "printed", "sql_sha256": "0ff3fd9496f52385acd43f290e0cdf0c1a24acbd1dba707c1bd60d61eca98411", "count": 3, "rows_sql_sha256": "f075053d59841755062e77f54bad844e40ff86061fe6f9c4058960cef5bb9258", "rows": [[""], ["ef"], ["x"]]},
+        {"module": "main.pietto", "name": "labelled", "sql_sha256": "6c247c1cb62a38f660ac5b04c6491006bc2c253b64cb984239119e83025a361e", "count": 3, "rows_sql_sha256": "22c49a860271e370e923aead0a135df7ed70266bfb3f9729878f86e447320ad9", "rows": [[" "], ["ab "], ["ef "]]}
+      ]
+    }
   }
 }

@@ -47,17 +47,8 @@ pub fn project_check_result_to_json_dict(
     semantic_diagnostics: &[Arc<Diagnostic>],
     related_locations: &RelatedLocations,
 ) -> Value {
-    // A check that stops before semantics carries its module facts.
-    let mut related = module_related_locations(
-        &ProjectParseCheckResultOrProjectSemanticResult::ProjectParseCheckResult(Arc::clone(
-            result,
-        )),
-    );
-    for (diagnostic, locations) in related_locations {
-        related.insert(Arc::clone(diagnostic), locations.clone());
-    }
     let inputs = _inputs_to_json_list(result);
-    let diagnostics = _diagnostics_to_json_list(result, semantic_diagnostics, &related);
+    let diagnostics = _diagnostics_to_json_list(result, semantic_diagnostics, related_locations);
     let counters = _check_counters(&inputs, &diagnostics);
     json_object([
         ("schema_version", json_int(_PROJECT_JSON_V2_VERSION)),
@@ -199,12 +190,21 @@ pub fn _input_to_json_dict(project_input: &ProjectInput) -> Value {
     ])
 }
 
-/// py: `_project/json_v2.py:141`
+/// py: `_project/json_v2.py:141`. `related_locations` are those of the semantic pass.
 pub fn _diagnostics_to_json_list(
-    result: &ProjectParseCheckResult,
+    result: &Arc<ProjectParseCheckResult>,
     semantic_diagnostics: &[Arc<Diagnostic>],
     related_locations: &RelatedLocations,
 ) -> Vec<Value> {
+    // A check that stops before semantics carries its module facts.
+    let mut related = module_related_locations(
+        &ProjectParseCheckResultOrProjectSemanticResult::ProjectParseCheckResult(Arc::clone(
+            result,
+        )),
+    );
+    for (diagnostic, locations) in related_locations {
+        related.insert(Arc::clone(diagnostic), locations.clone());
+    }
     result
         .diagnostics
         .iter()
@@ -212,7 +212,7 @@ pub fn _diagnostics_to_json_list(
         .map(|diagnostic| {
             _diagnostic_to_json_dict(
                 diagnostic,
-                (related_locations.get(diagnostic)).unwrap_or(&diagnostic.related),
+                (related.get(diagnostic)).unwrap_or(&diagnostic.related),
             )
         })
         .collect()

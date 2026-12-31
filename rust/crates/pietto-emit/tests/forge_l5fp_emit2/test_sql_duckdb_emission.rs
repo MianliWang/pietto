@@ -727,6 +727,42 @@ fn staged_fences_and_columns_bind_their_bytes() {
     }
 }
 
+/// A value of a row whose test fails is computed where another condition reads it, and an `in` tests
+/// the options before one that can fail first: a mutant that withholds the value, that asks the test
+/// without the `TRY` or that leaves out a row with an earlier option fails `verify_artifact`.
+#[test]
+fn a_held_value_binds_what_a_failing_test_gives() {
+    let mutants: [(&str, &[u8], &[u8]); 3] = [
+        (
+            "100 / g.amount > 5",
+            b" IS TRUE), TRUE)",
+            b" IS TRUE), FALSE)",
+        ),
+        ("100 / g.amount > 5", b"coalesce(TRY(", b"coalesce(("),
+        (
+            "g.amount in (1, 100 / g.amount)",
+            b" THEN TRUE ELSE ",
+            b" THEN FALSE ELSE ",
+        ),
+    ];
+    for (test, old, new) in mutants {
+        let emitted = emit_with_body(
+            "literal_amount",
+            Some(&format!(
+                "    from g\n    inner join orders on orders.id == g.v\n    where {test}\n    \
+                 select id = g.id\n\ntable g:\n    from orders\n    \
+                 select id, amount, v = 100 / (amount + 1)\n"
+            )),
+        );
+        let sql = &emitted.artifact().sql;
+        let mut edited = copy(emitted.artifact());
+        edited.sql = replace_once(sql, old, new);
+        assert_ne!(edited.sql, *sql, "{}", String::from_utf8_lossy(sql));
+        assert!(!emitted.verifies(&edited));
+        emitted.assert_binding_refused(edited);
+    }
+}
+
 /// tests/test_sql_duckdb_emission.py::test_a_forged_artifact_is_refused
 #[test]
 fn test_a_forged_artifact_is_refused() {

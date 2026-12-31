@@ -72,6 +72,30 @@ fn each_form_keeps_its_word() {
     }
 }
 
+/// The count of a value that is never NULL is one of rows behind a JOIN. A window counts the groups,
+/// and a total lacks its keys.
+#[test]
+fn a_window_over_totals_counts_the_key() {
+    for (dialect, total) in [
+        ("postgres", "ROLLUP (x.id)"),
+        ("duckdb", "ROLLUP (x.id)"),
+        ("mysql", "x.id WITH ROLLUP"),
+    ] {
+        for (keys, counted) in [("x.id", "count()"), (total, "count(x.id)")] {
+            let made = query_of(
+                dialect,
+                &format!(
+                    "SELECT count(x.id) AS a, count(x.id) OVER (PARTITION BY max(x.a)) AS n \
+                     FROM @t x JOIN @u y ON y.id = x.id GROUP BY {keys}"
+                ),
+            );
+            let window = format!("        n = {counted} window(partition by ");
+            assert!(made.contains("        a = count()\n"), "{made}");
+            assert!(made.contains(&window), "{dialect} {keys}: {made}");
+        }
+    }
+}
+
 #[test]
 fn a_key_of_several_sets_that_is_an_expression_has_one_name() {
     let sql = "SELECT a + 1 AS k, s, count(*) AS n FROM @t \
@@ -289,6 +313,31 @@ fn mysql_can_read_the_key_of_another_row_beside_a_total() {
     }
     let sql = "SELECT a + count(*) AS v FROM @t GROUP BY ROLLUP (a)";
     assert!(premises("postgres", sql).is_empty());
+    // Or gives NULL for the count of a key in a window that has none.
+    for (item, wrong) in [
+        ("count(a) OVER (PARTITION BY a)", true),
+        ("count(a) OVER (ORDER BY s)", true),
+        ("count(a + 1) OVER (PARTITION BY a)", false),
+        ("count(*) OVER (PARTITION BY a)", false),
+        ("count(a)", false),
+    ] {
+        assert_eq!(stated("mysql", item, " WITH ROLLUP"), wrong, "{item}");
+        assert!(!stated("mysql", item, ""), "{item}");
+    }
+    let sql = "SELECT count(a) OVER (PARTITION BY a) AS v FROM @t GROUP BY ROLLUP (a)";
+    assert!(premises("postgres", sql).is_empty());
+}
+
+/// A flag is 0 or more, so no quotient by one leaves the integers.
+#[test]
+fn a_quotient_by_a_flag_stays_in_its_range() {
+    let ranges = |by: &str| {
+        let sql = format!("SELECT sum(a) // {by} AS x FROM @t GROUP BY ROLLUP (s)");
+        let found = premises("duckdb", &sql);
+        found.iter().filter(|p| p.0 == "number_range").count()
+    };
+    assert_eq!(ranges("GROUPING(s)"), 0);
+    assert_eq!(ranges("(GROUPING(s) - 1)"), 1);
 }
 
 /// The place of NULL: a key that some set lacks is NULL there.
@@ -711,4 +760,65 @@ fn a_window_can_partition_a_total_as_if_its_key_were_present() {
             "{sql}: {found:?}"
         );
     }
+}
+
+/// DuckDB 2.0.1 takes a key in two spellings for two keys, each NULL where the other one groups, and
+/// PostgreSQL 18.7 one that two outputs show.
+#[test]
+fn a_key_of_several_sets_is_written_alike_in_each() {
+    let refused = |dialect: &str, items: &str, first: &str, second: &str| {
+        let sql = format!(
+            "SELECT {items}, count(*) AS n FROM @t t GROUP BY GROUPING SETS (({first}), ({second}, id))"
+        );
+        match refusals(dialect, &sql).as_slice() {
+            [] => false,
+            [("sql_ungrouped", place)] if place == second => true,
+            refused => panic!("{refused:?}: {sql}"),
+        }
+    };
+    for (item, first, second, duckdb) in [
+        ("a AS k", "a", "t.a", true),
+        ("a AS k", "a", "k", true),
+        ("a AS k", "t.a", "1", true),
+        ("a AS k", "k", "1", true),
+        ("a + 1 AS k", "a + 1", "t.a + 1", true),
+        ("a + 1 AS k", "a + 1", "k", true),
+        ("a AS k", "a", "A", false),
+        ("a AS k", "a", "\"a\"", false),
+        ("a AS k", "t.a", "T.a", false),
+        ("a AS k", "k", "k", false),
+        ("a AS k", "1", "1", false),
+        ("a + 1 AS k", "a + 1", "(A) + 1", false),
+    ] {
+        assert_eq!(refused("duckdb", item, first, second), duckdb, "{second}");
+        assert!(!refused("postgres", item, first, second), "{second}");
+    }
+    for (items, first, second, postgres) in [
+        ("a AS k, a AS m", "1", "2", true),
+        ("a AS k, a AS m", "k", "m", true),
+        ("a AS k, a AS m", "t.a", "m", true),
+        ("a + 1 AS k, a + 1 AS m", "a + 1", "2", true),
+        // The key is the first output that shows it.
+        ("a AS k, a AS m", "a", "t.a", false),
+        ("a AS k, a AS m", "t.a", "k", false),
+        ("a AS k, a AS m", "1", "k", false),
+        ("a + 1 AS k, a + 1 AS m", "a + 1", "1", false),
+        // PostgreSQL leaves out a cast that changes nothing, and then the first output is another one.
+        ("CAST(a AS BIGINT) AS k, a AS m", "a", "2", true),
+        ("CAST(a AS BIGINT) AS k, a AS m", "a", "t.a", false),
+        ("a AS k, CAST(a AS BIGINT) AS m", "a", "1", false),
+        ("a AS k, a AS m", "2", "2", false),
+        ("a AS k, a AS m", "a", "a", false),
+        ("a AS k, sum(a) + 1 AS m", "a", "k", false),
+        ("a AS k, coalesce(a, 0) AS m", "a", "1", false),
+    ] {
+        assert_eq!(
+            refused("postgres", items, first, second),
+            postgres,
+            "{items}: {second}"
+        );
+    }
+    let plain = "SELECT a, id, count(*) AS n FROM @t t GROUP BY t.a, GROUPING SETS ((a, id), ())";
+    assert_eq!(refusals("duckdb", plain), [("sql_ungrouped", "a".into())]);
+    assert_eq!(refusals("postgres", plain), []);
 }

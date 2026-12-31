@@ -670,6 +670,37 @@ query parents_alone:
         "big_ones": orders,
         "parents_alone": orders[-1:] + parents,
     }
+    # The list decides how many rows `expanded` has. No other relation of it has such rows.
+    rows = {
+        item["name"]: [
+            (row["role"], row.get("join_kind"), *_leaves([row])) for row in item["rows"]
+        ]
+        for item in document["relations"]
+    }
+    leaves = ["orders.id", "orders.total", "orders.parent_id"]
+    unnested = [("join", "cross", leaf) for leaf in leaves]
+    assert rows == {
+        "with_orders": [],
+        "expanded": unnested,
+        "big_ones": unnested,
+        "parents_alone": [],
+    }
+    (argument,) = {
+        (row["location"]["line"], row["location"]["column"])
+        for item in document["relations"]
+        if item["name"] == "expanded"
+        for row in item["rows"]
+    }
+    line = program.split("\n")[argument[0] - 1]
+    assert line[argument[1] - 1 :] == "with_orders.recent_orders)"
+    readers = json.loads(lineage(project=tmp_path, uses="orders.parent_id"))["readers"]
+    assert [
+        (reader["name"], reader["output"], reader["role"]) for reader in readers
+    ] == [
+        ("with_orders", "recent_orders", "filter"),
+        ("expanded", None, "join"),
+        ("big_ones", None, "join"),
+    ]
     # Its SQL leaves the list out, and so has no use for the key that the list relies on.
     found["parents_alone"] = parents
     for name, premises in found.items():
@@ -789,6 +820,49 @@ def test_uses_reaches_readers_in_every_module(tmp_path: Path) -> None:
         ("region_sales", None, "order"),
         ("big_regions", None, "filter"),
         ("big_regions", None, "filter"),
+    ]
+
+
+def test_the_text_of_a_reader_names_another_module_of_its_place(
+    tmp_path: Path,
+) -> None:
+    """What a member of an imported model reads stands in the model's module."""
+    model = (
+        SOURCES
+        + """
+model orders:
+    total = sum(amount)
+    big = amount > 1000
+
+query own:
+    from orders
+    select total = orders.total
+
+export (model orders, source orders)
+"""
+    )
+    reader = """from "model.pietto" import model orders
+
+query flags:
+    from orders
+    where amount > 1
+    select id, big = orders.big
+"""
+    _project(tmp_path, {"model.pietto": model, "report.pietto": reader})
+    arguments = ("--project", str(tmp_path), "--uses", "orders.amount")
+    code, out, err = _run("explain", "--lineage", *arguments)
+    assert (code, err) == (0, "")
+
+    def place(text: str, line: str) -> str:
+        row = text.split("\n").index(line)
+        return f"{row + 1}:{line.index('amount') + 1}"
+
+    big = place(model, "    big = amount > 1000")
+    assert out.splitlines() == [
+        "uses model.pietto/orders.amount",
+        f"model.pietto query own.total aggregate {place(model, '    total = sum(amount)')}",
+        f"report.pietto query flags filter {place(reader, '    where amount > 1')}",
+        f"report.pietto query flags.big computed model.pietto:{big}",
     ]
 
 
@@ -1587,12 +1661,9 @@ def test_a_recursive_table_walk_reaches_its_anchor_and_steps(
             ]
         else:
             assert not path
-    if mode.startswith("distinct"):
+    if mode.startswith("distinct") or mode.endswith("distances"):
         branches = [row for row in reach["rows"] if row["role"] == "set_branch"]
         assert _leaves(branches) == ["seeds.id", "edges.dst", "edges.src"]
-        if mode.endswith("distances"):
-            pairs = [row for row in reach["rows"] if row["role"] == "distinct"]
-            assert _leaves(pairs) == ["edges.dst", "edges.src"]
     else:
         joins = [row for row in reach["rows"] if row["role"] == "join"]
         assert _leaves(joins) == ["seeds.id", "edges.src", "edges.dst"]
@@ -1677,6 +1748,574 @@ def test_scalar_in_window_qualify_captures_and_table_functions(tmp_path: Path) -
     assert series["outputs"][0]["values"] == []
     code, out, _ = _run("explain", "--lineage", "--project", str(tmp_path))
     assert "  n <- none\n  rows: none\n" in out
+
+
+COMPARED = """shape S:
+    id: Int
+    a: Int
+    x: Int
+    y: Int
+    s_key = unique(id)
+
+source s: S = postgres.table("s")
+
+source t: S = postgres.table("t")
+
+table ranked:
+    from s
+    select a, r = rank() window(partition by y order by x)
+
+table plain:
+    from t
+    select a, r = y
+
+table firsts:
+    from s
+    group by a
+    select f = first(y, order by x, id)
+
+query kept:
+    from s
+    select distinct a, r = rank() window(partition by y order by x)
+
+query kept_firsts:
+    from firsts
+    select distinct f
+
+query kept_plain:
+    from s
+    select distinct a
+
+query both:
+    union distinct ranked, plain
+
+query common:
+    intersect distinct ranked, plain
+
+query rest:
+    except all ranked, plain
+
+query rest_of_plain:
+    except distinct plain, ranked
+
+query every:
+    union all ranked, plain
+
+table plain_f:
+    from t
+    select f = y
+
+query rest_of_firsts:
+    except distinct plain_f, firsts
+
+query count_rest:
+    from rest_of_firsts
+    select n = count()
+
+query count_kept:
+    from kept
+    select n = count()
+
+query count_both:
+    from both
+    select n = count()
+
+query count_every:
+    from every
+    select n = count()
+"""
+
+
+def test_what_orders_a_compared_output_decides_the_rows(tmp_path: Path) -> None:
+    """`distinct` and each set operation but `union all` compare the values of a window and of an
+    ordered aggregate. The fields that order these then decide how many rows there are."""
+    _project(tmp_path, {"main.pietto": COMPARED})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    relations = {item["name"]: item for item in document["relations"]}
+    found = {
+        name: {(row["role"], *_leaves([row])) for row in item["rows"]}
+        for name, item in relations.items()
+    }
+    window = {("window_partition", "s.y"), ("window_order", "s.x")}
+    columns = {("set_branch", leaf) for leaf in ("s.a", "t.a", "t.y")}
+    distinct = {("distinct", leaf) for leaf in ("s.a", "s.y", "s.x")}
+    assert found["kept"] == distinct == found["count_kept"]
+    # `firsts` groups by `a`, and its output has the order of its aggregate.
+    assert found["kept_firsts"] == {
+        ("group", "s.a"),
+        *(("distinct", leaf) for leaf in ("s.y", "s.x", "s.id")),
+    }
+    assert found["kept_plain"] == {("distinct", "s.a")}
+    for name in ("both", "common", "rest", "rest_of_plain", "count_both"):
+        assert found[name] == columns | window, name
+    # What orders the operand's aggregate is no column of it. It decides which rows are equal, as
+    # for `select distinct`.
+    assert found["rest_of_firsts"] == {
+        ("group", "s.a"),
+        *(("set_branch", leaf) for leaf in ("t.y", "s.y")),
+        *(("distinct", leaf) for leaf in ("s.x", "s.id")),
+    }
+    assert found["count_rest"] == found["rest_of_firsts"]
+    # A `union all` keeps every row of its operands, whatever the values are.
+    assert found["every"] == columns == found["count_every"]
+    # The output has these rows as before.
+    for name in ("ranked", "kept", "both", "every"):
+        rows = relations[name]["outputs"][1]["rows"]
+        assert {(row["role"], *_leaves([row])) for row in rows} == window, name
+    readers = json.loads(lineage(project=tmp_path, uses="s.x"))["readers"]
+    names = {reader["name"] for reader in readers if reader["output"] is None}
+    assert names == {
+        *("kept", "kept_firsts", "both", "common", "rest", "rest_of_plain"),
+        *("rest_of_firsts", "count_kept", "count_both", "count_rest"),
+    }
+    premises = {name: _premises(item) for name, item in relations.items()}
+    assert ("main.pietto", "s.x.not_null", ["read"]) in premises["count_kept"]
+    assert ("main.pietto", "s.x.not_null", ["read"]) not in premises["count_every"]
+    # No value of a field that only orders reaches the rows, so OpenLineage has none as DIRECT.
+    code, out, _ = _run(
+        "explain", "--lineage", "--project", str(tmp_path), "--format", "openlineage"
+    )
+    assert code == 0
+    kinds = {
+        (facet["dataset"]["name"].rpartition("/")[2], item["field"]): [
+            kind["type"] for kind in item["transformations"]
+        ]
+        for facet in json.loads(out)
+        for item in facet["facets"]["columnLineage"]["dataset"]
+        if item["name"] == "main.pietto/s"
+    }
+    for name in ("kept_firsts", "rest_of_firsts", "count_rest", "both"):
+        assert kinds[name, "x"] == ["INDIRECT"], name
+    assert kinds["rest_of_firsts", "y"] == ["DIRECT"]
+
+
+def test_a_join_row_of_an_output_names_its_join(tmp_path: Path) -> None:
+    program = (
+        SOURCES
+        + """
+shape Share:
+    id: Int
+    total: Int | None
+
+relationship Same(share: Share, order: Order): share.total == order.amount
+
+check known_buyer:
+    from orders
+    ensure any(OrderCustomer(orders, c) for c in customers)
+
+table sums:
+    from orders
+    let buyer = customers
+    let late = customers
+    inner join buyer on OrderCustomer(orders, buyer)
+    left join late on late.id == buyer.id
+    group by buyer.region
+    select region = buyer.region, sales = sum(orders.amount)
+
+query shares:
+    let east:
+        from orders
+        let buyer = customers
+        let late = customers
+        inner join buyer on OrderCustomer(orders, buyer)
+        left join late on late.id == buyer.id
+        where buyer.region == "east"
+        select sales = sum(orders.amount)
+    from orders
+    select id, total = scalar east.sales
+
+query tested:
+    from orders
+    select:
+        seen = any(s.sales == orders.id for s in sums)
+        same = any(h.total == orders.id for h in handed)
+
+query handed:
+    from shares
+    select total
+
+query rest:
+    except all handed, shares_only
+
+table shares_only:
+    from shares
+    select total
+
+query on_a_field:
+    from orders
+    left join shares on shares.total == orders.amount
+    select orders.id
+
+query on_a_call:
+    from orders
+    left join shares on Same(shares, orders)
+    select orders.id
+
+query calls:
+    from shares
+    left join orders on orders.id == shares.id
+    select same = Same(shares, orders)
+
+table bought:
+    from orders
+    let buyer = customers
+    inner join buyer on OrderCustomer(orders, buyer)
+    select orders.id, orders.amount, buyer_id = buyer.id
+
+query lists:
+    let mine:
+        capture customers
+        from bought
+        where bought.buyer_id == customers.id
+        select id
+        order by bought.amount, id
+    from customers
+    select id, bought_ids = collect mine
+
+query unnested:
+    from lists
+    let item = unnest(lists.bought_ids)
+    cross join item
+    select lists.id
+"""
+    )
+    _project(tmp_path, {"main.pietto": program})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    relations = {item["name"]: item for item in document["relations"]}
+    module = "main.pietto"
+    call = {"module": module, "name": "OrderCustomer"}
+    keeps = {"input": "orders", "checks": [{"module": module, "name": "known_buyer"}]}
+
+    def joins(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+        members = ("join_kind", "relationship", "row_preservation")
+        for row in rows:
+            assert (row["role"] == "join") == all(name in row for name in members), row
+        return [
+            (*_leaves([row]), *(row[name] for name in members))
+            for row in rows
+            if row["role"] == "join"
+        ]
+
+    # Rows of one JOIN and one leaf are one row where they come in at one read.
+    expected = [
+        ("orders.customer_id", "inner", call, keeps),
+        ("customers.id", "inner", call, keeps),
+        ("customers.id", "left", None, None),
+    ]
+    assert joins(relations["sums"]["rows"]) == [*expected, expected[-1]]
+    _, total = relations["shares"]["outputs"]
+    assert joins(total["rows"]) == [*expected, expected[-1]]
+    seen, same = relations["tested"]["outputs"]
+    # What a test reads has the role of the test, and no JOIN of its own.
+    for test in (seen, same):
+        assert test["rows"] and joins(test["rows"]) == []
+    (handed,) = relations["handed"]["outputs"]
+    assert joins(handed["rows"]) == expected
+    assert joins(relations["rest"]["rows"]) == expected * 2
+    # A read of an ON, a call and an `unnest` decide the match of their own JOIN, whatever JOINs
+    # stand behind the output that they read. Each leaf of one read is one row.
+    behind = ("orders.amount", "orders.customer_id", "customers.id", "customers.region")
+    same_order = {"module": module, "name": "Same"}
+    for name, relationship in (("on_a_field", None), ("on_a_call", same_order)):
+        found = joins(relations[name]["rows"])
+        assert sorted(found, key=str) == sorted(
+            ((leaf, "left", relationship, None) for leaf in (*behind, "orders.amount")),
+            key=str,
+        )
+    # What a call reads outside a JOIN keeps the JOIN that it comes from.
+    (same,) = relations["calls"]["outputs"]
+    assert joins(same["rows"]) == expected
+    # `amount` only orders the list.
+    found = joins(relations["unnested"]["rows"])
+    assert {leaf for leaf, *_ in found} == {*behind[:3], "orders.id"}
+    assert {tuple(row) for _, *row in found} == {("cross", None, None)}
+
+
+def test_a_read_that_also_tests_its_leaf_has_one_value(tmp_path: Path) -> None:
+    program = (
+        SOURCES
+        + """
+query flags:
+    from orders
+    let l = orders.amount > 1 or any(o.amount == orders.amount for o in orders)
+    select flag = l
+"""
+    )
+    _project(tmp_path, {"main.pietto": program})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    ((flag,),) = [item["outputs"] for item in document["relations"]]
+    values = [(item["transform"], *_leaves([item])) for item in flag["values"]]
+    assert values == [("computed", "orders.amount")]
+    assert [hop["name"] for hop in flag["values"][0]["hops"]] == ["l"]
+
+
+def test_each_read_of_a_relationship_body_stands_at_the_call_alone(
+    tmp_path: Path,
+) -> None:
+    """The body reads `amount` twice, so the call has it twice. A read of what the call gave is
+    one read, of a `let` as of an output."""
+    program = (
+        SOURCES
+        + """
+relationship Near(order: Order, customer: Customer):
+    order.customer_id == customer.id and order.amount > customer.id and order.amount < 100
+
+query called:
+    from orders
+    let buyer = customers
+    left join buyer on buyer.id == orders.customer_id
+    let near = Near(orders, buyer)
+    where near or Near(orders, buyer)
+    select here = Near(orders, buyer), there = near
+    order by there
+
+query sorted:
+    let nearest:
+        from orders
+        let buyer = customers
+        inner join buyer on Near(orders, buyer)
+        select top = max(buyer.id)
+    from orders
+    select id, top = scalar nearest.top
+    order by top
+"""
+    )
+    _project(tmp_path, {"main.pietto": program})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document
+    called, ordered = document["relations"]
+    call = ["orders.customer_id", "customers.id", "orders.amount"]
+    call += ["customers.id", "orders.amount"]
+    here, there = called["outputs"]
+    assert _leaves(here["values"]) == call
+    assert _leaves(there["values"]) == call[:3]
+    rows = {
+        role: _leaves([row for row in called["rows"] if row["role"] == role])
+        for role in ("filter", "order")
+    }
+    assert rows == {"filter": call[:3] + call, "order": call[:3]}
+    _, top = ordered["outputs"]
+    assert _leaves(top["values"]) == ["customers.id"]
+    assert _leaves(top["rows"]) == call
+    # The value of `top` comes over the hop of the read, the rows over a hop without one.
+    found = [
+        (*_leaves([row]), row["hops"][0]["read"] is None) for row in ordered["rows"]
+    ]
+    assert found == [("customers.id", False), *((leaf, True) for leaf in call[:3])]
+
+
+def test_the_members_of_one_table_are_none_of_the_next(tmp_path: Path) -> None:
+    """Each table reads the next one through 50 members, of the 64 that the check accepts. The
+    first of them has its lineage and its SQL, wherever it stands."""
+    members = "".join(f"    m{n} = m{n - 1}\n" for n in range(1, 50))
+    tables = [
+        f'source s{number}: Row = postgres.table("s{number}")\n\n'
+        f"model s{number}:\n    next = {below} on s{number}.id == next.id\n"
+        f"    m0 = next.a\n{members}\n"
+        f"table t{number}:\n    from s{number}\n    select id, a = m49\n"
+        for number, below in enumerate(("t1", "t2", "s2"))
+    ]
+    shape = "shape Row:\n    id: Int\n    a: Int\n    row_key = unique(id)\n"
+    fields = {"id": "Int", "a": "Int"}
+    contract = checked.contract(
+        "postgres",
+        *(checked.source("postgres", "main.pietto", f"s{n}", fields) for n in range(3)),
+    )
+    first = ("--module", "main.pietto", "--kind", "table", "--name", "t0")
+    target = ("--dialect", "postgres", "--emission-contract", "contract.json")
+    for order in (tables, tables[::-1]):
+        root = checked.write(
+            tmp_path, {"main.pietto": "\n".join([shape, *order])}, contract
+        )
+        code, document = _json("--project", str(root))
+        assert code == 0, document
+        found = {item["name"]: item["outputs"][1] for item in document["relations"]}
+        assert {name: _leaves(item["values"]) for name, item in found.items()} == {
+            name: ["s2.a"] for name in ("t0", "t1", "t2")
+        }
+        code, out, _ = _run("emit-sql", "--project", str(root), *first, *target)
+        assert code == 0, out
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_a_named_window_has_the_lineage_of_one_that_stands_at_its_calls(
+    tmp_path: Path, project: bool
+) -> None:
+    """Two calls use the window. Each name in it is one read, also a member and a field over a
+    path."""
+    model = """
+model orders:
+    buyer = customers on buyer.id == customer_id
+    total = sum(amount)
+    size = amount * 2
+
+"""
+    groups = "partition by total % 2 order by total desc, customer_id"
+    rows = "partition by orders.buyer.region order by size desc, id"
+    text = """query by_group:
+    from orders
+{groups_let}    group by customer_id
+    select customer_id, r = rank() {groups}, n = row_number() {groups}
+
+query by_row:
+    from orders
+{rows_let}    select id, r = rank() {rows}, n = row_number() {rows}
+"""
+    texts = {
+        "named": text.format(
+            groups_let=f"    let g = window({groups})\n",
+            groups="window g",
+            rows_let=f"    let w = window({rows})\n",
+            rows="window w",
+        ),
+        "written": text.format(
+            groups_let="",
+            groups=f"window({groups})",
+            rows_let="",
+            rows=f"window({rows})",
+        ),
+    }
+    found = {}
+    for name, queries in texts.items():
+        root = tmp_path / name
+        root.mkdir()
+        _project(root, {"main.pietto": SOURCES + model + queries})
+        place = ("--project", str(root)) if project else (str(root / "main.pietto"),)
+        code, document = _json(*place)
+        assert code == 0, document["cli_errors"]
+        found[name] = document["relations"]
+
+    def meaning(relation: dict[str, Any]) -> list[Any]:
+        entries = [relation["rows"]]
+        for output in relation["outputs"]:
+            entries += [output["values"], output["rows"]]
+        return [
+            [(item.get("role", item.get("transform")), item["leaf"]) for item in entry]
+            for entry in entries
+        ]
+
+    assert [meaning(item) for item in found["named"]] == [
+        meaning(item) for item in found["written"]
+    ]
+    reads = [
+        [
+            read["target"].get("name", read["target"].get("field"))
+            for read in item["reads"]
+        ]
+        for item in found["named"]
+    ]
+    assert reads == [
+        ["total", "total", "customer_id", "customer_id", "customer_id"],
+        ["orders.buyer.region", "size", "id", "id"],
+    ]
+
+
+def test_a_constant_in_a_type_is_no_read(tmp_path: Path) -> None:
+    program = """scale: Int = 2
+
+shape Row:
+    id: Int
+    amount: Decimal(9, 2)
+
+source rows: Row = postgres.table("app.rows")
+
+query above(least: Decimal(9, scale)):
+    from rows
+    where amount > least
+    select id
+
+table fixed:
+    values (x: Decimal(9, scale)):
+        1.5
+
+query local:
+    let given:
+        values (y: Decimal(9, scale)):
+            1.5
+    from given
+    select y
+"""
+    root = str(_project(tmp_path, {"main.pietto": program}))
+    code, document = _json("--project", root)
+    assert code == 0, document["cli_errors"]
+    reads = {
+        item["name"]: [read["target"]["kind"] for read in item["reads"]]
+        for item in document["relations"]
+    }
+    assert reads == {
+        "above": ["source", "parameter", "source"],
+        "fixed": [],
+        "local": ["relation"],
+    }
+    code, document = _json("--project", root, "--uses", "rows.amount")
+    assert [(item["name"], item["role"]) for item in document["readers"]] == [
+        ("above", "filter")
+    ]
+
+
+@pytest.mark.parametrize("kind", ["upstream", "import", "package"])
+def test_a_path_enters_a_table_as_a_join_of_the_query_does(
+    tmp_path: Path, kind: str
+) -> None:
+    """The kind of a hop is seen from the query, also where the model is another module's."""
+    base = (
+        SOURCES
+        + """
+table few:
+    from customers
+    where id < 9
+    select id, region
+
+model orders:
+    buyer = few on buyer.id == customer_id
+    place = buyer.region
+
+export model orders, table few
+"""
+    )
+    query = """
+query q:
+    from orders
+    left join few on few.id == orders.customer_id
+    where orders.buyer.id > 2
+    select a = orders.buyer.region, b = few.region, c = place
+"""
+    if kind == "package":
+        module = "package:example/base/base.pietto"
+        main = f'from "{module}" import model orders, table few\n{query}'
+        _write_package_tree(
+            tmp_path,
+            _TreePackage("deps/base", "base", (("base.pietto", base.encode()),)),
+            _TreePackage(
+                ".", "root", (("main.pietto", main.encode()),), ("deps/base",)
+            ),
+        )
+    elif kind == "import":
+        main = f'from "base.pietto" import model orders, table few\n{query}'
+        _project(tmp_path, {"base.pietto": base, "main.pietto": main})
+    else:
+        _project(tmp_path, {"main.pietto": base + query})
+    code, document = _json("--project", str(tmp_path))
+    assert code == 0, document["cli_errors"]
+    relation = next(item for item in document["relations"] if item["name"] == "q")
+    named = [read["target"].get("name") for read in relation["reads"]]
+    by_path, by_join, by_member = (
+        output["values"][0]["hops"][0]["read"] for output in relation["outputs"]
+    )
+    assert named[by_path] == "orders.buyer.region"
+    assert relation["reads"][by_join]["target"]["output"] == "region"
+    # The text of a member is in no relation's reads.
+    assert by_member is None
+    entries = [
+        item
+        for output in relation["outputs"]
+        for item in output["values"] + output["rows"]
+    ]
+    hops = [hop for item in entries + relation["rows"] for hop in item["hops"]]
+    assert {(hop["hop"], hop["name"]) for hop in hops} == {(kind, "few")}
 
 
 def test_group_keys_follow_the_input_of_an_imported_model(tmp_path: Path) -> None:

@@ -21,7 +21,7 @@ use pietto_emit::_project::project_sql_emission_ast::{
     Producer, ResourceLimits, RowColumn, SQLSymbol, Scan, Unit,
 };
 use pietto_emit::_project::project_sql_emission_extremes::{
-    misread_distinct, misread_extremes, misread_rows,
+    misread_distinct, misread_extremes, misread_keys, misread_rows,
 };
 use pietto_emit::_project::project_sql_emission_inspection::{
     InspectionColumn, last_columns, unit_columns,
@@ -620,6 +620,23 @@ impl<'a> _Rules<'a> {
                 })
                 .collect();
             groups = reads.iter().map(|read| r#ref(alias, &read.name)).collect();
+            if let OutputUnit::Unit(Unit::Row(body)) = unit
+                && misread_keys(&self.arena, self.family, body)
+            {
+                // MySQL can miss a group among the keys of an index, but no row of such a DISTINCT.
+                let mut names: Vec<&String> = Vec::new();
+                for read in &reads {
+                    if !names.contains(&&read.name) {
+                        names.push(&read.name);
+                    }
+                }
+                let columns = (names.into_iter()).map(|name| (name.clone(), r#ref(alias, name)));
+                let mut select =
+                    Select::new(columns.collect(), Some(relation(&source.relation, alias)));
+                relation_name = format!("{terminal}quotient");
+                select.make_distinct(true, &relation_name);
+                self.select(&relation_name, select)?;
+            }
             keys = std::iter::once(cast_integer(integer(0)))
                 .chain(groups.iter().cloned())
                 .collect();
@@ -650,7 +667,8 @@ impl<'a> _Rules<'a> {
                     names.iter().map(|n| (n.clone(), r#ref(alias, n))).collect(),
                     Some(relation(&source.relation, alias)),
                 );
-                select.make_distinct(misread_distinct(&self.arena, self.family, body));
+                let misread = misread_distinct(&self.arena, self.family, body);
+                select.make_distinct(misread, &relation_name);
                 self.select(&relation_name, select)?;
                 keys = std::iter::once(cast_integer(integer(0)))
                     .chain(Self::reads(alias, &names))
@@ -1054,7 +1072,7 @@ impl<'a> _Rules<'a> {
                     .collect(),
                 Some(relation(relation_name, &candidate)),
             );
-            select.make_distinct(misread);
+            select.make_distinct(misread, &endpoint_relation);
             self.select(&endpoint_relation, select)?;
         }
         let rows = unit == "rows";

@@ -373,7 +373,11 @@ run.
 The local validator chooses its pytest worker count from usable CPUs and memory:
 one GiB per worker after reserving max(1 GiB, total / 5), at most twenty
 (`PYTEST_MAX_RESOURCE_WORKERS`). Hosted runtime jobs stay capped at four
-workers. The usual authoritative entry is
+workers. The example assumes that `.venv` uses a CPython 3.13.13 build
+whose standard library passes the SQLite checks below. If you keep an older
+build for historical comparisons, set `UV_PYTHON` to the absolute path of the
+qualified interpreter, set `UV_PROJECT_ENVIRONMENT` to its separate virtual
+environment and invoke that environment's Python. The usual authoritative entry is
 `UV_PYTHON=3.13.13 UV_NO_SYNC=1 UV_LOCKED=1 .venv/bin/python scripts/validate.py --wheel <wheel> --timings --oom-guard on --pytest-workers 20`,
 where `<wheel>` is the candidate's wheel. Before any gate, `--wheel` syncs
 the interpreter's environment from `uv.lock` with `--no-install-project`,
@@ -402,14 +406,15 @@ non-authoritative run on other storage calls pytest directly and gets the
 
 Verification budget: within one top-level call each memoized structural
 verifier runs at most once for the same exact arguments, and every new call
-verifies again (call-scoped verification, see the
+verifies again, but for an immutable value that keeps the mark of its own check
+(call-scoped verification, see the
 [interlude record](spec/post-phase68-performance-interlude-v1.md)). The
-principal `tests/test_project_verification_scope.py` counts
-complete runs with `sys.monitoring` and prints up to three call paths for each
-over-budget object. Every scope entry must run inside one of its routes (an entry
-only an execution owner's attempt reaches is listed with that reason), so a new
-entry or memoized verifier adds its route there; a second complete check inside
-one call needs a written allowance. Hot verifier loops are bounded by
+principal test, `rust/crates/pietto-exec/tests/forge_l5fp_plan2/test_project_verification_scope.rs`,
+makes the public calls of its `ROUTES` and runs each check again that a mark
+skips; none may fail. Every scope entry in its `ENTRIES` must run inside one of
+these routes, and every memoized check that runs there must stand in its
+`MEMOIZED`, so a new entry or memoized verifier adds its name, and a route
+where none reaches it. Hot verifier loops are bounded by
 count laws, never by wall-time thresholds.
 
 ## Validation runner acceptance
@@ -428,7 +433,7 @@ development loop, never counts toward or stands in for any part of a Gate 2
 validation, and the specification's credential and trust rules still apply to
 it. Under these premises hosted CI currently runs no part of a Gate 2
 validation and keeps its Gate 3 role as natural exact-head CI. Natural CI's
-`Qualified 3.13` job (PL.108) runs on uv's CPython 3.13.13, the integration
+`Qualified 3.13` job (PL.108) runs on CPython 3.13.13 from `actions/setup-python`, the integration
 host's patch, and observes the premises of rows 3 and 9 on its runner, but it
 is not a runner of the table: row 0 keeps hosted CI out of every Gate 2
 part, so the domain rows 3 and 9 do not apply to it, and its results are
@@ -547,7 +552,8 @@ uv sync --locked --no-install-project --group engine-oracle --extra execute-duck
 .venv/bin/python tools/speed-gate/gate.py OLD.whl NEW.whl --out /tmp/speed
 ```
 
-It needs Docker with the pinned server images, no credential and no network; on
+It needs Docker with the pinned server images, a Python with the
+[accepted SQLite](#sqlite-target-validation), no credential and no network; on
 one computer it takes about ten minutes for each engine at most, and `--runner`
 takes it to other machines. A slower program is a finding for the change, not a
 gate of Gate 2 or of CI, and its times are development evidence only.
@@ -809,9 +815,13 @@ joins them, and the SQLite campaign's evidence is the validation's qualified sto
 `tests/test_execution_api_sqlite_file.py` with
 `--pietto-sqlite-class=qualified`, admitting no skip, in an environment of
 the wheel with the `execute-duckdb` extra and the `engine-oracle`
-dependency group. In that environment Gate 2 also runs the `duckdb_arrow`
-route's pytest owner `tests/test_execution_api_duckdb_arrow.py` with
-`tests/test_sql_duckdb_emission.py`, admitting no skip and no failure.
+dependency group. In that environment Gate 2 also runs
+`tests/test_sql_duckdb_emission.py` and each test file with a case that needs
+PyArrow, admitting no skip and no failure.
+`grep -l 'importorskip("pyarrow' tests/test_*.py` lists these files, among them
+`tests/test_execution_api_duckdb_arrow.py`, the `duckdb_arrow` route's owner.
+The authoritative validation has no PyArrow and skips such a case, and natural
+CI runs only those in the files of its `Qualified 3.13` job.
 With the full-corpus comparison, Gate 2 runs, on that wheel and with the
 sandbox's tools and stored bytes at the commit that it records: the full
 corpus's database-free execution cells; the 1,212 engine cells against
@@ -860,8 +870,11 @@ by its import table, its C++ compiled with `-experimental:deterministic`
 from `0.2.5`, so that the names MSVC gives anonymous namespaces and
 lambdas do not depend on the runner image. Each wheel passes
 `tools/native/release/check_wheel.py`
-(tag, abi3 floor, one extension, RECORD, no build-host path) and, for the
+(tag, abi3 floor, one extension, RECORD and selected build paths) and, for the
 first replica, `tools/native/release/smoke.py` on CPython 3.13 and 3.14.
+The Linux and macOS checks reject the workspace and toolchain prefixes
+listed in the release workflow. MSVC can retain the fixed Windows runner
+paths in the extension. This check does not exclude every path.
 The compare job requires each platform's two wheels byte-equal and keeps one
 set with its `SHA256SUMS` as the run's artifact; the installs job resolves
 `pietto` from that set and `0.2.3`'s pure wheel with pip and uv on each
@@ -901,6 +914,16 @@ GCC-exception-3.1, and the Windows wheel's static MSVC runtime, under
 Microsoft's terms for Visual Studio's distributable code; each wheel carries
 their notices, which `tools/native/release/check_wheel.py` checks. No
 document claims "100% safe Rust".
+
+In Pietto's own crates too, a list or table copied from another project's
+files or read from its server, and code that follows another project's code,
+get a row in
+[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#wheels-and-dependencies).
+Copy the project's license text unchanged to `LICENSES/`, record it in
+`LICENSES/SOURCES.md` and list it under `license-files` in `pyproject.toml`.
+`tests/test_release_packaging_smoke.py` checks that these agree. The names,
+codes and limits that Pietto's own code picks to work with another system
+need no row.
 
 Rust tests live in their crates, and the cross-implementation conformance
 corpus in `tests/conformance/`. Output of the Rust sandbox enters `main` only
@@ -991,8 +1014,19 @@ The Linux runtime jobs and the Windows `sql-h-z` shard use
 `sqlite3`. It checks the `libsqlite3-sys` archive against `rust/Cargo.lock`
 before compiling its SQLite amalgamation into the job's temporary directory.
 Each job checks the loaded version and calls `percentile_cont` before the
-plan and value tests run. This leaves the wheel's SQLite and the independent
-qualification of the `sqlite_file` route unchanged.
+plan and value tests run. The wheel builds its own copy of SQLite.
+
+For qualification on Linux x86-64 use CPython 3.13.13 with a dynamically
+linked `_sqlite3`. In a fresh test environment with the wheel installed,
+run `python scripts/ci_sqlite.py --qualified` with a fresh `RUNNER_TEMP`
+and a writable `GITHUB_ENV` file. The optional `--crate PATH` supplies
+the same locked archive offline. The script builds a shared library with
+the release image's compiler and checks the full identity in a subprocess.
+Use the resulting `LD_LIBRARY_PATH` in the test environment. Verify it
+again in any worker that starts with a clean environment. An interpreter
+with SQLite built in cannot select that library by changing the search path.
+Keep the original interpreter for creating frozen 0.2.3 database fixtures.
+SQLite records the writer version in their file headers.
 
 `tests/test_sql_sqlite_native.py` qualifies the SQL of
 [SQLite single files](language.md#sqlite-single-files) and
@@ -1031,9 +1065,12 @@ single files assume the `BINARY` collation, so each project cell that reads a
 second coverage law reads the adapter's SQL AST of each verified project
 artifact, which renders its bytes, requires a cell for each clause and type
 of every column, query parameter, comparison, NULL test, connective and key
-direction and for each literal type and aggregate in the adapter's
-vocabulary, and asserts that `COLLATE BINARY` stands exactly at each `Text`
-comparison and key and that each aliased statement names the contract's
+direction, for each literal type and aggregate in the adapter's
+vocabulary and for a table that an `or` reads
+[through a subquery](spec/sqlite-project-v1.md#indexes-of-an-or-over-texts-and-times).
+It asserts that `COLLATE BINARY` stands exactly at each `Text` comparison
+and key, or for a comparison at the column in that subquery that decides
+it, and that each aliased statement names the contract's
 table and columns. A project record keeps the values it bound, and the judge
 refuses a record of other values.
 
@@ -1046,20 +1083,16 @@ name and text (`native_error`, `premise_error`). The build observation is the
 `sqlite_build` property. A runtime witness fails a native test at teardown
 unless it made exactly one observation on the measured build, whatever class
 is declared, or none on a refused build, where only `hosted-refusal` lets a
-native test start; so a cell that returns before it runs is never passed. No
-Docker, engine lock, network access or new dependency is used, and no
-PostgreSQL or MySQL statement runs.
+native test start; so a cell that returns before it runs is never passed.
+Once the library is built, the cells need no Docker, engine lock, network
+access or external server.
 
-The target is one measured build: release `3.53.1` together with the source id
-and compile options that `QUALIFIED_SQLITE_BUILD` in `tests/_pietto_sql_sqlite.py`
-records, the interpreter's SQLite with `COMPILER=clang-22.1.3` (pietto-sql's
-constant of that name records the wheel's build, which differs only in
-`COMPILER=`). A
-version alone is no identity, and the job store's constant is neither imported
-nor borrowed. PL.47 qualifies it under CPython 3.13.13 and 3.12.13, which
-link that build alike; the authoritative pytest gate runs the cells under
-3.13.13, and row 9 of validation runner acceptance records where each
-interpreter was observed. The cells run only when the running library is
+The target requires release `3.53.2`, its source id and all 46 ordered
+compile options, including `COMPILER=gcc-14.2.1 20250110 (Red Hat 14.2.1-11)`.
+`QUALIFIED_SQLITE_BUILD` in `tests/_pietto_sql_sqlite.py`, the wheel and the
+job store check that identity independently. The authoritative pytest
+gate uses CPython 3.13.13. Row 9 of validation runner acceptance records
+the observed build. The cells run only when the running library is
 that build. On any other build an explicit SQLite class decides what the
 observed refusal does, as the storage classes of the
 [job store](#phase68-s11-job-store-validation) do for their own premise:
@@ -1158,10 +1191,13 @@ PostgreSQL 18.6 and MySQL 8.4.12 images returned for the fixed statements of the
 the two projects of `tests/_pietto_sql_check_project.py` the sha256 of its two
 statements, the count and the violating rows, with the seed and the rows of the
 tables; `keys` holds the same of the one `references` rule of that file's `keys`
-project, whose `Decimal` keys have other digits. On every runner, with no database,
-`test_the_saved_server_rows_are_those_of_the_oracle` emits the statements again,
-compares each sha256 and judges the saved rows by the Python oracle
-`tests/_pietto_sql_check_oracle.py`. No command writes the file: when a
+project, whose `Decimal` keys have other digits, and `chars` that of the three rules of its `chars`
+project, which compares a `char(n)` with a `varchar`, from the images of PostgreSQL 18.7 and
+MySQL 8.4.13.1. On every runner, with no database,
+`test_the_saved_server_rows_are_those_of_the_oracle` and
+`test_a_char_beside_a_varchar_has_the_saved_rows_of_their_values` emit the statements again,
+compare each sha256 and judge the saved rows by the Python oracle
+`tests/_pietto_sql_check_oracle.py` or the values of the two columns. No command writes the file: when a
 statement changes, the test fails, the statements run again on both images, where
 none may give a warning, and a reviewed edit replaces the entries.
 
@@ -1804,8 +1840,8 @@ When updating a Python patch release, move every report producer and
 consumer in the same interpreter family together. Reports compare the full
 `python_version`. Keep the logical `--python` label and artifact names
 stable. [Workflow tests](../tests/test_ci_workflow.py) check the pins.
-The separate `Qualified 3.13` job uses the integration interpreter and
-does not produce a partition coverage report.
+The separate `Qualified 3.13` job uses the integration host's patch release
+and does not produce a partition coverage report.
 
 Coverage checks reconcile the independent collection against all partitions
 and their outcomes. Timings and health reports inform investigation only.
@@ -1954,7 +1990,7 @@ one campaign or from two single-target campaigns of the same probe, checker,
 docs and wheel judged together, and MATCHED otherwise. `--shape` limits a
 campaign to the named shapes, and the checker then answers MATCHED with each
 other shape pending. Natural CI's `Qualified 3.13` job runs `--target
-postgres --shape param_r2` on every pull request and push to `main`, on uv's CPython
+postgres --shape param_r2` on every pull request and push to `main`, on CPython
 3.13.13, with the PostgreSQL image pulled by its pinned platform digest into
 the runner's empty image store, as `Target postgres` pulls it. The table holds one shape per admitted family: relation lets
 (chain, hidden source, reuse and forward reads), named parameters with their

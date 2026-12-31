@@ -10,7 +10,7 @@ use indexmap::IndexSet;
 use pietto_ast::ast_nodes::Ast;
 use pietto_metadata::_metadata::lineage_words::Mark;
 use pietto_semantic::semantic::measure_plans::{Form, KeyProof, QueryProofs, prove};
-use pietto_semantic::semantic::member_reads::{MeasureRead, ModelReads, QueryReads};
+use pietto_semantic::semantic::member_reads::{ModelReads, QueryReads};
 use pietto_semantic::semantic::model::EffectiveNullability;
 use pietto_semantic::semantic::total_order::JoinedRows;
 use pyvalue::PyStr;
@@ -175,7 +175,7 @@ pub(crate) fn measure_plans(
         // Each names all the keys, and most reads of a query have one plan.
         let mut known: HashSet<Arc<str>> = HashSet::new();
         for (place, read) in query.measures.iter().enumerate() {
-            let (mut plan, mut overlaps) = measure_plan(query, &proofs, (place, read), first);
+            let (mut plan, mut overlaps) = measure_plan(query, &proofs, place, first);
             plan.extend(total.iter().flat_map(|total| ["\n", total]));
             let plan = known.get(plan.as_str()).cloned().unwrap_or_else(|| {
                 let plan: Arc<str> = plan.into();
@@ -201,7 +201,7 @@ pub(crate) fn measure_plans(
         }
     }
     for (read, held) in reads.totals.iter().flat_map(|query| &query.shared) {
-        if let Some(plan) = found.get(&at(*held)).cloned() {
+        if let Some(plan) = found.get(&at((held.line, held.column))).cloned() {
             found.entry(at(*read)).or_insert(plan);
         }
     }
@@ -233,9 +233,10 @@ fn of_total(reads: &ModelReads, query: &QueryReads) -> (Option<String>, usize) {
 fn measure_plan(
     query: &QueryReads,
     proofs: &QueryProofs,
-    (place, read): (usize, &MeasureRead),
+    place: usize,
     first: usize,
 ) -> (String, bool) {
+    let read = &query.measures[place];
     // The relations whose rows it counts, by the inputs of its aggregates, and how each is reached.
     let relation = |binding: &str| {
         let way = query.paths.iter().find(|path| path.binding == binding);
@@ -243,7 +244,8 @@ fn measure_plan(
         way.map_or(input, |way| &way.target).name.as_str()
     };
     let mut bindings: Vec<&str> = Vec::new();
-    for call in &read.calls {
+    let parts = query.parts_of(place).into_iter();
+    for call in parts.flat_map(|place| &query.measures[place].calls) {
         if !bindings.contains(&call.binding.as_str()) {
             bindings.push(&call.binding);
         }
@@ -258,7 +260,7 @@ fn measure_plan(
         })
         .collect();
     let mut text = format!("counted {}", counted.join(", and "));
-    let placed = query.placed.get(place).copied().unwrap_or(Some(0));
+    let placed = query.branch_of(place);
     let branch = placed.and_then(|branch| query.branches.get(branch));
     let form = branch.map_or(Some(Form::Direct), |branch| branch.form);
     let grouped = match query.keys.as_slice() {

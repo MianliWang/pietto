@@ -219,13 +219,17 @@ pub(super) fn quantile(
         .ok_or_else(|| unrenderable("quantile"))?;
     let start = w.offset;
     let between = |w: &mut _Writer<'_>| -> Raises<()> {
+        let mut writing = 0;
         for (text, at) in rows::recipe_parts(&recipe) {
             if !text.is_empty() {
                 w.syntax(text, "aggregate_quantile", &reference)?;
             }
             match (at, &column.delimiter) {
                 (None, _) => {}
-                (Some(0), _) => w.scalar(value, alias)?,
+                (Some(0), _) => {
+                    w.scalar(column.summed(writing).0.unwrap_or(value), alias)?;
+                    writing += 1;
+                }
                 (Some(1), Some(fraction)) => w.scalar(fraction, alias)?,
                 (Some(1), None) => {
                     let half = grouping::median_fraction(family, &realization);
@@ -483,7 +487,7 @@ fn aggregate_calls(
     }
     let tested = grouping::GROUP_TEST_FUNCTIONS.contains(&function);
     let element = grouping::ORDERED_VALUE_FUNCTIONS.contains(&function);
-    let before = counted_before(column, &w.late);
+    let (before, single) = counted_before(column, &w.late);
     if !before.is_empty() {
         w.syntax("LEAST(", "aggregate_least_open", &reference)?;
     }
@@ -491,6 +495,9 @@ fn aggregate_calls(
         w.syntax("COUNT(", "aggregate_open", &reference)?;
         w.scalar(argument, alias)?;
         w.syntax("), ", "aggregate_least_separator", &reference)?;
+    }
+    if single {
+        return w.syntax("1)", "aggregate_least_close", &reference);
     }
     if tested {
         w.syntax("(", "aggregate_test_open", &reference)?;

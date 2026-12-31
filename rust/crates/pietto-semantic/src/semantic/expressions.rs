@@ -42,8 +42,8 @@ use crate::semantic::aggregates::{
     INTERNAL_ORDER_ONLY, ORDERED_AGGREGATE_NAMES, ORDERED_VALUE_AGGREGATE_NAMES,
     SEMANTIC_AGGREGATE_NAMES, accepts_argument_form, accepts_projection_argument,
     aggregate_argument_can_use_let_scope, aggregate_composition_leaves, aggregate_reads_let_values,
-    contains_semantic_aggregate, count_distinct_tuple_diagnostic, extremum_reads_let,
-    extremum_refuses_let, fewer_digits, generator_aggregate_result_value_type,
+    aggregates_rows, contains_semantic_aggregate, count_distinct_tuple_diagnostic, counting_way,
+    extremum_reads_let, extremum_refuses_let, fewer_digits, generator_aggregate_result_value_type,
     has_unknown_field_reference, internal_order_diagnostic, invalid_context_diagnostic,
     is_count_distinct_tuple, is_semantic_aggregate_call, list_generator_of, ordered_value_result,
     quantile_digits, quantile_fraction_diagnostic, renamed_field, semantic_aggregate_call_name,
@@ -3932,7 +3932,7 @@ pub fn _unary_value_type(
     }
     if let Some(expected) = expected {
         let way = (node.operator == "not")
-            .then(|| condition_way(ast, node.operand, &operand_type, cx.type_expansions))
+            .then(|| operand_condition_way(ast, node.operand, &operand_type, cx.type_expansions))
             .flatten();
         diagnostics.push(with_way(
             _invalid_operator_operands_diagnostic(ast, Expr::UnaryExpr(expression), expected),
@@ -4108,7 +4108,7 @@ pub fn _conditional_value_type(
         {
             diagnostics.push(with_way(
                 _invalid_operator_operands_diagnostic(ast, whole, "Bool condition"),
-                condition_way(ast, node.condition, &condition_type, type_expansions),
+                operand_condition_way(ast, node.condition, &condition_type, type_expansions),
             ));
         } else if _is_canonical_builtin(ast, &condition_type, "Bool", type_expansions)
             || !explained(diagnostics)
@@ -4143,7 +4143,7 @@ pub fn _conditional_value_type(
     if !_is_canonical_builtin(ast, &condition_type, "Bool", type_expansions) {
         diagnostics.push(with_way(
             _invalid_operator_operands_diagnostic(ast, whole, "Bool condition"),
-            condition_way(ast, node.condition, &condition_type, type_expansions),
+            operand_condition_way(ast, node.condition, &condition_type, type_expansions),
         ));
         return unknown();
     }
@@ -4875,17 +4875,31 @@ pub(crate) fn as_written(ast: &Ast, mut expression: Expr) -> Expr {
     expression
 }
 
+/// [`as_written`], and `o.f` for the field that a generator over the group reads so. Outside the
+/// generator the bare name reads it.
+pub(crate) fn as_read(ast: &Ast, expression: Expr) -> Expr {
+    let written = as_written(ast, expression);
+    let member = ast.member(written.raw()).and_then(|raw| Expr::of(ast, raw));
+    member.unwrap_or(written)
+}
+
 /// `expression` as Pietto source, `floated` within it converted with `Float(...)`: a number
 /// constant beside it is a Float then, so only the other operand is converted. None for a form
 /// that a message does not repeat: a long or an inlined one.
 #[must_use]
 pub fn expression_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<String> {
-    let (text, _) = form_text(ast, expression, floated)?;
+    let (text, _) = form_text(ast, expression, floated, true)?;
     (text.chars().count() <= 80).then_some(text)
 }
 
-/// The text of [`expression_text`], and how tightly its operator binds.
-fn form_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<(String, u8)> {
+/// The text of [`expression_text`], and how tightly its operator binds. With `members` the text
+/// stands where `expression` does, in its generator.
+fn form_text(
+    ast: &Ast,
+    expression: Expr,
+    floated: Option<Expr>,
+    members: bool,
+) -> Option<(String, u8)> {
     const WHOLE: u8 = 9;
     if !ast.inlined_arguments(expression).is_empty() {
         return None;
@@ -4896,7 +4910,7 @@ fn form_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<(Stri
         _ => None,
     };
     let operand = |operand, floated, least: u8| {
-        let (text, bound) = form_text(ast, operand, floated)?;
+        let (text, bound) = form_text(ast, operand, floated, members)?;
         Some(if bound < least {
             format!("({text})")
         } else {
@@ -4912,7 +4926,7 @@ fn form_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<(Stri
                 (false, true) => (Some(node.left), None),
                 _ => {
                     return Some((
-                        format!("Float({})", form_text(ast, expression, None)?.0),
+                        format!("Float({})", form_text(ast, expression, None, members)?.0),
                         WHOLE,
                     ));
                 }
@@ -4926,17 +4940,20 @@ fn form_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<(Stri
             && ast.get(ast.get(id).target).name == "Decimal"
             && free_constant(ast, ast.get(id).value).is_some()
         {
-            return form_text(ast, ast.get(id).value, None)
+            return form_text(ast, ast.get(id).value, None, members)
                 .filter(|_| span_of(ast, expression) != span_of(ast, ast.get(id).value));
         }
         return Some((
-            format!("Float({})", form_text(ast, expression, None)?.0),
+            format!("Float({})", form_text(ast, expression, None, members)?.0),
             WHOLE,
         ));
     }
     match expression {
         _ if ast.written(expression.raw()).is_some() => {
-            form_text(ast, as_written(ast, expression), floated)
+            form_text(ast, as_written(ast, expression), floated, members)
+        }
+        _ if members && as_read(ast, expression) != expression => {
+            form_text(ast, as_read(ast, expression), floated, members)
         }
         Expr::NameExpr(id) => Some((ast.get(id).name.clone(), WHOLE)),
         Expr::DottedNameExpr(id) => Some((ast.get(id).parts.join("."), WHOLE)),
@@ -4969,15 +4986,17 @@ fn form_text(ast: &Ast, expression: Expr, floated: Option<Expr>) -> Option<(Stri
                 return None;
             }
             let target = ast.get(node.target);
-            let mut arguments = vec![form_text(ast, node.value, floated)?.0];
+            let mut arguments = vec![form_text(ast, node.value, floated, members)?.0];
             arguments.extend(
                 (target.arguments.iter()).map(|&argument| _type_argument_text(ast, argument)),
             );
             Some((format!("{}({})", target.name, arguments.join(", ")), WHOLE))
         }
         Expr::CallExpr(id) if ast.get(id).aggregate_order_by.is_empty() => {
+            // A pass writes the generator of a `sum` over JOIN rows as an argument.
+            let members = members && !aggregates_rows(ast, expression);
             let arguments: Option<Vec<String>> = (ast.get(id).arguments.iter())
-                .map(|&argument| Some(form_text(ast, argument, floated)?.0))
+                .map(|&argument| Some(form_text(ast, argument, floated, members)?.0))
                 .collect();
             Some((
                 format!("{}({})", _callee_name(ast, id), arguments?.join(", ")),
@@ -6229,10 +6248,9 @@ pub fn _list_operation_value_type(
     {
         let binder = &generator.binding_name;
         let name = ast.get(body_read).parts.last().cloned().unwrap_or_default();
-        let source = generator.source.join(".");
         let actual = &body.resolved_type.name;
         let hint = if _is_canonical_builtin(ast, &body, "Bool", type_expansions) {
-            format!("count with `sum(1 for {binder} in {source} if {binder}.{name})`")
+            counting_way(ast, &generator, &name)
         } else {
             "a list sum adds Int values".to_owned()
         };
@@ -6240,12 +6258,9 @@ pub fn _list_operation_value_type(
             ast,
             expression,
             "PIE-S2314",
-            &format!("sum of a list adds an Int field of {binder}, got {actual}; {hint}"),
+            &format!("sum of a list adds an Int field of {binder}, got {actual}"),
         );
-        diagnostics.push(Arc::new(Diagnostic {
-            suggestion: Some(hint.into()),
-            ..(*diagnostic).clone()
-        }));
+        diagnostics.push(with_way(diagnostic, Some(hint)));
     }
     if diagnostics.len() > reported {
         return Some(unknown());
@@ -6716,10 +6731,13 @@ pub fn with_type_hint(diagnostic: Arc<Diagnostic>, name: &str) -> Arc<Diagnostic
         "timestamptz" => Some("Instant"),
         "interval" | "timedelta" => Some("Duration"),
         "bytea" | "blob" | "varbinary" => Some("Bytes"),
-        _ => near_name(
-            name,
-            crate::semantic::catalog::BUILTIN_TYPE_NAMES.iter().copied(),
-        ),
+        "jsonb" => Some("Json"),
+        lower => {
+            let known = crate::semantic::catalog::BUILTIN_TYPE_NAMES;
+            // SQL writes a type in any case.
+            let same = |known: &&&str| known.eq_ignore_ascii_case(lower);
+            (known.iter().find(same).copied()).or_else(|| near_name(name, known.iter().copied()))
+        }
     };
     match meant {
         Some(meant) => with_near_name_hint(&diagnostic, meant),
@@ -6846,7 +6864,7 @@ pub fn _unknown_field_near_diagnostic(
     }
     match crate::semantic::row_lookup::near_read(row_schema, &parts, qualifier) {
         None => diagnostic,
-        Some(read) => with_near_name_hint(&diagnostic, &read),
+        Some(read) => with_near_read_hint(ast, expression, &diagnostic, &read),
     }
 }
 
@@ -6855,10 +6873,10 @@ pub use hints::{
     _AGGREGATE_NAMES, _GROUP_TEST_HABITS, _SQL_ONLY_NAMES, _names_window_output,
     _unknown_function_diagnostic, condition_way, encloses, junction_way, order_output_ambiguity,
     order_output_ambiguity_diagnostic, qualify_output_ambiguity, read_way, row_read_way,
-    unique_key, with_near_name_hint,
+    unique_key, with_near_name_hint, with_near_read_hint,
 };
-use hints::{repeated_text_way, rounding_way};
-pub(crate) use hints::{written_name, written_operand};
+use hints::{operand_condition_way, repeated_text_way, rounding_way};
+pub(crate) use hints::{written_comparison, written_name, written_operand};
 
 /// py: `semantic/expressions.py:6929` under the open `_builtin_shadows` scope.
 #[must_use]

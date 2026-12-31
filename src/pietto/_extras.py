@@ -88,7 +88,8 @@ def pinned_modules(pins, version_error, *, required_origins=(), records=_record_
     native library) propagates unchanged. An imported module whose file is not
     recorded by exactly the pinned distribution and version (a shadowing copy
     on PYTHONPATH or in the working directory) is the version refusal too, so
-    no access value ever reaches it. `required_origins` performs the same check
+    no access value ever reaches it, and so is a module that the process loaded
+    before an upgrade replaced its files. `required_origins` performs the same check
     before any import for a module that must be loaded by another pinned module."""
     for distribution, version, _module in pins:
         try:
@@ -113,7 +114,9 @@ def pinned_modules(pins, version_error, *, required_origins=(), records=_record_
             if error.name is None or not (module + ".").startswith(error.name + "."):
                 raise
             raise ExecutionError("EXECUTION_DEPENDENCY_MISSING") from error
-        if owner_versions(distribution, imported, records=records) != {version}:
+        loaded = getattr(imported, "__version__", version)
+        owners = owner_versions(distribution, imported, records=records)
+        if loaded != version or owners != {version}:
             raise ExecutionError(version_error)
         modules.append(imported)
     return modules
@@ -172,6 +175,20 @@ ADBC_DRIVERS = (
 ADBC_ORIGINS = (("adbc-driver-postgresql", "1.13.0", "adbc_driver_postgresql"),)
 
 
+def _replaced(name):
+    """Whether the process has loaded a library of this file name whose file is gone, as
+    an upgrade or a new installation in the running process leaves it. The loader gives
+    that library again for its old path, whatever file is there now. Only the name is
+    compared: pip moves a package aside before it removes it."""
+    # shortcut: no answer without /proc, or where a network file system keeps the removed
+    # file under another name; upgrade once a loaded library can be compared with RECORD.
+    try:
+        with open("/proc/self/maps", encoding="utf-8", errors="replace") as mapped:
+            return any(line.endswith(f"/{name} (deleted)\n") for line in mapped)
+    except OSError:
+        return False
+
+
 def adbc_drivers():
     """The pinned Arrow module and the driver's own library."""
     (pa,) = pinned_modules(
@@ -184,4 +201,6 @@ def adbc_drivers():
     library = Path(found.origin).resolve().parent / "libadbc_driver_postgresql.so"
     if not library.is_file() or library.resolve().parent != library.parent:
         raise ExecutionError("POSTGRES_ADBC_DRIVER_LIBRARY")
+    if _replaced(library.name):
+        raise ExecutionError("POSTGRES_ADBC_DRIVER_PROFILE")
     return pa, library

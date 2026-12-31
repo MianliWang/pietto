@@ -393,7 +393,10 @@ class _Asof(_State):
             )
             self.enclosures = [item for item in self.enclosures if item not in copied]
             at += len(test) + 1
-        bound = (*bound, [spelled for _, spelled in held]) if bounded else None
+        coalesced = "MAX(COALESCE(" in (text for _, text in window)
+        bound = (
+            (*bound, [spelled for _, spelled in held], coalesced) if bounded else None
+        )
         # The JOIN publishes each of those columns under the label that it has in the window.
         labels = [text for token, text in own if token["role"] == "label"]
         moved = {
@@ -642,6 +645,15 @@ class _Asof(_State):
             name("asof_time", "lo")
             put("asof_from", " FROM ")
             found.extend(reads_again(joined[1:6], "y"))
+            # Each key that an earlier row has, and no other test.
+            put("asof_keyed_open", " WHERE EXISTS (SELECT 1 FROM ")
+            found.extend(reads_again(named, "e"))
+            for n, (_, own, read, _) in enumerate(keys):
+                put("asof_and", " AND ") if n else put("asof_where", " WHERE ")
+                field("e", "asof_key", own)
+                put("asof_operator", " = ")
+                field("y", "asof_key", read)
+            put("asof_keyed_close", ")")
             for n, (_, _, read, _) in enumerate(keys):
                 put("asof_group", ", " if n else " GROUP BY ")
                 field("y", "asof_key", read)
@@ -690,12 +702,12 @@ class _Asof(_State):
         put("asof_alias", " AS ", use)
         name("asof_scope", "x", use)
         if bound:
-            first, (*reads, last), held = bound
+            first, (*reads, last), held, coalesced = bound
             put("asof_bound_open", " INNER JOIN (SELECT ")
             keyed("e", reads)
-            put("asof_bound", "MAX(")
+            put("asof_bound", "MAX(COALESCE(" if coalesced else "MAX(")
             field("e", "asof_time", last)
-            put("asof_bound", ") AS ")
+            put("asof_bound", ")) AS " if coalesced else ") AS ")
             name("asof_time", "hi")
             put("asof_from", " FROM ")
             found.extend(reads_again(first, "e"))

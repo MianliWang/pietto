@@ -1,7 +1,8 @@
 //! A refusal: its word, the construct that it names and its place in the SQL text. A function
 //! that reads one node gives the word; its caller, which holds the node, adds the rest.
 use sqlparser::ast::{
-    Distinct, Expr, Ident, InTarget, LockType, Query, SelectFlavor, SetExpr, Spanned, Value,
+    Distinct, Expr, ForClause, Ident, InTarget, LockType, Query, SelectFlavor, SetExpr, Spanned,
+    Value,
 };
 use sqlparser::tokenizer::Span;
 
@@ -41,8 +42,9 @@ impl From<Refusal> for &'static str {
             "sql_literal" | "sql_year" | "sql_padded" | "sql_units" | "sql_enum"
             | "sql_collation" | "sql_precedence" | "sql_star" | "sql_rounding" | "sql_double"
             | "sql_no_alias" | "sql_no_output" | "sql_sets" => "sql_unsupported",
-            "dbt_table" | "sql_comment" | "sql_alias_taken" | "contract_binding"
-            | "query_taken" => "sql_source",
+            "dbt_table" | "sql_alias_taken" | "contract_binding" | "query_taken" => "sql_source",
+            // Some engine reads a part of the comment as SQL.
+            "sql_comment" => "sql_conditional_comment",
             "sql_other_database" => "sql_source",
             "contract_column"
             | "sql_open_numeric"
@@ -52,9 +54,10 @@ impl From<Refusal> for &'static str {
             | "sql_column_open"
             | "sql_column_part"
             | "sql_value_part"
+            | "sql_nearer"
             | "sql_label" => "sql_column",
             "sql_cte_taken" | "contract_name" | "query_name" => "sql_identifier",
-            "sql_parameter_cte" | "parameter_taken" => "sql_parameters",
+            "parameter_taken" => "sql_parameters",
             word => word,
         }
     }
@@ -122,6 +125,9 @@ pub(crate) fn expression(expr: &Expr) -> &'static str {
         Expr::Cast { .. } | Expr::Convert { .. } => "CAST",
         Expr::Case { .. } => "CASE",
         Expr::Like { .. } | Expr::ILike { .. } => "LIKE",
+        Expr::RLike { regexp: true, .. } => "REGEXP",
+        Expr::RLike { .. } => "RLIKE",
+        Expr::MatchAgainst { .. } => "MATCH",
         Expr::In { target, .. } => match target {
             InTarget::Subquery(_) => "IN subquery",
             _ => "IN list",
@@ -133,6 +139,12 @@ pub(crate) fn expression(expr: &Expr) -> &'static str {
         Expr::Substring { .. } => "SUBSTRING",
         Expr::Trim { .. } => "TRIM",
         Expr::IsNull(_) | Expr::IsNotNull(_) => "NULL test",
+        Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_) => "truth test",
         Expr::GroupingSets(_) | Expr::Cube(_) | Expr::Rollup(_) => "grouping set",
         Expr::Nested(inner) => expression(inner),
         _ => "expression",
@@ -184,10 +196,15 @@ pub(crate) fn clauses(query: &Query) -> Vec<(&'static str, Span)> {
         };
         found.push((clause, Span::empty()));
     }
-    if query.for_clause.is_some()
-        || query.settings.is_some()
-        || query.format_clause.is_some()
-        || !query.pipe_operators.is_empty()
+    if let Some(output) = &query.for_clause {
+        let clause = match output {
+            ForClause::Browse => "FOR BROWSE",
+            ForClause::Json { .. } => "FOR JSON",
+            ForClause::Xml { .. } => "FOR XML",
+        };
+        found.push((clause, Span::empty()));
+    }
+    if query.settings.is_some() || query.format_clause.is_some() || !query.pipe_operators.is_empty()
     {
         found.push(("query clause", whole));
     }

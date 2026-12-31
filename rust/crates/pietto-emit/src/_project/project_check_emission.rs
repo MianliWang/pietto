@@ -475,6 +475,13 @@ impl RuleFacts for ModuleFacts<'_> {
             && one.canonical_target_identity == other.canonical_target_identity
     }
 
+    fn source_of(&self, name: &str) -> Option<Id<SourceDef>> {
+        match self.relation(name)?.target_occurrence.definition {
+            OccDef::Definition(Definition::SourceDef(source)) => Some(source),
+            _ => None,
+        }
+    }
+
     fn relationship(&self, ast: &Ast, name: &str) -> Option<Id<RelationshipTemplate>> {
         let own = self.inputs.parsed(self.path);
         if let Some(found) = own.and_then(|script| relationship(ast, script, name)) {
@@ -959,6 +966,13 @@ impl Column {
         )
     }
 
+    /// Whether PostgreSQL gives a value with the spaces that fill the column. It leaves them out
+    /// where it groups two values, compares one with another of such a column, or counts the
+    /// characters of one.
+    fn padded(&self) -> bool {
+        self.storage() == Some("pg_char")
+    }
+
     /// The logical type that [`key_term`] tells apart; `None` for a type without an equality.
     fn key_type(&self) -> Option<&'static str> {
         match self.text("storage", "kind") {
@@ -984,16 +998,22 @@ pub fn key_term(family: &str, type_name: &str, column: String) -> String {
     match (family, type_name) {
         ("postgres", "Text") => format!("{column} COLLATE \"C\""),
         ("mysql", "Text") => format!("{column} COLLATE utf8mb4_0900_bin"),
-        ("mysql", "Float") => format!("CASE WHEN {column} = 0 THEN 0e0 ELSE {column} END"),
+        ("mysql", "Float") => one_zero(&column),
         ("duckdb", "Float") => format!("{column}{ONE_ZERO}"),
         ("sqlite", "Text") => format!("{column} COLLATE BINARY"),
         _ => column,
     }
 }
 
+/// A Float with `-0.0` as `0.0`, and what else its column holds as it is.
+fn one_zero(column: &str) -> String {
+    format!("CASE WHEN {column} = 0 THEN 0e0 ELSE {column} END")
+}
+
 /// The statement that counts one violation where the catalog gives the column of `field` of `table`
 /// no collation of the name that the contract declares, and the one that selects the column and
-/// that name then; `None` on a target without such a premise.
+/// that name then; `None` on a target without such a premise. A superuser may run them, so on
+/// PostgreSQL each name stands with its schema: no `search_path` leads to what another role made.
 pub(super) fn collation_statements(
     dialect: &str,
     table: &Table,
@@ -1033,15 +1053,23 @@ pub(super) fn collation_statements(
         literal(column.text("domain", "collation"))?,
     );
     let quote = |name| shape.quote(name);
+    let (is, count) = match dialect {
+        "postgres" => ("OPERATOR(pg_catalog.=)", "pg_catalog.count"),
+        _ => ("=", "COUNT"),
+    };
     let tail = format!(
-        "(SELECT 1 AS {}) AS {} WHERE NOT EXISTS (SELECT 1 FROM ({columns}) AS {c} WHERE {c}.{} = {name} AND {c}.{} = {collation})",
+        "(SELECT 1 AS {}) AS {} WHERE NOT EXISTS (SELECT 1 FROM ({columns}) AS {c} WHERE {c}.{} {is} {name} AND {c}.{} {is} {collation})",
         quote("one"),
         quote("d"),
         quote(of),
         quote(by),
         c = quote("c"),
     );
-    let count = format!("{} {tail}", shape.count());
+    let count = format!(
+        "{} {count}(*) AS {} FROM {tail}",
+        shape.select(),
+        quote("violations"),
+    );
     let rows = format!(
         "{} {name} AS {}, {collation} AS {} FROM {tail}",
         shape.select(),
@@ -1180,13 +1208,23 @@ impl Shape<'_> {
 
     /// The count and the rows of the subject where `test` holds.
     fn rows_where(&self, test: &str) -> Option<(String, String)> {
+        self.joined_rows("", test)
+    }
+
+    /// The same with a `join` after the subject, whose matches `test` leaves out.
+    fn joined_rows(&self, join: &str, test: &str) -> Option<(String, String)> {
         let outputs = (self.tables.first()?.columns.iter())
             .map(|column| {
                 let (_, text) = self.column(0, "s", &column.name)?;
-                Some(format!("{text} AS {}", self.quote(&column.name)))
+                let shown = if column.padded() {
+                    unpadded(&text)
+                } else {
+                    text
+                };
+                Some(format!("{shown} AS {}", self.quote(&column.name)))
             })
             .collect::<Option<Vec<_>>>()?;
-        let tail = format!("{} WHERE {test}", self.table(0, "s")?);
+        let tail = format!("{}{join} WHERE {test}", self.table(0, "s")?);
         Some((
             format!("{} {tail}", self.count()),
             format!("{} {} FROM {tail}", self.select(), outputs.join(", ")),
@@ -1200,12 +1238,16 @@ impl Shape<'_> {
         for field in fields {
             let key = self.key(0, "s", field)?;
             let (column, text) = self.column(0, "s", field)?;
-            // The other targets compare the shown value itself.
-            let zero = match (self.dialect, column.key_type()?) {
-                ("postgres" | "sqlite", "Float") => ONE_ZERO,
-                _ => "",
+            let shown = match (self.dialect, column.key_type()?) {
+                ("postgres", "Float") => format!("{key}{ONE_ZERO}"),
+                // A column of a SQLite file may hold a text, which a sum would turn into a number.
+                ("sqlite", "Float") => one_zero(&key),
+                // Each row of the group has it, and the key itself stays one that an index orders.
+                _ if column.padded() => format!("ANY_VALUE({})", unpadded(&text)),
+                // The other targets compare the shown value itself.
+                _ => key.clone(),
             };
-            outputs.push(format!("{key}{zero} AS {}", self.quote(field)));
+            outputs.push(format!("{shown} AS {}", self.quote(field)));
             present.push(format!("{text} IS NOT NULL"));
             keys.push(key);
         }
@@ -1248,6 +1290,17 @@ impl Shape<'_> {
                 let kept = (types.each_ref()).map(|side| side.as_ref()?.0.kept_units());
                 let [of, child] = sides.map(|(at, alias, field)| self.key(at, alias, field));
                 let (mut of, mut child) = (of?, child?);
+                // The test that a number has no decimal place more than the parent keeps.
+                let mut whole = String::new();
+                // Beside a `varchar` PostgreSQL compares a `char(n)` as if neither had a space at
+                // its end.
+                if let [Some((left, parent)), Some((right, own))] = &types {
+                    if left.padded() && !right.padded() {
+                        of = key_term(self.dialect, "Text", unpadded(parent));
+                    } else if right.padded() && !left.padded() {
+                        child = key_term(self.dialect, "Text", unpadded(own));
+                    }
+                }
                 if self.dialect == "mysql"
                     && let [Some((left, _)), Some((right, _))] = &types
                     && let Some(left) = left.digits()
@@ -1272,7 +1325,9 @@ impl Shape<'_> {
                     // One `Instant` is a text and a number in two files. The parent's stands alone, as
                     // a Decimal's does below.
                     match [left, right].map(|column| column.storage() == Some(EPOCH)) {
-                        [false, true] => child = time_text(&child),
+                        [false, true] => {
+                            child = key_term("sqlite", "Text", format!("({})", time_text(&child)));
+                        }
                         [true, false] => {
                             child = time_micros(&self.column(0, "s", held)?.1, "+");
                         }
@@ -1289,24 +1344,64 @@ impl Shape<'_> {
                     let ((storage, scale), (from, places)) = (left, right);
                     let units = from.units(&child, places);
                     let factor = power(places.abs_diff(scale));
-                    let (moved, whole) = match places.cmp(&scale) {
-                        Ordering::Less => (format!("({units} * {factor})"), String::new()),
-                        Ordering::Equal => (units, String::new()),
-                        Ordering::Greater => (
-                            format!("({units} / {factor})"),
-                            format!(" AND {units} % {factor} = 0"),
-                        ),
+                    let moved = match places.cmp(&scale) {
+                        Ordering::Less => format!("({units} * {factor})"),
+                        Ordering::Equal => units,
+                        Ordering::Greater => {
+                            whole = format!(" AND {units} % {factor} = 0");
+                            format!("({units} / {factor})")
+                        }
                     };
-                    child = storage.stored(&moved, scale) + &whole;
+                    child = storage.stored(&moved, scale);
+                    if storage == Storage::Text {
+                        child = format!("({child})");
+                    }
                 }
-                Some(format!("{of} = {child}"))
+                // The parent's texts are compared by their characters, whatever their collation.
+                if let [Some((Storage::Text, _)), _] = kept {
+                    child = key_term("sqlite", "Text", child);
+                }
+                Some((of, child, whole))
             })
             .collect::<Option<Vec<_>>>()?;
-        tests.push(format!(
-            "NOT EXISTS (SELECT 1 FROM {} WHERE {})",
-            self.table(parent, "q")?,
-            equal.join(" AND ")
-        ));
+        let table = self.table(parent, "q")?;
+        // SQLite makes no index for a NOT EXISTS, and without one it reads the parent once for each
+        // row. It makes one for a JOIN, which also takes an index of one of several fields. But a
+        // row joins each of its matches, so this is for a parent with a key: then it has one at most.
+        if self.dialect == "sqlite" && coverage.keyed && equal.len() > 1 {
+            // It compares a column without a type, as in the copy that `sqlite_file` makes of a
+            // view, by the type of the other one, and then takes no index of it. A value behind a
+            // `+` has no type and stays the same.
+            let on: Vec<_> = (equal.iter())
+                .map(|(of, child, whole)| {
+                    format!("{of} = +{}{whole}", child.trim_start_matches('+'))
+                })
+                .collect();
+            let (_, field) = coverage.fields.first()?;
+            tests.push(format!("{} IS NULL", self.column(parent, "q", field)?.1));
+            let join = format!(" LEFT JOIN {table} ON {}", on.join(" AND "));
+            return self.joined_rows(&join, &tests.join(" AND "));
+        }
+        tests.push(if self.dialect == "sqlite" {
+            // It finds the values by an index that begins with these columns, or by one that it makes
+            // once for the statement. A CASE takes NULL for false. To tell the two apart, as for an
+            // `IS NOT 1`, SQLite reads the whole parent for each row of two fields without a match.
+            // It would read the word of an `IS NOT TRUE` as a column so named.
+            let columns = (coverage.fields.iter())
+                .map(|(_, field)| Some(self.column(parent, "q", field)?.1))
+                .collect::<Option<Vec<_>>>()?;
+            let values: Vec<_> = equal.iter().map(|(_, child, _)| child.as_str()).collect();
+            let whole: String = equal.iter().map(|(.., whole)| whole.as_str()).collect();
+            format!(
+                "CASE WHEN ({}) IN (SELECT {} FROM {table}){whole} THEN 0 ELSE 1 END",
+                values.join(", "),
+                columns.join(", ")
+            )
+        } else {
+            let equal = equal.iter().map(|(of, child, _)| format!("{of} = {child}"));
+            let equal = equal.collect::<Vec<_>>().join(" AND ");
+            format!("NOT EXISTS (SELECT 1 FROM {table} WHERE {equal})")
+        });
         self.rows_where(&tests.join(" AND "))
     }
 
@@ -1355,6 +1450,11 @@ impl Shape<'_> {
 
 fn whole_time(column: &str) -> String {
     format!("CAST({column} AS DATETIME(6))")
+}
+
+/// The value of a `char(n)` of PostgreSQL, its text without the spaces that fill the column.
+fn unpadded(column: &str) -> String {
+    format!("CAST({column} AS pg_catalog.text)")
 }
 
 /// The sources that the fixed statements of `rule` read, by their names in its module, and the
@@ -1633,7 +1733,7 @@ impl<'a> Checks<'a> {
             scripts.insert(path.clone(), ast.push(script));
         }
         let context = if refused.is_empty() {
-            with_scripts(context, inputs, ast, &scripts)
+            with_scripts(context, inputs, ast, &scripts, None)
         } else {
             Err(_normalized_failure("BLOCKED", &refused, &[], &[], None))
         };
@@ -2190,22 +2290,25 @@ mod tests {
         }
     }
 
-    fn rules() -> [DataRule; 4] {
+    /// A coverage by a parent without a key, and by one that declares `code` or `weight` as one.
+    fn rules() -> [DataRule; 5] {
         let pair = |child: &str, parent: &str| (child.to_owned(), parent.to_owned());
+        let covered = |keyed| {
+            let coverage = Coverage {
+                relationship: "LineOrder".to_owned(),
+                parent: "orders".to_owned(),
+                fields: vec![pair("code", "code"), pair("weight", "weight")],
+                guarded: vec!["code".to_owned()],
+                keyed,
+            };
+            rule(RuleKind::Check, &["code", "weight"], Some(coverage))
+        };
         [
             rule(RuleKind::NotNull, &["code"], None),
             rule(RuleKind::Unique, &["code", "weight"], None),
             rule(RuleKind::Domain, &["n"], None),
-            rule(
-                RuleKind::Check,
-                &["code", "weight"],
-                Some(Coverage {
-                    relationship: "LineOrder".to_owned(),
-                    parent: "orders".to_owned(),
-                    fields: vec![pair("code", "code"), pair("weight", "weight")],
-                    guarded: vec!["code".to_owned()],
-                }),
-            ),
+            covered(false),
+            covered(true),
         ]
     }
 
@@ -2243,15 +2346,18 @@ mod tests {
             r#"FROM `app`.`lines` AS `s` WHERE `s`.`co"``de` IS NULL"#,
             r#"FROM `app`.`lines` AS `s` WHERE `s`.`co"``de` IS NOT NULL AND `s`.`weight` IS NOT NULL GROUP BY `s`.`co"``de` COLLATE BINARY, `s`.`weight` HAVING COUNT(*) > 1"#,
             r#"FROM `app`.`lines` AS `s` WHERE `s`.`n` IS NOT NULL AND (TYPEOF(`s`.`n`) <> 'integer' OR `s`.`n` < 1 OR `s`.`n` > 5)"#,
-            r#"FROM `app`.`lines` AS `s` WHERE `s`.`co"``de` IS NOT NULL AND NOT EXISTS (SELECT 1 FROM `app`.`orders` AS `q` WHERE `q`.`code` COLLATE BINARY = `s`.`co"``de` COLLATE BINARY AND `q`.`weight` = `s`.`weight`)"#,
+            r#"FROM `app`.`lines` AS `s` WHERE `s`.`co"``de` IS NOT NULL AND CASE WHEN (`s`.`co"``de` COLLATE BINARY, `s`.`weight`) IN (SELECT `q`.`code`, `q`.`weight` FROM `app`.`orders` AS `q`) THEN 0 ELSE 1 END"#,
         ];
+        // Only SQLite has another text where the parent has a key.
+        let keyed = r#"FROM `app`.`lines` AS `s` LEFT JOIN `app`.`orders` AS `q` ON `q`.`code` COLLATE BINARY = +`s`.`co"``de` COLLATE BINARY AND `q`.`weight` = +`s`.`weight` WHERE `s`.`co"``de` IS NOT NULL AND `q`.`code` IS NULL"#;
         for (dialect, mark, hint, tails) in [
             ("postgres", '"', "", postgres),
             ("mysql", '`', HINT, mysql),
             ("duckdb", '"', "", duckdb),
             ("sqlite", '`', "", sqlite),
         ] {
-            for (rule, tail) in rules().iter().zip(tails) {
+            let last = if dialect == "sqlite" { keyed } else { tails[3] };
+            for (rule, tail) in rules().iter().zip(tails.into_iter().chain([last])) {
                 let (count, rows) = written(dialect, rule);
                 let q = mark;
                 let head = format!("SELECT {hint}COUNT(*) AS {q}violations{q} ");
@@ -2266,7 +2372,14 @@ mod tests {
                     assert_eq!(count, format!("{head}FROM {inner}"));
                     let select = format!("SELECT {hint}{sorted}{q}s{q}.");
                     assert!(rows.starts_with(&select), "{rows}");
-                    let outputs = format!(" AS {q}weight{q}, COUNT(*) AS {q}rows{q} {tail}");
+                    // One zero, and on SQLite a text of the column as it is.
+                    let weight = match dialect {
+                        "postgres" => r#""s"."weight" + 0e0"#,
+                        "duckdb" => r#""s"."c2" + 0e0"#,
+                        _ => "CASE WHEN `s`.`weight` = 0 THEN 0e0 ELSE `s`.`weight` END",
+                    };
+                    let outputs =
+                        format!(", {weight} AS {q}weight{q}, COUNT(*) AS {q}rows{q} {tail}");
                     assert!(rows.ends_with(&outputs), "{rows}");
                 } else {
                     assert_eq!(count, format!("{head}{tail}"));
@@ -2336,6 +2449,12 @@ mod tests {
                     (" COLLATE utf8mb4_0900_bin", ""),
                     (" COLLATE BINARY", ""),
                     ("IS NOT NULL AND NOT EXISTS", "IS NOT NULL OR NOT EXISTS"),
+                    (" LEFT JOIN ", " JOIN "),
+                    (" AND `q`.`weight` = +`s`.`weight`", ""),
+                    ("`q`.`code` IS NULL", "`s`.`weight` IS NULL"),
+                    (" = +", " = "),
+                    (" THEN 0 ELSE 1 END", " THEN 1 ELSE 0 END"),
+                    (" THEN 0 ELSE 1 END", " THEN 0 END"),
                     (" IS NOT NULL AND ", " IS NULL AND "),
                     (" SQL_BIG_RESULT", ""),
                     (" IS NULL", " IS NOT NULL"),
@@ -2383,51 +2502,55 @@ mod tests {
             let source = loads(&PyStr::from(text), &mut Hooks::default()).expect("JSON");
             Arc::new(Table::of(&source).expect("a source"))
         };
-        let pair = ("v".to_owned(), "v".to_owned());
-        let rule = rule(
-            RuleKind::Check,
-            &["v"],
-            Some(Coverage {
+        // A field, or two of one parent with a key.
+        let rule = |fields: usize| {
+            let coverage = Coverage {
                 relationship: "Same".to_owned(),
                 parent: "orders".to_owned(),
-                fields: vec![pair],
+                fields: vec![("v".to_owned(), "v".to_owned()); fields],
                 guarded: vec!["v".to_owned()],
-            }),
-        );
-        let raw = "`q`.`v` = `s`.`v`";
+                keyed: true,
+            };
+            rule(RuleKind::Check, &["v"], Some(coverage))
+        };
+        let among = |value: &str, whole: &str| {
+            format!("({value}) IN (SELECT `q`.`v` FROM `app`.`orders` AS `q`){whole}")
+        };
         let text = "CAST(REPLACE(`s`.`v`, '.', '') AS INTEGER)";
-        for (child, parent, test) in [
-            (("integer", 2), ("integer", 2), raw.to_owned()),
-            (("text", 2), ("text", 2), raw.to_owned()),
-            (
-                ("integer", 2),
-                ("integer", 3),
-                "`q`.`v` = (`s`.`v` * 10)".to_owned(),
-            ),
-            (("text", 2), ("integer", 2), format!("`q`.`v` = {text}")),
+        let of = |value: &str| (value.to_owned(), String::new());
+        let tested =
+            |value: &str, units: &str| (value.to_owned(), format!(" AND {units} % 100 = 0"));
+        for (child, parent, (value, whole)) in [
+            (("integer", 2), ("integer", 2), of("`s`.`v`")),
+            // The text of one column may have another collation than that of the other.
+            (("text", 2), ("text", 2), of("`s`.`v` COLLATE BINARY")),
+            (("integer", 2), ("integer", 3), of("(`s`.`v` * 10)")),
+            (("text", 2), ("integer", 2), of(text)),
             (
                 ("text", 2),
                 ("integer", 0),
-                format!("`q`.`v` = ({text} / 100) AND {text} % 100 = 0"),
+                tested(&format!("({text} / 100)"), text),
             ),
             (
                 ("text", 2),
                 ("real", 3),
-                format!("`q`.`v` = CAST(({text} * 10) AS REAL) / 1000.0"),
+                of(&format!("CAST(({text} * 10) AS REAL) / 1000.0")),
             ),
             (
                 ("integer", 2),
                 ("text", 2),
-                "`q`.`v` = SUBSTR('-', 1, `s`.`v` < 0) || ABS(`s`.`v` / 100) || '.' || \
-                 SUBSTR(ABS(`s`.`v` % 100) + 100, 2)"
-                    .to_owned(),
+                of(
+                    "(SUBSTR('-', 1, `s`.`v` < 0) || ABS(`s`.`v` / 100) || '.' || \
+                    SUBSTR(ABS(`s`.`v` % 100) + 100, 2)) COLLATE BINARY",
+                ),
             ),
             (
                 ("integer", 2),
                 ("text", 0),
-                "`q`.`v` = CAST((`s`.`v` / 100) AS TEXT) AND `s`.`v` % 100 = 0".to_owned(),
+                tested("(CAST((`s`.`v` / 100) AS TEXT)) COLLATE BINARY", "`s`.`v`"),
             ),
         ] {
+            let test = among(&value, &whole);
             let tables = [
                 table("lines", child.0, child.1),
                 table("orders", parent.0, parent.1),
@@ -2436,17 +2559,130 @@ mod tests {
                 dialect: "sqlite",
                 tables: &tables,
             };
-            let (count, rows) = shape.statements(&rule).expect("a fixed shape");
-            let tail = format!("WHERE {test})");
-            assert!(count.ends_with(&tail) && rows.ends_with(&tail), "{count}");
-            let holds = |sql: &str, rows: &str| {
-                project_check_verification::holds("sqlite", &rule, &tables, sql, rows)
-            };
-            assert!(holds(&count, &rows), "{count}");
-            for other in [raw, "`q`.`v` = `s`.`v` * 100", "`q`.`v` = (`s`.`v` / 100)"] {
-                let [sql, listed] = [&count, &rows].map(|sql| sql.replace(&test, other));
-                assert_eq!(holds(&sql, &listed), other == test, "{sql}");
+            let joined = format!("`q`.`v` = +{value}{whole}");
+            let join = format!("LEFT JOIN `app`.`orders` AS `q` ON {joined} AND {joined}");
+            for (fields, tail) in [
+                (
+                    1,
+                    format!("WHERE `s`.`v` IS NOT NULL AND CASE WHEN {test} THEN 0 ELSE 1 END"),
+                ),
+                (
+                    2,
+                    format!("{join} WHERE `s`.`v` IS NOT NULL AND `q`.`v` IS NULL"),
+                ),
+            ] {
+                let rule = rule(fields);
+                let (count, rows) = shape.statements(&rule).expect("a fixed shape");
+                let tail = format!(" FROM `app`.`lines` AS `s` {tail}");
+                assert!(count.ends_with(&tail) && rows.ends_with(&tail), "{count}");
+                let holds = |sql: &str, rows: &str| {
+                    project_check_verification::holds("sqlite", &rule, &tables, sql, rows)
+                };
+                assert!(holds(&count, &rows), "{count}");
+                let whole = format!("{value}{whole}");
+                for other in ["`s`.`v`", "`s`.`v` * 100", "(`s`.`v` / 100)"] {
+                    let [sql, listed] = [&count, &rows].map(|sql| {
+                        let one = sql.replace(&test, &among(other, ""));
+                        one.replace(&joined, &format!("`q`.`v` = +{other}"))
+                    });
+                    assert_eq!(holds(&sql, &listed), other == whole, "{sql}");
+                }
             }
+        }
+    }
+
+    /// PostgreSQL compares a `char(n)` with a `varchar` as two of the first, whatever spaces end
+    /// them. It shows one with the spaces that fill it.
+    #[test]
+    fn a_char_beside_another_text_is_compared_and_shown_as_its_value() {
+        let table = |name: &str, kind: &str| {
+            let text = format!(
+                r#"{{"selector":{{"module":"m.pietto","name":"{name}"}},"relation":{{"namespace":"app","name":"{name}"}},"fields":[{{"name":"v","column":"v","representation":{{"storage":{{"kind":"{kind}","length":9}},"domain":{{"kind":"text","max_characters":5}}}}}}]}}"#
+            );
+            let source = loads(&PyStr::from(text), &mut Hooks::default()).expect("JSON");
+            Arc::new(Table::of(&source).expect("a source"))
+        };
+        let covered = Coverage {
+            relationship: "Same".to_owned(),
+            parent: "orders".to_owned(),
+            fields: vec![("v".to_owned(), "v".to_owned())],
+            guarded: vec!["v".to_owned()],
+            keyed: false,
+        };
+        let references = rule(RuleKind::Check, &["v"], Some(covered));
+        let cast = |alias: &str| format!(r#"CAST("{alias}"."v" AS pg_catalog.text)"#);
+        let bare = |alias: &str| format!(r#""{alias}"."v""#);
+        let kinds = ["pg_char", "pg_varchar", "pg_text"];
+        for (child, parent) in kinds
+            .iter()
+            .flat_map(|c| kinds.iter().map(move |p| (*c, *p)))
+        {
+            let tables = [table("lines", child), table("orders", parent)];
+            let written = |rule: &DataRule, used: usize| {
+                let shape = Shape {
+                    dialect: "postgres",
+                    tables: &tables[..used],
+                };
+                let (count, rows) = shape.statements(rule).expect("a fixed shape");
+                let holds = |sql: &str, rows: &str| {
+                    let used = &tables[..used];
+                    project_check_verification::holds("postgres", rule, used, sql, rows)
+                };
+                assert!(holds(&count, &rows), "{count}\n{rows}");
+                for (sql, other) in [(&count, &rows), (&rows, &count)] {
+                    let forged = ["q", "s"].map(|side| sql.replace(&cast(side), &bare(side)));
+                    for forged in forged.iter().filter(|forged| *forged != sql) {
+                        let (sql, rows) = match std::ptr::eq(sql, &count) {
+                            true => (forged, other),
+                            false => (other, forged),
+                        };
+                        assert!(!holds(sql, rows), "{forged}");
+                    }
+                }
+                (count, rows)
+            };
+            // The value of the parent, that of the child, and what a row shows.
+            let side = |own: &str, other: &str, alias: &str| {
+                if own == "pg_char" && other != own {
+                    cast(alias)
+                } else {
+                    bare(alias)
+                }
+            };
+            let (of, own) = (side(parent, child, "q"), side(child, parent, "s"));
+            let shown = if child == "pg_char" {
+                cast("s")
+            } else {
+                bare("s")
+            };
+            let lines = r#"FROM "app"."lines" AS "s" WHERE "s"."v" IS"#;
+            let tail = format!(
+                r#"{lines} NOT NULL AND NOT EXISTS (SELECT 1 FROM "app"."orders" AS "q" WHERE {of} COLLATE "C" = {own} COLLATE "C")"#
+            );
+            let count = r#"SELECT COUNT(*) AS "violations""#;
+            let rows = format!(r#"SELECT {shown} AS "v""#);
+            let of_rows = |tail: &str| (format!("{count} {tail}"), format!("{rows} {tail}"));
+            assert_eq!(written(&references, 2), of_rows(&tail));
+            // A test for NULL, a length and a group say the same of the column itself, which an
+            // index or a NOT NULL of the table can serve.
+            let absent = rule(RuleKind::NotNull, &["v"], None);
+            assert_eq!(written(&absent, 1), of_rows(&format!("{lines} NULL")));
+            let domain = rule(RuleKind::Domain, &["v"], None);
+            let longer = format!(r#"{lines} NOT NULL AND (CHAR_LENGTH("s"."v") > 5)"#);
+            assert_eq!(written(&domain, 1), of_rows(&longer));
+            let key = r#""s"."v" COLLATE "C""#;
+            let groups = format!("{lines} NOT NULL GROUP BY {key} HAVING COUNT(*) > 1");
+            let shown = match child {
+                "pg_char" => format!("ANY_VALUE({shown})"),
+                _ => key.to_owned(),
+            };
+            assert_eq!(
+                written(&rule(RuleKind::Unique, &["v"], None), 1),
+                (
+                    format!(r#"{count} FROM (SELECT 1 AS "one" {groups}) AS "d""#),
+                    format!(r#"SELECT {shown} AS "v", COUNT(*) AS "rows" {groups}"#),
+                )
+            );
         }
     }
 
@@ -2466,9 +2702,11 @@ mod tests {
     #[test]
     fn a_declared_collation_is_compared_with_the_catalog_s() {
         let (_, count, rows) = collated("postgres", "it's", "en_US.utf8");
-        assert!(count.starts_with(r#"SELECT COUNT(*) AS "violations" FROM (SELECT 1 AS "one") AS "d" WHERE NOT EXISTS (SELECT 1 FROM (WITH "#));
-        assert!(count.contains(r#"a.attrelid='"it''s"."lines"'::pg_catalog.regclass AND "#));
-        let test = r#") AS "c" WHERE "c"."attname" = 'co"`de' AND "c"."collname" = 'en_US.utf8')"#;
+        assert!(count.starts_with(r#"SELECT pg_catalog.count(*) AS "violations" FROM (SELECT 1 AS "one") AS "d" WHERE NOT EXISTS (SELECT 1 FROM (WITH "#));
+        assert!(count.contains(
+            r#"a.attrelid OPERATOR(pg_catalog.=) '"it''s"."lines"'::pg_catalog.regclass AND "#
+        ));
+        let test = r#") AS "c" WHERE "c"."attname" OPERATOR(pg_catalog.=) 'co"`de' AND "c"."collname" OPERATOR(pg_catalog.=) 'en_US.utf8')"#;
         assert!(count.ends_with(test), "{count}");
         let head = r#"SELECT 'co"`de' AS "column", 'en_US.utf8' AS "collation" FROM (SELECT 1 "#;
         assert!(rows.starts_with(head) && rows.ends_with(test), "{rows}");

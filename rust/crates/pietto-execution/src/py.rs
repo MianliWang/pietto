@@ -1,33 +1,9 @@
-//! Placeholders of this crate's generated skeleton (tools/skeleton): Python types with no Rust
-//! mapping yet (`Any`, `object`, third-party types), the anonymous unions, and names from crates
-//! that are not ported yet (`unported::<module>::<Name>`: swap the path for the real crate once it
-//! lands; the name is the same) or that sit above this crate (`upward`: crate-dag section 4).
+//! What a caller passes through the Python API, and what a saved read gives next.
 #![allow(
     non_camel_case_types,
     clippy::upper_case_acronyms,
     clippy::enum_variant_names
 )]
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum PostgresAccessOrMySQLAccess {
-    PostgresAccess(std::sync::Arc<crate::execution::_access::PostgresAccess>),
-    MySQLAccess(std::sync::Arc<crate::execution::_access::MySQLAccess>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum PostgresAccessOrMySQLAccessEtc947ed4 {
-    PostgresAccess(std::sync::Arc<crate::execution::_access::PostgresAccess>),
-    MySQLAccess(std::sync::Arc<crate::execution::_access::MySQLAccess>),
-    DuckDBArrowInput(std::sync::Arc<crate::execution::_access::DuckDBArrowInput>),
-    List(Vec<std::sync::Arc<crate::execution::_access::DuckDBArrowInput>>),
-    SQLiteFileInput(std::sync::Arc<crate::execution::_access::SQLiteFileInput>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum PostgresDeploymentPremiseOrMySQLDeploymentPremise {
-    PostgresDeploymentPremise(std::sync::Arc<crate::execution::_access::PostgresDeploymentPremise>),
-    MySQLDeploymentPremise(std::sync::Arc<crate::execution::_access::MySQLDeploymentPremise>),
-}
 
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -35,28 +11,6 @@ pub enum SavedBatchOrSavedReadEnd {
     SavedBatch(std::sync::Arc<crate::execution::_saved_read::SavedBatch>),
     SavedReadEnd(std::sync::Arc<crate::execution::_saved_read::SavedReadEnd>),
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum StrOrOsPathLike {
-    Str(String),
-    OsPathLike(crate::py::OsPathLike),
-}
-
-/// Python `Any`: no Rust mapping in the skeleton.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Any;
-
-/// Python `Finalize`: no Rust mapping in the skeleton.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Finalize;
-
-/// Python `Object`: no Rust mapping in the skeleton.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Object;
-
-/// Python `OsPathLike`: no Rust mapping in the skeleton.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct OsPathLike;
 
 /// A value a caller passed through the Python API (`pietto.execution` takes any object where its
 /// annotations name a type, and its calls refuse the wrong ones by exact type). The shell converts

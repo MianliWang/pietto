@@ -9,7 +9,8 @@
 //! output.
 //!
 //! A test of the query may stand before an asof JOIN instead (`first`), a copy of one in an earlier
-//! stage (`copied`), and on MySQL the tests that every branch of an `or` holds beside it.
+//! stage (`copied`), and on MySQL the tests that every branch of an `or` holds beside it. There the ON
+//! of a LEFT JOIN of a `let` is the one of `project_sql_emission_captured`.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::mutable_key_type)] // units hash by identity (their address), not by interior state
 
@@ -19,6 +20,7 @@ use super::super::project_sql_emission_aggregation::{
 use super::super::project_sql_emission_ast::{
     Producer, RowBody, RowColumn, SQLSelect, SQLSymbol, Scan, Unit,
 };
+use super::super::project_sql_emission_captured::{Around, around, is_stored};
 use super::super::project_sql_emission_first::{
     cannot_fail, group_key, has_copy, holds, necessary, partition_column, partition_test,
     same_words, settled, test_ref,
@@ -122,9 +124,8 @@ struct Pairs<'a> {
     reads: HashMap<Unit, usize>,
     /// Each `input_alias`, of one unit alone.
     inputs: HashSet<String>,
-    /// Each test of the query that its stage does not write, with the relation of the stage and the
-    /// alias of that.
-    moved: Vec<(Unit, Arc<SQLSymbol>, RowValue)>,
+    /// Each test of the query that its stage does not write, with what the stage reads.
+    moved: Vec<(Scan, RowValue)>,
     /// Whether a test of the query runs earlier than there.
     early: bool,
 }
@@ -377,11 +378,19 @@ impl Pairs<'_> {
     }
 
     fn join(&mut self, body: &JoinBody, written: &JoinBody) -> bool {
+        let (stages, left) = first_stages(written);
+        let own = (self.family == "mysql")
+            .then(|| around(self.ast, body))
+            .flatten();
         let mut input = |a: &JoinInput, b: &JoinInput| {
             Arc::ptr_eq(&a.symbol, &b.symbol) && self.producer(&a.producer, &b.producer)
         };
-        let (stages, left) = first_stages(written);
+        let predicate = match &own {
+            Some(Around::On(condition)) => Some(condition),
+            _ => body.predicate.as_ref(),
+        };
         (stages.is_empty() || body.latest.is_some())
+            && (!matches!(own, Some(Around::Stored)) || is_stored(written))
             && input(&body.inputs.0, left)
             && input(&body.inputs.1, &written.inputs.1)
             && self.kind(body, written)
@@ -389,11 +398,9 @@ impl Pairs<'_> {
             && body.latest.is_some() == written.latest.is_some()
             && Arc::ptr_eq(&body.symbol, &written.symbol)
             && each(&body.equalities, &written.equalities, Arc::ptr_eq)
-            && optional(
-                body.predicate.as_ref(),
-                written.predicate.as_ref(),
-                |a, b| self.conjuncts(a, b).is_some_and(|gone| gone.is_empty()),
-            )
+            && optional(predicate, written.predicate.as_ref(), |a, b| {
+                self.conjuncts(a, b).is_some_and(|gone| gone.is_empty())
+            })
             && some(&body.columns, &written.columns, |a, b| match (a, b) {
                 (JoinOutput::Column(a), JoinOutput::Column(b)) => Arc::ptr_eq(a, b),
                 (JoinOutput::Group(a), JoinOutput::Group(b)) => Arc::ptr_eq(a, b),
@@ -438,11 +445,10 @@ impl Pairs<'_> {
         let Some(gone) = gone else {
             return false;
         };
-        let Producer::Unit(relation) = scanned(&body.scan) else {
+        if !matches!(scanned(&body.scan), Producer::Unit(_)) {
             return gone.is_empty();
-        };
-        let alias = body.scan.symbol();
-        (self.moved).extend((gone.into_iter()).map(|test| (relation.clone(), alias.clone(), test)));
+        }
+        (self.moved).extend(gone.into_iter().map(|test| (body.scan.clone(), test)));
         true
     }
 
@@ -519,9 +525,9 @@ impl Pairs<'_> {
             }
             stages.push((body, tests));
         }
-        for (relation, alias, test) in std::mem::take(&mut self.moved) {
+        for (scan, test) in std::mem::take(&mut self.moved) {
             if !cannot_fail(self.ast, self.family, &test)
-                || !self.lands(&relation, &alias, &test, &mut stages, Landing::Asof)
+                || !self.lands_below(&scan, &test, &mut stages, Landing::Asof)
             {
                 return false;
             }
@@ -560,12 +566,15 @@ impl Pairs<'_> {
         if copies.is_empty() {
             return true;
         }
-        if self.family == "postgres" {
-            for (relation, alias, test) in std::mem::take(&mut self.moved) {
-                if !self.lands(&relation, &alias, &test, &mut copies, Landing::Stored) {
-                    self.moved.push((relation, alias, test));
-                }
+        for (scan, test) in std::mem::take(&mut self.moved) {
+            // PostgreSQL writes the copy alone. MySQL keeps the test before the asof JOIN too.
+            if self.family == "postgres"
+                && self.lands_below(&scan, &test, &mut copies, Landing::Stored)
+            {
+                continue;
             }
+            self.copy(&scan, &test, &mut copies);
+            self.moved.push((scan, test));
         }
         for unit in units {
             let (Unit::Row(body), Some(Unit::Row(here))) = (unit, written.get(unit)) else {
@@ -576,43 +585,49 @@ impl Pairs<'_> {
             };
             // A block read names the written producer in the SQL. Derive the
             // copied test from its original producer, whose readers we count.
-            if self.family == "mysql" {
-                for test in operands(self.ast, &own.value, "and") {
-                    if matches!(test, RowValue::SQLBlockRead(_)) {
-                        for (relation, alias, part) in necessary(self.ast, body, &test) {
-                            self.lands(&relation, &alias, &part, &mut copies, Landing::Stored);
-                        }
-                    }
-                }
-            }
-            // Includes the conditions proved by `shared` on MySQL.
-            for test in operands(self.ast, &whole.value, "and") {
-                if self.family == "mysql"
-                    && !matches!(test, RowValue::SQLBlockRead(_))
-                    && necessary(self.ast, body, &test)
-                        .iter()
-                        .any(|(relation, alias, part)| {
-                            self.lands(relation, alias, part, &mut copies, Landing::Stored)
-                        })
-                {
-                    continue;
-                }
-                let Producer::Unit(relation) = scanned(&body.scan) else {
-                    continue;
-                };
-                let alias = body.scan.symbol();
-                if !self.lands(&relation, alias, &test, &mut copies, Landing::Stored)
-                    && matches!(test, RowValue::SQLStageReference(_))
-                {
-                    self.lands(&relation, alias, &test, &mut copies, Landing::Required);
-                }
+            // The other tests include the conditions proved by `shared` on MySQL.
+            let is_block = |test: &RowValue| matches!(test, RowValue::SQLBlockRead(_));
+            let mut tests = operands(self.ast, &own.value, "and");
+            tests.retain(is_block);
+            let others = operands(self.ast, &whole.value, "and").into_iter();
+            tests.extend(others.filter(|test| !is_block(test)));
+            for test in tests {
+                self.copy(&body.scan, &test, &mut copies);
             }
         }
         copies.iter().all(|(_, tests)| tests.is_empty())
     }
 
+    /// Takes the copies of `test`, over the columns of what `scan` reads, from the stages that have one.
+    fn copy(&mut self, scan: &Scan, test: &RowValue, copies: &mut [(&RowBody, Vec<RowValue>)]) {
+        let mut landed = false;
+        if self.family == "mysql" {
+            for (relation, alias, part) in necessary(self.ast, scan, test) {
+                landed |= self.lands(&relation, &alias, &part, copies, Landing::Stored);
+            }
+        } else {
+            landed = self.lands_below(scan, test, copies, Landing::Stored);
+        }
+        if !landed && matches!(test, RowValue::SQLStageReference(_)) {
+            self.lands_below(scan, test, copies, Landing::Required);
+        }
+    }
+
+    /// `lands` for a test over the columns of what `scan` reads.
+    fn lands_below(
+        &mut self,
+        scan: &Scan,
+        test: &RowValue,
+        stages: &mut [(&RowBody, Vec<RowValue>)],
+        landing: Landing,
+    ) -> bool {
+        matches!(scanned(scan), Producer::Unit(relation)
+            if self.lands(&relation, scan.symbol(), test, stages, landing))
+    }
+
     /// Takes `test`, over the columns of `relation` under `alias`, from the stage that holds it. A
-    /// `copy` stands above the next WHERE of the query.
+    /// `copy` stands above the next WHERE of the query. On MySQL one below a group or a window can stand
+    /// beside one for the size of the statement, so each stage on the way can have a copy.
     fn lands(
         &mut self,
         relation: &Unit,
@@ -629,24 +644,26 @@ impl Pairs<'_> {
         let partitions = copy && self.family == "mysql";
         let mut names = own_names(test, alias);
         let most = nodes(&names).max(GROWN);
+        let mut found = false;
         let mut relation = relation.clone();
         loop {
             if self.reads.get(&relation) != Some(&1) {
-                return false;
+                return found;
             }
             // What each output of the relation is among the columns that it reads from the one below.
-            let shown: HashMap<&str, Shown> = match &relation {
-                Unit::Row(body)
+            // The SQL leaves out a window and a list that nothing reads, so `own` tells which it has.
+            let shown: HashMap<&str, Shown> = match (&relation, self.written.get(&relation)) {
+                (Unit::Row(body), Some(Unit::Row(own)))
                     if body.aggregation.as_ref().is_none_or(|group| {
                         partitions && !group.keys.is_empty() && group.sets.is_empty()
-                    }) && (body.window.is_none() || partitions)
-                        && body.laterals.is_empty()
+                    }) && (own.window.is_none() || partitions)
+                        && own.laterals.is_empty()
                         && (!copy
-                            || body.predicate.as_ref().is_none_or(|own| {
-                                partitions && holds(self.ast, self.family, &own.value)
+                            || body.predicate.as_ref().is_none_or(|filter| {
+                                partitions && holds(self.ast, self.family, &filter.value)
                             })) =>
                 {
-                    let whole = body.window.is_some() && {
+                    let whole = own.window.is_some() && {
                         let (key, fields) = match test {
                             RowValue::SQLStageReference(read) => match names.get(&read.column.name)
                             {
@@ -658,13 +675,13 @@ impl Pairs<'_> {
                         fields
                             .iter()
                             .all(|(name, shown)| matches!(shown, Shown::Column(n) if n == name))
-                            && partition_test(self.ast, body, key)
+                            && partition_test(self.ast, own, key)
                     };
                     let shown = (body.columns.iter()).filter_map(|c| {
                         if body.aggregation.is_some() && !group_key(c) {
                             return None;
                         }
-                        if body.window.is_some() && !whole && !partition_column(body, c.copied()?) {
+                        if own.window.is_some() && !whole && !partition_column(own, c.copied()?) {
                             return None;
                         }
                         let shown = match (c.copied(), c) {
@@ -679,7 +696,7 @@ impl Pairs<'_> {
                     });
                     shown.collect()
                 }
-                Unit::Result(body)
+                (Unit::Result(body), _)
                     if body.distinct.is_none()
                         && body.limit.is_none()
                         && body.ordinal.is_none() =>
@@ -692,7 +709,7 @@ impl Pairs<'_> {
                     });
                     shown.collect()
                 }
-                Unit::Join(join) if !matches!(join.kind(), Right | Full) => {
+                (Unit::Join(join), _) if !matches!(join.kind(), Right | Full) => {
                     let left = &join.inputs.0.symbol;
                     let shown = join.columns.iter().filter_map(|column| match column {
                         JoinOutput::Column(c)
@@ -704,10 +721,10 @@ impl Pairs<'_> {
                     });
                     shown.collect()
                 }
-                _ => return false,
+                _ => return found,
             };
             if !below(&mut names, &shown) {
-                return false;
+                return found;
             }
             if matches!(landing, Landing::Required)
                 && let RowValue::SQLStageReference(read) = test
@@ -718,7 +735,7 @@ impl Pairs<'_> {
                 *name = required;
             }
             if nodes(&names) > most {
-                return false;
+                return found;
             }
             let here = match self.written.get(&relation) {
                 Some(Unit::Join(written)) => first_stages(written).0,
@@ -739,17 +756,20 @@ impl Pairs<'_> {
                 };
                 if let Some(at) = tests.windows(parts.len().max(1)).position(holds) {
                     tests.drain(at..at + parts.len());
-                    return true;
+                    if !partitions {
+                        return true;
+                    }
+                    found = true;
                 }
             }
             let below = match &relation {
                 Unit::Row(body) => scanned(&body.scan),
                 Unit::Result(body) => Producer::Unit(Unit::Row(body.scan.body.clone())),
                 Unit::Join(join) => join.inputs.0.producer.clone(),
-                _ => return false,
+                _ => return found,
             };
             let Producer::Unit(below) = below else {
-                return false;
+                return found;
             };
             relation = below;
         }

@@ -373,7 +373,7 @@ pub fn _read_trusted_package_file_at(
         parts
             .iter()
             .fold(package_root_path.to_path_buf(), |path, part| {
-                pyvalue::path::joinpath(&path, &pyvalue::PyStr::from(*part))
+                pyvalue::path::joinpath(path, &pyvalue::PyStr::from(*part))
                     .expect("manifest text encodes")
             });
     let parent_path = canonical_path.parent().unwrap_or(package_root_path);

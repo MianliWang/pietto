@@ -316,7 +316,7 @@ fn a_source_offers_its_contract_entry_and_shows_the_snapshots_columns() {
             "hidden": 0})
     };
     let snapshot = json!({"format": "pietto.catalog-snapshot.v1", "dialect": "sqlite",
-        "server": {"version": "3.53.1", "encoding": "UTF-8"},
+        "server": {"version": "3.53.2", "encoding": "UTF-8"},
         "relations": [{"namespace": "main", "name": "rows", "kind": "table", "strict": 1, "without_rowid": 0,
             "columns": [column(1, "id", "INTEGER", 1, 1), column(2, "note", "TEXT", 0, 0)],
             "indexes": [], "foreign_keys": []}]});
@@ -381,7 +381,7 @@ fn a_source_offers_its_contract_entry_and_shows_the_snapshots_columns() {
     assert_eq!(changes[0], json!({"kind": "create", "uri": uri("contracts/sqlite.json")}));
     assert_eq!(changes[1]["textDocument"], json!({"uri": uri("contracts/sqlite.json"), "version": null}));
     let contract: J = serde_json::from_str(changes[1]["edits"][0]["newText"].as_str().expect("text")).expect("JSON");
-    assert_eq!(contract["target"], json!({"family": "sqlite", "release": "3.53.1"}));
+    assert_eq!(contract["target"], json!({"family": "sqlite", "release": "3.53.2"}));
     assert_eq!(contract["sources"].as_array().map(Vec::len), Some(1));
     assert_eq!(contract["sources"][0]["fields"][1]["representation"]["nullable"], json!(true));
 }

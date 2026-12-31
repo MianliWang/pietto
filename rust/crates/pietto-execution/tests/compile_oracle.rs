@@ -120,6 +120,25 @@ fn facts_expectations(got: &[(&str, Json)], want: &mut [(&str, Json)]) {
 
 /// A compiled or loaded query as the dump writes it.
 fn query(q: &_query::CompiledQuery) -> Json {
+    let release = if q._dialect == "sqlite" {
+        assert_eq!(q._release, "3.53.2");
+        "3.53.1"
+    } else {
+        &q._release
+    };
+    let digest = |bytes: &[u8]| {
+        if q._dialect != "sqlite" {
+            return sha(bytes);
+        }
+        // Check both current targets (request contract and emission), then compare every
+        // other byte against the digest that the 0.2.3 oracle recorded.
+        let text = std::str::from_utf8(bytes).expect("UTF-8");
+        let target = r#""family":"sqlite","release":"3.53.2""#;
+        assert_eq!(text.matches(target).count(), 2);
+        sha(text
+            .replace(target, r#""family":"sqlite","release":"3.53.1""#)
+            .as_bytes())
+    };
     Json::Array(vec![
         s("query"),
         s(&q._origin),
@@ -127,12 +146,12 @@ fn query(q: &_query::CompiledQuery) -> Json {
         s(&q._kind),
         s(&q._name),
         s(&q._dialect),
-        s(&q._release),
+        s(release),
         s(&q._literal_policy),
         Json::Array(q._slots.iter().map(|t| s(t)).collect()),
         Json::Array(q._parameters.iter().map(triple).collect()),
         q._main_emits.map_or(Json::Null, Json::Bool),
-        q._emission.as_deref().map_or(Json::Null, sha),
+        q._emission.as_deref().map_or(Json::Null, digest),
         match &q._template {
             _query::Template::SQLite(_) => facts(&_sqlite::execution_facts(&q._template).unwrap()),
             _ => Json::Null,
@@ -442,7 +461,10 @@ fn compile_query_matches_the_oracle() {
             _ => Value::Str(PyStr::from("preserve")),
         };
         // The harness's exec driver compiles with the input directory as the working directory.
-        std::env::set_current_dir(projects.join(input.as_str().unwrap())).unwrap();
+        projects.enter(
+            input.as_str().unwrap(),
+            arg("dialect").text() == Some("sqlite"),
+        );
         let compiled = _query::compile_query(
             &arg("project"),
             &arg("module"),

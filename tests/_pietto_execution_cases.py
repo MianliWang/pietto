@@ -31,8 +31,8 @@ DENOMINATOR = tuple(
     for case in cases
 )
 PINS = {
-    "psycopg": "3.3.10",
-    "psycopg-binary": "3.3.10",
+    "psycopg": "3.3.11",
+    "psycopg-binary": "3.3.11",
     "mysql-connector-python": "26.10.0",
     "pyarrow": "27.0.0",
     "adbc-driver-manager": "1.13.0",

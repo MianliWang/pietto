@@ -1166,6 +1166,17 @@ def test_a_count_that_nobody_wrote_has_no_warning(
         for found in (project, file):
             assert [item["code"] for item in found["diagnostics"]] == codes
 
+    # The one that he counts beside a member is named as he wrote it.
+    own = "query q:\n    from notes\n    select:\n        note_count\n        k = count(done)\n"
+    text = schema("postgres") + before + own
+    root = write_project(tmp_path / "own", "postgres", {"main.pietto": text})
+    project = _project(root, capsys, "postgres", "main.pietto")
+    for found in (project, _file(tmp_path, capsys, "postgres", text)):
+        (warning,) = found["diagnostics"]
+        assert warning["message"].startswith(
+            "`count(done)` counts every row whose done is not None"
+        )
+
 
 def test_the_text_form_names_the_measures(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]

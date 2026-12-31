@@ -638,6 +638,94 @@ fn test_a_file_open_under_a_linked_root_s_real_path_is_its_module() {
     }
 }
 
+/// An edit lists its own root and each root above or below it, and no root beside it.
+#[test]
+fn an_edit_lists_only_the_roots_that_can_share_its_files() {
+    let tmp = scratch();
+    let root = project(&tmp, "harbor", &[("models", MODELS), ("a", A_OK)]);
+    let beside = project(&tmp, "beside", &[("models", MODELS)]);
+    let below = project(&root, "below", &[("models", MODELS)]);
+    let at = uri(&root.join("a.pietto"));
+    for (roots, listed) in
+        [(vec![&root], 1), (vec![&root, &beside], 1), (vec![&below, &root], 2), (vec![&beside, &below, &root], 2)]
+    {
+        let count = Rc::new(Cell::new(0));
+        let (counted, start) = (count.clone(), count.clone());
+        let _patched = patch(move |step, entering, _| {
+            counted.set(counted.get() + i64::from(entering && step == "selected_project_paths"));
+        });
+        let roots: Vec<&std::path::Path> = roots.into_iter().map(std::path::PathBuf::as_path).collect();
+        let messages = session(
+            init(&roots),
+            vec![vec![m(opened(&at, A_OK, 1))], vec![run(move || start.set(0)), m(changed(&at, &a_bad(), 2))]],
+        );
+        assert_eq!(codes(publishes(&messages, Some(&at)).last().expect("a set")), ["PIE-S2102"]);
+        assert_eq!(count.get(), listed, "{roots:?}");
+    }
+}
+
+/// Counts the listings of roots. The `nth` finds no `pietto.toml` in `root`: it selects nothing, as while
+/// another program keeps changing the directory.
+fn failing_listing(count: &Rc<Cell<usize>>, nth: usize, root: &std::path::Path) -> Patched {
+    let (count, config, away) = (count.clone(), root.join("pietto.toml"), root.join("away.toml"));
+    patch(move |step, entering, _| {
+        if step != "selected_project_paths" {
+            return;
+        }
+        count.set(count.get() + usize::from(entering));
+        if count.get() == nth {
+            let (from, to) = if entering { (&config, &away) } else { (&away, &config) };
+            std::fs::rename(from, to).expect("a moved file");
+        }
+    })
+}
+
+/// The analysis of a root also lists the root inside it. If that listing fails, the inner root's own
+/// analysis gives its modules back: an open one shows no error that it does not have, and a closed one
+/// keeps its error.
+#[test]
+fn a_failed_listing_takes_no_module_from_the_root_inside() {
+    let tmp = scratch();
+    let top = "shape Top:\n    id: Int\n";
+    let outer = project(&tmp, "outer", &[("top", top)]);
+    let inner = project(&outer, "inner", &[("models", MODELS), ("a", A_OK), ("b", &b_bad())]);
+    let [top_uri, a, b] = [outer.join("top.pietto"), inner.join("a.pietto"), inner.join("b.pietto")].map(|at| uri(&at));
+    for roots in [[&*outer, &*inner], [&*inner, &*outer]] {
+        let count = Rc::new(Cell::new(9));
+        let _patched = failing_listing(&count, 2, &inner);
+        let start = count.clone();
+        let messages = session(
+            init(&roots),
+            vec![
+                vec![m(opened(&a, A_OK, 1)), m(opened(&top_uri, top, 1))],
+                // Only the outer root contains this document. It lists itself, then the inner root.
+                vec![run(move || start.set(0)), m(changed(&top_uri, &format!("{top}# again\n"), 2))],
+            ],
+        );
+        assert!(count.get() > 2, "the inner root was not analysed again");
+        let sets: Vec<Vec<String>> = publishes(&messages, Some(&a)).iter().map(codes).collect();
+        assert!(!sets.is_empty() && sets.iter().all(Vec::is_empty), "{sets:?}");
+        assert_eq!(codes(publishes(&messages, Some(&b)).last().expect("a set")), ["PIE-S2102"]);
+    }
+}
+
+/// The open buffers are matched with the files of a listing of their own. If it fails, the check, which
+/// lists the root again, still reads the buffer and not the file.
+#[test]
+fn a_failed_listing_loses_no_buffer() {
+    let root = project(&scratch(), "harbor", &[("models", MODELS), ("a", A_OK)]);
+    let at = uri(&root.join("a.pietto"));
+    let count = Rc::new(Cell::new(9));
+    let _patched = failing_listing(&count, 1, &root);
+    let start = count.clone();
+    let messages = session(
+        init(&[&root]),
+        vec![vec![m(opened(&at, A_OK, 1))], vec![run(move || start.set(0)), m(changed(&at, &a_bad(), 2))]],
+    );
+    assert_eq!(count.get(), 1);
+    assert_eq!(codes(publishes(&messages, Some(&at)).last().expect("a set")), ["PIE-S2102"]);
+}
+
 const ALONE: [&str; 2] = ["PIE-S2708", "PIE-S2301"];
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -1133,8 +1221,7 @@ fn test_completion_answers_the_oracle_at_once_at_every_position() {
     ]
     .concat();
     let mut stdout = Vec::new();
-    let (code, unsent) = serve(std::io::Cursor::new(input), &mut stdout, "test");
-    assert!((code, unsent.is_none()) == (0, true));
+    assert_eq!(serve(std::io::Cursor::new(input), &mut stdout, "test"), 0);
     let messages = frames(&stdout);
     assert_eq!(
         response(&messages, 0)["result"]["capabilities"]["completionProvider"],

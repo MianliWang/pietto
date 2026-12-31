@@ -6,7 +6,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use pietto_plan::_project::project_sql_plan_reads::{branch_values, read_values};
+use pietto_plan::_project::project_sql_plan_reads::{
+    branch_values, branch_values_in_extremes, read_values,
+};
 use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as Plan;
 
 use crate::forge;
@@ -373,10 +375,51 @@ const BRANCHES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The same for a value in a `max(a, b)` or a `min(a, b)`, whose SQL writes each of its values up to
+/// four times: what [`branch_values`] tells, and what [`branch_values_in_extremes`] does.
+const EXTREMES: &[(&str, &str, [&str; 2])] = &[
+    (
+        "one bound",
+        "from t\nlet a = id / w\nselect r = max(0, a if w != 0 else 0)",
+        ["a:4:3", "a:4:1"],
+    ),
+    (
+        "two bounds",
+        "from t\nlet a = id / w\nselect r = max(0, min(a if w != 0 else 0, 100))",
+        ["a:8:4", "a:8:1"],
+    ),
+    (
+        "four bounds",
+        "from t\nlet a = id / w\nselect r = max(1, min(max(2, min(a if w != 0 else 0, 90)), 80))",
+        ["", "a:64:1"],
+    ),
+    (
+        "a test outside the bounds",
+        "from t\nlet a = id / w\nselect r = 0 if w == 0 else max(0, min(a, 100))",
+        ["a:1:1", "a:1:1"],
+    ),
+    (
+        "two bounds of a value that every row reads",
+        "from t\nlet a = id / w\nselect r = max(0, min(a, 100))",
+        ["", ""],
+    ),
+    (
+        "two bounds beside a read outside",
+        "from t\nlet a = id / w\nselect a, r = max(0, min(a if w != 0 else 0, 100))",
+        ["", ""],
+    ),
+];
+
 #[test]
 fn a_value_that_only_branches_read_is_told_from_one_that_every_row_reads() {
     let mut wrong = Vec::new();
-    for (name, body, want) in BRANCHES {
+    let plain = BRANCHES
+        .iter()
+        .map(|(name, body, want)| (name, body, [*want, ""]));
+    let extremes = EXTREMES
+        .iter()
+        .map(|(name, body, want)| (name, body, *want));
+    for (name, body, want) in plain.chain(extremes) {
         let body: String = body.lines().map(|line| format!("    {line}\n")).collect();
         let roots = forge::roots(
             &format!("branches_{}", name.replace(' ', "_")),
@@ -386,19 +429,21 @@ fn a_value_that_only_branches_read_is_told_from_one_that_every_row_reads() {
             wrong.push(format!("{name}: no plan"));
             continue;
         };
-        let branches = branch_values(&plan);
-        let found = plan
-            .let_values
-            .iter()
-            .zip(["a", "b"])
-            .filter_map(|(value, name)| {
+        let found = [
+            branch_values(&plan),
+            branch_values_in_extremes(&roots.ast, &plan),
+        ]
+        .map(|branches| {
+            let values = plan.let_values.iter().zip(["a", "b"]);
+            let found = values.filter_map(|(value, name)| {
                 let reads = branches.get(&value.expression)?;
                 let deepest = reads.iter().map(Vec::len).max()?;
                 Some(format!("{name}:{}:{deepest}", reads.len()))
             });
-        let found = found.collect::<Vec<_>>().join(" ");
-        if found != *want {
-            wrong.push(format!("{name}: {found}, not {want}"));
+            found.collect::<Vec<_>>().join(" ")
+        });
+        if found != want {
+            wrong.push(format!("{name}: {found:?}, not {want:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

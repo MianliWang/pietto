@@ -26,7 +26,7 @@ for Snowflake, BigQuery, Trino and Redshift.
 | Compile repeatedly | [`emit-sql --project ROOT --format json --session`](spec/project-cli-json-v2.md#project-emission-sessions) or [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing) | Reopen the inputs on each call and [reuse syntax, analysis and verified plans](#compile-again-after-an-edit) in memory. |
 | Generate project SQL without a query | [`emit-sql --project ROOT --request FILE`](spec/request-v1.md) | A JSON document selects dimensions and measures of one model. The [measure plan](#can-i-add-the-groups) explains which outputs can be added. Warehouse targets admit a subset. |
 | Check one query against a contract | [`capabilities --project ROOT`](spec/capability-report-v1.md) | All eight dialects in explicit-module projects (`schema_version = 2`). |
-| Review a change | [`emit-change`](spec/cli-json-v1.md#emit-change) | One named change in one file or project module. All four dialects, including DuckDB for a single file. |
+| Review a change | [`emit-change`](spec/cli-json-v1.md#emit-change) | One named change in one file, or in a module of a project with `schema_version = 1` or `2`. All four dialects, including DuckDB for a single file. |
 | List models | [`describe`](spec/semantic-catalog-v1.md) | The models of one file or project, with their proofs, types and grains. No dialect. |
 | Run a project query | [`compile_query` and `execute`](execution.md) | PostgreSQL or MySQL connections, [DuckDB over Arrow](#duckdb-local-path), or [SQLite over a checked file](#sqlite-projects). |
 
@@ -109,7 +109,7 @@ replaceable literals, so even with `bind-safe` their slot lists are empty.
 
 ### Check a query against its target
 
-From the repository root, try the [MySQL example](../examples/projects/mysql/main.pietto).
+From the [repository root](../examples/README.md#get-the-files), try the [MySQL example](../examples/projects/mysql/main.pietto).
 
 ```bash
 pietto capabilities --project examples/projects/mysql --module main.pietto \
@@ -154,7 +154,7 @@ Find local tables by owner and name in
 [`metadata.locals`](spec/semantic-metadata-artifact-v1.md#local-relations)
 and walks in [`metadata.walks`](language.md#checking-and-inspecting-a-walk).
 Plain file `explain` still refuses explicit VALUES and set operations.
-Implicit model JOINs and grouping sets still give PIE-I1000.
+Implicit model JOINs, `total(...)` and grouping sets still give PIE-I1000.
 
 ### Changes and recursive relations
 
@@ -199,11 +199,13 @@ source, which can be the same table.
 | `recursive union all limit N as distances` | Minimum depth per vertex reached within N edges | 0–256 | 0–12 |
 
 The compiler expands at most 1,000 rows per literal graph. For shortest
-distances over tables, the SQL counts distinct edges in the same statement
-to bound the search. Database resource limits still apply, including
-MySQL's `cte_max_recursion_depth`. With [`bind-safe`](execution.md#values),
-PostgreSQL and MySQL projects keep generated walk depths and filters in
-the SQL. Check the current slots before supplying replacement values.
+distances over tables, the SQL counts the reached vertices in the same
+statement to bound the search. Where a cycle is reachable, [the time can
+grow with the square of that number](language.md#walk-costs). Database
+resource limits still apply, including MySQL's `cte_max_recursion_depth`.
+With [`bind-safe`](execution.md#values), PostgreSQL and MySQL projects keep
+generated walk depths and filters in the SQL. Check the current slots before
+supplying replacement values.
 
 ### Packages, rewrites and exports
 
@@ -211,7 +213,7 @@ the SQL. Check the current slots before supplying replacement values.
 | --- | --- |
 | [Fetch pinned dependencies](project-package.md#fetching-dependencies) | `pietto fetch` places absent dependencies of a schema 4 package-root project from local streams or HTTPS. Only `--sources` consults manifest locations. HTTPS needs `--ca-file`. Review locations before use. Each dependency has a pin in its manifest. |
 | [Pack and re-pin packages](project-package.md#re-pinning-edited-packages) | `pietto package pack` writes the stream of one package directory and prints its pin. `pietto package repin` writes the new pins of the edited packages that you name into every manifest above them and keeps them only if the project checks. [`pietto package update`](project-package.md#updating-a-dependency) replaces one dependency by another version from its stream, on Linux and macOS, places the packages that this version newly declares, and reports what that changes: exports, contract entries and the readers of each changed field. |
-| [Restrict groups and windows](language.md#computes-only-what-the-result-needs) | In PostgreSQL and MySQL files and projects, the default rules can restrict groups or partitions to keys a reader needs. MySQL requires a declared index or unique key on the grouped column for this restriction by a joined table. A left join can use a filter shared by all aggregates over the joined rows. A `Float` sum or a potentially failing expression can prevent these changes. Compare with `--rewrite-rules off`. |
+| [Restrict groups and windows](language.md#computes-only-what-the-result-needs) | In PostgreSQL and MySQL files and projects, the default rules can restrict groups or partitions to keys a reader needs. MySQL requires a declared index or unique key on the grouped column for this restriction by a joined table. A left join can use a filter shared by all aggregates over the joined rows. A `Float` sum or a potentially failing expression can prevent these changes. In a single file a test [stays with its own column](language.md#a-test-stays-with-its-column) where two equal columns can have different types in the database. A PostgreSQL file restricts no groups or windows by the `Text` or `Timestamp` key of another table, and no window with a `Text` key by the window's own rows. Compare with `--rewrite-rules off`. |
 | [Filter PostgreSQL groups by integer keys](language.md#computes-only-what-the-result-needs) | In files and projects with one inner equality join, rule K can copy a list of 2–8 literal integers from a filter on the partner's unique join key into a table before grouping. A filter on 1–2 values of another unique integer field can restrict the groups by matching join keys, even if those repeat. The original join and filter remain. |
 | [Review indexes and MySQL statistics](spec/index-advice-v1.md#where-the-options-apply) | `--index-advice` adds JSON advice for one named PostgreSQL or MySQL project query or table. Only MySQL accepts inline `--statistics` with preserved literals and rewrite rules v2. Estimates can choose among verified plans. They cannot establish a key or authorize execution. |
 | [One read of a relation beside its own total](language.md#one-read-of-a-relation-beside-its-own-total) | Single files and projects on MySQL, by default: a relation that is joined with its own total, or with its own row one key before, is read once, by a window. A statement that adds up Floats over its rows stays as authored. `--rewrite-rules off` writes the statement as authored. |
@@ -221,8 +223,8 @@ the SQL. Check the current slots before supplying replacement values.
 | [Export a fixed report](models.md#export-one-report-at-its-original-grain) | Pass `--request FILE` or [`--module MODULE --name MODEL --fixed-member MEMBER`](spec/request-v1.md#generate-a-report-for-one-member) to `export-dbt` or `export-cube` for PostgreSQL. Choose a measure, declared dimension, named strict key or path. A dimension report keeps the model key beside each value, even when the value is NULL. Metadata preserves the grain, column types and measure plan. dbt writes one SQL model. Cube exposes outputs as dimensions. Request the report again to change its grain. |
 | [Export a fixed SQLite report to Cube](spec/cube-export-v1.md#sqlite-reports) | Use `export-cube --dialect sqlite` with either fixed report selector. Cube displays integers, decimal text, dates and text as string dimensions, with lexical sorting. Final ordering, limits, `--time-dimensions` and reserved template characters are refused. Ordinary Cube exports and all dbt exports require PostgreSQL. |
 | [Draft and check contracts offline](spec/contract-snapshot-v1.md) | `pietto contract snapshot-query` prints a read-only catalog query that you run with your own client; `pietto contract draft` drafts an emission contract from its result, or from a schema dump, dbt artifacts or an Arrow or Parquet file, listing each promise for review, and `pietto contract check` reports drift. Pietto never connects. |
-| [Import existing SQL](import.md) | `pietto import scan` lists SQL files. `import convert` converts one [supported SELECT](import.md#see-what-converts) to a project on the same target. Use `--from` for keys, `--project` for a [new module](import.md#add-a-report-to-a-project) or `--draft` to mark gaps. [`import dbt`](import.md#convert-a-dbt-project) reads built artifacts and converts models, references and tests. |
-| [Review imported reports](import.md#choose-which-rows-survive-a-tie) | Both converters can sort an ordinary grouped report without DISTINCT by an aggregate outside its SELECT list. Where ties can affect a LIMIT, PIE-S2389 can suggest column positions. The author chooses the order. Use `import compare-contracts` for contracts and [`import compare-results`](import.md#compare-the-numbers) for saved rows. Comparison is exact by default. Check `quotient_places` for possible rounding differences. Neither command runs the query. |
+| [Import existing SQL](import.md) | `pietto import scan` lists SQL files. `import convert` converts one [supported SELECT](import.md#see-what-converts) to a project on the same target, or a [T-SQL report](import.md#convert-a-sql-server-report) to a new project on the target that `--target` names. Use `--from` for keys, `--project` for a [new module](import.md#add-a-report-to-a-project) or `--draft` to mark gaps. [`import dbt`](import.md#convert-a-dbt-project) reads built artifacts and converts models, references and tests. |
+| [Review imported reports](import.md#choose-which-rows-survive-a-tie) | Both converters can sort an ordinary grouped report without DISTINCT by an aggregate outside its SELECT list. Where ties can affect a LIMIT, PIE-S2389 can suggest column positions. The author chooses the order. Use `import compare-contracts` for contracts and [`import compare-results`](import.md#compare-two-results) for saved rows. Comparison is exact by default. Check `quotient_places` for possible rounding differences. Neither command runs the query. |
 | [Review legacy SQL](../tools/pietto-review/README.md) | Separately built Linux tools review scripts, plans and approvals, and include a local MCP server. |
 
 ### Reading the tables
@@ -255,9 +257,9 @@ but not a computed column of one on the side of an outer JOIN that may have no r
 | `where`, `let` values, `select`, `order by`, `limit` | yes | yes | yes | yes. Signed `Int` arithmetic, unary minus and `abs` may fail with SQLSTATE 22003 on overflow. An entirely out-of-range expression stays BLOCKED PIE-B1002 | [0.1.7](release-notes-archive.md#nested-results-and-project-emission-public-alpha-release-notes--017), [0.1.12](release-notes-archive.md#mysql-project-checked-int-arithmetic-and-sumint) |
 | `None` last in every `order by`; `nulls first` after a key | yes | yes | yes | yes | [The place of `None`](language.md#the-place-of-none-in-an-order) |
 | `matches(text, pattern)` | yes, `~` | yes, `REGEXP_LIKE` | yes, `~` | yes, `REGEXP_LIKE` | [Expressions](language.md#expressions) |
-| Read a `Bytes` field, test for NULL, compare two byte fields with `==` or `!=` | yes | yes | yes, `pg_bytea` | yes, `my_blob` or bounded `my_varbinary` | [Storage](project-package.md#emission-contract-values) |
+| Read a `Bytes` field, test for NULL, compare two byte fields with `==` or `!=` | yes | yes | yes, `pg_bytea` | yes, `my_blob` ([`mysql_rows`](execution.md#mysql-sources) reads a `BLOB` column alone) or bounded `my_varbinary` | [Storage](project-package.md#emission-contract-values) |
 | Read a `Json` field or test for SQL NULL | yes | yes | yes, `pg_json` or `pg_jsonb` | yes, `my_json` | [Storage](project-package.md#emission-contract-values) |
-| Read MySQL's `TINYINT`, `MEDIUMINT`, `YEAR` and unsigned integers as an `Int` | no such types | yes, with MySQL's own arithmetic: over an unsigned column `qty - 6` fails below 0 | no such types | yes, `my_tinyint`, `my_uint`, `my_year` and so on; the arithmetic is that of an `Int` | [Integers](project-package.md#mysql-integers) |
+| Read MySQL's `TINYINT`, `MEDIUMINT`, `YEAR` and unsigned integers as an `Int` | no such types | yes, with MySQL's own arithmetic: over an unsigned column `qty - 6` fails below 0, and beside a `YEAR` column `made` a number from 1 to 99 is a year, 24 for 2024, so write `made + 0 == 24` | no such types | yes, `my_tinyint`, `my_uint`, `my_year` and so on; the arithmetic is that of an `Int` | [Integers](project-package.md#mysql-integers) |
 | Read a `Decimal(p, s)` field of a PostgreSQL `numeric` that states no digits, or others than a `Decimal` has | yes, unchecked | - | yes, `pg_numeric` with `null` digits; a value with others fails PIE-R3003 `decimal_overflow` | - | [Storage](project-package.md#numeric-without-digits) |
 | Read a field of an `enum`; compare, group and sort by the order of its declaration | yes | yes | yes, `pg_enum` | yes, `my_enum` with labels distinct under the column's collation | [Order](language.md#enum-order), [storage](project-package.md#enum-storages) |
 | `Float` arithmetic and sign (`price * 2.0`, `price + cost`, `-price`) | yes | yes | yes | yes, but a `*` with an operand that reads a header parameter or a bind-safe `?` BLOCKED PIE-B1003 `float_operand_parameter_not_admitted`, one that reads another relation other than by `scalar r.field` BLOCKED PIE-B1003 `float_operand_relation_not_admitted`, and one with a `scalar` of a relation over an `intersect` or `except` without a `Float` BLOCKED PIE-B1003 `relation_read_limit_exceeded` | [Float arithmetic](language.md#mysql-float-arithmetic-cell) |
@@ -301,6 +303,7 @@ orders by a `Bytes` or `Json` value. An expression that reads another relation, 
 | `count_distinct` of a `Float` | yes | yes | yes | yes for one finite DOUBLE field | [0.1.11](release-notes-archive.md#known-limitations-of-0111), [0.1.12](release-notes-archive.md#float-group-by-keys-in-mysql-projects) |
 | `count_distinct(a, b, ...)` | yes | yes | yes | yes for direct signed `Int`, `Bool` and `Text` fields, the last of `VARCHAR` or `CHAR` columns | [0.1.10](release-notes-archive.md#distinct-count-of-several-columns-count_distincta-b-), [0.1.12](release-notes-archive.md#distinct-counts-of-several-columns-in-eleven-mysql-project-forms) |
 | `any(t for o in group)`, `all(t for o in group)` | yes | yes | yes | yes for a `Bool` predicate that reads a field | [0.1.10](release-notes-archive.md#the-test-of-a-group-any-and-all-over-group), [0.1.12](release-notes-archive.md#conditional-counts-and-tests-of-a-group-in-three-mysql-project-forms) |
+| `any(t for o in group)`, `all(t for o in group)`, `first(...)` or `last(...)` in a block with a JOIN | check PIE-S2334. For `any` and `all`, group a table or query that has the JOIN. For `first` and `last`, number the rows there with `row_number()` and keep the first of each group | as PostgreSQL | as PostgreSQL | as PostgreSQL | [Aggregates](language.md#aggregates-and-grouping) |
 | `first(x, order by k, id)`, `last(...)` | yes | refused PIE-B1000 | yes | yes for a nullable `Int` (BIGINT), `Float` (DOUBLE), `Text` (VARCHAR(32) or VARCHAR(64)) or `Decimal` (DECIMAL(65,30)) value in the forms that [Aggregates](language.md#aggregates-and-grouping) lists; otherwise BLOCKED PIE-B1003 `first_last_not_admitted` | [0.1.10](release-notes-archive.md#first-and-last-aggregates-arg_max-and-arg_min), [0.1.12](release-notes-archive.md#mysql-project-first-and-last) |
 | `string_agg(name, ",", order by name)` | yes | refused PIE-B1000 | yes | BLOCKED PIE-B1003 `aggregate_function_not_admitted` | [Aggregates](language.md#aggregates-and-grouping), [0.1.10](release-notes-archive.md#mysql-catch-up-in-projects) |
 | `min`, `max` of a `Timestamp`, `Instant` or `Date` | yes | yes | yes | yes | [0.1.10](release-notes-archive.md#mysql-catch-up-in-projects) |
@@ -334,7 +337,7 @@ with PIE-B1004 if the compiler cannot establish a text result bound.
 | A `Float` key of `group by` (`group by: price`) | yes | yes | yes | yes; BLOCKED PIE-B1003 `variance_key_not_admitted` for one that comes from a `stddev`, `variance`, `pvariance` or `pstdev` result | [Float values](language.md#mysql-float-keys) |
 | `group by` a `percent_rank` or `cume_dist` result of another table | yes | yes | yes | yes | [Float values](language.md#mysql-float-keys) |
 | A window [over a computed value or inside an expression](language.md#windows-over-computed-values) (`lag(x * 2)`, `x - lag(x)`), also over groups | yes | yes, but over one ungrouped input a computed `Text` key refused PIE-B1000 | yes | yes | [Windows over computed values](language.md#windows-over-computed-values) |
-| A `range` frame with an offset | yes, over one `Int` key | yes, over one `Int` key that is never None | yes, over one `Int` key whose contract range keeps the edges in 64 bits | as PostgreSQL, and the key is never None | [Windows](language.md#windows) |
+| A `range` frame with an offset | yes, over one `Int` key | yes, over one `Int` key that is never None | yes, over one `Int` key whose type keeps the edges in 64 bits, such as an `integer` column or `year(day)`. With an offset of 1 or more a `bigint` column is BLOCKED PIE-B1002 `window_range_boundary_out_of_range`, whatever `int_range` its contract states | as PostgreSQL, and the key is never None | [Windows](language.md#windows) |
 | Arithmetic and calls in `having` (`having total > 2 * max(x)`) | yes | yes | yes | yes | [Conditions on groups](language.md#conditions-on-groups) |
 | Aggregate windows (`sum`, `count`, `avg`, `min`, `max`) | yes | yes, but `sum` or `avg` of a `Decimal` of more than 46 digits refused PIE-B1000 | Counts, numeric extrema, and integer, float and Decimal sums and averages. A `count()` without a partition or order key stays BLOCKED PIE-B1004 `window_key_missing`. | A `Text`, `Bool` or `UUID` value can be counted. Integer sums check the signed 64-bit result. Integer averages convert inputs to DOUBLE. `Float` sums and averages are emitted, and so are those of a `Decimal` of at most 46 digits. | [Windows](language.md#windows), [numeric types](numeric-types.md) |
 | A `groups` frame | yes | yes without an offset, as the `RANGE` frame of its bounds; refused PIE-B1000 with one | yes | yes without an offset, as the `RANGE` frame of its bounds; BLOCKED PIE-B1003 `window_frame_groups_not_admitted` with one | [Windows](language.md#windows) |
@@ -343,6 +346,7 @@ with PIE-B1004 if the compiler cannot establish a text result bound.
 | INNER, LEFT, RIGHT and CROSS JOIN | yes | yes | yes | yes | [0.1.5](release-notes-archive.md#modern-syntax-public-alpha-release-notes--015), [0.1.6](release-notes-archive.md#corrections-and-mysql-parity-public-alpha-release-notes--016) |
 | FULL JOIN on `Int` keys, of two widths too | yes | yes, as a derived table | yes | yes for direct cross-input equalities combined with `and`; two reads of an `intersect` or `except` without a `Float`, which a FULL JOIN over one is, BLOCKED PIE-B1003 `relation_read_limit_exceeded` | [MySQL project FULL JOIN](language.md#mysql-project-full-join), [read twice](language.md#mysql-relations-that-a-statement-reads-twice) |
 | FULL JOIN on a `Float` equality | refused PIE-B1000 | refused PIE-B1000 | yes | yes | [0.1.11](release-notes-archive.md#float-arithmetic-and-float-keys-in-postgresql-projects), [MySQL project FULL JOIN](language.md#mysql-project-full-join) |
+| FULL JOIN on an equality of another type, such as `Text`, `Date`, `Decimal` or `UUID` | refused PIE-B1000 | refused PIE-B1000 | BLOCKED PIE-B1003 `full_join_operand_type_not_admitted`, but yes for a `Duration` | yes for the [types that the page lists](language.md#mysql-project-full-join) | [A `union all` in its place](project-package.md#a-full-join-as-a-union-all) |
 | `==`, `!=` or `same_value` of two `Float` fields (`r = f1 == f2`, `inner join i on i.v == o.v`) | yes | yes | yes | yes | [Float values](language.md#mysql-float-equality), [0.2.1](release-notes-archive.md#mysql-float-in-a-null-safe-project-join-on) |
 | `same_value` in a JOIN `on` | where `==` is, FULL JOIN included; not in an asof JOIN | as PostgreSQL | as in a single file | as PostgreSQL | [Expressions](language.md#expressions), [MySQL FULL JOIN](language.md#mysql-project-full-join) |
 | `where any(...)`, `where not any(...)` | yes | yes | yes | yes | [0.1.5](release-notes-archive.md#modern-syntax-public-alpha-release-notes--015) |
@@ -370,9 +374,10 @@ with PIE-B1004 if the compiler cannot establish a text result bound.
 For a short [backward inner ASOF page](language.md#backward-asof-join),
 PostgreSQL and MySQL files and MySQL projects can identify matching
 orders before finding their latest prices. An eligible MySQL query in a
-project uses an unfiltered projection of two sources, integer equality keys,
-a unique order on non-null integer fields of the earlier input and a
-limit of 1–1,000. A matching [ASOF statistics snapshot](spec/index-advice-v1.md#choosing-the-asof-window)
+project uses an unfiltered projection of `Int`, `Date` and `Timestamp` fields
+of two sources, integer equality keys, a unique order on non-null integer
+fields of the earlier input and a limit of 1–1,000. A matching
+[ASOF statistics snapshot](spec/index-advice-v1.md#choosing-the-asof-window)
 can select the full window for a small earlier input and many prices
 without a suitable index. The final limit still counts result rows.
 
@@ -402,7 +407,7 @@ without a suitable index. The final limit still counts result rows.
 | Lists of one row (`len(c.xs)`, `sum(o.f for o in c.xs)`, `any(t for o in c.xs)`) | check PIE-S2345 and PIE-S2351 at the relation `let` and its `capture` that build the rows, PIE-S2801 at the `collect` the list comes from, and PIE-S2334 at each `sum` or `any` over it | as PostgreSQL | yes | BLOCKED PIE-B1003 `collect_not_admitted` | [0.1.10](release-notes-archive.md#lists-of-one-row-len-sum-and-any-postgresql-projects) |
 | Module `import` and `export` | each statement PIE-S2708 WARNING; a read of an imported source or relation PIE-S2301 | as PostgreSQL | yes | yes | [0.1.6](release-notes-archive.md#corrections-and-mysql-parity-public-alpha-release-notes--016) |
 | `import def` and `import relationship` | each statement PIE-S2708 WARNING; a call of an imported def PIE-S2103, a read of an imported source PIE-S2301 | as PostgreSQL | yes | yes | [0.1.10](release-notes-archive.md#importing-a-def-or-relationship-from-another-module) |
-| `--rewrite-rules v1` (`rewrite_rules="v1"`) | no such value: an invalid choice | as PostgreSQL | alpha: rule set `v1` writes each `not in` that its R1 proves as guarded NOT EXISTS reads and each DISTINCT over input that its R3 proves already distinct as a plain SELECT, and keeps every other form of the default compile; the text output gains `rewrite_rules: v1` | BLOCKED PIE-B1003 `rewrite_rules_not_admitted`, as on DuckDB and SQLite | [Rewrite rules](language.md#rewrite-rules) |
+| `--rewrite-rules v1` (`rewrite_rules="v1"`) | no such value: an invalid choice | as PostgreSQL | alpha: rule set `v1` writes each `not in` that its R1 proves as guarded NOT EXISTS reads and each DISTINCT over input that its R3 proves already distinct as a plain SELECT, and keeps every other form of `--rewrite-rules off`; the text output gains `rewrite_rules: v1` | BLOCKED PIE-B1003 `rewrite_rules_not_admitted`, as on DuckDB and SQLite | [Rewrite rules](language.md#rewrite-rules) |
 
 ### Package roots
 
@@ -411,6 +416,9 @@ checks every package and selects statements from the root. Use `explain`
 for its relation columns and `fmt` for its modules. Root queries can use
 `compile_query` and `execute`. Bundles, saved results, jobs, relay and R2
 refuse the package-root entry with PIE-R1004 `package_root_query_not_admitted`.
+`capabilities --project` and `emit-change --project` refuse a package root with
+`config_schema`. Review a change there with
+[`emit-change FILE`](language.md#change-blocks).
 Queries of all four targets have [bundles](execution.md#query-bundles). Saved
 results, jobs, relay and R2 take PostgreSQL and MySQL queries only.
 
@@ -451,7 +459,7 @@ determines which forms can pass checking.
 | `lower` and `upper` | yes, ASCII letters only | [SQLite single files](language.md#sqlite-single-files) |
 | The calendar calls of a `Date` or a `Timestamp`: `year` to `microsecond`, `quarter`, `weekday`, `day_of_year`, `iso_year`, `iso_week`, `date_of`, `date_trunc`, `add_months` and `months_between` | yes, over `TEXT` columns that hold `YYYY-MM-DD` and `YYYY-MM-DD HH:MM:SS.ffffff`; an `add_months` or a week outside 1000-01-01 to 9999-12-31 fails the statement | [SQLite single files](language.md#sqlite-single-files), [calendar calls](spec/sqlite-project-v1.md#calendar-calls) |
 | Durations: `b - a` of two times, `ts + hours(2)`, `d + days(7)`, `date_bin(minutes(15), ts)`, `+`, `-` and `*` of durations, `d / n`, and `sum`, `min`, `max`, the counts, keys, comparisons and windows of one | yes, as a project's: whole microseconds in an `INTEGER`; a result outside its range and a zero divisor fail the statement, and `total_seconds` and `avg` are refused PIE-B1000: `sum(d) / count(d) if count(d) > 0 else None` gives the average when the sum fits in a `Duration` | [SQLite single files](language.md#sqlite-single-files), [durations](spec/sqlite-project-v1.md#durations) |
-| Group `any` and `all`, filtered count and ordered `string_agg` | yes | [SQLite single files](language.md#sqlite-single-files) |
+| Group `any` and `all`, filtered count and ordered `string_agg` | yes, but `any` and `all` of a group in a block with a JOIN check PIE-S2334 | [SQLite single files](language.md#sqlite-single-files) |
 | An output that is only `None`, such as `n = None` | yes, as `NULL`: SQLite types no column | [SQLite single files](language.md#sqlite-single-files) |
 | Measures of a [model](language.md#models-paths-and-measures), also of several relations in one query with subtotals | yes, over the fields and aggregates of the rows above | [Measures of several relations in one query](language.md#measures-of-several-relations-in-one-query) |
 | `union`, `intersect` and `except`, with `all` or `distinct` | yes, of up to 500 operands | [Set operations in a single file](language.md#set-operations-in-a-single-file) |
@@ -469,18 +477,20 @@ determines which forms can pass checking.
 A [first-row lookup](language.md#sqlite-tables-queries-and-relation-lets)
 on the right of a join can use `MIN` or `MAX` for an ascending or
 descending order. The numbered input needs one reader, a non-null
-integer partition key and a unique non-null integer order key. The
-reader or an intervening projection must keep only row number 1.
-The SQL still reads the ordering column. A left join can also skip
+integer partition key and a unique non-null integer order key. Both
+inputs must start from the same declared table. The reader or an
+intervening projection must keep only row number 1. The SQL still
+reads the ordering column. A left join can also skip
 computing unused groups when a single integer equality guarantees one
 result per left row. Column access checks remain in place. A check that
-could fail prevents these changes.
+could fail prevents these changes. A declared key chooses the form and
+changes no row, also where a table breaks it.
 
 ## SQLite projects
 
 A [SQLite project](spec/sqlite-project-v1.md#admission) can emit more forms
 than a single file. Use `emit-sql --project ROOT --dialect sqlite` with
-a contract for SQLite 3.53.1. The [calendar example](../examples/projects/sqlite/main.pietto)
+a contract for SQLite 3.53.2. The [calendar example](../examples/projects/sqlite/main.pietto)
 reads a canonical timestamp. The [refusal table](spec/sqlite-project-v1.md#compile-refusals)
 lists blocker codes and their locations.
 
@@ -489,9 +499,9 @@ lists blocker codes and their locations.
 | Inputs | Use `sqlite.table`, [typed VALUES](spec/sqlite-project-v1.md#literal-relations-and-projected-inputs) or another [table or query](spec/sqlite-project-v1.md#queries-over-tables-and-queries), which may group, deduplicate, order, limit, use windows, join or compute. Their order in the file does not matter. A statement with only literal inputs has an empty contract source list. A JOIN and an `any(...)` read them as well. |
 | [Sorting a page](spec/sqlite-project-v1.md#sql) | For a final `order by` with `limit`, SQL can omit NULL placement for a proven non-null key. An outer join can invalidate the proof. Windows, groups and DISTINCT keep explicit placement. |
 | Existence tests | [`any(...)` and `not any(...)`](spec/sqlite-project-v1.md#existence-tests) over a source, typed VALUES, a table or a query, in `where`, `on`, `let` or the `select` of a relation without grouping, also over JOINs and nested, write `EXISTS` and `NOT EXISTS`. `check` refuses them in `having` and `qualify` (PIE-S2334). |
-| Relation reads | [`exists r`, `value in r`, `value not in r` and `scalar r.c`](spec/sqlite-project-v1.md#reads-of-a-whole-relation) over a source, typed VALUES, a table, a query or a `let` relation, in `where` or the `select` of a relation without grouping. `check` refuses them elsewhere (PIE-S2348 to PIE-S2350). `in` reads one column of the value's type, `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp` or `Instant`. `scalar` over a relation that can have more than one row gives PIE-B1003 `expression_not_admitted`. |
+| Relation reads | [`exists r`, `value in r`, `value not in r` and `scalar r.c`](spec/sqlite-project-v1.md#reads-of-a-whole-relation) over a source, typed VALUES, a table, a query or a `let` relation, in `where` or the `select` of a relation without grouping. `check` refuses them elsewhere (PIE-S2348 to PIE-S2350). `in` reads one column of the value's type, `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Instant`, `Duration` or `UUID`. `scalar` over a relation that can have more than one row gives PIE-B1003 `expression_not_admitted`. |
 | Set operations | [`union`, `intersect` and `except`](spec/sqlite-project-v1.md#set-operations), each with `all` or `distinct`, over 2 to 500 sources, typed VALUES, tables, queries and other sets. Text compares by its bytes, whatever collation the column has. All six take a `UUID`; `Bytes` stands in `union all` alone. |
-| JOINs | INNER, LEFT, RIGHT, FULL and CROSS. An `on` takes each test that a `where` takes, `any(...)`, `same_value` and a relationship call, whose body the SQL writes, included. CROSS has no condition. One backward asof JOIN (`asof inner join` or `asof left join`) is admitted, with no UUID or Decimal key; its [SQL](spec/sqlite-project-v1.md#sql) is a window over the keys and times. |
+| JOINs | INNER, LEFT, RIGHT, FULL and CROSS. An `on` takes each test that a `where` takes, `any(...)`, `same_value` and a relationship call, whose body the SQL writes, included. CROSS has no condition. One backward asof JOIN (`asof inner join` or `asof left join`) is admitted, with no UUID, Decimal or Bytes key; its [SQL](spec/sqlite-project-v1.md#sql) is a window over the keys and times. |
 | Columns and parameters | Read `Int`, `Decimal(p, s)` of at most 18 digits, `Text`, `Bool`, `Float`, `Bytes`, `Date`, `Timestamp`, `Instant` and `UUID`. All except Bytes, Decimal and Instant have parameter forms. A shape may declare a Json or wider Decimal field; a query that reads one gives PIE-B1003 `field_type_not_admitted`. |
 | Calendar and UUID | Use [civil dates and timestamps](spec/sqlite-project-v1.md#civil-dates-and-timestamps) with six fractional digits on timestamps, without a time zone. Compare them with each other, with parameters or with a `Text` literal that spells one value, which the SQL writes in full width; group, order, partition and join by them, order `first` and `last` by them, take their `min`, `max`, `count`, `count_distinct`, `first` and `last`, read one of another row by `lag`, `lead` and alike, and choose one by a conditional, `coalesce` or `nullif`. The [calendar calls](spec/sqlite-project-v1.md#calendar-calls) work in SELECT, WHERE and ORDER BY, and `Int` arithmetic reads their parts. An `add_months` or a week outside 1000-01-01 to 9999-12-31 fails with PIE-R3003 `date_out_of_range`, or for a `Timestamp` `timestamp_out_of_range`. [UUIDs](spec/sqlite-project-v1.md#uuid-byte-order) are 16-byte network-order BLOBs. Read and bind them, and use them in every condition: comparisons, chains, `in` lists, `same_value`, `coalesce`, `nullif` and conditionals. A UUID is a `group by`, `order by`, DISTINCT and window key, and `count` and `count_distinct` take it; no other aggregate and no window returns one. |
 | Durations | `b - a` is a [`Duration`](spec/sqlite-project-v1.md#durations), an INTEGER of microseconds. `ts + hours(2)`, `d + days(7)` and `date_bin(minutes(15), ts)` move and group times. A `Duration` is a key, compares, divides by an `Int`, and `sum`, `avg`, `min`, `max`, the counts and the windows take it. A result outside its range fails with PIE-R3003 `duration_overflow`, `timestamp_out_of_range` or `date_out_of_range`, and a zero divisor with `duration_division_by_zero`. `total_seconds(b - a)` is its seconds, a `Decimal(18, 6)`. |
@@ -513,8 +523,8 @@ SQLite's own. The route checks the fields that the query reads,
 the type of each value among them, before filtering, and the `unique(...)` keys on which it relies: for an
 aggregate over JOIN rows, a sum bound, or an order that may have no ties.
 It checks no other field or key. Only a project
-query can use this route. See [build identity](spec/support-matrix-v1.md#targets-and-accepted-releases)
-for the distinct SQLite builds in the tests and the wheel.
+query can use this route. The [build identity](spec/support-matrix-v1.md#targets-and-accepted-releases)
+must match for the SQL tests' separate library and the wheel's SQLite.
 
 ## DuckDB local path
 
@@ -551,7 +561,7 @@ identities, even when the same Arrow table supplies both reads.
 | Integer variance and standard deviation | BLOCKED PIE-B1003 `aggregate_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `order by` source fields, SELECT outputs and expressions, or in a grouped query selected keys and aggregates, ascending or descending, `None` last or `nulls first`, and a static `limit` | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | Reads, grouping, ordering, `count`, `min`, `max` and `where` comparisons on `Date`, `Timestamp`, `Instant` and `Decimal(p, s)` fields with `p` at most 38 | yes. Compare a field with a valid date or timestamp string, a number literal for a Decimal, or a required or optional parameter of the same type, but an `Instant` with `instant("2024-01-31 00:00:00", "UTC")`. A Decimal also compares with an `Int` and with Decimal values of other digits. | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
-| A `Date` literal that is not written in full (`day == "2024-2-29"`), a date beside a `Timestamp`, or a number of more than 38 digits | BLOCKED PIE-B1003 `filter_predicate_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
+| A `Date` literal that is not written in full (`day == "2024-2-29"`), a date text beside a `Timestamp` (`at == "2024-02-29"`), a timestamp text beside a `Date`, or a number of more than 38 digits | BLOCKED PIE-B1003 `filter_predicate_not_admitted` | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `sum` of a `Decimal(p, s)` value, a field or computed, over groups, JOIN rows, windows and earlier blocks | yes, exact or PIE-R3003 `decimal_overflow`, as a `Decimal` of `p + 19` digits, at most 38 | [Decimal sums](spec/duckdb-arrow-route-v1.md#decimal-sums) |
 | A test of a computed value in a `where`, `on`, `having`, `qualify`, aggregate filter or `any(...)`, such as `amount + id > 3`, `year(day) == 2024`, `lower(note) == "f"` or `note like "a%"` | yes, written in stages where one stage cannot | [Multiple stages](spec/duckdb-arrow-route-v1.md#multiple-stages) |
 | Projected `+`, `-`, `*` or signs with `Int` or `Float` operands | yes for supported operands. Integer overflow, a non-finite Float result, or a nonzero product rounded to zero can fail with PIE-R3003. | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |
@@ -560,7 +570,6 @@ identities, even when the same Arrow table supplies both reads.
 | Integer division and remainder (`amount / quantity`, `amount % 2`) | yes. Division truncates toward zero. A zero divisor under a non-NULL dividend fails with PIE-R3003 `int_division_by_zero`, and so does dividing the minimum signed integer by −1, without a detail. | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |
 | Decimal signs and exact addition, subtraction or multiplication of a Decimal with another Decimal, an `Int` or a number with a dot (`price * 0.0001`, `amount + 1.5`) | yes, each result of one type of at most 38 digits. A wider value fails with PIE-R3003 `decimal_overflow` | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |
 | Adding an `Int` and a `Float`, as in `id + Float(1.5)` | yes. DuckDB casts the integer to `DOUBLE` before adding. | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |
-| Integer division and remainder (`amount / quantity`, `amount % 2`) | yes. Division truncates toward zero. A zero divisor under a non-NULL dividend fails with PIE-R3003 `int_division_by_zero`, and so does dividing the minimum signed integer by −1, without a detail. | [Arithmetic](spec/duckdb-arrow-route-v1.md#arithmetic) |
 | Several `duckdb.arrow` sources joined by `inner`, `left`, `right` or `full join`, whose `on` takes each test that a `where` takes, such as `r.kind == "open"` or `orders.amount < customers.id`. A source can be read twice through a row-input alias (`let c = customers`, then `inner join c on c.id == customers.id`). Supply one `DuckDBArrowInput` per input key | yes | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | A scalar operation over direct fields or group keys, including `year(day)`, `date_trunc("minute", at)`, `len(note)`, `coalesce(note, "")`, `same_value(a, b)`, `a if flag else b`, integer conversions and `sign` | yes for the listed signatures. Boolean calls can also filter source rows | [Scalar expressions](spec/duckdb-arrow-route-v1.md#scalar-expressions) |
 | `cross join` and backward `asof inner join` or `asof left join` | yes, the asof JOINs also over an earlier table or query in [stages](spec/duckdb-arrow-route-v1.md#multiple-stages). DuckDB's `ASOF` picks the latest keys and time, and a JOIN back keeps all latest ties when the declared unique key is unchecked | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
@@ -580,7 +589,7 @@ identities, even when the same Arrow table supplies both reads.
 | In a block of a staged statement (a JOIN stage, a read of another query, a `let`): `in` and `not in` lists, inclusive chains, `like`, nested scalar calls such as `coalesce(substr(note, 1, 2), "")`, a conditional with a `None` branch, `Date`, `Timestamp` and `Decimal` literals, and `Decimal` and `Float` `+`, `-` and `*` | yes, with the one-stage types, literal rules and checks | [Multiple stages](spec/duckdb-arrow-route-v1.md#multiple-stages) |
 | A refused node of a staged statement that one stage refuses too | BLOCKED with one blocker at the node itself, whose rule is that of the clause that holds it | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
 | `median(amount)` or `quantile(amount, 0.9)` | yes on a direct `Int`, `Float` or `Decimal` field, or on `Float(...)`. That of a `Decimal` is exact; that of an `Int` or a `Float` is a `Float`. | [Multiple stages](spec/duckdb-arrow-route-v1.md#multiple-stages) |
-| Filtered counts and integer sums, group `any` and `all`, ordered `first`, `last` and `string_agg` | yes on the supported inputs | [Multiple stages](spec/duckdb-arrow-route-v1.md#multiple-stages) |
+| Filtered counts and integer sums, group `any` and `all`, ordered `first`, `last` and `string_agg` | yes on the supported inputs, but in a block with a JOIN `first`, `last` and the `any` and `all` of a group check PIE-S2334 | [Multiple stages](spec/duckdb-arrow-route-v1.md#multiple-stages) |
 | A `let` that renames a `group by` field, selected beside `count()`, or a key a `let` computes (`let y = year(day)`, then `group by y`) | yes, written in stages, also after a JOIN | [Multiple stages](spec/duckdb-arrow-route-v1.md#multiple-stages) |
 | A `UUID` field or parameter in a condition or a row projection | yes: NULL tests, comparisons, chains, `in` lists, `same_value`, `coalesce`, `nullif` and conditionals. It is a `group by`, `order by`, DISTINCT and window key, and `count` and `count_distinct` take it. Another aggregate or a window value of one is BLOCKED PIE-B1003 | [Admission](spec/duckdb-arrow-route-v1.md#admission) |
 | A source field of type plain `Decimal` or `Decimal(p, s)` with `p` above 38 | BLOCKED PIE-B1003 `field_type_not_admitted`, beside the contract's own blocker for that field | [Compile refusals](spec/duckdb-arrow-route-v1.md#compile-refusals) |
@@ -611,9 +620,9 @@ been qualified.
 
 | Feature | Boundary |
 | --- | --- |
-| [Queries and models](spec/warehouse-sql-v1.md#expressions-and-queries) | Use joins, groups, direct model measures such as `count()`, bounded integer arithmetic and [integer sums](spec/warehouse-sql-v1.md#integer-totals). Text sorts by UTF-8 bytes. Use a constant limit and resolve ties that could change the page. |
-| [Backward ASOF](spec/warehouse-sql-v1.md#backward-asof-joins) | One inner or left match to a table, with 1–32 direct equality keys, two `Date` fields and the required unique key. A NULL key or date cannot match. A left join retains unmatched rows. |
-| [Windows and filters](spec/warehouse-sql-v1.md#navigation-aggregates-and-window-filters) | Named or inline windows support ranking, navigation and moving aggregates. Use an ordered `rows` frame for a moving total across all four dialects. `qualify` filters before DISTINCT, sorting and limiting. [Redshift rank](spec/warehouse-sql-v1.md#ranking-windows) needs a proven input row bound. |
+| [Queries and models](spec/warehouse-sql-v1.md#expressions-and-queries) | Use joins, groups, direct model measures such as `count()`, bounded integer arithmetic and [integer sums](spec/warehouse-sql-v1.md#integer-totals). Text sorts by UTF-8 bytes. Use a constant limit and resolve ties that could change the page. On Redshift a full join takes only equalities between its two inputs. |
+| [Backward ASOF](spec/warehouse-sql-v1.md#backward-asof-joins) | One inner or left match to a table, with 1–32 direct equality keys, two `Date` fields and the required unique key. A NULL key or date cannot match. A left join retains unmatched rows. Put any other join in a separate table or query. |
+| [Windows and filters](spec/warehouse-sql-v1.md#navigation-aggregates-and-window-filters) | Named or inline windows support ranking, navigation and moving aggregates. Use an ordered `rows` frame for a moving total across all four dialects. On Snowflake its offsets add up to at most 999. Only one window of a query may depend on the order of tied rows. `qualify` filters before DISTINCT, sorting and limiting. [Redshift rank](spec/warehouse-sql-v1.md#ranking-windows) needs a proven input row bound. |
 | [Query parameters](spec/warehouse-sql-v1.md#query-parameters) | Projects accept `Int`, `Bool`, `Text` and `Date`, optionally nullable, in projections and comparisons. Follow `parameter_uses` in SQL order, once per emitted occurrence. Use constants for limits and window offsets. |
 | [Literal graphs](spec/warehouse-sql-v1.md#literal-graphs) | Use the literal bounds [above](#changes-and-recursive-relations) with one to four nullable integer components. Text components and table walks are refused. |
 

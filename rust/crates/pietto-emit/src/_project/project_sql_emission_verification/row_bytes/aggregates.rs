@@ -241,13 +241,18 @@ impl RowBytes<'_> {
         };
         let text = quantiles::text(self.family, &value.tag, places);
         let between = |r: &mut Self| -> Check<()> {
+            let mut writing = 0;
             for (words, at) in fractions::parts(&text) {
                 if !words.is_empty() {
                     r.syn("aggregate_quantile", &reference, words)?;
                 }
                 match (at, &column.delimiter, ranked) {
                     (None, ..) => {}
-                    (Some(0), ..) => r.scalar(argument, alias)?,
+                    (Some(0), ..) => {
+                        let value = column.summed(writing).0;
+                        r.scalar(value.ok_or("AttributeError: argument")?, alias)?;
+                        writing += 1;
+                    }
                     (Some(1), Some(fraction), _) => r.scalar(fraction, alias)?,
                     (Some(1), None, _) => {
                         let half = quantiles::half(r.family, &value.tag);
@@ -563,8 +568,9 @@ impl RowBytes<'_> {
         }
         let tested = grouping::GROUP_TEST_FUNCTIONS.contains(&function);
         let element = grouping::ORDERED_VALUE_FUNCTIONS.contains(&function);
-        // MySQL's COUNT(DISTINCT ..) counts the NULL of a value that it computes once.
-        let before = counted_before(column, &self.late);
+        // MySQL's COUNT(DISTINCT ..) counts the NULL of a value that it computes once, and under
+        // `big_tables` each row of one.
+        let (before, single) = counted_before(column, &self.late);
         if !before.is_empty() {
             self.syn("aggregate_least_open", &reference, "LEAST(")?;
         }
@@ -572,6 +578,9 @@ impl RowBytes<'_> {
             self.syn("aggregate_open", &reference, "COUNT(")?;
             self.scalar(argument, alias)?;
             self.syn("aggregate_least_separator", &reference, "), ")?;
+        }
+        if single {
+            return self.syn("aggregate_least_close", &reference, "1)");
         }
         if tested {
             self.syn("aggregate_test_open", &reference, "(")?;

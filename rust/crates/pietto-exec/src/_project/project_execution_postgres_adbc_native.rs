@@ -465,7 +465,7 @@ impl NativeStatement {
         self.fetch_rows(owner, count, Batch::row)
     }
 
-    fn fetch_stored(
+    pub(crate) fn fetch_stored(
         &mut self,
         owner: &PostgresADBCExecution,
         count: usize,

@@ -681,12 +681,27 @@ _MIXED_AGGREGATE_ORDER = (
             [
                 (
                     "PIE-S2335",
-                    "JOIN binding cannot have the FROM input's name: orders",
+                    "JOIN binding cannot have the FROM input's name: orders; a second read of a relation needs its own name: write `let other = orders` before "
+                    "that JOIN, join `other` and read its fields as `other.x`",
                     20,
                     16,
                 )
             ],
             id="binding_named_like_from",
+        ),
+        pytest.param(
+            "    from orders\n    let other = customers\n    cross join other\n"
+            "    cross join other\n" + _SELECT_ID,
+            [
+                (
+                    "PIE-S2335",
+                    "Duplicate JOIN binding name: other; a second read of a relation needs its own name: write `let other2 = customers` before "
+                    "that JOIN, join `other2` and read its fields as `other2.x`",
+                    22,
+                    16,
+                )
+            ],
+            id="binding_named_twice",
         ),
         pytest.param(
             "    from orders\n    let r = regions\n    cross join r on r.id == orders.id\n"

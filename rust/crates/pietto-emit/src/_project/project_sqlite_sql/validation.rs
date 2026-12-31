@@ -88,7 +88,9 @@ pub fn ast_rules_hold(
         return false;
     }
     let materialized = stored(ast);
-    materialized == fences(ast)
+    let [once, joined] = fences(ast);
+    materialized == once
+        && (ast.relations.iter().map(|relation| relation.joins_one)).eq(joined)
         && totals_hold(ast)
         && (ast.relations.iter().map(|relation| &relation.cast)).eq(&casts(ast, &materialized))
 }
@@ -834,6 +836,14 @@ pub fn _window_holds(node: &SQLiteWindow, text: &dyn Fn(&SQLiteExpression) -> bo
             E::SQLiteLiteral(n) if matches!(n.value, LiteralValue::None) => None,
             E::SQLiteLiteral(n) if literal_text(&n.value, false).is_none() => return false,
             E::SQLiteLiteral(n) => Some(matches!(n.value, LiteralValue::Str(_))),
+            // -0.0
+            E::SQLiteScalar(n)
+                if n.function == "negative_float"
+                    && matches!(&n.arguments[..], [E::SQLiteLiteral(zero)]
+                        if matches!(zero.value, LiteralValue::Float(zero) if zero == 0.0)) =>
+            {
+                Some(false)
+            }
             E::SQLiteDecimal(n) if matches!(n.recipe, Recipe::Constant(_)) => None,
             E::SQLiteParameter(_) => Some(text(default)),
             _ => return false,

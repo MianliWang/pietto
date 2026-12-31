@@ -23,6 +23,7 @@ use pietto_ast::ast_nodes::{
     Ast, AuthoredJoinKind, Definition, Expr, GroupByItem, Id, LiteralExpr, LiteralValue, NodeId,
     OrderItem, SetOperationKind, SetOperationQuantifier, Span,
 };
+use pietto_ast::syntax_admission::MAX_SOURCE_STEPS;
 use pietto_diag::errors::Diagnostic;
 use pietto_plan::_project::project_sql_emission_parameters::{PyValue, parameter_value};
 use pietto_plan::_project::project_sql_plan::{
@@ -121,9 +122,9 @@ use crate::_project::project_sqlite_sql::{
     SQLiteQualify, SQLiteRelation, SQLiteRelationMembership, SQLiteRelationScalar, SQLiteResult,
     SQLiteScalar, SQLiteScaled, SQLiteSelect, SQLiteSet, SQLiteSetColumn, SQLiteUuid, SQLiteWindow,
     Shown, Subject, Token, UNITS, WHOLE, WINDOWS, ast_rules_hold, chained_depth, count_on, fails,
-    fence, glob_pattern, inner_columns, levels, literal_text, merged_depth, nested_depth, nesting,
-    ordinal, padding, positional, render, scalar_arity, scaled_levels, show_totals, size,
-    test_groups, totals, unframed, window_signature,
+    fence, glob_pattern, inner_columns, is_negative_zero, levels, literal_text, merged_depth,
+    nested_depth, nesting, ordinal, padding, positional, render, scalar_arity, scaled_levels,
+    show_totals, size, test_groups, totals, unframed, window_signature,
 };
 use crate::py::SQLiteContractOrList;
 
@@ -315,7 +316,7 @@ pub const _TEXT: &[(&str, &str)] = &[
 pub const _SUGGESTIONS: &[(&str, &str)] = &[
     (
         "target_release_mismatch",
-        "the reviewed sqlite release is \"3.53.1\"",
+        "the reviewed sqlite release is \"3.53.2\"",
     ),
     (
         "literal_policy_not_admitted",
@@ -346,7 +347,7 @@ pub const _SUGGESTIONS: &[(&str, &str)] = &[
     ),
     (
         "join_condition_not_admitted",
-        "use cross join without on, or test the inputs that are joined so far in on. An asof join compares fields of one type (Int, Text, Bool, Float, Date, Timestamp or Instant)",
+        "use cross join without on, or test the inputs that are joined so far in on. An asof join compares fields of one type (Int, Text, Bool, Date, Timestamp or Instant)",
     ),
     (
         "source_count_not_admitted",
@@ -732,9 +733,15 @@ fn signed_literal<'e>(
             Some((literal, !negated))
         }
         E::ProjectSQLCast(e) => {
-            let (precision, scale) = declared_decimal(view.ast, view.ast.get(e.expression).target)?;
             let found = signed_literal(view, view.expression(&e.value))?;
-            let own = written(&literal_value(view.ast, found.0)?)?;
+            let value = literal_value(view.ast, found.0)?;
+            let target = view.ast.get(e.expression).target;
+            let Some((precision, scale)) = declared_decimal(view.ast, target) else {
+                // `Decimal("...")` stands as its own units, unless signed 64 bits do not hold them.
+                let decimal = _tag(node).as_deref() == Some("Decimal");
+                return (decimal && past_units(&value)).then_some(found);
+            };
+            let own = written(&value)?;
             (own.scale == scale && own.precision <= precision).then_some(found)
         }
         _ => matches!(
@@ -743,6 +750,15 @@ fn signed_literal<'e>(
         )
         .then_some((node, false)),
     }
+}
+
+/// Whether `value` is a `Decimal` that would stand in units which signed 64 bits do not hold.
+fn past_units(value: &LiteralValue) -> bool {
+    let (LiteralValue::Decimal(_), Held::Units(scale)) = (value, literal_held(value)) else {
+        return false;
+    };
+    let units = literal_units(value, scale.into(), Rounding::Down);
+    !matches!(units, Some(LiteralValue::Int(_)))
 }
 
 /// Whether `node` is an exact number, an `Int` or a `Decimal`.
@@ -1292,8 +1308,33 @@ impl<'a> _View<'a> {
         Some((*self.decimals.get(position)?)?.0)
     }
 
+    /// Whether the export numbered `at` is a `first` or a `last` that the `having` tests. It has its
+    /// ranks only from the column of the export.
+    fn tests_pick(&self, at: usize) -> bool {
+        let export = self.plan.exports.get(at);
+        let pick = match export.and_then(|export| self.output(&export.r#ref)) {
+            Some((_, Output::End(Some(End::Aggregate(found)))))
+                if matches!(
+                    _function(self.ast, &found).as_deref(),
+                    Some("first" | "last")
+                ) =>
+            {
+                found
+            }
+            _ => return false,
+        };
+        let mut pending: Vec<_> = self.filter("satisfying").into_iter().collect();
+        while let Some(node) = pending.pop() {
+            if (self.aggregate_of(node)).is_some_and(|own| Arc::ptr_eq(&own, &pick)) {
+                return true;
+            }
+            pending.extend(self.children(node));
+        }
+        false
+    }
+
     /// The exports to write: those that the statement reads, and those that the SQL reads by
-    /// position.
+    /// position or by rank.
     fn needed(&self, read: &HashSet<Arc<Ref>>) -> Vec<usize> {
         let mut by_position: HashSet<usize> = (self.plan.order_items.iter())
             .filter_map(|item| self.ordered_position(item))
@@ -1304,6 +1345,7 @@ impl<'a> _View<'a> {
                 read.contains(&export.r#ref)
                     || !self.plan.distincts.is_empty()
                     || by_position.contains(i)
+                    || self.tests_pick(*i)
             })
             .map(|(i, _)| i)
             .collect()
@@ -1675,6 +1717,19 @@ impl<'a> _View<'a> {
             found.push(((*source).clone(), item.ports.clone()));
         }
         found
+    }
+
+    /// Whether the file or the relation holds the field numbered `position` as text.
+    fn text(&self, position: usize) -> bool {
+        match _type_name(&self.ports[position]).as_deref() {
+            Some("Text") => true,
+            Some("Date" | "Timestamp" | "Instant") => !self.epochs.contains(&position),
+            Some("Decimal") => matches!(
+                self.decimals.get(position),
+                Some(Some((_, _, Some(Storage::Text))))
+            ),
+            _ => false,
+        }
     }
 
     /// py: line 544: the column of the field numbered `position`.
@@ -2632,7 +2687,8 @@ impl<'a> _View<'a> {
             };
             let field = self.field(image);
             let shown = field.is_some()
-                && (self.plan.projections.iter())
+                && (self.plan.exports.iter())
+                    .filter_map(|export| self.projections.get(&export.r#ref))
                     .any(|p| self.direct(self.expression(&p.expression)) == field);
             return Ok(self.key_end(self.end(image).filter(|_| shown)));
         }
@@ -2826,9 +2882,9 @@ impl<'a> _View<'a> {
                         ),
                         Held::Pair(scale) => pair_constant(value, false, scale, false).is_some(),
                     } && literal_held(value).scale() <= held.scale();
-                if !matches!(value, LiteralValue::None)
-                    && (literal_text(&value.typed(&tag), false).is_none() || !fits)
-                {
+                let typed = value.typed(&tag);
+                let has_text = is_negative_zero(&typed) || literal_text(&typed, false).is_some();
+                if !matches!(value, LiteralValue::None) && !(has_text && fits) {
                     return Ok(None);
                 }
             }
@@ -4067,20 +4123,18 @@ impl<'r, 'a> Ranges<'r, 'a> {
             };
             let distances = body.kind == SetOperationKind::RecursiveUnion
                 && !body.columns.len().is_multiple_of(2);
-            (view.inputs.iter().skip(1).take(taken))
-                .enumerate()
-                .map(|(index, input)| {
-                    let rows = most_rows(input, below);
-                    if distances && index == 1 {
-                        // At most one visit per destination in each of at
-                        // most as many positive-depth layers as edges.
-                        rows.saturating_mul(rows)
-                    } else {
-                        rows
-                    }
-                })
-                .fold(0i128, i128::saturating_add)
-                .min(ranges::MAX_INT)
+            let rows: Vec<_> = (view.inputs.iter().skip(1).take(taken))
+                .map(|input| most_rows(input, below))
+                .collect();
+            let all = rows
+                .iter()
+                .fold(0i128, |all, rows| all.saturating_add(*rows));
+            // A step gives each destination once. A walk has fewer steps than vertices, or a limit.
+            let steps = match (distances, &rows[..]) {
+                (true, [_, edges]) => edges.saturating_mul(all.max(MAX_SOURCE_STEPS as i128)),
+                _ => 0,
+            };
+            all.saturating_add(steps).min(ranges::MAX_INT)
         });
         let ranges = Self {
             view,
@@ -4270,6 +4324,10 @@ impl<'r, 'a> Ranges<'r, 'a> {
             ) || callee_name(node) == Some("same_value");
             for (child, tag) in children.iter().zip(&tags).filter(|_| compares) {
                 if tag.as_deref() == Some("Decimal") {
+                    // Notes a `Decimal("...")` of too many places. A plain number is the REAL itself.
+                    if literal_of(self.view.ast, child).is_none() {
+                        self.digits(child);
+                    }
                     self.lift(child, To::Real, true);
                 }
             }
@@ -5896,8 +5954,14 @@ pub fn _holds(
                     .collect()
             })
             .collect();
-    // A copy of a subquery in an earlier test reads the same input at a new alias.
-    let mut nested = HashMap::new();
+    // A copy of a subquery in an earlier test reads the same input at a new alias. The subqueries
+    // around the inputs give the texts of both the BINARY collation.
+    let held = |select: &SQLiteSelect, alias: i64| -> Vec<i64> {
+        (select.texts.range((alias, i64::MIN)..=(alias, i64::MAX)))
+            .map(|(_, field)| *field)
+            .collect()
+    };
+    let (mut nested, mut kept) = (HashMap::new(), true);
     let written = views.iter().filter(|view| view.written.is_some());
     for ((select, view), fields) in statement
         .selects()
@@ -5915,10 +5979,11 @@ pub fn _holds(
                     .range((alias, i64::MIN)..=(alias, i64::MAX))
                     .map(|(_, field)| *field)
                     .collect();
-                nested.insert(id_of(input), text);
+                nested.insert(id_of(input), (text, held(select, alias)));
             } else {
-                let text = nested.get(&id_of(input)).ok_or(Missing)?;
+                let (text, own) = nested.get(&id_of(input)).ok_or(Missing)?;
                 fields.extend(text.iter().map(|field| (alias, *field)));
+                kept &= held(select, alias) == *own;
             }
         }
     }
@@ -5933,7 +5998,7 @@ pub fn _holds(
     let one_row = written.zip(statement.selects()).all(|(view, select)| {
         !view.one_row() || (select.results.iter()).any(|result| totals(&result.value))
     });
-    Ok(one_row && ast_rules_hold(statement, &_labels(plan), &fields, &texts))
+    Ok(kept && one_row && ast_rules_hold(statement, &_labels(plan), &fields, &texts))
 }
 
 /// py: `_project/project_sqlite_emission.py:1707`: each parameter node in rendering order.
@@ -5967,7 +6032,7 @@ fn nodes(ast: &SQLiteSelect) -> Vec<SQLiteExpression> {
 /// The parameters that give a `substr` index, a window count, a frame offset or a LIMIT, in
 /// rendering order, each with the least value that its place admits; every binding checks them.
 pub fn counts(ast: &SQLiteSelect) -> Vec<(Arc<SQLiteParameter>, i64)> {
-    let mut found = Vec::new();
+    let (mut found, mut known) = (Vec::new(), HashSet::new());
     let mut keep = |parameter: Option<&Arc<SQLiteParameter>>, least| {
         found.extend(parameter.map(|node| (node.clone(), least)));
     };
@@ -5975,7 +6040,10 @@ pub fn counts(ast: &SQLiteSelect) -> Vec<(Arc<SQLiteParameter>, i64)> {
         match &node {
             SQLiteExpression::SQLiteScalar(call) if call.function == "substr" => {
                 for (index, least) in call.arguments.iter().skip(1).zip([1, 0]) {
-                    if let SQLiteExpression::SQLiteParameter(parameter) = index {
+                    // The guard of a value writes the calls of its tests again.
+                    if let SQLiteExpression::SQLiteParameter(parameter) = index
+                        && known.insert(parameter.subject)
+                    {
                         keep(Some(parameter), least);
                     }
                 }

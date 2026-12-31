@@ -6,10 +6,12 @@ use super::*;
 use crate::_project::project_sql_emission_ast::{
     SQLJoinQuery, Scan, build_row_requirements, resource_limits,
 };
-use crate::_project::project_sql_emission_contract::{get_member, read_contract, str_of};
+use crate::_project::project_sql_emission_contract::{
+    BoundField, BoundSource, get_member, read_contract, str_of,
+};
 use crate::_project::project_sql_emission_joins::{JoinBody, JoinInput};
 use crate::_project::project_sql_emission_rendering::{
-    WriterRequest, mysql_repeated_read, render_join_variant,
+    WriterRequest, cut_relations, mysql_repeated_read, render_join_variant,
 };
 use crate::py::SQLSelectOrSQLRowQueryOrSQLJoinQuery as Query;
 use pietto_ast::ast_nodes::AuthoredJoinKind;
@@ -18,6 +20,9 @@ use pietto_sql::sql::null_order::{NullOrderDialect, null_order_sql};
 use sha2::{Digest, Sha256};
 
 const COLLATION: &str = "utf8mb4_0900_ai_ci";
+
+/// The types whose order and equality a plain index has on both servers, but for those of a text.
+const INDEXED: [&str; 3] = ["Int", "Decimal", "Date"];
 
 #[derive(PartialEq, Eq)]
 struct Column {
@@ -160,6 +165,10 @@ impl Statistics {
         else {
             return None;
         };
+        // A chain of projections joins nothing, and it has no units to ask for.
+        if matches!(base.ast, Query::SQLSelect(_)) {
+            return None;
+        }
         crate::_project::project_asof_joins::mysql_page(
             WriterRequest::Project(&base.request),
             statement_units(&base.arena, &base.ast),
@@ -400,6 +409,59 @@ fn quote(column: &str, mysql: bool) -> String {
     format!("{mark}{}{mark}", column.replace(mark, &mark.repeat(2)))
 }
 
+/// Add the plain fields of a source that a condition, as a whole, compares with one value each.
+fn compared_fields<'a>(
+    base: &EmissionArtifactBase,
+    source: &BoundSource,
+    condition: &'a RowValue,
+    found: &mut Vec<&'a Arc<BoundField>>,
+) {
+    let RowValue::SQLOperation(test) = condition else {
+        return;
+    };
+    let (ast, family) = (&base.arena, base.request.family.as_str());
+    match (test.original.operator(ast), test.operands.as_slice()) {
+        (Some("and"), operands) => {
+            for operand in operands {
+                compared_fields(base, source, operand, found);
+            }
+        }
+        // A value that reads no row is one for all rows.
+        (
+            Some("=="),
+            [RowValue::SQLStageReference(read), known] | [known, RowValue::SQLStageReference(read)],
+        ) if !rows::_reads_row(known) => {
+            let operands = &test.operands;
+            let at = usize::from(rows::_reads_row(&operands[1]));
+            let value = &rows::realization_of(ast, known, family).tag;
+            let tag = &read.realization.tag;
+            let field = read.column.field.as_ref();
+            found.extend(field.filter(|field| {
+                // The equality of a text compares its bytes, and so does the index of a PostgreSQL
+                // column. One of MySQL does under the binary collation alone. No index serves a
+                // column that the SQL reads under a COLLATE or a CAST, as a YEAR beside a parameter.
+                let plain = match rows::declared_storage(field).as_deref() {
+                    Some("pg_text" | "pg_varchar") => {
+                        !rows::operand_collates(ast, family, rows::TextUse::Equal, operands)[at]
+                    }
+                    Some("my_varchar") => !rows::own_collation(&read.realization),
+                    _ => {
+                        INDEXED.contains(&tag.as_str())
+                            && (read.column.char_source().is_none()
+                                || rows::whole_time(ast, test, at, false))
+                    }
+                };
+                plain
+                    // Both servers look a Decimal up by a whole number too.
+                    && (tag == value || tag == "Decimal" && value == "Int")
+                    && source.fields.iter().any(|own| Arc::ptr_eq(own, field))
+                    && !found.iter().any(|known| Arc::ptr_eq(known, field))
+            }));
+        }
+        _ => {}
+    }
+}
+
 /// Match the emitted direction and placement of NULL, even after renaming.
 /// The owning source must still be known by identity. A computed expression
 /// with the same name as a source field does not qualify.
@@ -432,17 +494,30 @@ fn order_index(base: &EmissionArtifactBase, units: &[Unit]) -> Option<Value> {
     } else {
         NullOrderDialect::PostgreSql
     };
-    let mut keys = Vec::new();
+    // An index holds the rows of one value in the order of its next columns.
+    let mut single = Vec::new();
+    for row in rows {
+        if let Unit::Row(row) = row
+            && let Some(test) = &row.predicate
+        {
+            compared_fields(base, source, &test.value, &mut single);
+        }
+    }
+    let first = |field: &&Arc<BoundField>| string(format!("{} ASC", quote(&field.column, mysql)));
+    let mut keys: Vec<_> = single.iter().map(first).collect();
     let mut seen = std::collections::HashSet::new();
     for item in &body.order.as_ref()?.items {
         let read = &item.read;
         let field = read.field.as_ref()?;
         let real = read.realization.as_deref()?;
         if !source.fields.iter().any(|f| Arc::ptr_eq(f, field))
-            || !matches!(real.tag.as_str(), "Int" | "Decimal" | "Date")
+            || !INDEXED.contains(&real.tag.as_str())
             || !seen.insert(&field.column)
         {
             return None;
+        }
+        if single.iter().any(|known| Arc::ptr_eq(known, field)) {
+            continue;
         }
         let column = quote(&field.column, mysql);
         let direction = match item.direction.as_str() {
@@ -477,13 +552,13 @@ fn order_index(base: &EmissionArtifactBase, units: &[Unit]) -> Option<Value> {
         (
             "applies_when",
             string(
-                "Check the full key order, directions and NULL placement against the plan for a small LIMIT.",
+                "Fields that the filter compares with one value by == come first, then the ORDER BY. Check the full key order, directions and NULL placement against the plan for a small LIMIT.",
             ),
         ),
         (
             "counterexample",
             string(
-                "A plain column index can miss an IS NULL prefix or the required NULL order. A large OFFSET or a selective filter may favor another plan.",
+                "Under any other filter a server can read most of this index to find a few rows and take longer than without it, even where the plan shows no sort. Where many rows pass an == filter, the keys without its field can be faster. A plain column index can miss the required NULL order.",
             ),
         ),
     ]))
@@ -505,7 +580,7 @@ impl Lookup<'_> {
             (
                 "applies_when",
                 string(
-                    "Check a full leading key in the native collation for a selective left filter. The exact binary comparison must remain.",
+                    "The default SQL cannot look this index up. It helps only the form that --statistics selects for a selective left filter. Check a full leading key in the native collation. The exact binary comparison must remain.",
                 ),
             ),
             (
@@ -645,7 +720,11 @@ pub(in crate::_project) fn apply(
     }
     let written = if advice {
         let mut candidates = Vec::new();
-        if let Some(order) = order_index(base, units) {
+        // The ORDER BY stays above a relation that the statement keeps apart, so no index serves it.
+        let merged = |_: &Value| {
+            cut_relations(&base.arena, WriterRequest::Project(&base.request), units).is_empty()
+        };
+        if let Some(order) = order_index(base, units).filter(merged) {
             reason = "ordered_limit";
             candidates.push(order);
         }

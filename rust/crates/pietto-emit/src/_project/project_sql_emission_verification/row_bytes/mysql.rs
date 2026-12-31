@@ -1188,12 +1188,12 @@ pub(super) fn unmerged_bodies(units: &[Unit]) -> HashSet<Unit> {
         if !_inline_body(body) || limit {
             continue;
         }
-        if matches!(body, Unit::Row(row) if row.apart == Some(Lost::Value)) {
-            found.insert(body.clone());
-        }
         let mut level = Some(body.clone());
         while let Some(unit) = level {
             if let Unit::Row(row) = &unit {
+                if row.apart == Some(Lost::Value) {
+                    found.insert(body.clone());
+                }
                 for column in &row.columns {
                     let RowColumn::Value(column) = column else {
                         continue;

@@ -832,7 +832,9 @@ def test_join_metadata_distinguishes_bindings_and_null_extended_inputs(
         assert leaf["location"]["line"] == 11
         assert leaf["qualifier"] == [relation["inputs"][i]["binding"]]
         nullable = "nullable" if i in extends else "non_null"
-        assert relation["output_schema"]["fields"][i]["nullability"] == nullable
+        field = relation["output_schema"]["fields"][i]
+        assert field["nullability"] == field["type"]["nullability"] == nullable
+        assert relation["projections"][i]["type"]["nullability"] == nullable
     assert cli.main(["explain", str(path)]) == 0
     text = capsys.readouterr().out
     assert "input 1: orders (source) as peer" in text

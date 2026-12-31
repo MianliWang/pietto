@@ -2801,23 +2801,25 @@ _AMBIGUOUS_CHAIN_OPERAND = (
     + "{lets}    select id\n"
 )
 _AMBIGUOUS_B = ("PIE-S2604", 8, 25, "Ambiguous ANY input: b")
-CHAIN_ONCE_IN_ANY_ORDER = {
-    "after_a_later_error": (
+CHAIN_ONCE_BESIDE_A_LATER_ERROR = {
+    "before_a_later_error": (
         "    let z = 1\n    let z = 2\n",
-        [("PIE-S2604", 10, 5, "Duplicate query local name: z"), _AMBIGUOUS_B],
+        [_AMBIGUOUS_B, ("PIE-S2604", 10, 5, "Duplicate query local name: z")],
     ),
     "alone": ("", [_AMBIGUOUS_B]),
 }
 
 
 @pytest.mark.parametrize(
-    ("lets", "expected"), CHAIN_ONCE_IN_ANY_ORDER.values(), ids=CHAIN_ONCE_IN_ANY_ORDER
+    ("lets", "expected"),
+    CHAIN_ONCE_BESIDE_A_LATER_ERROR.values(),
+    ids=CHAIN_ONCE_BESIDE_A_LATER_ERROR,
 )
-def test_an_error_in_a_chain_operand_is_reported_once_after_a_later_error(
+def test_an_error_in_a_chain_operand_is_reported_once_beside_a_later_error(
     lets: str, expected: list[tuple[str, int, int, str]]
 ) -> None:
-    """Analysis reports a later duplicate local name before the ANY input
-    error of an earlier chain operand; that error is still reported once."""
+    """Analysis finds a later duplicate local name before the ANY input error of an earlier
+    chain operand; that error is still reported once, and first."""
     assert _errors(_AMBIGUOUS_CHAIN_OPERAND.format(lets=lets)) == expected
 
 

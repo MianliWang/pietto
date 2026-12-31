@@ -380,6 +380,163 @@ def test_two_outputs_of_one_value(
     assert reads == [("a", 0), ("b", 0), ("c", 1), ("d", 1)]
 
 
+@pytest.mark.parametrize("names", [("mixed", "order_share"), ("order_share", "mixed")])
+def test_a_share_stands_beside_a_measure_that_reads_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], names: tuple[str, str]
+) -> None:
+    """They read one column, and the share depends on nothing else that the other one reads."""
+
+    share = "    order_share = order_total / total(order_total)\n"
+    mixed = "    mixed = order_share + customer.customer_count\n"
+    nation = "    nation = nation on CustomerNation(customer, nation)\n"
+    models = MODELS.replace(share, share + mixed)
+    models = models.replace(nation, nation + "    customer_count = count()\n")
+    query = f"query q:\n    from orders\n    select {', '.join(names)}\n"
+    text = schema("postgres") + models + query
+    found = _project(tmp_path / "p", capsys, "postgres", text)
+    assert _errors(found) == []
+    assert found["status"] == "VERIFIED", found["blockers"]
+    main(["explain", "--project", str(tmp_path / "p"), "--lineage", *_JSON[2:]])
+    relations = json.loads(capsys.readouterr().out)["relations"]
+    [outputs] = [item["outputs"] for item in relations if item["name"] == "q"]
+    read = {
+        item["name"]: {value["leaf"]["source"] for value in item["values"]}
+        for item in outputs
+    }
+    assert read == {"order_share": {"orders"}, "mixed": {"orders", "customer"}}
+
+
+_NATION = "    nation = nation on CustomerNation(customer, nation)\n"
+_SIZED = MODELS.replace(
+    _NATION, _NATION + '    size = "big" if c_nationkey > 1 else "small"\n'
+)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("lets", "again", "by_name"),
+    [
+        (["k = customer.size"], "customer.size", "k"),
+        (
+            ["k = customer.size"],
+            '1 if customer.size == "big" else 0',
+            '1 if k == "big" else 0',
+        ),
+        (
+            ["size = customer.size", 'k = 1 if size == "big" else 0'],
+            '1 if customer.size == "big" else 0',
+            "k",
+        ),
+        # In one expression with the share, whose parts are columns of their own.
+        (
+            ["k = customer.size"],
+            'order_share if customer.size == "big" else 0',
+            'order_share if k == "big" else 0',
+        ),
+        (
+            ["k = customer.size"],
+            'customer.size if order_share > 0.1 else "other"',
+            'k if order_share > 0.1 else "other"',
+        ),
+        (
+            ["size = customer.size", 'k = 1 if size == "big" else 0'],
+            'order_share if (1 if customer.size == "big" else 0) == 1 else 0',
+            "order_share if k == 1 else 0",
+        ),
+    ],
+)
+def test_a_key_is_read_again_over_its_path_beside_a_total(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    lets: list[str],
+    again: str,
+    by_name: str,
+    target: str,
+) -> None:
+    """What says whether the path has a row belongs to each read, and the SQL has the key once."""
+
+    models = schema(target) + _SIZED
+    texts = []
+    for place, item in enumerate((again, by_name)):
+        query = "".join(f"    let {bound}\n" for bound in lets)
+        query = f"query q:\n    from orders\n{query}    group by k\n    select:\n"
+        query += f"        k\n        order_share\n        again = {item}\n"
+        found = _project(tmp_path / str(place), capsys, target, models + query)
+        assert _errors(found) == []
+        assert found["status"] == "VERIFIED", found["blockers"]
+        texts.append(found["sql"])
+    assert texts[0] == texts[1]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        'having KEY == "big" and order_share > 0',
+        # The share is an output of the query, whose value stands there before the key is a column.
+        'having (order_share if KEY == "big" else 1) > 0',
+        'qualify (order_share if KEY == "big" else 1) > 0 and place > 0',
+    ],
+)
+def test_a_condition_reads_a_key_again_over_its_path_beside_a_total(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], condition: str
+) -> None:
+    """The lineage of the condition has the fields that the name of the key gives it."""
+
+    models = schema("postgres") + _SIZED
+    found = []
+    for name in ("customer.size", "k"):
+        query = (
+            "query q:\n    from orders\n    let k = customer.size\n    group by k\n"
+            "    select:\n        k\n        order_share\n"
+            "        place = rank() window(order by order_total)\n"
+            f"    {condition.replace('KEY', name)}\n"
+        )
+        document = _project(tmp_path / name, capsys, "postgres", models + query)
+        assert _errors(document) == []
+        assert document["status"] == "VERIFIED", document["blockers"]
+        main(["explain", "--project", str(tmp_path / name), "--lineage", *_JSON[2:]])
+        relations = json.loads(capsys.readouterr().out)["relations"]
+        [rows] = [item["rows"] for item in relations if item["name"] == "q"]
+        read = {(row["role"], *row["leaf"].values()) for row in rows}
+        assert {"c_custkey", "c_nationkey"} <= {
+            field for role, field, *_ in read if role == condition.split()[0]
+        }
+        found.append((document["sql"], read))
+    assert found[0] == found[1]
+
+
+@pytest.mark.parametrize(
+    ("name", "tests", "value"),
+    [
+        ("lines", "", "lines.line_quantity / total(lines.line_quantity)"),
+        ("customer", 'customer.c_mktsegment == "AUTO"', "order_share"),
+    ],
+)
+def test_a_key_with_the_name_of_a_path_stands_beside_a_total(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    tests: str,
+    value: str,
+) -> None:
+    """Before a dot the name is the path: the total reads nothing of the key."""
+
+    texts = []
+    for key in (name, "mode"):
+        where = f"    where {tests}\n" if tests else ""
+        text = (
+            schema("postgres")
+            + MODELS
+            + f"query q:\n    from orders\n    let {key} = lines.l_shipmode\n{where}"
+            + f"    group by {key}\n    select:\n        shown = {key}\n        s = {value}\n"
+        )
+        assert _errors(_file(tmp_path, capsys, "postgres", text)) == []
+        found = _project(tmp_path / key, capsys, "postgres", text)
+        assert _errors(found) == []
+        texts.append(found["sql"])
+    assert texts[0] == texts[1]
+
+
 _CUSTOMERS = "    from orders\n    group by o_custkey\n    select:\n        o_custkey\n"
 
 
@@ -588,23 +745,34 @@ def test_a_total_by_a_key_of_every_set(
 
 
 @pytest.mark.parametrize("clause", ["rollup(k)", "cube(k)", "grouping sets((k), ())"])
+@pytest.mark.parametrize(
+    ("low", "lets"),
+    [
+        ("o_custkey", "    let k = o_custkey + 1\n"),
+        ("low", "    let low = abs(o_custkey)\n    let k = abs(o_custkey) + 1\n"),
+    ],
+    ids=["a field", "a computed key"],
+)
 def test_a_subtotal_keeps_the_value_computed_from_a_common_key(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], clause: str
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    clause: str,
+    low: str,
+    lets: str,
 ) -> None:
     text = (
         schema("sqlite")
         + MODELS
         + f"""query q:
     from orders
-    let k = o_custkey + 1
-    group by o_custkey, {clause}
+{lets}    group by {low}, {clause}
     select:
         k
-        copy = o_custkey + 1
+        copy = {low} + 1
         all_rows = grouping(k)
         order_count
         lines.line_count
-        orders_here = total(order_count, by o_custkey)
+        orders_here = total(order_count, by {low})
     order by all_rows
 """
     )

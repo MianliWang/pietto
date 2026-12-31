@@ -22,11 +22,11 @@ use std::sync::Arc;
 
 use pietto_ir::ir::model::{
     AggregateCallIR, AggregateWindowCallIR, BetweenIR, CallIR, ComparisonIR, ConditionalIR,
-    DefinitionIR, ExistsIR, ExpressionIR, LiteralIR, NullabilityIR, OrderDirectionIR, RelationIR,
-    ScriptIR, SourceSpan, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR, UnaryIR,
-    WindowCallIR, WindowFrameBoundIR, WindowFrameBoundKindIR, WindowFrameExclusionIR,
-    WindowFrameIR, WindowFrameUnitIR, WindowFunctionRoleIR, WindowOrderItemIR, WindowSpecIR,
-    aggregate_call_contract, literal_is, quantile_places,
+    DefinitionIR, ExistsIR, ExpressionIR, FileRelationsIR, JoinKindIR, LiteralIR, NullabilityIR,
+    OrderDirectionIR, RelationIR, ScriptIR, SourceSpan, StaticValue, SymbolId, SymbolNamespace,
+    TypeKindIR, TypeRefIR, UnaryIR, WindowCallIR, WindowFrameBoundIR, WindowFrameBoundKindIR,
+    WindowFrameExclusionIR, WindowFrameIR, WindowFrameUnitIR, WindowFunctionRoleIR,
+    WindowOrderItemIR, WindowSpecIR, aggregate_call_contract, literal_is, quantile_places,
 };
 use pietto_semantic::semantic::model::DeclaredDigits;
 use pietto_semantic::semantic::window_semantics::FrameSide;
@@ -64,7 +64,7 @@ use crate::sql::mysql_render::{
     _render_text_literal, MYSQL_ROW_AFTER, MYSQL_ROW_BEFORE, apart_digits, apart_text_literal,
     mysql_error, quote, quote_qualified_identifier, render_literal,
 };
-use crate::sql::mysql_texts::Texts;
+use crate::sql::mysql_texts::{Standing, Texts, holds_alike_texts};
 use crate::sql::mysql_times::{Spellings, is_time, needs_types, read_time, spellings};
 use crate::sql::mysql_zeros::Kept;
 use crate::sql::null_order::{NullOrderDialect, order_key_sql};
@@ -298,6 +298,10 @@ pub struct Facts {
     /// The outputs that have one value in all rows, which MySQL knows once it has merged their
     /// relations.
     fixed: Constants,
+    /// The outputs that have one value in all rows, as no outer JOIN makes them None in some, and by
+    /// relation the ones whose row an outer JOIN of it can leave out.
+    unfilled: Constants,
+    missed: HashMap<String, HashSet<Arc<SymbolId>>>,
     /// How many tables MySQL reads for one read of each relation that it merges, where an `any` may
     /// read its own three times (`rerun_sql`).
     reads: HashMap<Arc<SymbolId>, usize>,
@@ -340,6 +344,27 @@ pub struct Facts {
     pub enums: HashMap<String, Vec<String>>,
     /// Its Text columns.
     text_columns: TextColumns,
+    /// The steps of its walks with a limit, which MySQL has to store.
+    pub steps: HashSet<Arc<SymbolId>>,
+}
+
+/// `Facts::steps` of a file: the walks' own relations that join the step before to the edges, and
+/// that another step reads.
+pub fn walk_steps(relations: &Relations, blocks: &FileRelationsIR) -> HashSet<Arc<SymbolId>> {
+    let step = |item: &&Arc<RelationIR>| {
+        blocks.walk_layers.contains(&item.name)
+            && item.joins.iter().any(|join| join.kind == JoinKindIR::Inner)
+    };
+    let steps: Vec<_> = relations.values().filter(step).collect();
+    let read =
+        |item: &&&Arc<RelationIR>| (steps.iter()).any(|next| next.source.target == item.symbol);
+    let read = steps.iter().filter(read);
+    read.map(|item| item.symbol.clone()).collect()
+}
+
+/// Whether a relation is one of `Facts::steps`.
+pub fn is_walk_step(relation: &SymbolId) -> bool {
+    FACTS.with_borrow(|facts| facts.steps.contains(relation))
 }
 
 /// `Facts::enums` of a file.
@@ -355,6 +380,8 @@ pub fn enum_labels(script_ir: &ScriptIR) -> HashMap<String, Vec<String>> {
 thread_local! {
     static FACTS: RefCell<Facts> = RefCell::default();
     static PLACE: Cell<Place> = const { Cell::new(Place::Key(Kept::True)) };
+    /// Where the expression being written stands in a condition; None in an output or a key.
+    static STANDING: Cell<Option<Standing>> = const { Cell::new(Some(Standing::TOP)) };
     static RERUN: RefCell<Option<Rerun>> = const { RefCell::new(None) };
     /// Whether the condition being written is that of an `any` whose rows MySQL can store with a key.
     static KEYED: Cell<bool> = const { Cell::new(false) };
@@ -603,26 +630,46 @@ impl Facts {
                 &mut self.late,
                 &mut self.uncut,
                 &mut self.fixed,
+                &mut self.unfilled,
             ] {
                 held.remove(&relation.symbol);
             }
             self.reads.remove(&relation.symbol);
+            let missed = relation.inputs.iter().filter(|input| {
+                let mut joins = relation.joins.iter();
+                joins.any(|join| join.null_extends.contains(&input.ordinal))
+            });
+            let missed = missed.map(|input| input.target.clone()).collect();
+            self.missed.insert(relation.name.clone(), missed);
             let texts = spellings(relation);
             self.times.insert(relation.symbol.clone(), texts);
         }
-        hold_outputs(&mut self.constants, relations, may_be_constant);
-        hold_outputs(&mut self.late, relations, |output, late| {
+        hold_outputs(&mut self.constants, relations, |_, output, constants| {
+            may_be_constant(output, constants)
+        });
+        hold_outputs(&mut self.late, relations, |_, output, late| {
             known_late(output, &self.constants, late)
         });
-        hold_outputs(&mut self.uncut, relations, |output, uncut| {
+        hold_outputs(&mut self.uncut, relations, |_, output, uncut| {
             number_literal(output).is_some() && !is_near_zero(output) || is_output_of(output, uncut)
         });
         let merged: Vec<_> = (relations.iter().copied())
             .filter(|relation| merges(relation, &|_| false))
             .collect();
-        hold_outputs(&mut self.failing, &merged, range_failure);
-        hold_outputs(&mut self.fixed, &merged, |output, fixed| {
+        hold_outputs(&mut self.failing, &merged, |_, output, failing| {
+            range_failure(output, failing)
+        });
+        hold_outputs(&mut self.fixed, &merged, |_, output, fixed| {
             is_literal(output) || is_computed_once(output, &|read| is_output_of(read, fixed))
+        });
+        // An `any` beside a field leaves the other outputs as they are, and MySQL merges the relation where
+        // that field stands in a null test which it folds.
+        let alike: Vec<_> = (relations.iter().copied())
+            .filter(|relation| merges(relation, &|_| true))
+            .collect();
+        hold_outputs(&mut self.unfilled, &alike, |relation, output, unfilled| {
+            let missed = self.missed.get(&relation.name);
+            missed.is_some_and(|missed| has_one_value(output, unfilled, missed))
         });
         // A relation may read one that the file writes after it.
         while merged.iter().fold(false, |new, relation| {
@@ -702,11 +749,11 @@ fn typed_time(operand: &ExpressionIR, beside: &ExpressionIR) -> Option<Expressio
     })))
 }
 
-/// Holds the outputs of `relations` that `finds` names, given those that are held.
+/// Holds the outputs of `relations` that `finds` names, given the relation and those that are held.
 fn hold_outputs(
     held: &mut Constants,
     relations: &[&Arc<RelationIR>],
-    finds: impl Fn(&ExpressionIR, &Constants) -> bool,
+    finds: impl Fn(&RelationIR, &ExpressionIR, &Constants) -> bool,
 ) {
     let mut new = true;
     // A relation may read one that the file writes after it.
@@ -714,7 +761,7 @@ fn hold_outputs(
         new = false;
         for relation in relations {
             let found: Vec<_> = (relation.projections.iter())
-                .filter(|output| finds(&output.expression, held))
+                .filter(|output| finds(relation, &output.expression, held))
                 .filter_map(|output| output.name.clone())
                 .collect();
             if !found.is_empty() {
@@ -734,6 +781,24 @@ fn is_output_of(read: &ExpressionIR, outputs: &Constants) -> bool {
     })
 }
 
+/// Whether a value is the same in each row of its relation, as it reads only columns `unfilled` of
+/// relations that are not `missed`.
+// shortcut: one that a relation reads twice counts as missed where one of the two is; tell them apart by
+// their input once a SELECT over a derived table (`_full_outer_stage`) keeps its number.
+fn has_one_value(
+    value: &ExpressionIR,
+    unfilled: &Constants,
+    missed: &HashSet<Arc<SymbolId>>,
+) -> bool {
+    let is_missed = |read: &ExpressionIR| {
+        column(read).is_some_and(|(owner, _)| owner.is_some_and(|owner| missed.contains(owner)))
+    };
+    is_literal(value)
+        || is_computed_once(value, &|read| {
+            is_output_of(read, unfilled) && !is_missed(read)
+        })
+}
+
 /// Whether MySQL computes the value once for all rows, but not before it groups them, since it
 /// holds an `any`, a `now()` or a column that does. `COUNT(DISTINCT x)` then counts one row where it
 /// is NULL. A null test of another column is a constant, as MySQL folds that of a NOT NULL one.
@@ -746,6 +811,11 @@ fn known_late(expression: &ExpressionIR, constants: &Constants, late: &Constants
         ExpressionIR::CallIR(call) => call.callee == "now",
         _ => is_late(node),
     })
+}
+
+/// The outputs of a relation that MySQL may compute once for all rows as `known_late` says.
+pub(super) fn late_outputs(relation: &Arc<SymbolId>) -> HashSet<String> {
+    FACTS.with_borrow(|facts| facts.late.get(relation).cloned().unwrap_or_default())
 }
 
 /// An expression with a literal in the place of each null test.
@@ -798,8 +868,10 @@ pub fn render_mysql_value(expression: &ExpressionIR) -> SqlResultOf<String> {
 
 pub(super) fn render_mysql_output(expression: &ExpressionIR, direct: bool) -> SqlResultOf<String> {
     let before = PLACE.replace(Place::Key(Kept::Any));
+    let standing = STANDING.replace(None);
     let sql = render_operand(expression, false, direct);
     PLACE.set(before);
+    STANDING.set(standing);
     sql
 }
 
@@ -822,9 +894,15 @@ fn render_conjunct(
     direct: bool,
     bounds: Option<&mut String>,
 ) -> SqlResultOf<String> {
-    let (before, around) = (PLACE.get(), TEXT_PLACE.get());
+    let (before, around, standing) = (PLACE.get(), TEXT_PLACE.get(), STANDING.get());
     PLACE.set(place(expression, before));
     TEXT_PLACE.set(text_place(expression, around));
+    let operator = match expression {
+        ExpressionIR::BinaryIR(binary) => &*binary.operator,
+        ExpressionIR::UnaryIR(unary) => &*unary.operator,
+        _ => "",
+    };
+    STANDING.set(standing.map(|stands| stands.within(operator)));
     let sql = render::expression(over_limit, || match mysql_checked(expression) {
         // A window call is an output column alone, so `output_sql` guards it.
         Some(digits) if !is_window(expression) => {
@@ -846,6 +924,7 @@ fn render_conjunct(
     });
     PLACE.set(before);
     TEXT_PLACE.set(around);
+    STANDING.set(standing);
     sql
 }
 
@@ -1756,10 +1835,12 @@ fn condition_sql(
     rerun: Option<Rerun>,
 ) -> SqlResultOf<(String, Vec<String>)> {
     let place = PLACE.replace(Place::Key(Kept::True));
+    let standing = STANDING.replace(Some(Standing::TOP));
     let outer = RERUN.replace(rerun);
     let sql = _render_mysql_expression(condition, false);
     let misses = (RERUN.replace(outer)).map_or_else(Vec::new, |rerun| rerun.misses);
     PLACE.set(place);
+    STANDING.set(standing);
     Ok((sql?, misses))
 }
 
@@ -2209,9 +2290,18 @@ fn tested_with_bounds(
     // A Float that equals such a number passes it on, and by a CAST MySQL reads the key of a BIGINT
     // wrong. Two bounds do neither.
     let range = key && matches!(test, "==" | "!=") && near.contains(&true) && are_doubles(operands);
+    // The two constants that `Standing` tells of. MySQL puts none into an argument.
+    // server fault: constants-compared-by-the-collation-of-a-column
+    let constants = key
+        && STANDING.get().is_some_and(Standing::in_arm)
+        && matches!(test, "==" | "!=" | "same_value")
+        && operands
+            .iter()
+            .any(|side| is_literal(side) && holds_alike(side));
     // The copies of the operands that the forms below write.
     let copies = match form {
         _ if once => 1,
+        _ if constants => 2,
         _ if range => 3,
         Some(PairTest::Bounds) if key => 3 - usize::from(test == "!="),
         Some(PairTest::Again) if either => 8 + 2 * usize::from(test == "same_value"),
@@ -2225,6 +2315,14 @@ fn tested_with_bounds(
     )?;
     let outer = holds_outer_join();
     Ok(match form {
+        _ if constants => {
+            let whole = write(&sql);
+            if once {
+                argument(&whole, outer)
+            } else {
+                again(test, &whole, &whole, outer)
+            }
+        }
         None if range => {
             let (low, joined, high, equal) = match test {
                 "==" => ("<=", "AND", ">=", "="),
@@ -3136,6 +3234,11 @@ pub(crate) fn running_extreme(
     if !matches!(&*call.function, "min" | "max") || call.spec.order_by.is_empty() {
         return None;
     }
+    // MySQL has no EXCLUDE, so its own frame is refused.
+    let excludes = |frame: &Arc<WindowFrameIR>| frame.exclusion != WindowFrameExclusionIR::NoOthers;
+    if call.spec.frame.as_ref().is_some_and(excludes) {
+        return None;
+    }
     let Running { reversed, peers } = running(frame.rows, frame.ends)?;
     let mut spec = (*call.spec).clone();
     for item in spec.order_by.iter_mut().filter(|_| reversed) {
@@ -3727,18 +3830,32 @@ pub fn _render_count_distinct_aggregate(expression: &AggregateCallIR) -> SqlResu
 }
 
 /// `count`, the COUNT(DISTINCT ..) of `arguments` with their SQL, or 0 where one that MySQL
-/// computes once is NULL (`known_late`), which it does not see.
+/// computes once is NULL (`known_late`), which it does not see. Where each row has the same ones the
+/// answer is 0 or 1, and `count` is every row in a session with `big_tables=on`.
 // server fault: null-counted-as-distinct
 fn least_count(arguments: &[(&ExpressionIR, String)], count: String) -> String {
     let late = |argument: &ExpressionIR| {
-        argument.value_type().nullability != NullabilityIR::NonNull
-            && FACTS.with_borrow(|facts| known_late(argument, &facts.constants, &facts.late))
+        FACTS.with_borrow(|facts| known_late(argument, &facts.constants, &facts.late))
     };
+    let same = |argument: &ExpressionIR| {
+        FACTS.with_borrow(|facts| {
+            let missed = facts.missed.get(&facts.reader);
+            // An outer JOIN leaves a column its value or None.
+            arguments.len() == 1 && is_output_of(argument, &facts.unfilled)
+                || missed.is_some_and(|missed| has_one_value(argument, &facts.unfilled, missed))
+        })
+    };
+    let single = (arguments.iter()).all(|(argument, _)| same(argument))
+        && arguments.iter().any(|(argument, _)| late(argument));
     let counts: String = (arguments.iter())
-        .filter(|(argument, _)| late(argument))
+        .filter(|(argument, _)| {
+            single || argument.value_type().nullability != NullabilityIR::NonNull && late(argument)
+        })
         .map(|(_, sql)| format!("COUNT({sql}), "))
         .collect();
-    if counts.is_empty() {
+    if single {
+        format!("LEAST({counts}1)")
+    } else if counts.is_empty() {
         count
     } else {
         format!("LEAST({counts}{count})")
@@ -4182,8 +4299,10 @@ pub fn _render_call(expression: &Arc<CallIR>) -> SqlResultOf<String> {
                 ));
             }
             let operands = [&expression.arguments[0], &expression.arguments[1]];
-            let sql = tested(callee, &operands, |sql| {
-                format!("{} <=> {}", sql[0], sql[1])
+            let text = text_beside_none(operands);
+            let sql = tested(callee, &operands, |sql| match text {
+                Some(text) => format!("LENGTH({}) <=> NULL", sql[text]),
+                None => format!("{} <=> {}", sql[0], sql[1]),
             })?;
             return Ok(format!("({sql})"));
         }
@@ -4436,7 +4555,13 @@ fn may_be_cut(function: &str, expression: &ExpressionIR, alone: bool) -> bool {
             // Its value is whole and holds no letter that it changes under its own collation.
             // Another collation's function may change more, so a text beside it ends that.
             callee if callee == function => !alone,
-            "trim" | "substr" | "nullif" => any(call.arguments.get(..1).unwrap_or_default()),
+            "trim" | "substr" => any(call.arguments.get(..1).unwrap_or_default()),
+            // A COLLATE at the value takes its own collation away.
+            "nullif" => {
+                let operands: Vec<_> = call.arguments.iter().collect();
+                let alone = alone && collates(&operands).first() != Some(&true);
+                (operands.first()).is_some_and(|value| may_be_cut(function, value, alone))
+            }
             "concat" | "coalesce" | "replace" | "lpad" => any(&call.arguments),
             _ => true,
         },
@@ -4594,9 +4719,31 @@ pub(crate) fn is_enum(expression: &ExpressionIR) -> bool {
     expression.value_type().canonical_kind == TypeKindIR::Enum && !is_untyped_null(expression)
 }
 
+/// The place of a text beside None. A text can join two collations, also in a column of a view. MySQL then
+/// refuses `x <=> NULL` (error 1267), but not the same test of its length.
+fn text_beside_none(operands: [&ExpressionIR; 2]) -> Option<usize> {
+    let at = usize::from(operands[0].is_null_literal());
+    let text = operands[at];
+    (operands[1 - at].is_null_literal()
+        && (is_text(text) || is_enum(text) || is_builtin(text, "Any")))
+    .then_some(at)
+}
+
 /// Whether a Text literal beside a value spells a `Date`, a `Timestamp` or a `UUID`.
 fn is_civil(value: &ExpressionIR) -> bool {
     is_time(value) || is_builtin(value, "UUID")
+}
+
+/// Whether the collation of a column can hold one of the texts that MySQL compares here for equal to
+/// another one: a Text for one that the column has, or two labels of an enum.
+pub(super) fn are_alike(operands: &[&ExpressionIR]) -> bool {
+    if operands.iter().any(|operand| is_civil(operand)) {
+        return false;
+    }
+    match operands.iter().find(|operand| is_enum(operand)) {
+        Some(label) => labels_of(label, |labels| Ok(holds_alike_texts(labels))).unwrap_or(true),
+        None => operands.iter().any(|operand| is_text(operand)),
+    }
 }
 
 /// Which operands of one comparison take `BINARY_COLLATE`: each Text literal, and any other Text

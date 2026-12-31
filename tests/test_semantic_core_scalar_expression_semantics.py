@@ -62,7 +62,7 @@ def test_invalid_bool_binary_reports_s2105_at_full_span() -> None:
     assert _diagnostics(semantic) == [
         (
             "PIE-S2105",
-            'Invalid operands for operator and: expected Bool operands; a condition is a test: write `text != ""`',
+            'Invalid operands for operator and: expected Bool operands; a condition is a test: write `text != ""` for `text`',
         )
     ]
     _assert_diagnostic_span(semantic.diagnostics[0], semantic.source, "text and True")

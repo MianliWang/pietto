@@ -454,7 +454,7 @@ fn emitted<'r, R: std::borrow::Borrow<Rows<'r>>>(
         script.definitions.push(query);
         scripts.insert(rows.module.clone(), ast.push(script));
     }
-    let project = match with_scripts(context, inputs, ast, &scripts) {
+    let project = match with_scripts(context, inputs, ast, &scripts, None) {
         Ok(project) => project,
         Err(outcome) => return (wanted.iter().map(|_| failed(&outcome)).collect(), None),
     };

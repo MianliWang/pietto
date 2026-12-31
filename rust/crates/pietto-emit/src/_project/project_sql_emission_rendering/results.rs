@@ -35,12 +35,16 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &Arc<RowResultBody>) -> Raises<
     // server fault: distinct-rows-in-the-order-of-a-table
     let family = w.family();
     let unit_of = Unit::Result(body.clone());
+    // GROUP BY has another value than such a column, so that MySQL reads the rows for it.
+    let compared = (body.columns.iter()).any(
+        |c| matches!(c, R::ResultColumn(c) if rows::mysql_shown_key(family, &c.read).is_some()),
+    );
     // The labels that the last SELECT shows are no key of its ORDER BY.
-    let shown = (body.columns.iter()).any(|c| {
-        matches!(c, R::ResultColumn(c) if rows::mysql_shown_key(family, &c.read).is_some()
-            || body.r#final && enums::ordered(&c.read))
-    });
-    let misread = distinct.is_some() && !shown && misread_distinct(w.ast, family, body);
+    let labels = body.r#final
+        && (body.columns.iter())
+            .any(|c| matches!(c, R::ResultColumn(c) if enums::ordered(&c.read)));
+    let shown = compared || labels;
+    let misread = distinct.is_some() && !compared && misread_distinct(w.ast, family, body);
     // MySQL sorts DISTINCT rows only by what their SELECT writes, and drops the equal ones along an
     // index only where it writes the bare column, so the outer SELECT casts them.
     let casts = (body.columns.iter()).any(|c| {
@@ -209,6 +213,8 @@ pub fn _result_select(w: &mut _Writer<'_>, body: &Arc<RowResultBody>) -> Raises<
                 w.char_close(cast, reference)
             };
             match grouped {
+                // `sort_key` writes the COLLATE of a key that stands as it is.
+                Some(_) if rows::mysql_shown_key(family, &item.read).is_none() => read(w),
                 Some(_) => w.shown_key(&item.read, false, reference, read),
                 None => {
                     read(w)?;

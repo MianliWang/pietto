@@ -1,8 +1,9 @@
 //! The sources of an emission contract, as the converter names and types them.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pietto_contract::draft::{entry_relation, find_column, label_name};
 use pietto_contract::snapshot::{Relation, Snapshot};
+use pietto_emit::_project::project_catalog_storage::{ColumnType, enum_labels, storage_mismatch};
 use pietto_emit::_project::project_sql_emission_rows::BINARY_COLLATIONS;
 use pietto_emit::_project::{project_duckdb_contract, project_sqlite_contract};
 use pyvalue::json::Value;
@@ -32,6 +33,16 @@ fn release(dialect: &str) -> R<&'static str> {
 
 /// The sources of a contract for `dialect` whose one module is `main.pietto`.
 pub fn sources(contract: &str, dialect: &str) -> Located<Vec<Source>> {
+    sources_from(contract, dialect, None, false)
+}
+
+/// A key from a different state of a table cannot prove an order or join.
+pub fn sources_from(
+    contract: &str,
+    dialect: &str,
+    snapshot: Option<&Snapshot>,
+    migrate: bool,
+) -> Located<Vec<Source>> {
     let c = read(contract)?;
     let target = [
         ("family", string(dialect)),
@@ -53,13 +64,103 @@ pub fn sources(contract: &str, dialect: &str) -> Located<Vec<Source>> {
     let named = |(i, s): (usize, &Value)| {
         let ours = is(get(get(s, "selector"), "module"), "main.pietto");
         let read = if ours {
-            source(s, scan, dialect)
+            source(s, scan, dialect).and_then(|source| {
+                if let Some(snapshot) = snapshot
+                    && let Some(table) = described(snapshot, &source)
+                {
+                    check_key_table(snapshot, table, &source, s, migrate)?;
+                }
+                Ok(source)
+            })
         } else {
             Err("contract_source".into())
         };
         read.map_err(|r| r.of("source", &entry(get(get(s, "selector"), "name"), i)))
     };
     items.iter().enumerate().map(named).collect()
+}
+
+/// The complete keys that the module can declare, in the snapshot's order.
+/// The validation and the declaration must use the same physical columns.
+pub fn key_fields<'a>(
+    snapshot: &Snapshot,
+    table: &Relation,
+    source: &'a Source,
+) -> Vec<Vec<&'a Field>> {
+    if table.keys.is_empty() {
+        return Vec::new();
+    }
+    let mut fields = BTreeMap::new();
+    for field in &source.fields {
+        if let Some(column) = find_column(snapshot, table, &field.column) {
+            fields
+                .entry(&column.name)
+                .and_modify(|f| *f = None)
+                .or_insert(Some(field));
+        }
+    }
+    table
+        .keys
+        .iter()
+        .filter(|k| k.unproven.is_none() && !k.columns.is_empty())
+        .filter_map(|k| {
+            k.columns
+                .iter()
+                .map(|name| fields.get(name).copied().flatten())
+                .collect()
+        })
+        .collect()
+}
+
+fn check_key_table(
+    snapshot: &Snapshot,
+    table: &Relation,
+    source: &Source,
+    entry: &Value,
+    migrate: bool,
+) -> Located<()> {
+    let key_columns: BTreeSet<_> = key_fields(snapshot, table, source)
+        .into_iter()
+        .flatten()
+        .map(|field| &field.column)
+        .collect();
+    if key_columns.is_empty() {
+        return Ok(());
+    }
+    let fields = array(get(entry, "fields")).ok_or("contract_fields")?;
+    for (field, value) in source.fields.iter().zip(fields) {
+        let column = find_column(snapshot, table, &field.column);
+        let representation = get(value, "representation");
+        // Migration uses target types even to decide which source comparisons
+        // are admitted. Native import only needs storage evidence for keys.
+        // Its dump can omit the charset of an unrelated MySQL VARCHAR.
+        if column.is_none_or(|c| {
+            !field.nullable && !c.not_null
+                || (migrate || key_columns.contains(&field.column))
+                    && !registers(&c.sql_type, &field.storage)
+                    && (storage_mismatch(representation, &c.sql_type).is_some()
+                        || enum_labels(&c.sql_type).is_some_and(|labels| labels != field.labels))
+        }) {
+            return Err(Refusal::from("contract_key_table").of("field", &field.name));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the Arrow column that a DuckDB contract describes keeps each value of the database's
+/// column, whose type DuckDB itself exports as another one. A dump keeps an alias of these types.
+fn registers(column: &ColumnType, storage: &str) -> bool {
+    let ColumnType::Duckdb { name, .. } = column else {
+        return false;
+    };
+    let types: &[&str] = match storage {
+        "arrow_int64" => &[
+            "INTEGER", "SMALLINT", "INT2", "INT16", "SHORT", "TINYINT", "INT1",
+        ],
+        "arrow_string" | "arrow_uuid_fixed_size_binary_16" => &["UUID", "GUID"],
+        _ => &[],
+    };
+    types.iter().any(|ty| name.eq_ignore_ascii_case(ty))
 }
 
 /// The premise that the compiler counts as the one at `position`: those of the environment come
@@ -198,6 +299,10 @@ pub fn describe(source: &mut Source, snapshot: &Snapshot, unstated: bool) {
         let own = (names.first()).or(stated.filter(|c| *c != "default"));
         match own {
             Some(own) if !names.iter().any(bytes) => field.collation = Some(own.clone()),
+            // A UUID has none: DuckDB compares it by its value, however a constant spells it.
+            None if column.is_some_and(|c| registers(&c.sql_type, &field.storage)) => {
+                field.collation = Some("UUID".to_owned());
+            }
             None if unstated && field.collation.is_none() => {
                 field.collation = Some(NOT_STATED.to_owned());
             }
@@ -219,7 +324,7 @@ pub(crate) fn source(s: &Value, scan: &str, dialect: &str) -> Located<Source> {
         return Err("contract_source".into());
     }
     let items = array(get(s, "fields")).ok_or("contract_fields")?;
-    let ordered = |(i, f): &(usize, &Value)| find(f, "ordinal") == Some(&count(*i)) && *i < 256;
+    let ordered = |(i, f): &(usize, &Value)| find(f, "ordinal") == Some(&count(*i));
     if let Some((i, f)) = items.iter().enumerate().find(|f| !ordered(f)) {
         let name = entry(get(f, "name"), i);
         return Err(Refusal::from("contract_ordinal").of("field", &name));

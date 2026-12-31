@@ -16,7 +16,7 @@ RELEASES = {
     "postgres": "18.7",
     "mysql": "8.4.13",
     "duckdb": "2.0.1",
-    "sqlite": "3.53.1",
+    "sqlite": "3.53.2",
 }
 RELATIONS = {
     "postgres": {"namespace": "public", "name": "region"},
@@ -554,6 +554,32 @@ def test_no_directory_is_made_outside_the_project(tmp_path: Path):
         [error] = run.json["errors"]
         assert (run.code, error["kind"], error["message"]) == (2, "output_write", said)
     assert not any(outside.iterdir()) and not (tmp_path / "gone").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows replaces a file without a lock")
+def test_a_draft_does_not_replace_a_locked_contract(tmp_path: Path):
+    """The lock can be its caller's own, as in `flock contract.json pietto contract draft --write`,
+    so the draft does not wait for it."""
+    import fcntl
+
+    root = contract.project(tmp_path, "postgres")
+    snapshot = contract.write_snapshot(tmp_path, "postgres")
+    assert contract.draft(root, "postgres", "--from", snapshot, "--write").code == 0
+    written = root / "contract.json"
+    before = written.read_bytes()
+    more = ("--from", snapshot, "--module", "tpch.pietto", "--write")
+    with written.open() as held:
+        fcntl.flock(held, fcntl.LOCK_SH)
+        run = contract.draft(root, "postgres", *more)
+    (error,) = run.json["errors"]
+    assert (run.code, error["kind"], error["message"]) == (
+        2,
+        "output_write",
+        "another program holds a lock on the emission contract; "
+        "the emission contract was not changed",
+    )
+    assert written.read_bytes() == before and not (root / "tpch.pietto").exists()
+    assert contract.draft(root, "postgres", *more).code == 0
 
 
 def test_a_kept_duckdb_entry_reserves_its_arrow_key_even_with_a_wrong_namespace(
@@ -2780,6 +2806,50 @@ def test_a_constraint_may_spell_its_columns_in_another_letter_case(
         assert split.code == 0, split.text
         assert split.json["module"] == run.json["module"]
         assert split.json["review"] == run.json["review"]
+
+
+@pytest.mark.parametrize("via", ["snapshot", "dump"])
+@pytest.mark.parametrize("dialect", ["postgres", "sqlite"])
+def test_an_index_that_names_a_column_twice_is_a_key_with_it_once(
+    tmp_path: Path, dialect: str, via: str
+):
+    """PostgreSQL and SQLite take such an index, and `check` no such key."""
+    namespace = RELATIONS[dialect]["namespace"]
+
+    def twice(document: dict) -> None:
+        only((namespace, "region"))(document)
+        columns = ["r_name", "r_regionkey", "r_name"]
+        region = contract.relation(document, namespace, "region")
+        if dialect == "postgres":
+            index = {"valid": True, "partial": False, "expressions": False}
+            region["unique_indexes"] = [{**index, "name": "twice", "columns": columns}]
+        else:
+            index = {"unique": 1, "origin": "c", "partial": 0}
+            region["indexes"] = [{**index, "name": "twice", "columns": columns}]
+
+    if via == "snapshot":
+        path = contract.write_snapshot(tmp_path, dialect, twice)
+    else:
+        table, name = (
+            ("public.region", "r_name")
+            if dialect == "postgres"
+            else ("region", "R_Name")
+        )
+        path = tmp_path / "dump.sql"
+        path.write_text(
+            f"CREATE TABLE {table} (r_regionkey bigint NOT NULL, r_name text NOT NULL);\n"
+            f"CREATE UNIQUE INDEX twice ON {table} (r_name, r_regionkey, {name} DESC);\n",
+            encoding="utf-8",
+        )
+    root = cli.project(tmp_path, BARE)
+    run = contract.draft(
+        root, dialect, "--from", path, "--module", "keys.pietto", "--write"
+    )
+    assert run.code == 0, run.text
+    source = run.json["module"]["source"]
+    assert "    twice = unique(r_name, r_regionkey)\n" in source
+    checked = cli.run("check", "--project", root)
+    assert checked.code == 0, checked.text
 
 
 @pytest.mark.parametrize(

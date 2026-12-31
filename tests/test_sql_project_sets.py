@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 from decimal import Decimal
 
 import _pietto_sql_duckdb as duck
@@ -665,6 +666,123 @@ def test_postgres_case_conversion_only_uses_collations_that_supply_vertices(
         assert problem["subject"]["detail"] == "text_case_collation_conflict"
 
 
+def test_a_postgres_walk_lets_an_index_of_the_table_find_its_edges(tmp_path):
+    """No storage stands between a step and the table, and no COLLATE beside its key. The collation
+    `default` of the vertex gives way to that of the key."""
+    columns = {name: probe.text_column("pg_text") for name in ("seed", "src", "dst")}
+    columns["src"]["domain"]["collation"] = "en_US.utf8"
+    for mode in ("distinct", "distinct as distances"):
+        answer = text_walk(tmp_path, "postgres", columns, "vertex", mode)
+        assert answer["status"] == "VERIFIED", answer.get("blockers")
+        sql = answer["sql"]
+        assert "MATERIALIZED" not in sql
+        steps = re.findall(r' INNER JOIN ("\w+") ON \1\."c0" = "\w+"\."c1"', sql)
+        assert len(steps) == (2 if mode.endswith("distances") else 1)
+        # The seeds and the edges of each recursion.
+        vertex = 'AS pg_catalog.text) COLLATE "default" AS "c0"'
+        assert sql.count(vertex) == 2 * len(steps)
+        assert answer["columns"][0]["representation"]["domain"]["collation"] == "C"
+
+
+def mysql_walk(tmp_path, kind, collation, index, mode="distinct", reader=""):
+    """The SQL of a walk over `src` and `dst` of the storage `kind`, whose shape declares `index`,
+    or of the `reader` of a table `reach` that holds the walk."""
+    if text := kind in ("my_varchar", "my_char"):
+        column = probe.text_column(kind, length=8)
+        column["domain"]["collation"] = collation
+    else:
+        domain = {"kind": "int_range", "min": "0", "max": "99"}
+        column = {"storage": {"kind": kind}, "nullable": False, "domain": domain}
+    files, contract = probe.temporal_project(
+        tmp_path,
+        "mysql",
+        f"    let walk:\n        recursive union {mode}:\n"
+        "            anchor rows.dst\n            step rows.src, rows.dst\n"
+        "    from walk\n    select vertex\n",
+        fields=[(name, "Text" if text else "Int", False) for name in ("src", "dst")],
+        representations=dict.fromkeys(("src", "dst"), column),
+    )
+    shaped = files["main.pietto"].replace("source rows", f"    {index}\nsource rows")
+    if reader:
+        shaped = shaped.replace("table result:", "table reach:")
+        shaped += f"\ntable result:\n{reader}"
+    _, data = probe.compile_case(
+        tmp_path, files | {"main.pietto": shaped}, contract, "preserve_literals"
+    )
+    answer = json.loads(data)
+    assert answer["status"] == "VERIFIED", answer.get("blockers")
+    return answer["sql"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "collation", "index", "served"),
+    [
+        ("my_int", "", "", False),
+        ("my_int", "", "by_src = index(src)", True),
+        ("my_uint", "", "by_src = index(src)", True),
+        ("my_ubigint", "", "by_src = index(src)", True),
+        ("my_year", "", "by_src = index(src)", True),
+        ("my_int", "", "edge_key = unique(src)", True),
+        ("my_int", "", "by_dst = index(dst, src)", False),
+        # A longer key does not say in which order the index has its fields.
+        ("my_int", "", "edge_key = unique(src, dst)", False),
+        ("my_varchar", "utf8mb4_0900_bin", "by_src = index(src)", True),
+        # An index under another collation does not serve the exact comparison, and one of a CHAR
+        # has no trailing spaces.
+        ("my_varchar", "utf8mb4_0900_ai_ci", "by_src = index(src)", False),
+        ("my_char", "utf8mb4_0900_bin", "by_src = index(src)", False),
+    ],
+)
+def test_a_mysql_walk_stores_its_edges_unless_their_table_has_an_index(
+    tmp_path, kind, collation, index, served
+):
+    sql = mysql_walk(tmp_path, kind, collation, index)
+    (edges,) = re.findall(r"`p1` AS \((.*?)\), `p2` AS ", sql)
+    assert edges.endswith("LIMIT 18446744073709551615") is not served
+    other = collation not in ("", "utf8mb4_0900_bin")
+    assert ("`src` COLLATE utf8mb4_0900_bin" in edges) is other
+
+
+def test_a_mysql_project_stores_each_step_that_another_one_reads(tmp_path):
+    """MySQL would merge the steps into one join and begin it at edges that no seed reaches."""
+    sql = mysql_walk(tmp_path, "my_int", "", "", "all limit 3")
+    parts = re.findall(r"`p\d+` AS \((.*?)\)(?=, `p\d+` AS |\ SELECT /)", sql)
+    every_row = " LIMIT 18446744073709551615"
+    numbers = [f"CAST({n} AS SIGNED)" for n in range(4)]
+    depths = {
+        n: part.endswith(every_row)
+        for part in parts
+        for n, number in enumerate(numbers)
+        if number in part
+    }
+    # The seeds are no step, and only the UNION ALL reads the last one.
+    assert depths == {0: False, 1: True, 2: True, 3: False}
+    assert every_row not in mysql_walk(tmp_path, "my_int", "", "", "all limit 1")
+
+
+_BESIDE = "    inner join reach on reach.vertex == rows.src"
+_GROUPS = "    group by vertex\n    select vertex, n = count()"
+
+
+@pytest.mark.parametrize(
+    ("reader", "stores"),
+    [
+        (f"    from rows\n{_BESIDE}\n    select vertex\n", True),
+        (f"    from rows\n{_BESIDE} and vertex == 5\n    select vertex\n", False),
+        ("    from reach\n    where vertex == 5\n    select vertex\n", False),
+        (f"    from reach\n{_GROUPS}\n    having vertex == 5\n", False),
+        ("    from rows\n    select near = any(r.vertex == 5 for r in reach)\n", False),
+    ],
+)
+def test_a_mysql_project_stores_no_step_of_a_walk_whose_rows_it_tests(
+    tmp_path, reader, stores
+):
+    """MySQL can begin at the few rows that a test keeps, and go back from them to the seeds. The
+    equality of a JOIN is no such test."""
+    sql = mysql_walk(tmp_path, "my_int", "", "", "all limit 3", reader)
+    assert (" LIMIT 18446744073709551615" in sql) is stores
+
+
 def test_a_postgres_missing_path_segment_preserves_the_destination_collation(tmp_path):
     columns = {name: probe.text_column("pg_text") for name in ("seed", "src", "dst")}
     columns["dst"]["domain"]["collation"] = "pg_c_utf8"
@@ -948,6 +1066,44 @@ def test_a_set_of_such_a_type_is_read_as_any_relation(tmp_path, target, reader, 
     both = f"\n\ntable both:\n    intersect all part0, part1{parts(key, key)}\n"
     answer = typed(tmp_path, target, READING[reader].format(key=key) + both)
     assert answer["status"] == "VERIFIED", answer.get("blockers")
+
+
+@pytest.mark.parametrize("target", ["postgres", "mysql"])
+@pytest.mark.parametrize(
+    ("operation", "more", "moves"),
+    [
+        ("union all", "", True),
+        ("union distinct", "", True),
+        # With a Float the SQL is the groups of a UNION ALL.
+        ("except distinct", ", f = Float(id)", True),
+        ("intersect all", ", f = Float(id)", True),
+        ("except distinct", "", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("key", "condition", "by_row"),
+    [
+        ("day", "v is None", True),
+        ("exact", "id > 1 and not (v is not None)", True),
+        ("sent", "v is None", True),
+        # MySQL pushes no such date for these.
+        ("uid", "v is None", False),
+        ("day", "v is not None", False),
+        ("day", "v is None or id > 1", False),
+    ],
+)
+def test_mysql_tests_a_day_of_a_set_for_none_by_each_row(
+    tmp_path, target, operation, more, moves, key, condition, by_row
+):
+    """Where each column is NOT NULL MySQL pushes `v = '0000-00-00'` into the operands, which it then
+    refuses to read. A plain table keeps the test."""
+    values = parts(f"{key}{more}", f"{key}{more}")
+    both = f"\n\ntable both:\n    {operation} part0, part1{values}\n"
+    for relation, pushed in (("both", moves and by_row), ("part0", False)):
+        body = f"    from {relation}\n    where {condition}\n    select id\n"
+        answer = typed(tmp_path / relation, target, body + both)
+        assert answer["status"] == "VERIFIED", answer.get("blockers")
+        assert ("<=> NULL)" in answer["sql"]) == (target == "mysql" and pushed)
 
 
 @pytest.mark.parametrize("target", ["postgres", "mysql"])

@@ -731,7 +731,8 @@ pub fn null_counts(
 /// (NULLS_DISTINCT, the only policy the compiled verifier admits), each key as its [`key_term`],
 /// and any row back is a duplicate. MySQL's `SQL_BIG_RESULT` sorts instead of filling a temporary
 /// table (P87 S0 P2: 2.65 s against 175-232 s for 4M `Text` rows; the `CASE` of a `Float` holds
-/// either way).
+/// either way). MySQL also warns where a key column has the name of an output, which for a bare `1`
+/// is `1`, so the output has an empty name, as no column can.
 ///
 /// # Errors
 /// As [`null_counts`]'.
@@ -742,7 +743,7 @@ pub fn key_scan(
     remaining: f64,
 ) -> Result<String, Raised> {
     let words = if family == "mysql" {
-        " SQL_BIG_RESULT 1"
+        " SQL_BIG_RESULT 1 AS ``"
     } else {
         " 1"
     };
@@ -766,7 +767,7 @@ pub fn key_count(
     let groups = repeated(family, premises, key)?;
     let head = select(family, remaining);
     Ok(if family == "mysql" {
-        format!("{head} COUNT(*) FROM (SELECT SQL_BIG_RESULT 1 AS `one` {groups}) AS `d`")
+        format!("{head} COUNT(*) FROM (SELECT SQL_BIG_RESULT 1 AS `` {groups}) AS `d`")
     } else {
         format!("{head} count(*) FROM (SELECT 1 {groups}) AS \"d\"")
     })

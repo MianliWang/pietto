@@ -13,7 +13,7 @@ use pyvalue::PyInt;
 
 use crate::semantic::aggregates::{
     aggregates_rows, expressions_below, is_null_literal, is_semantic_aggregate_call,
-    quantile_places,
+    quantile_places, simple_callee,
 };
 use crate::semantic::catalog::{CIVIL_DATE_PART_NAMES, builtin_signature};
 use crate::semantic::decimal_quotients::{self, Core, Part};
@@ -193,6 +193,26 @@ pub(crate) fn round_spec(
         Some(&value) => _rounding_mode(ast, value, lets).ok()?,
     };
     Some((places, mode))
+}
+
+/// Whether `value` is a `round` that computes with an average, which makes it None for a group without
+/// rows whatever it reads beside it.
+pub(crate) fn rounds_an_average(ast: &Ast, value: Expr) -> bool {
+    let mut pending: Vec<Expr> = match value {
+        Expr::CallExpr(id) if simple_callee(ast, id) == Some("round") => {
+            ast.get(id).arguments.first().copied().into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    while let Some(value) = pending.pop() {
+        match value {
+            Expr::UnaryExpr(id) => pending.push(ast.get(id).operand),
+            Expr::BinaryExpr(id) => pending.extend([ast.get(id).left, ast.get(id).right]),
+            Expr::CallExpr(id) if simple_callee(ast, id) == Some("avg") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// What `value` is, whose names `field` reads.

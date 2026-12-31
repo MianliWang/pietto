@@ -204,7 +204,7 @@ DIAGNOSTICS = {
     ),
     "unknown_field": (
         _series("1, 3, 1").replace("        n\n", "        m\n"),
-        [("PIE-S2102", "Unknown field: m", 7, 9, 7, 10)],
+        [("PIE-S2102", "Unknown field: m; did you mean `n`?", 7, 9, 7, 10)],
     ),
 }
 

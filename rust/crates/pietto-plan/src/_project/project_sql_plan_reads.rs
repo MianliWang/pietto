@@ -7,8 +7,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use pietto_ast::ast_nodes::{Ast, NameOrDotted, SetOperationKind, SetOperationQuantifier};
+use pietto_ast::ast_nodes::{
+    Ast, ConditionalExpr, Expr, Id, NameOrDotted, SetOperationKind, SetOperationQuantifier,
+};
 use pietto_project_core::_project::window_semantics::WindowDependencyRole;
+use pietto_semantic::semantic::constructor_calls::written_extremum;
 use pietto_semantic::semantic::model::{TypeKind, ValueType};
 
 use crate::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef};
@@ -30,7 +33,8 @@ pub struct Edges<'p> {
 }
 
 impl<'p> Edges<'p> {
-    fn value(&mut self, value: &'p Ref, input: &'p Ref) {
+    /// Notes that `value` is computed from `input`.
+    pub fn value(&mut self, value: &'p Ref, input: &'p Ref) {
         self.values.entry(value).or_default().push(input);
     }
 
@@ -64,6 +68,11 @@ impl<'p> Edges<'p> {
 pub type ListReads = HashMap<Ref, HashSet<usize>>;
 
 pub fn edges<'p>(plan: &'p ProjectSQLPlan, lists: Option<&ListReads>) -> Edges<'p> {
+    edges_of(plan, lists, true)
+}
+
+/// `edges`, with the destinations that the first step of a walk `binds`, or without them.
+fn edges_of<'p>(plan: &'p ProjectSQLPlan, lists: Option<&ListReads>, binds: bool) -> Edges<'p> {
     let definitions: HashMap<&Ref, _> = (plan.bindings.definitions.iter())
         .map(|d| (&d.r#ref, d))
         .collect();
@@ -172,7 +181,8 @@ pub fn edges<'p>(plan: &'p ProjectSQLPlan, lists: Option<&ListReads>) -> Edges<'
     for j in &plan.joins {
         edges.rows(&j.definition, &j.r#ref);
         j.on.iter().for_each(|on| edges.rows(&j.r#ref, on));
-        if let Some(&definition) = definitions.get(&j.definition)
+        if binds
+            && let Some(&definition) = definitions.get(&j.definition)
             && definition.entry.owner().is_walk_layer()
         {
             steps.insert(&j.definition, definition);
@@ -370,6 +380,12 @@ pub fn read_values(plan: &ProjectSQLPlan) -> HashSet<Ref> {
     read_from(plan, &edges(plan, None))
 }
 
+/// `read_values` without a destination that only the first step of a walk binds: which rows there are
+/// does not depend on what it holds. DuckDB and SQLite test each field that a step names all the same.
+pub fn relied_values(plan: &ProjectSQLPlan) -> HashSet<Ref> {
+    read_from(plan, &edges_of(plan, None, false))
+}
+
 /// `read_values` for SQL that writes only the fields of a collected list that it reads.
 pub fn read_values_of_lists(plan: &ProjectSQLPlan, lists: &ListReads) -> HashSet<Ref> {
     read_from(plan, &edges(plan, Some(lists)))
@@ -432,6 +448,36 @@ pub fn add_read<T>(
 /// every read: any other row does not ask for the value. The tests are those of the reader, which is
 /// a later clause or relation over the same rows.
 pub fn branch_values(plan: &ProjectSQLPlan) -> HashMap<Ref, Vec<Branches>> {
+    branch_reads(plan, &HashSet::new())
+}
+
+/// The same without the tests that a `max(a, b)` or `min(a, b)` makes, which read both values in any
+/// case; empty for a plan without such a call. Its SQL writes each value up to four times, so one call
+/// in another soon has more tests than a guard can repeat.
+pub fn branch_values_in_extremes(ast: &Ast, plan: &ProjectSQLPlan) -> HashMap<Ref, Vec<Branches>> {
+    let mut extremes = HashSet::new();
+    for e in &plan.expressions {
+        if let E::ProjectSQLConditional(c) = e
+            && let Some((.., parts)) = written_extremum(ast, c.expression)
+        {
+            extremes.insert(c.expression);
+            extremes.extend(parts.into_iter().filter_map(|part| match part {
+                Expr::ConditionalExpr(chosen) => Some(chosen),
+                _ => None,
+            }));
+        }
+    }
+    if extremes.is_empty() {
+        return HashMap::new();
+    }
+    branch_reads(plan, &extremes)
+}
+
+/// The reads of [`branch_values`], where the tests of the conditionals in `untested` count for none.
+fn branch_reads(
+    plan: &ProjectSQLPlan,
+    untested: &HashSet<Id<ConditionalExpr>>,
+) -> HashMap<Ref, Vec<Branches>> {
     let conditionals: HashMap<&Ref, _> = (plan.expressions.iter())
         .filter_map(|e| match e {
             E::ProjectSQLConditional(c) => Some((&c.r#ref, c)),
@@ -505,7 +551,9 @@ pub fn branch_values(plan: &ProjectSQLPlan) -> HashMap<Ref, Vec<Branches>> {
                 ask(&c.condition, path.clone());
                 for (branch, taken) in [(&c.when_true, true), (&c.when_false, false)] {
                     let mut inner = path.clone();
-                    inner.push((c.condition.clone(), taken));
+                    if !untested.contains(&c.expression) {
+                        inner.push((c.condition.clone(), taken));
+                    }
                     ask(branch, inner);
                 }
             } else {

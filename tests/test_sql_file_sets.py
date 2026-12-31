@@ -352,6 +352,26 @@ def test_operands_that_no_conditional_would_join_are_refused_at_their_place(
     assert found == [(code, *place)]
 
 
+@pytest.mark.parametrize("connector", ("sqlite", "postgres"))
+def test_an_operand_with_one_more_none_is_refused_for_its_width(connector: str) -> None:
+    body = (
+        "table first:\n    from sales\n    select id, region, extra = None\n\n"
+        "table second:\n    from sales\n    select {}\n\n"
+        "table both:\n    union all {}\n\n"
+        "table read:\n    from both\n    select {}\n"
+    )
+
+    def errors(*parts: str) -> list[tuple[str, str]]:
+        found = check(_source(body.format(*parts), connector)).diagnostics
+        return [(item.code, item.message) for item in found if item.severity == "error"]
+
+    for operands, widths in (("first, second", "3, 2"), ("second, first", "2, 3")):
+        assert errors("id, region", operands, "id") == [
+            ("PIE-S2342", f"Set operand widths differ: ({widths}).")
+        ]
+    assert errors("id, region, more = qty", "first, second", "id, extra") == []
+
+
 def _refusal(body: str) -> str:
     (found,) = [
         item for item in check(_source(body)).diagnostics if item.severity == "error"
@@ -524,8 +544,15 @@ def test_postgres_types_a_column_that_is_None_in_the_first_two_operands(
     assert result.text.count(f"CAST(NULL AS {kind}) AS") == 2
 
 
+@pytest.mark.parametrize("texts", ({}, {1: "a", 2: "B", 9: "c"}))
 @pytest.mark.parametrize("dialect", ["postgres", "mysql", "sqlite"])
-def test_literal_walk_expands_like_typed_values(tmp_path: Path, dialect: str) -> None:
+def test_literal_walk_expands_like_typed_values(
+    tmp_path: Path, dialect: str, texts: dict[int | None, str]
+) -> None:
+    def vertex(key: int | None) -> str:
+        return f'"{texts[key]}"' if key in texts else str(key)
+
+    kind = "Text" if texts else "Int"
     for mode, depth, rows in (
         ("distinct", "", [(1,), (2,), (None,)]),
         (
@@ -539,23 +566,23 @@ def test_literal_walk_expands_like_typed_values(tmp_path: Path, dialect: str) ->
         graph = emit_sql(
             tmp_path,
             start
-            + f"""        recursive union {mode}:
-            anchor 1
-            step 1, 2
-            step 1, 2
-            step 2, 1
-            step 2, None
-            step None, 9
-"""
+            + f"        recursive union {mode}:\n            anchor {vertex(1)}\n"
+            + "".join(
+                f"            step {vertex(a)}, {vertex(b)}\n"
+                for a, b in ((1, 2), (1, 2), (2, 1), (2, None), (None, 9))
+            )
             + end,
             dialect,
         )
-        fields = "vertex: Int | None" + (", depth: Int" if depth else "")
+        fields = f"vertex: {kind} | None" + (", depth: Int" if depth else "")
         explicit = emit_sql(
             tmp_path,
             start
             + f"        values({fields}):\n"
-            + "".join(f"            {', '.join(map(str, row))}\n" for row in rows)
+            + "".join(
+                f"            {', '.join([vertex(key), *map(str, more)])}\n"
+                for key, *more in rows
+            )
             + end,
             dialect,
         )
@@ -564,7 +591,9 @@ def test_literal_walk_expands_like_typed_values(tmp_path: Path, dialect: str) ->
         if dialect == "sqlite":
             db = sqlite3.connect(":memory:")
             try:
-                assert Counter(db.execute(graph.text)) == Counter(rows)
+                assert Counter(db.execute(graph.text)) == Counter(
+                    (texts.get(key, key), *more) for key, *more in rows
+                )
             finally:
                 db.close()
 
@@ -711,16 +740,46 @@ query q:
             db.execute(only_distance)
 
 
-def test_shortest_distances_on_every_three_vertex_text_graph(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ("distinct", "all limit 12"))
+def test_table_distances_do_not_grow_with_the_number_of_walks(
+    tmp_path: Path, mode: str
+) -> None:
+    body = _REACHABLE.replace("distinct", f"{mode} as distances")
+    body = body.replace("sales.qty, sales.id", "edges.src, edges.dst")
     sql = _emitted(
         tmp_path,
-        """shape Edge:
+        "shape Edge:\n    src: Int\n    dst: Int\n"
+        'source edges: Edge = sqlite.table("edges")\n'
+        + body.replace("select vertex", "select vertex, distance"),
+        "sqlite",
+        "q",
+    )
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(
+            "CREATE TABLE sales(qty INTEGER); INSERT INTO sales VALUES (0);"
+            "CREATE TABLE edges(src INTEGER NOT NULL, dst INTEGER NOT NULL);"
+        )
+        # Every one of 40 people knows each of them. There are 1,600 edges, and 40 to
+        # the power of 12 walks with 12 of them. No shortest walk has more than one.
+        db.executemany("INSERT INTO edges VALUES (?, ?)", product(range(40), repeat=2))
+        db.set_progress_handler(lambda: 1, 5_000_000)
+        found = Counter(db.execute(sql))
+    assert found == Counter((vertex, int(vertex > 0)) for vertex in range(40))
+
+
+@pytest.mark.parametrize("mode", ("distinct", "all limit 2"))
+def test_shortest_distances_on_every_three_vertex_text_graph(
+    tmp_path: Path, mode: str
+) -> None:
+    sql = _emitted(
+        tmp_path,
+        f"""shape Edge:
     src: Text | None
     dst: Text | None
 source edges: Edge = sqlite.table("edges")
 query q:
     let walk:
-        recursive union distinct as distances:
+        recursive union {mode} as distances:
             anchor sales.nation
             step edges.src, edges.dst
     from walk
@@ -759,6 +818,128 @@ query q:
                     seeds,
                     edges,
                 )
+
+
+_TEXT_WALK = """shape Edge:
+    src: {kind} | None
+    dst: {kind} | None
+    {index}
+source edges: Edge = {dialect}.table("edges")
+query q:
+    let walk:
+        recursive union {mode}:
+            anchor edges.dst
+            step edges.src, edges.dst
+    from walk
+    select vertex
+"""
+
+
+def test_a_postgres_walk_compares_a_text_so_that_an_index_of_its_key_serves(
+    tmp_path: Path,
+) -> None:
+    """The collation `default` gives way to that of the edge key, and after the walk to that of any
+    other column. The second test tells apart what a nondeterministic collation takes for equal."""
+    walk = _TEXT_WALK.replace("    {index}\n", "")
+    body = walk.format(kind="Text", dialect="postgres", mode="distinct")
+    sql = _emitted(tmp_path, body, "postgres", "q")
+    assert '    "edges"."src" AS "$edge_key"\n' in sql
+    (vertex, test) = re.findall(
+        r'^INNER JOIN "[^"]*" ON ("[^"]*\$walk"\."vertex") = "e"\."\$edge_key"(.*)$',
+        sql,
+        re.M,
+    )[0]
+    assert test == f' AND {vertex} COLLATE "C" = "e"."$edge_key"'
+    text = 'AS pg_catalog.text) COLLATE "default" AS "vertex"'
+    assert (sql.count(text), sql.count('COLLATE "C"')) == (4, 1)
+
+    body = walk.format(kind="Text", dialect="postgres", mode="all limit 1")
+    sql = _emitted(tmp_path, body, "postgres", "q")
+    assert (
+        'ON ("$walk$1"."vertex" = "edges"."src")'
+        ' AND ("$walk$1"."vertex" COLLATE "C" = "edges"."src")\n'
+    ) in sql
+    assert sql.count('COLLATE "C"') == 1
+    # An integer needs one test and no collation.
+    body = walk.format(kind="Int", dialect="postgres", mode="distinct")
+    sql = _emitted(
+        tmp_path,
+        body.replace("edges.dst\n            step", "sales.qty\n            step"),
+        "postgres",
+        "q",
+    )
+    assert re.search(
+        r'^INNER JOIN .* ON "[^"]*"\."vertex" = "e"\."\$edge_key"$', sql, re.M
+    )
+    assert "COLLATE" not in sql
+
+
+@pytest.mark.parametrize("kind", ("Int", "Text"))
+@pytest.mark.parametrize(
+    ("index", "served"),
+    (
+        ("", False),
+        ("by_src = index(src)", True),
+        ("edge_key = unique(src, dst)", True),
+        ("by_dst = index(dst, src)", False),
+        ("known = index(src) when src is not None", False),
+    ),
+)
+def test_a_mysql_walk_stores_its_edges_unless_their_table_has_an_index(
+    tmp_path: Path, kind: str, index: str, served: bool
+) -> None:
+    body = _TEXT_WALK.format(kind=kind, dialect="mysql", mode="distinct", index=index)
+    sql = _emitted(tmp_path, body, "mysql", "q")
+    # The last operand is the step. The LIMIT behind the walk stands in both forms.
+    step, rest = sql[sql.rindex("\nUNION\n") :].split("\nINNER JOIN ", 1)
+    every_row = "\nLIMIT 18446744073709551615\n)"
+    assert (every_row in step) is not served
+    assert (" = UNHEX(HEX(" in rest) is (served and kind == "Text")
+    assert re.search(r"\nFROM `[^`]*\$walk`" + re.escape(every_row), rest)
+
+
+@pytest.mark.parametrize("mode", ("distinct", "distinct as distances"))
+def test_a_mysql_walk_tells_its_row_to_a_reader_of_a_value_that_can_fail(
+    tmp_path: Path, mode: str
+) -> None:
+    """Behind a JOIN the filter asks the walk whether the row is there, by a column that each row
+    of the walk has."""
+    walk = _REACHABLE.replace("query q:", "table reached:").replace("distinct", mode)
+    for test, asks in (
+        ("reached.vertex / sales.id > 1", True),
+        ("reached.vertex == 2", False),
+    ):
+        body = (
+            f"{walk}\nquery q:\n    from sales\n"
+            "    left join reached on reached.vertex == sales.id\n"
+            f"    where {test}\n    select sales.id\n"
+        )
+        result = emit_sql(tmp_path, _source(body, "mysql"), "mysql")
+        assert result.code == 0, result
+        sql = result.text.rsplit("-- q\n", 1)[1]
+        *_, columns = re.findall(r"\nSELECT ([^\n]*)\nFROM `[^`]*\$walk`", sql)
+        assert columns.endswith(", 1 AS `__pietto_kept`") == asks
+        assert ("`reached`.`__pietto_kept`" in sql) == asks
+
+
+def test_a_mysql_file_stores_each_step_that_another_one_reads(tmp_path: Path) -> None:
+    """MySQL would merge the steps into one join and begin it at edges that no seed reaches. It
+    merges the last step, and a JOIN that somebody wrote."""
+    body = _TEXT_WALK.format(kind="Int", dialect="mysql", mode="all limit 3", index="")
+    written = """
+query other:
+    let near:
+        from edges
+        inner join sales on sales.qty == edges.src
+        select edges.dst
+    from near
+    select dst
+"""
+    every_row = "LIMIT 18446744073709551615"
+    for name, ends in (("q", [every_row, every_row, "),"]), ("other", [")"])):
+        sql = _emitted(tmp_path, body + written, "mysql", name)
+        joins = re.findall(r"\nINNER JOIN `(?:edges|sales)` [^\n]*\n([^\n]*)", sql)
+        assert joins == ends
 
 
 def test_recursive_let_keeps_private_columns_and_source_checks() -> None:
@@ -1173,6 +1354,77 @@ def test_mysql_keeps_a_year_beside_a_tinyint(
         assert " + 0 AS `s`" not in sql
 
 
+_SUBS = """\
+enum State:
+    open
+    closed
+
+shape Sub:
+    id: Int
+    ends: Date | None
+    at: Timestamp | None
+    made: Instant | None
+    seats: Int | None
+    state: State | None
+
+source subs: Sub = mysql.table("subs")
+
+source old_subs: Sub = mysql.table("old_subs")
+
+table every:
+    union all subs, old_subs
+
+table days:
+    from every
+    group by ends
+    select ends, n = count()
+
+"""
+
+
+@pytest.mark.parametrize(
+    ("read", "test"),
+    [
+        ("from every\n    where ends is None", "WHERE (`ends` <=> NULL)"),
+        ("from every\n    where at is None and id > 1", "(`at` <=> NULL)"),
+        ("from every\n    where not (at is not None)", "NOT (NOT (`at` <=> NULL))"),
+        ("from days\n    where ends is None", "WHERE (`ends` <=> NULL)"),
+        (
+            "from subs\n    where any(e.ends is None and e.id == subs.id for e in every)",
+            "`ends` <=> NULL",
+        ),
+        ("from every\n    where made is None", "WHERE (`made` <=> NULL)"),
+        # A test that not each row has to pass, or that MySQL answers with no date.
+        ("from every\n    where ends is None or id == 1", "`ends` IS NULL"),
+        ("from every\n    where ends is not None", "`ends` IS NOT NULL"),
+        ("from every\n    where seats is None", "`seats` IS NULL"),
+        # A table, whose rows MySQL reads without a text of the condition.
+        ("from subs\n    where ends is None", "WHERE `ends` IS NULL"),
+    ],
+)
+def test_mysql_tests_a_day_of_a_set_for_none_without_a_zero_date(
+    tmp_path: Path, read: str, test: str
+) -> None:
+    """Where the column is NOT NULL in every table, MySQL pushes `ends = '0000-00-00'` into the
+    set for `ends IS NULL`, which the default `sql_mode` refuses."""
+    result = emit_sql(
+        tmp_path, f"{_SUBS}query q:\n    {read}\n    select k = 1\n", "mysql"
+    )
+    assert result.code == 0, result
+    sql = result.text.rsplit("-- q\n", 1)[1]
+    assert test in sql
+    assert ("<=> NULL" in sql) == ("<=>" in test)
+
+
+def test_mysql_gives_the_labels_of_a_set_one_collation(tmp_path: Path) -> None:
+    """MySQL refuses a UNION of two columns with different collations."""
+    result = emit_sql(tmp_path, _SUBS, "mysql")
+    assert result.code == 0, result
+    sql = result.text.split("-- every\n")[1].split("-- days\n")[0]
+    assert sql.count("`state` COLLATE utf8mb4_0900_bin AS `state`") == 2
+    assert sql.count("`seats` + 0 AS `seats`") == 2
+
+
 def test_mysql_groups_the_rows_of_a_set_that_compares_them(tmp_path: Path) -> None:
     """Its own INTERSECT and EXCEPT lose copies, read a NULL as 0 and cannot be read
     twice. Each operand has the one collation that MySQL needs to compare Texts."""
@@ -1197,6 +1449,22 @@ def test_mysql_groups_the_rows_of_a_set_that_compares_them(tmp_path: Path) -> No
         ), sql
         assert " INTERSECT " not in sql and " EXCEPT " not in sql
         assert "hash_set_operations" not in sql
+
+
+@pytest.mark.parametrize("joined", [True, False])
+def test_mysql_names_the_rows_of_a_set_beside_an_output_with_a_collate(
+    tmp_path: Path, joined: bool
+) -> None:
+    """Its server warns that a bare key may be that output (1052)."""
+    join = "    let r = c\n    inner join r on r.region == t.region\n" if joined else ""
+    sql = _mysql(
+        tmp_path,
+        f"{_RIGHT}table t:\n    union distinct a, b\n\nquery q:\n    from t\n{join}"
+        "    select x = t.region, y = t.n\n",
+    )
+    collate, table = (" COLLATE utf8mb4_0900_bin", "`u`.") if joined else ("", "")
+    assert f"SELECT `region`{collate} AS `region`, `n` AS `n` FROM ( SELECT" in sql
+    assert f") AS `u` GROUP BY {table}`region`, `n`" in sql
 
 
 def test_mysql_numbers_the_copies_of_a_row_for_an_all_form(tmp_path: Path) -> None:

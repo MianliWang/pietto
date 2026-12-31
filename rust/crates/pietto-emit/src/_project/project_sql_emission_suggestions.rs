@@ -61,7 +61,7 @@ pub fn _specific_hint(detail: &str, family: &str) -> Option<String> {
     }
     if detail == "contract_fields_mismatch" {
         return Some(
-            "map every field of the source's shape once in \"fields\", in shape order; related lists the fields left out or out of order".to_owned(),
+            "map every field of the source's shape once in \"fields\", in shape order; related lists each field that is not at its place there, beginning with the first one left out or out of order".to_owned(),
         );
     }
     if let Some(way) = contract_entry_way(detail, family) {
@@ -301,7 +301,6 @@ pub const _GROUPS: &[(&[&str], &str)] = &[
     (
         &[
             "aggregate_argument_not_admitted",
-            "aggregate_function_not_admitted",
             "distinct_field_not_admitted",
             "first_last_order_key_not_admitted",
             "group_key_type_not_admitted",
@@ -539,6 +538,10 @@ pub const _ACTIONS: &[(&str, &str)] = &[
     (
         "range_frame_key_type_not_admitted",
         "Use a signed-Int ORDER key for an offset RANGE frame, or keep the frame in check/plan.",
+    ),
+    (
+        "aggregate_function_not_admitted",
+        "This target has no rule for this aggregate function: use one that the language page lists for it, or emit the query for another target.",
     ),
     (
         "count_distinct_tuple_not_admitted",

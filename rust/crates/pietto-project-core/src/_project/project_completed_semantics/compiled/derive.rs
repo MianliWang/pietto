@@ -314,6 +314,17 @@ pub fn derive_compiled_semantics(
                         },
                     );
                     let parent_operands = _compiled_tuple(parent.get("operands")?)?;
+                    // A HAVING that names an output holds the output's NULLs too, beside reads of
+                    // its own. A use whose other operands have no facts yet gives no type here.
+                    // `verify` takes the type from each use.
+                    let waits = |address: &Address| {
+                        address.kind != "null_literal"
+                            && _SCALAR_KINDS.contains(&address.kind.as_str())
+                            && !facts.contains_key(address)
+                    };
+                    if parent_operands.iter().filter_map(Value::address).any(waits) {
+                        continue;
+                    }
                     if role == "exists"
                         && token == "exists"
                         && position == 0

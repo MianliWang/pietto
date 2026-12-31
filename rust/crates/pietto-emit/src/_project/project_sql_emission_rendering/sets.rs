@@ -3,6 +3,10 @@
 use super::*;
 use pietto_semantic::semantic::decimal_types::DecimalType;
 
+/// The collation of the texts of a walk on PostgreSQL. A column that has the collation `default`
+/// takes that of the edge key which it is compared with, and an index of the key serves no other.
+const WALK_COLLATE: &str = " COLLATE \"default\"";
+
 fn previous_distance(
     w: &mut _Writer<'_>,
     unit: &SetBody,
@@ -110,7 +114,11 @@ pub fn _set_operand_select(
                     _ => return Err(unrenderable("recursive target")),
                 };
                 w.syntax(close, "set_cast_close", &subject)?;
-                w.collate(is_text, &subject)?;
+                if is_text && w.family() == "postgres" {
+                    w.syntax(WALK_COLLATE, "walk_collate", &subject)?;
+                } else {
+                    w.collate(is_text, &subject)?;
+                }
             }
         }
         // PostgreSQL shows the row of one operand. A grouped set adds the zero to its groups.
@@ -195,7 +203,8 @@ pub fn _set_operand_select(
                     "walk_vertex",
                     &Subject::from(&vertex.export.r#ref()),
                 )?;
-                w.collate(vertex.realization.tag == "Text", &reference)?;
+                let text = vertex.realization.tag == "Text";
+                w.collate(text && w.family() == "mysql", &reference)?;
                 w.syntax(" = ", "walk_equal", &reference)?;
             }
             w.identifier(alias, "set_input_scope", &reference)?;
@@ -282,7 +291,10 @@ fn set_operand_value(
         .iter()
         .map(|c| c.realization.as_deref().filter(|r| !rows::_typed_null(r)))
         .collect();
-    let takes = rows::set_collates(w.family(), compares, column.realization.as_deref(), &inputs);
+    // `WALK_COLLATE` follows the text of a walk.
+    let walk = unit.kind == SetOperationKind::RecursiveUnion && w.family() == "postgres";
+    let takes =
+        !walk && rows::set_collates(w.family(), compares, column.realization.as_deref(), &inputs);
     w.collate(takes, subject)?;
     if let Some([_, close]) = &conversion {
         w.syntax(close, "set_cast_close", subject)?;

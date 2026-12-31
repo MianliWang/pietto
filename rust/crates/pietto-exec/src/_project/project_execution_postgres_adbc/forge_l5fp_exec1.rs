@@ -59,7 +59,6 @@ fn test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry() {
     let (release, held) = mpsc::channel::<()>();
     let (stop, _) = mpsc::channel::<()>();
     owner._timer = Some(Timer {
-        name: "pietto-deadline-forged".to_owned(),
         stop: Some(stop),
         handle: std::thread::spawn(move || {
             let _ = held.recv();
@@ -100,6 +99,26 @@ fn test_adbc_cleanup_timeout_is_publicly_terminal_until_explicit_retry() {
     let outcome = owner.outcome();
     assert_eq!(outcome.transaction, "UNKNOWN");
     assert_eq!(outcome.primary, Some(original));
+}
+
+/// A cancel that still waits in the driver holds the end of the attempt back as the timer does,
+/// whose thread has ended here: no statement of that end meets it.
+#[test]
+fn a_cancel_that_waits_holds_the_end_of_the_attempt_back() {
+    let mut owner = unopened();
+    let (stop, _) = mpsc::channel::<()>();
+    owner._timer = Some(Timer {
+        stop: Some(stop),
+        handle: std::thread::spawn(|| ()),
+        ended: None,
+    });
+    owner.control.lock().sending = true;
+    owner.close();
+    assert!(!owner.closed());
+    assert_eq!(owner.outcome().cleanup, "FAILED_REMOTE_UNOBSERVED");
+    owner.control.lock().sending = false;
+    owner.close();
+    assert!(owner.closed());
 }
 
 /// The owner of `execute(query, route="postgres_adbc", access=ACCESS, premise=PREMISE)`, unopened.

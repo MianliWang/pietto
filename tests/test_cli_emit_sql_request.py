@@ -547,19 +547,83 @@ def test_fixed_members_export_the_exact_keyed_request(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = Path(__file__).resolve().parents[1] / "examples/models"
-    request, data = _fixed_input(
-        dimensions, measures, model=model, module="models.pietto"
+    report = _fixed_input(dimensions, measures, model=model, module="models.pietto")
+    _check_fixed_report(root, member, report, tmp_path, capsys)
+
+
+@pytest.mark.parametrize(
+    ("member", "dimensions", "measures"),
+    [
+        ("first_key", ["o_custkey", "o_orderkey"], []),
+        ("order_count", ["o_custkey", "o_orderkey"], ["order_count"]),
+        (
+            "lines",
+            [
+                "o_custkey",
+                "o_orderkey",
+                "lines_l_linenumber = lines.l_linenumber",
+                "lines_l_orderkey = lines.l_orderkey",
+            ],
+            ["matched_rows = count(lines.l_linenumber)"],
+        ),
+    ],
+)
+def test_fixed_members_preserve_declared_source_keys(
+    member: str,
+    dimensions: list[str],
+    measures: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A later, narrower key cannot replace the first. The endpoint also reverses field order.
+    text = schema("postgres").replace(
+        "    order_key =",
+        "    first_key = unique(o_custkey, o_orderkey)\n    order_key =",
     )
+    text = text.replace(
+        "unique(l_orderkey, l_linenumber)", "unique(l_linenumber, l_orderkey)"
+    )
+    root = _project(tmp_path / "p", main=text + MODELS + EXPORTS)
+    report = _fixed_input(dimensions, measures)
+    _check_fixed_report(root, member, report, tmp_path, capsys)
+
+
+def test_a_report_names_repeated_rows_by_the_key_as_it_is_declared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Also where the key lists its fields in another order than the shape."""
+    _, data = _fixed_input(["mode = lines.l_shipmode"], ["order_total"])
+    request, fields = tmp_path / "ask.json", ["o_custkey", "o_orderkey"]
+    request.write_bytes(data)
+    key = f"unique({', '.join(fields)})"
+    text = schema("postgres").replace("unique(o_orderkey)", key) + MODELS
+    root = _project(tmp_path / "p", main=text + EXPORTS)
+    args = ["export-cube", *_report_options(root), "--lineage"]
+    assert main([*args, "--request", str(request)]) == 0
+    [branch] = _report(capsys.readouterr().out)["measures"]["branches"]
+    assert branch["strategy"] == "distinct_keys"
+    assert branch["grain_key"] == {"name": "order_key", "fields": fields}
+
+
+def _check_fixed_report(
+    root: Path,
+    member: str,
+    report: tuple[dict[str, Any], bytes],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    request, data = report
+    model = request["model"]
     document = _decoded(_request(root, data, rewrite_rules="off"))
     assert document["status"] == "VERIFIED"
-    grain = [item.split(" = ")[0] for item in dimensions]
+    grain = [item.split(" = ")[0] for item in request["dimensions"]]
     expected = _metadata(model, grain, data, document) | {
         "fixed_member": member,
         "fixed_request": request,
     }
     args = [
         *_report_options(root),
-        *_fixed(member, model, "models.pietto"),
+        *_fixed(member, model, request["module"]),
         "--lineage",
     ]
     assert main(["export-cube", *args]) == 0
@@ -607,6 +671,12 @@ def test_fixed_members_export_the_exact_keyed_request(
             "nullable fields",
         ),
         ("avg_order", "order_key = unique", "avg_order = unique", "ambiguous"),
+        (
+            "avg_order",
+            "    order_key =",
+            "    avg_order = unique(o_custkey, o_orderkey)\n    order_key =",
+            "ambiguous",
+        ),
         ("avg_order", EXPORTS, "export model lineitem\n", "exported model"),
         ("o_orderpriority", "", "", "No measure, dimension, path or named key"),
         ("lines.line_quantity", "", "", "No measure, dimension, path or named key"),
@@ -1366,6 +1436,87 @@ def test_model_rollups_follow_the_expression_and_each_inputs_grain(
         "count",
     ]
     assert [p["role"] for p in items["copy_plus"]["components"]] == ["input", "input"]
+
+
+def test_a_measure_that_a_total_divides_keeps_its_components(tmp_path: Path) -> None:
+    """Whatever else a request asks, each read has all the aggregates of its measure."""
+
+    model = MODELS.replace(
+        "    avg_order =",
+        """    per_order = lines.revenue / order_count
+    ranked = per_order if order_count / total(order_count) > 0 else 0
+    percent = round(per_order * 100, 1)
+    index = round(percent / total(percent) * 100, 1)
+    mean = avg(o_totalprice)
+    scaled = round(mean * total(order_count), 2)
+    avg_order =""",
+    )
+    root = write_project(
+        tmp_path / "p",
+        "postgres",
+        {"main.pietto": schema("postgres") + model + EXPORTS},
+    )
+    # An order stands under each ship mode of its lines, and a line under one.
+    revenue, orders = ("sum", "group", []), ("count", "group", ["mode"])
+    every = ("count", "global_total", [])
+    parts = {
+        "per_order": [revenue, orders],
+        "ranked": [revenue, orders, orders, every],
+        "percent": [revenue, orders],
+        "index": [revenue, orders, ("sum", "global_total", []), every],
+        # An average is one aggregate, also where its sum and count are apart.
+        "scaled": [("other", "group", ["mode"]), every],
+    }
+    alone = [[name] for name in parts]
+    for names in (*alone, [*parts], [*reversed(parts)]):
+        request = {**SAME["no_dimension"][0], "measures": names}
+        request["dimensions"] = ["mode = lines.l_shipmode"]
+        document = _decoded(_request(root, request))
+        assert document["status"] == "VERIFIED", document
+        found = document["measures"]
+        shown = {
+            item["output"]: [
+                (part["aggregate"], part["scope"], part["overlap_keys"])
+                for part in item["components"]
+            ]
+            for item in found["rollups"]
+        }
+        assert shown == {name: parts[name] for name in names}, names
+        divided = [item for item in found["outputs"] if item["read"] == "per_order"]
+        for item in divided:
+            assert (item["branch"], item["additive"]) == (None, False)
+            assert item["overlap_keys"] == ["mode"]
+
+
+@pytest.mark.parametrize("beside", [[], ["lines.line_quantity"]])
+def test_a_test_of_a_group_is_one_aggregate(tmp_path: Path, beside: list[str]) -> None:
+    model = MODELS.replace(
+        "    avg_order =",
+        """    urgent = any(o.o_orderpriority == "1-URGENT" for o in group)
+    settled = all(o.o_totalprice > 0 for o in group)
+    several = order_count > 1
+    avg_order =""",
+    )
+    root = write_project(
+        tmp_path / "p",
+        "postgres",
+        {"main.pietto": schema("postgres") + model + EXPORTS},
+    )
+    names = ["urgent", "settled", "several"]
+    request = {**SAME["no_dimension"][0], "measures": [*names, *beside]}
+    request["dimensions"] = ["o_custkey"]
+    document = _decoded(_request(root, request))
+    assert document["status"] == "VERIFIED", document
+    found = {
+        item["output"]: (item["reason"], [part["role"] for part in item["components"]])
+        for item in document["measures"]["rollups"]
+    }
+    assert [found[name] for name in names] == [
+        ("aggregate", ["value"]),
+        ("aggregate", ["value"]),
+        # A comparison of a count is no aggregate.
+        ("expression", ["input"]),
+    ]
 
 
 def test_the_same_request_rechecks_changed_model_rollups(tmp_path: Path) -> None:

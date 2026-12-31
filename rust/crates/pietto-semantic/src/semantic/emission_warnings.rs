@@ -27,6 +27,7 @@ use crate::semantic::model::{
 };
 use crate::semantic::relations::RelationDefinition;
 use crate::semantic::set_operations::SetSources;
+use crate::semantic::source_connectors::{connector_target, is_values};
 use crate::semantic::window_semantics::{
     AggregateWindowAnalysis, ValidatedWindowSpecification, WindowExpressionAnalysis,
     WindowNthDirection, WindowNullTreatment,
@@ -160,6 +161,8 @@ pub fn emission_warnings(
                 }),
         )
         .collect();
+    let families = _table_families(ast, script, relation_joins, from_resolutions, set_inputs);
+    let (mysql, sqlite) = (readers(&families, "mysql"), readers(&families, "sqlite"));
     let mut found = _window_warnings(&windows, &errors);
     for definition in definitions(ast, script) {
         if let Some(info) = relation_joins.get(&definition) {
@@ -169,12 +172,25 @@ pub fn emission_warnings(
                 relationship_calls,
                 type_expansions,
                 expression_value_types,
+                match families.get(&definition.raw()).copied().flatten() {
+                    Some("redshift") => FullJoinOn {
+                        any_type: true,
+                        tests: false,
+                    },
+                    Some("snowflake" | "bigquery" | "trino") => FullJoinOn {
+                        any_type: true,
+                        tests: true,
+                    },
+                    // Literal rows alone, which each dialect takes.
+                    None => FullJoinOn {
+                        any_type: false,
+                        tests: true,
+                    },
+                    Some(_) => FullJoinOn::default(),
+                },
             ));
         }
     }
-    let readers =
-        |connector| _connector_readers(ast, script, from_resolutions, set_inputs, connector);
-    let (mysql, sqlite) = (readers("mysql"), readers("sqlite"));
     found.extend(_all_null_relation_reads(
         ast,
         script,
@@ -186,7 +202,7 @@ pub fn emission_warnings(
         &sqlite,
         reported,
     ));
-    found.extend(_expression_warnings(
+    let mut refused = _expression_warnings(
         ast,
         script,
         let_scopes,
@@ -195,7 +211,30 @@ pub fn emission_warnings(
         expression_value_types,
         type_expansions,
         &errors,
-    ));
+    );
+    for definition in definitions(ast, script) {
+        // SQLite and the warehouses refuse such an expression by rules of their own.
+        let family = families.get(&definition.raw()).copied().flatten();
+        if family.is_none_or(|family| family == "postgres") {
+            continue;
+        }
+        // The warnings stand in source order.
+        let span = crate::py::span(ast, definition.raw());
+        let start = (i64::from(span.line), i64::from(span.column));
+        let first =
+            refused.partition_point(|item| (item.location.line, item.location.column) < start);
+        for warning in &mut refused[first..] {
+            if !_holds_span(span, &warning.location) {
+                break;
+            }
+            let detail = warning.message.as_str().unwrap_or_default();
+            if detail.contains("PostgreSQL") {
+                Arc::make_mut(warning).message =
+                    warning_text("its target has no SQL for this expression").into();
+            }
+        }
+    }
+    found.extend(refused);
     found.extend(_hidden_table_warnings(
         ast,
         script,
@@ -203,23 +242,34 @@ pub fn emission_warnings(
         let_scopes,
         from_resolutions,
         set_inputs,
-        &mysql,
         &errors,
     ));
     found
+}
+
+/// What the ON of a FULL JOIN takes in the SQL of a relation. PostgreSQL, MySQL and SQLite have the
+/// default: equalities between Int fields of its two sides, by `==` or `same_value`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FullJoinOn {
+    /// `==` between fields of any type instead.
+    pub any_type: bool,
+    /// Any other tests beside one such equality.
+    pub tests: bool,
 }
 
 /// py: `semantic/emission_warnings.py:147` — mirror PostgreSQL's FULL JOIN
 /// rule (sql/joins.py): no `where [not] any(...)` filter may be pending
 /// before it, and each `and` conjunct of its `on`, a relationship call read
 /// as its body, must equate, by `==` or `same_value`, an Int field of the
-/// target with an Int field of an earlier input.
+/// target with an Int field of an earlier input. `on` says what the SQL of
+/// other targets takes (sql/warehouse.rs).
 pub fn _full_join_warnings(
     ast: &Ast,
     info: &Arc<RelationJoinsInfo>,
     relationship_calls: &[Arc<RelationshipCallInfo>],
     type_expansions: &TypeExpansions,
     expression_value_types: &ValueTypes,
+    on: FullJoinOn,
 ) -> Vec<Arc<Diagnostic>> {
     let expanded: HashMap<NodeId, Expr> = relationship_calls
         .iter()
@@ -253,8 +303,9 @@ pub fn _full_join_warnings(
             .map(|item| item.comparison.raw())
             .collect();
         for equality in &join.equalities {
-            if !(_canonical(ast, Some(&equality.left_type), "Int", type_expansions)
-                && _canonical(ast, Some(&equality.right_type), "Int", type_expansions))
+            if !on.any_type
+                && !(_canonical(ast, Some(&equality.left_type), "Int", type_expansions)
+                    && _canonical(ast, Some(&equality.right_type), "Int", type_expansions))
             {
                 found.push(_warning(ast, equality.comparison.raw(), _FULL_TYPES));
             }
@@ -263,6 +314,8 @@ pub fn _full_join_warnings(
             .condition
             .map(|condition| _conjuncts(ast, condition))
             .unwrap_or_default();
+        let mut keyed = !join.equalities.is_empty();
+        let mut refused = Vec::new();
         for condition in conditions {
             if equality_ids.contains(&condition.raw()) {
                 continue;
@@ -271,19 +324,26 @@ pub fn _full_join_warnings(
                 Some(expansion) => _conjuncts(ast, *expansion),
                 None => vec![condition],
             };
-            let detail = parts.into_iter().find_map(|part| {
-                _full_conjunct_detail(
+            let mut detail = None;
+            for part in parts {
+                let refusal = _full_conjunct_detail(
                     ast,
                     part,
                     join.target_input,
                     info,
                     type_expansions,
                     expression_value_types,
-                )
-            });
-            if let Some(detail) = detail {
-                found.push(_warning(ast, condition.raw(), &detail));
+                    on,
+                );
+                keyed |= refusal.is_none();
+                detail = detail.or(refusal);
             }
+            if let Some(detail) = detail {
+                refused.push(_warning(ast, condition.raw(), detail));
+            }
+        }
+        if !(on.tests && keyed) {
+            found.extend(refused);
         }
     }
     found
@@ -296,6 +356,9 @@ pub const _FULL_TYPES: &str = "this FULL JOIN equality is not between canonical 
 pub const _FULL_FORM: &str =
     "this FULL JOIN condition is not an equality between Int fields of its two sides";
 
+/// The same where a key can have any type.
+pub const _FULL_KEYS: &str = "this FULL JOIN condition is not `==` between fields of its two sides";
+
 /// py: `semantic/emission_warnings.py:215`
 pub fn _full_conjunct_detail(
     ast: &Ast,
@@ -304,14 +367,16 @@ pub fn _full_conjunct_detail(
     info: &Arc<RelationJoinsInfo>,
     type_expansions: &TypeExpansions,
     expression_value_types: &ValueTypes,
-) -> Option<String> {
+    on: FullJoinOn,
+) -> Option<&'static str> {
+    let form = if on.any_type { _FULL_KEYS } else { _FULL_FORM };
     let sides = match condition {
         Expr::ComparisonExpr(id) if ast.get(id).operator == "==" => {
             Some((ast.get(id).left, ast.get(id).right))
         }
         Expr::CallExpr(id) => match (ast.get(id).callee, ast.get(id).arguments.as_slice()) {
             (pietto_ast::ast_nodes::NameOrDotted::NameExpr(name), [left, right])
-                if ast.get(name).name == "same_value" =>
+                if !on.any_type && ast.get(name).name == "same_value" =>
             {
                 Some((*left, *right))
             }
@@ -320,13 +385,13 @@ pub fn _full_conjunct_detail(
         _ => None,
     };
     let Some((left_side, right_side)) = sides else {
-        return Some(_FULL_FORM.to_owned());
+        return Some(form);
     };
     let (Some(left), Some(right)) = (
         info.field_reads.get(&left_side),
         info.field_reads.get(&right_side),
     ) else {
-        return Some(_FULL_FORM.to_owned());
+        return Some(form);
     };
     if [left.input, right.input]
         .iter()
@@ -334,17 +399,19 @@ pub fn _full_conjunct_detail(
         .count()
         != 1
     {
-        return Some(_FULL_FORM.to_owned());
+        return Some(form);
     }
-    if ![left_side, right_side].iter().all(|side| {
-        _canonical(
-            ast,
-            expression_value_types.get(side),
-            "Int",
-            type_expansions,
-        )
-    }) {
-        return Some(_FULL_TYPES.to_owned());
+    if !on.any_type
+        && ![left_side, right_side].iter().all(|side| {
+            _canonical(
+                ast,
+                expression_value_types.get(side),
+                "Int",
+                type_expansions,
+            )
+        })
+    {
+        return Some(_FULL_TYPES);
     }
     None
 }
@@ -532,7 +599,8 @@ impl Relation<'_> {
 /// py: `semantic/emission_warnings.py:245` — mirror the PostgreSQL
 /// expression refusals (sql/expressions.py) on each expression a relation's
 /// SQL renders, a `let:` name read as its value. A relation that reads a
-/// MySQL table is left to that target.
+/// MySQL table is left to that target. SQLite types no value and its integers
+/// have 64 bits, so it takes some of these expressions.
 pub fn _expression_warnings(
     ast: &Ast,
     script: Id<Script>,
@@ -555,6 +623,7 @@ pub fn _expression_warnings(
         {
             continue;
         }
+        let sqlite = sqlite.contains(&definition.raw());
         let mut relation = Relation {
             ast,
             lets: _let_values(ast, let_scopes.get(&definition)),
@@ -627,7 +696,7 @@ pub fn _expression_warnings(
                 }
                 Expr::MembershipExpr(id) => {
                     let membership = ast.get(id);
-                    if !membership.options.is_empty() {
+                    if !sqlite && !membership.options.is_empty() {
                         let mut operands = vec![membership.value];
                         operands.extend(membership.options.iter().copied());
                         relation.beside_typed(
@@ -648,7 +717,7 @@ pub fn _expression_warnings(
                             node.raw(),
                             &format!("{_TEXT_NULL}, which a condition does not take"),
                         );
-                    } else {
+                    } else if !sqlite {
                         relation.beside_typed(
                             node,
                             "a conditional",
@@ -663,7 +732,7 @@ pub fn _expression_warnings(
                     };
                     let name = ast.get(callee).name.as_str();
                     let arguments = &call.arguments;
-                    if matches!(name, "coalesce" | "nullif" | "same_value") {
+                    if name == "same_value" || !sqlite && matches!(name, "coalesce" | "nullif") {
                         relation.beside_typed(node, name, arguments);
                     } else if name == "count" && arguments.len() == 1 {
                         let argument = arguments[0];
@@ -710,6 +779,7 @@ pub fn _expression_warnings(
                             "this lpad width is outside PostgreSQL's 32-bit integer range",
                         );
                     } else if name == "substr"
+                        && !sqlite
                         && arguments
                             .get(1..)
                             .unwrap_or_default()
@@ -764,7 +834,8 @@ pub fn _expression_warnings(
                     let name = window.identity.name.as_str();
                     let position = usize::from(name != "ntile");
                     let arguments = &ast.get(window.call).arguments;
-                    if matches!(name, "ntile" | "lag" | "lead" | "nth_value")
+                    if !sqlite
+                        && matches!(name, "ntile" | "lag" | "lead" | "nth_value")
                         && position < arguments.len()
                         && _int_literal_outside(ast, arguments[position], &(0..(1 << 31)))
                     {
@@ -807,7 +878,6 @@ pub fn _expression_warnings(
             // QUALIFY reads the SELECT outputs through a derived table, whose NULL
             // outputs PostgreSQL types as text, as it does a CTE's. SQLite types none, and takes
             // the output alone as a condition, in `is None` or beside others of them.
-            let sqlite = sqlite.contains(&definition.raw());
             let nones: HashSet<String> = (select_items.iter())
                 .filter(|item| {
                     let expression = ast.get(**item).expression;
@@ -892,7 +962,9 @@ fn set_reads<'a>(
 /// py: `semantic/emission_warnings.py:532` — mirror the PostgreSQL CTE rule
 /// (sql/relations.py): a CTE takes the place of a table named without a
 /// schema in the CTEs after it and in the main SELECT. A relation with an
-/// error emits nothing; it gets no warning either.
+/// error emits nothing; it gets no warning either. SQLite's SQL gives such a
+/// CTE another name, a warehouse's SQL numbers its own, and MySQL's rule is
+/// left to that target.
 pub fn _hidden_table_warnings(
     ast: &Ast,
     script: Id<Script>,
@@ -900,7 +972,6 @@ pub fn _hidden_table_warnings(
     let_scopes: &IndexMap<TableDefOrQueryDef, Arc<LetScopeSemanticInfo>>,
     from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
     set_inputs: &SetSources,
-    mysql: &HashSet<NodeId>,
     errors: &[Arc<SourceLocation>],
 ) -> Vec<Arc<Diagnostic>> {
     let mut named: HashMap<String, RelationDefinition> = HashMap::new();
@@ -918,11 +989,15 @@ pub fn _hidden_table_warnings(
         };
         named.insert(name, relation);
     }
+    let table_of = |source: Id<SourceDef>| {
+        let (family, name) = connector_target(ast, ast.get(source).connector);
+        name.filter(|name| family == Some("postgres") && !name.contains('.'))
+    };
     // Only a relation named as a table a source names without a schema can
     // hide it; most files have none, and need no walk of each statement.
     if !ast.get(script).definitions.iter().any(|item| match item {
-        Definition::SourceDef(id) => named
-            .get(&_table_name(ast, *id))
+        Definition::SourceDef(id) => table_of(*id)
+            .and_then(|table| named.get(&table))
             .is_some_and(|relation| owner_of(relation).is_some()),
         _ => false,
     }) {
@@ -968,9 +1043,7 @@ pub fn _hidden_table_warnings(
 
     let mut found = Vec::new();
     for relation in definitions(ast, script) {
-        if mysql.contains(&relation.raw())
-            || errors.iter().any(|item| _holds(ast, relation.raw(), item))
-        {
+        if errors.iter().any(|item| _holds(ast, relation.raw(), item)) {
             continue;
         }
         let mut order: Vec<TableDefOrQueryDef> = Vec::new();
@@ -1022,9 +1095,9 @@ pub fn _hidden_table_warnings(
                 let Some(RelationDefinition::SourceDef(source)) = target else {
                     continue;
                 };
-                let table = _table_name(ast, *source);
-                if !table.contains('.') && first.get(&table).copied().unwrap_or(index) < index {
-                    hidden = Some(table);
+                hidden = table_of(*source)
+                    .filter(|table| first.get(table).copied().unwrap_or(index) < index);
+                if hidden.is_some() {
                     break 'search;
                 }
             }
@@ -1041,17 +1114,6 @@ pub fn _hidden_table_warnings(
         }
     }
     found
-}
-
-/// py: `semantic/emission_warnings.py:635`
-pub fn _table_name(ast: &Ast, source: Id<SourceDef>) -> String {
-    if let Expr::CallExpr(call) = ast.get(source).connector
-        && let Some(Expr::LiteralExpr(first)) = ast.get(call).arguments.first()
-        && let LiteralValue::Str(value) = &ast.get(*first).value
-    {
-        return value.to_string();
-    }
-    ".".to_owned()
 }
 
 /// py: `semantic/emission_warnings.py:647`
@@ -1142,51 +1204,78 @@ fn rendered(
     found
 }
 
-/// py: `semantic/emission_warnings.py:707` — each relation whose FROM chain
-/// ends at a table source of `connector`, such as `mysql`, by identity; each chain is walked once,
-/// so a long chain of relations stays linear.
-pub fn _connector_readers(
+/// The family of the tables that each relation reads (`connector_target`), by identity: that of the
+/// table at the end of its FROM chain or, where that ends at literal rows, of the first table that
+/// a JOIN reads. `None` for literal rows alone, and an empty name for an unknown family. Each
+/// relation is walked once, so a long chain of them stays linear.
+pub fn _table_families(
     ast: &Ast,
     script: Id<Script>,
+    relation_joins: &IndexMap<TableDefOrQueryDef, Arc<RelationJoinsInfo>>,
     from_resolutions: &IndexMap<Id<FromClause>, RelationDefinition>,
     set_inputs: &SetSources,
-    connector: &str,
-) -> HashSet<NodeId> {
-    let mut found: IndexMap<NodeId, bool> = IndexMap::new();
-    for item in &ast.get(script).definitions {
-        let mut chain: Vec<NodeId> = Vec::new();
-        let mut relation: Read = match *item {
-            Definition::SourceDef(id) => Some(RelationDefinition::SourceDef(id)),
-            Definition::TableDef(id) => Some(RelationDefinition::TableDef(id)),
-            Definition::QueryDef(id) => Some(RelationDefinition::QueryDef(id)),
-            _ => None,
-        };
-        while let Some(owner) = relation.as_ref().and_then(owner_of)
-            && !found.contains_key(&owner.raw())
-            && !chain.contains(&owner.raw())
-        {
-            chain.push(owner.raw());
-            let from = of_definition!(ast, owner, |b| b.from_clause);
-            relation = from_resolutions.get(&from).cloned();
-            // The first operand of a set tells its connector, as FROM does beside a JOIN.
-            if let Some(mut operands) = set_reads(set_inputs, &relation) {
-                relation = operands.next().flatten();
+) -> HashMap<NodeId, Option<&'static str>> {
+    // What a relation reads, the last one first.
+    let reads = |relation: TableDefOrQueryDef| -> Vec<Read> {
+        let from = from_resolutions.get(&of_definition!(ast, relation, |b| b.from_clause));
+        let joined = relation_joins.get(&relation).into_iter();
+        let joined = joined.flat_map(|info| info.inputs.iter().skip(1).rev());
+        (joined.map(|item| Some(input_relation(&item.relation))))
+            .chain([from.cloned()])
+            .collect()
+    };
+    let mut families: HashMap<NodeId, Option<&'static str>> = HashMap::new();
+    for definition in definitions(ast, script) {
+        let mut pending = Vec::new();
+        if !families.contains_key(&definition.raw()) {
+            pending.push((definition.raw(), reads(definition)));
+        }
+        while let Some((owner, rest)) = pending.last_mut() {
+            let owner = *owner;
+            // A relation that is still open, in a cycle, tells nothing, as literal rows do.
+            families.insert(owner, None);
+            let Some(read) = rest.pop() else {
+                pending.pop();
+                continue;
+            };
+            if let Some(operands) = set_reads(set_inputs, &read) {
+                // The first operand of a set tells its family, as FROM does beside a JOIN.
+                let operands: Vec<Read> = operands.collect();
+                rest.extend(operands.into_iter().rev());
+                continue;
+            }
+            let family = match &read {
+                Some(RelationDefinition::SourceDef(id)) if is_values(ast, *id) => None,
+                Some(RelationDefinition::SourceDef(id)) => {
+                    let (family, _) = connector_target(ast, ast.get(*id).connector);
+                    Some(family.unwrap_or_default())
+                }
+                Some(relation) => match families.get(&relation_raw(relation)) {
+                    Some(family) => *family,
+                    None => {
+                        // Read it first, then this read again.
+                        let next = owner_of(relation).map(|next| (next.raw(), reads(next)));
+                        rest.push(read);
+                        pending.extend(next);
+                        continue;
+                    }
+                },
+                None => Some(""),
+            };
+            if family.is_some() {
+                families.insert(owner, family);
+                pending.pop();
             }
         }
-        let ends = relation
-            .as_ref()
-            .is_some_and(|relation| found.get(&relation_raw(relation)).copied().unwrap_or(false))
-            || matches!(relation, Some(RelationDefinition::SourceDef(id))
-                if matches!(ast.get(id).connector, Expr::CallExpr(call)
-                    if matches!(ast.get(call).callee, pietto_ast::ast_nodes::NameOrDotted::DottedNameExpr(callee)
-                        if ast.get(callee).parts.first().is_some_and(|part| part == connector))));
-        for raw in chain {
-            found.insert(raw, ends);
-        }
     }
-    found
-        .into_iter()
-        .filter_map(|(raw, ends)| ends.then_some(raw))
+    families
+}
+
+/// The relations that read tables of `family`.
+pub fn readers(families: &HashMap<NodeId, Option<&'static str>>, family: &str) -> HashSet<NodeId> {
+    (families.iter())
+        .filter(|(_, found)| **found == Some(family))
+        .map(|(raw, _)| *raw)
         .collect()
 }
 
@@ -1416,8 +1505,9 @@ fn used_outputs(
         // What reads the inputs alone, and the clauses after SELECT, which read its outputs too.
         let (mut before, mut after) = (Vec::new(), Vec::new());
         if let Some(place) = part {
-            let item = of_definition!(ast, definition, |b| b.select_items[place].raw());
-            before.push(FieldValue::Node(item));
+            // Operands of a set can differ in width, which is an error of its own.
+            let item = of_definition!(ast, definition, |b| b.select_items.get(place).copied());
+            before.extend(item.map(|item| FieldValue::Node(item.raw())));
         } else {
             let read = inputs(ast, &definition, relation_joins, from_resolutions);
             pending.extend(read.filter_map(|item| Some((owner_of(&item)?, None))));
@@ -1624,10 +1714,14 @@ fn warning_at(span: &Span, detail: &str) -> Arc<Diagnostic> {
         span,
         "PIE-S2385",
         Severity::Warning,
-        format!(
-            "Single-file SQL emission is unavailable because {detail}; this warning does not \
-             change check's exit status, but emit-sql will refuse this relation."
-        ),
+        warning_text(detail),
         None,
     ))
+}
+
+fn warning_text(detail: &str) -> String {
+    format!(
+        "Single-file SQL emission is unavailable because {detail}; this warning does not \
+         change check's exit status, but emit-sql will refuse this relation."
+    )
 }

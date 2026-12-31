@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath};
+use pietto_diag::python_words::double_quoted;
 
 use crate::cst::{Ch, Cst};
 use crate::indentation::{
@@ -287,7 +288,7 @@ pub fn _respellings(
     let mut named = HashSet::new();
     for token in raw.iter().filter(|token| token.ty == STRING) {
         let written = token.text(body);
-        let text = _double_quoted(written);
+        let text = double_quoted(written);
         if text != written {
             edits.insert(token.b0, text);
         }
@@ -345,33 +346,6 @@ pub fn _respellings(
         }));
     }
     (edits, binary, named)
-}
-
-/// py: `source_format.py:205` — a string literal with double quotes and the same value: an
-/// escaped single quote loses its backslash, a double quote gains one.
-pub fn _double_quoted(text: &str) -> String {
-    let mut inner = text.chars();
-    inner.next();
-    inner.next_back();
-    let mut written = String::from("\"");
-    while let Some(c) = inner.next() {
-        if c == '\\' {
-            match inner.next() {
-                Some('\'') => written.push('\''),
-                Some(next) => {
-                    written.push('\\');
-                    written.push(next);
-                }
-                None => written.push('\\'),
-            }
-        } else if c == '"' {
-            written.push_str("\\\"");
-        } else {
-            written.push(c);
-        }
-    }
-    written.push('"');
-    written
 }
 
 /// py: `source_format.py:218` — the text with each token of `edits` written as it says.
@@ -609,7 +583,7 @@ pub fn type_arguments_text(body: &str, tokens: &[Tok]) -> String {
         }
         let written = token.text(body);
         if token.ty == STRING {
-            text.push_str(&_double_quoted(written));
+            text.push_str(&double_quoted(written));
         } else {
             text.push_str(written);
         }

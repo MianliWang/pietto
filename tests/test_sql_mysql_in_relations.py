@@ -474,6 +474,170 @@ def test_mysql_collects_a_membership_column_without_changing_the_switch(
         )
 
 
+@pytest.mark.parametrize(
+    ("condition", "counted"),
+    [
+        ("(key is None or key >= 5 and key <= 5) and id <= key", True),
+        ("id <= key", True),
+        ("key is None and id > 3", False),
+        ("(key < 2 or key > 5) and id > 3", False),
+    ],
+)
+def test_mysql_loses_no_value_of_a_membership_set(tmp_path, condition, counted):
+    """For a DISTINCT MySQL can read one key of an index for each value and test the condition on it
+    alone: a value of a row that passes is then missing, and `not in` holds for it."""
+    ids = _MEMBER_IDS.replace("    select", f"    where {condition}\n    select")
+    doc = emit(tmp_path, "mysql", ids + _MEMBER_QUERY.format(test="rhs.key not in ids"))
+    forms = ("(SELECT DISTINCT * FROM ", " GROUP BY 1 HAVING COUNT(*) > 0)")
+    assert [form in doc["sql"] for form in forms] == [not counted, counted]
+
+
+_ID_KEY = "    id_key = unique(id)\n"
+_MEMBER_FLAG = """query result:
+    from rhs
+    where:
+        {where}
+        not any(rhs.id < -5 and x.id == 3 for x in lhs)
+    select id, seen = rhs.id in ids
+"""
+
+
+def _member_sets(tmp_path, body, declared=_ID_KEY, never_null=False):
+    """How many memberships of `body` read a set, where the shape of both tables has these lines."""
+    item = probe.join_witness("mysql", body)
+    source = item["source"].replace(_ID_KEY, declared)
+    contract = json.loads(item["contract"])
+    if never_null:
+        source = source.replace("Int | None", "Int")
+        for table in contract["sources"]:
+            table["fields"][1]["representation"]["nullable"] = False
+    _, out = probe.compile_case(tmp_path, source, probe.encoded(contract))
+    doc = emission_public.decode_public(out)
+    assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
+    assert "materialization=off" in doc["sql"]
+    return doc["sql"].count("(SELECT DISTINCT * FROM ")
+
+
+@pytest.mark.parametrize(
+    ("declared", "filtered", "sets"),
+    [
+        (_ID_KEY, "", 1),
+        ("    by_key = index(key)\n", "", 0),
+        ("    by_key = index(key, id)\n", "", 0),
+        # Neither begins with the column, and the last one holds a part of the table.
+        ("    by_key = index(id, key)\n", "", 1),
+        ("    by_key = index(key) when id > 3\n", "", 1),
+        # A plan keeps the fields of a longer key in the order of the shape.
+        ("    by_key = unique(key, id)\n", "", 1),
+        ("    by_key = index(key)\n", "    where id > 3\n", 0),
+        ("    by_key = unique(key)\n", "    where id > 3\n", 0),
+    ],
+)
+def test_mysql_looks_a_member_up_by_a_declared_index(
+    tmp_path, declared, filtered, sets
+):
+    """MySQL builds a set of all values before the first answer, and an index gives one at once."""
+    ids = _MEMBER_IDS.replace("    select", filtered + "    select")
+    flag = ids + _MEMBER_FLAG.format(where="rhs.id > 0")
+    assert _member_sets(tmp_path, flag, declared, never_null=True) == sets
+    # Under `or` MySQL need not tell unknown from false, so it looks for no None.
+    either = ids + _MEMBER_QUERY.format(test="rhs.key in ids or rhs.id == 1")
+    assert _member_sets(tmp_path, either, declared) == sets
+    # For these answers it would read each None of the index again for every row.
+    assert _member_sets(tmp_path, flag, declared) == 1
+    missing = ids + _MEMBER_QUERY.format(test="rhs.key not in ids")
+    assert _member_sets(tmp_path, missing, declared) == 1
+
+
+@pytest.mark.parametrize(
+    ("declared", "sets"),
+    [
+        (_ID_KEY, 0),
+        ("    by_id = index(id, key)\n", 0),
+        ("    by_key = index(key)\n", 1),
+    ],
+)
+def test_mysql_looks_up_a_value_that_can_be_none_in_an_index_without_none(
+    tmp_path, declared, sets
+):
+    """All rows with None share one answer. Only a None of the index is read again for each row."""
+    ids = _MEMBER_IDS.replace("select key", "select id")
+    flag = _MEMBER_FLAG.format(where="rhs.id > 0").replace("rhs.id in", "rhs.key in")
+    missing = _MEMBER_QUERY.format(test="rhs.key not in ids")
+    for body in (ids + flag, ids + missing):
+        assert _member_sets(tmp_path, body, declared) == sets
+
+
+@pytest.mark.parametrize(
+    ("where", "sets"),
+    [
+        ("rhs.id == 7", 0),
+        ("-7 == rhs.id", 0),
+        ("rhs.id == abs(-7)", 0),
+        ("rhs.id in (7, 8, 9)", 0),
+        ("rhs.id in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)", 0),
+        ("rhs.id in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)", 1),
+        ("rhs.id not in (7, 8, 9)", 1),
+        ("rhs.id == rhs.key", 1),
+        ("rhs.id > 7", 1),
+        ("rhs.key == 7", 1),
+        ("(rhs.id == 7 or rhs.key == 7)", 1),
+    ],
+)
+def test_mysql_builds_no_set_for_the_rows_of_few_keys(tmp_path, where, sets):
+    flag = _MEMBER_IDS + _MEMBER_FLAG.format(where=where)
+    assert _member_sets(tmp_path, flag) == sets
+    missing = _MEMBER_IDS + _MEMBER_QUERY.format(
+        test=f"rhs.key not in ids\n        {where}"
+    )
+    assert _member_sets(tmp_path, missing) == sets
+
+
+@pytest.mark.parametrize(("ids", "sets"), [("1, 2, 3", 0), ("1, 2, 3, 4", 1)])
+def test_mysql_counts_the_rows_that_two_lists_of_a_key_pick(tmp_path, ids, sets):
+    where = f"rhs.id in ({ids}) and rhs.key in (1, 2, 3)"
+    flag = _MEMBER_IDS + _MEMBER_FLAG.format(where=where)
+    both = "    both = unique(id, key)\n"
+    assert _member_sets(tmp_path, flag, both, never_null=True) == sets
+    # Where the id alone is a key, the other list picks no more rows.
+    assert _member_sets(tmp_path, flag) == 0
+
+
+def test_mysql_builds_no_set_below_the_test_of_a_key(tmp_path):
+    """MySQL merges the relations of a query, but it can run one that a test reads for each row."""
+    seen = _MEMBER_IDS + _MEMBER_FLAG.format(where="rhs.id > 0").replace(
+        "query result", "table seen"
+    )
+    one = "query result:\n    from seen\n    where seen.id == 7\n    select id, seen\n"
+    assert _member_sets(tmp_path, seen + one) == 0
+    twice = """table kept:
+    from rhs
+    where:
+        rhs.key not in ids
+        not any(rhs.id < -5 and x.id == 3 for x in lhs)
+    select id, key
+query result:
+    from kept
+    where kept.id == 7 and any(z.key == kept.key and z.id != kept.id for z in kept)
+    select id
+"""
+    assert _member_sets(tmp_path, _MEMBER_IDS + twice) == 1
+    once = re.sub(r" and any\(z.*", "", twice)
+    assert _member_sets(tmp_path, _MEMBER_IDS + once) == 0
+    kept = """table kept:
+    from rhs
+    where rhs.id == 7 and rhs.key not in ids
+    select id
+query result:
+    from lhs
+    where:
+        any(c.id == lhs.key for c in kept)
+        not any(lhs.id < -5 and x.id == 3 for x in rhs)
+    select id
+"""
+    assert _member_sets(tmp_path, _MEMBER_IDS + kept) == 1
+
+
 def test_mysql_keeps_the_unwrapped_read_for_a_tight_resource_contract(tmp_path):
     body = _MEMBER_IDS + _MEMBER_QUERY.format(test="rhs.key not in ids")
     size = len(emit(tmp_path, "mysql", body)["sql"].encode())

@@ -559,7 +559,7 @@ pub const REFUSAL: Option<&str> = if !cfg!(target_os = "linux") {
 /// `workspace_oracle.rs::the_store_follows_the_linked_sqlite` witnesses the profile itself.
 pub fn profile() -> w::StorageProfile {
     w::StorageProfile::new(
-        "3.53.1".into(),
+        "3.53.2".into(),
         "test".into(),
         "ext4".into(),
         "/".into(),
@@ -631,7 +631,7 @@ pub fn create_sink(
     ) {
         Err(w::JobError::Store(e)) if waived(&e) => {
             let (root, parent, name) = w::_canonical_root(text)?;
-            let profile = profile();
+            let (epoch, profile) = (i64::try_from(epoch).expect("checked"), profile());
             k::_create_sink_profiled(
                 root, parent, name, namespace, epoch, seconds, budget, 5.0, profile,
             )
@@ -711,6 +711,15 @@ pub fn store(
     format: &str,
 ) -> Store {
     let workspace = create_workspace(root, w::DEFAULT_BUDGET, format).expect("create_workspace");
+    store_in(workspace, template, values)
+}
+
+/// `store` in a workspace that is there.
+pub fn store_in(
+    workspace: Arc<w::Workspace>,
+    template: &Arc<ExecutionTemplate>,
+    values: &[PyValue],
+) -> Store {
     let job = text(
         &s::register_job(&workspace, template, &op()).expect("register_job"),
         "job",

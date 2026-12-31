@@ -107,9 +107,10 @@ usage error, as its
 [Slice13 contract](phase66-slice13-project-emit-sql-cli-explicit-contract-atomic-output-v1.md)
 specifies.
 
-`--rewrite-rules {off,v2}`, on single-file `emit-sql`, chooses between the statement
-as authored (`off`) and the default, which [computes only what the result
-needs](../language.md#computes-only-what-the-result-needs); no document gains a
+`--rewrite-rules {off,v2}`, on single-file `emit-sql`, sets the rules for
+PostgreSQL and MySQL. By default (`v2`) the statement [computes only what the result
+needs](../language.md#computes-only-what-the-result-needs). `off` turns these rules off and
+[no other form](../language.md#forms-that-hold-under-every-value) of the SQL. No document gains a
 member.
 
 `--kind check`, on single-file `emit-sql`, emits the file's
@@ -127,7 +128,7 @@ has (`--name NAME: the file has no data rule, table or query of this name`).
 both formats; it selects the check mode described in the
 [language guide](../language.md#source-structure). It adds no JSON field; the
 mode can omit (`loose`) or change the severity of (`checked` warning, `strict`
-error) the three mode-dependent diagnostics, and thereby `ok`, `artifacts`,
+error) the two mode-dependent diagnostics, PIE-S2303 and PIE-S2304, and thereby `ok`, `artifacts`,
 and the exit code. An invalid value is a `usage` error.
 
 `--set NAME=VALUE`, repeatable, is also command-local on single-file `check`,
@@ -731,7 +732,10 @@ and selects one [change block](../language.md#change-blocks). For a project,
 replace FILE with `--project ROOT --module PATH`. PATH is the exact
 project-relative path of one selected module. Selection uses the source
 snapshot checked with the project. Errors anywhere in that check prevent
-emission. Choose `postgres`, `mysql`, `duckdb` or `sqlite` explicitly.
+emission. ROOT needs `schema_version = 1` or `2`. For a package root the
+command reports `config_schema`; select its change
+[by the file](../language.md#change-blocks) instead. Choose `postgres`,
+`mysql`, `duckdb` or `sqlite` explicitly.
 
 JSON is the only format and the default. The command writes one report to
 stdout, including on a handled input or check failure. It accepts no
@@ -747,7 +751,7 @@ pietto emit-change examples/queries/review_changes.pietto \
 | --- | --- |
 | `format`, `command` | `pietto.change-sql.v1` and `emit-change` |
 | `ok`, `path`, `name`, `dialect` | Success flag, file or module path (null if absent), selected name and target |
-| `diagnostics`, `errors` | Check diagnostics in the selected mode and input, project or selection errors |
+| `diagnostics`, `errors` | The diagnostics that the check of the file or [project](project-cli-json-v2.md#diagnostic-object) reports in JSON, and input, project or selection errors |
 | `statements` | Ordered array of SQL statements for the selected block |
 | `external_tables` | Names required from outside the block, once each in first-use order |
 | `catalog`, `execution` | `not_read` and `not_run` |

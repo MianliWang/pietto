@@ -4,7 +4,7 @@
 //! targets and makes the library calls, so the data path stays PyArrow's. Python's own
 //! exceptions (the closed batch's `HandleMisuse`, a missing PyArrow, the libraries' failures)
 //! pass through unwrapped.
-use pyo3::exceptions::{PyModuleNotFoundError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyImportError, PyModuleNotFoundError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PyTuple};
 
@@ -477,6 +477,16 @@ impl<'py> Host for Shell<'py> {
         schema: &Schema,
         conversion: Conversion,
     ) -> Result<Bound<'py, PyAny>, InteropError<PyErr>> {
+        // PyArrow looks for NumPy only as it is imported, and without it its `to_pandas` ends the
+        // process. Polars reads the batch without NumPy.
+        let pa = self.pa.as_ref().expect("read imported PyArrow");
+        let numpy = pa.getattr("lib")?.getattr_opt("np")?;
+        if numpy.is_some_and(|np| np.is_none()) && !matches!(conversion, Conversion::Polars { .. })
+        {
+            return Err(InteropError::Host(PyImportError::new_err(format!(
+                "{name}: this process imported PyArrow before NumPy was installed; restart it"
+            ))));
+        }
         match conversion {
             Conversion::Pandas { schema: cast } => {
                 self.pandas(name, &module, &data, schema.num_rows, &cast)

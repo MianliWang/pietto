@@ -11,6 +11,7 @@ mod windows;
 use crate::sql::sqlite_range as range;
 pub use file::emit_file;
 pub use parameters::ParameterUse;
+pub use predicates::MEMBERS;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -18,6 +19,10 @@ pub use windows::Frame;
 use windows::Window;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+
+/// The bound of a Text literal, which the adapters check before they copy one.
+pub const TEXT_BYTES: usize = 16_384;
+pub const TEXT: &str = "Text literals must be NUL-free and at most 16 KiB.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -115,8 +120,8 @@ impl Dialect {
     }
 
     fn text(self, value: &str) -> Result<String> {
-        if value.len() > 16_384 || value.contains('\0') {
-            return Err("Text literals must be NUL-free and at most 16 KiB.");
+        if value.len() > TEXT_BYTES || value.contains('\0') {
+            return Err(TEXT);
         }
         if value
             .bytes()
@@ -377,6 +382,14 @@ impl Expr {
         }
     }
 
+    /// Redshift, as PostgreSQL 8.0, plans a full join only over such equalities.
+    fn joins_on_keys_only(&self, right: usize) -> bool {
+        match &self.term {
+            Term::Binary(a, "AND", b) => a.joins_on_keys_only(right) && b.joins_on_keys_only(right),
+            _ => self.joins_on_key(right),
+        }
+    }
+
     fn key(&self, d: Dialect) -> Result<String> {
         let text = self.render(d)?;
         Ok(if self.kind == Kind::Text {
@@ -388,7 +401,7 @@ impl Expr {
 
     fn render(&self, d: Dialect) -> Result<String> {
         let value = match &self.term {
-            Term::Column(i, name) => format!("t{i}.{}", d.identifier(name, false)?),
+            Term::Column(i, name) => format!("{ALIAS}{i}.{}", d.identifier(name, false)?),
             Term::Parameter(i) => format!("\0{i}\0"),
             Term::Boolean(true) => "TRUE".into(),
             Term::Boolean(false) => "FALSE".into(),
@@ -506,6 +519,10 @@ pub struct Select {
     pub limit: Option<u64>,
 }
 
+/// The first part of every input alias until `Select::append` knows the names of its outputs.
+/// Identifiers, text literals and generated SQL cannot otherwise contain it.
+const ALIAS: char = '\u{1}';
+
 fn check_size(size: usize) -> Result<()> {
     if size > 1_000_000 {
         return Err("Warehouse statement exceeds 1,000,000 bytes.");
@@ -582,6 +599,7 @@ impl Select {
             return Err("Expected 1 to 1,024 columns and at most 32 joins.");
         }
         d.check_names(self.columns.iter().map(|(name, _)| name.as_str()))?;
+        let start = sql.len();
         // For a projection of columns, grouping by both each Text and its UTF-8
         // bytes implements row DISTINCT even under a case-insensitive collation.
         let group_distinct =
@@ -605,14 +623,22 @@ impl Select {
             if i > 0 {
                 sql.push_str(", ");
             }
-            sql.push_str(&expr.render(d)?);
+            let value = expr.render(d)?;
+            // Redshift gives a plain string literal no type, so a later step could not convert it.
+            if d == Dialect::Redshift && value.starts_with('\'') {
+                let width = (value.len() - 2).max(1);
+                sql.push_str(&format!("CAST({value} AS VARCHAR({width}))"));
+            } else {
+                sql.push_str(&value);
+            }
             sql.push_str(" AS ");
             sql.push_str(&d.identifier(name, false)?);
             check_size(sql.len())?;
         }
+        self.check_ties(d)?;
         sql.push_str("\nFROM ");
         sql.push_str(&self.from.render(d, position)?);
-        sql.push_str(" AS t0");
+        sql.push_str(&format!(" AS {ALIAS}0"));
         for (i, j) in self.joins.iter().enumerate() {
             let on = match &j.on {
                 JoinOn::Latest(pairs) => {
@@ -632,7 +658,7 @@ impl Select {
                 JoinKind::Cross => "\nCROSS JOIN ",
             });
             sql.push_str(&j.input.render(d, position)?);
-            sql.push_str(&format!(" AS t{}", i + 1));
+            sql.push_str(&format!(" AS {ALIAS}{}", i + 1));
             match (&j.kind, on) {
                 (JoinKind::Cross, None) => {}
                 (JoinKind::Cross, Some(_)) | (_, None) => return Err("Unexpected join condition."),
@@ -640,6 +666,13 @@ impl Select {
                     if !on.joins_on_key(i + 1) =>
                 {
                     return Err("An outer join needs an equality between its two inputs.");
+                }
+                (JoinKind::Full, Some(on))
+                    if d == Dialect::Redshift && !on.joins_on_keys_only(i + 1) =>
+                {
+                    return Err(
+                        "A Redshift FULL JOIN takes only equalities between its two inputs.",
+                    );
                 }
                 (_, Some(on)) => predicate(sql, d, " ON ", on)?,
             }
@@ -706,13 +739,38 @@ impl Select {
         }
         if let Some(n) = self.limit {
             if n > i32::MAX as u64 {
-                return Err("LIMIT is outside the warehouse range.");
+                return Err("A LIMIT is at most 2,147,483,647.");
             }
             sql.push_str(&format!("\nLIMIT {n}"));
         }
+        // After the SELECT list BigQuery, and in ORDER BY Trino, reads `t0.id` as a field of an
+        // output called t0.
+        let output = |alias: String| {
+            (self.columns.iter()).any(|(name, _)| name.eq_ignore_ascii_case(&alias))
+        };
+        let mut prefix = String::from("t");
+        while (0..=self.joins.len()).any(|i| output(format!("{prefix}{i}"))) {
+            prefix.push('_');
+        }
+        let text = sql.split_off(start).replace(ALIAS, &prefix);
+        sql.push_str(&text);
         check_size(sql.len())
     }
 }
+
+/// No result column of BigQuery can begin with one of these, in any case. A source column can,
+/// for example the pseudocolumn _PARTITIONDATE.
+const BIGQUERY_PREFIXES: [&str; 9] = [
+    "_table_",
+    "_file_",
+    "_partition",
+    "_row_timestamp",
+    "__root__",
+    "_colidentifier",
+    "_change_sequence_number",
+    "_change_type",
+    "_change_timestamp",
+];
 
 /// Acyclic statements in dependency order. Only the final SELECT is public.
 pub fn render(
@@ -723,6 +781,16 @@ pub fn render(
     let (last, prior) = steps.split_last().ok_or("Missing warehouse SELECT.")?;
     if steps.len() > 64 {
         return Err("At most 64 query steps are supported.");
+    }
+    if d == Dialect::BigQuery
+        && last.columns.iter().any(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            BIGQUERY_PREFIXES.iter().any(|p| name.starts_with(p))
+        })
+    {
+        return Err(
+            "BigQuery reserves output names that begin with _TABLE_, _FILE_, _PARTITION, _ROW_TIMESTAMP, __ROOT__, _COLIDENTIFIER, _CHANGE_SEQUENCE_NUMBER, _CHANGE_TYPE or _CHANGE_TIMESTAMP. Choose another output name.",
+        );
     }
     if d == Dialect::Redshift {
         let mut bounded = Vec::with_capacity(steps.len());

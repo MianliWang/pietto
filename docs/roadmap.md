@@ -7,6 +7,10 @@ earlier releases. Check [what shipped](status.md) and the
 [supported targets](spec/support-matrix-v1.md) before treating a proposal
 as an available feature.
 
+The first item of 0.2.11 is decided: new code from the public protocol
+documents replaces the
+[PostgreSQL and MySQL clients](decisions.md#the-origin-of-the-database-clients-2026-12-30).
+
 Pietto is a readable, typed, modular SQL authoring compiler. Future work must
 be selected by current user/product need, not by an inherited phase number.
 Every substantive slice begins by identifying its authority roots, current
@@ -270,8 +274,8 @@ definition facts that the analysis retains, all alpha, and closed on
 hands off what the next editor steps take. Each remaining step needs its own
 Gate 1. Extend the [ED.06 query capability report](spec/capability-report-v1.md)
 only with evidence for the particular backend and layer. It currently
-separates the project check and SQL emission for one query on all four
-targets. Execution and result reading remain unknown. Further work includes
+separates the project check and SQL emission for one query on every project
+target. Execution and result reading remain unknown. Further work includes
 qualification evidence and consumption by editors. Keep unsupported,
 unknown and unqualified cases distinct.
 
@@ -820,7 +824,7 @@ depends on recursion, multiple providers, policies or side effects.
 | Tentative phase | Owner |
 | ---: | --- |
 | 91 | Extend [session reuse](references/incremental-compilation.md) to edits of a used declaration. Preserve scope, diagnostics and source positions for every reader. Evaluate a versioned representation before sharing partial analyses across processes. |
-| 92 | Measure [table walks](language.md#vertices-from-tables) on long paths and dense cycles. Require evidence for equality, termination, engine limits and target verification before adding new vertex types or increasing walk bounds. |
+| 92 | Compare cheaper forms of [shortest distances over tables](language.md#walk-costs), whose time can grow with the square of the reached vertices where a cycle is reachable. Require evidence for equality, termination, engine limits and target verification before adding a form or a vertex type or increasing walk bounds. |
 | 93 | Extend the [rewrite proofs](phases/phase-93/route.md) when a new rule or changed premise needs certification. |
 | 94 | Validate [provider evidence](phases/phase-94/completion-audit.md) against coordinated snapshots before proposing physical transport. Keep the [synthetic join](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join) separate from live providers. |
 | 95 | Extend [change blocks](phases/phase-95/completion-audit.md) with checked target bindings, transaction premises and recovery evidence before considering any execution. |

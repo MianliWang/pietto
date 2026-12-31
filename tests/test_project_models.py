@@ -441,12 +441,95 @@ def test_a_query_reads_the_relation_that_a_model_brings(
     assert "customer" in found[0][0]
 
 
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize(
+    ("exported", "relation", "kind"),
+    [
+        ("model customer", "customer", "model"),
+        ("model customer, source customer", "customer", "source"),
+        ("model few", "few", "model"),
+    ],
+)
+def test_an_unknown_relation_is_told_an_import_that_binds_it(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    exported: str,
+    relation: str,
+    kind: str,
+    packaged: bool,
+) -> None:
+    """The export of a model brings its relation, which an import then names by the model."""
+    near = (
+        SHAPES
+        + SOURCES
+        + "table few:\n    from customer\n    select c_custkey, c_mktsegment\n\n"
+        + "model customer:\n    n = count()\n\nmodel few:\n    n = count()\n\n"
+        + f"export {exported}\n"
+    )
+    # Another module exports it again under a name of its own.
+    again = (
+        f'from "near.pietto" import {kind} {relation} as other\nexport {kind} other\n'
+    )
+    query = "query q:\n    from {}\n    select c_mktsegment\n"
+
+    def found(name: str, reader: str) -> list[tuple[str, str, int, int, str]]:
+        directory = tmp_path / name
+        directory.mkdir()
+        below = {"near.pietto": near, "again.pietto": again}
+        files = {"reader.pietto": reader}
+        if not packaged:
+            return _check(directory, capsys, below | files)
+        return _check_packages(
+            directory,
+            capsys,
+            _package("packages/base", "base", below),
+            _package(".", "root", files, ("packages/base",)),
+        )
+
+    for place, name in enumerate((relation, "other")):
+        [(code, _, _, _, message)] = found(f"told{place}", query.format(name))
+        assert code == "PIE-S2301"
+        _, _, item = message.partition(": import it with ")
+        assert item.endswith(f" import ({kind} {name})"), message
+        assert found(f"bound{place}", f"{item}\n\n{query.format(name)}") == []
+
+
 def test_a_re_export_chains(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     files = {
         "base.pietto": BASE,
         "model.pietto": MODEL,
         "all.pietto": 'from "model.pietto" import model orders as o\nexport model o\n',
         "reader.pietto": 'from "all.pietto" import model o\n' + _query("o"),
+    }
+    assert _check(tmp_path, capsys, files) == []
+
+
+def test_a_re_export_leads_to_two_relations_of_one_name(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The module between names neither, and reads one of them by another model too."""
+    counted = (
+        'from "base.pietto" import source orders\n\nexport query counted\n\n'
+        "query counted:\n    from orders\n    group by {0}\n    select {0}, n = count()\n"
+    )
+    model = (
+        'from "base.pietto" import source customer, source nation\n'
+        'from "one.pietto" import query counted\n'
+        'from "two.pietto" import query counted as others\n\n'
+        "export model customer, model nation\n\n"
+        "model customer:\n    one = counted on one.o_custkey == c_custkey\n"
+        "    two = others on two.o_orderkey == c_custkey\n\n"
+        "model nation:\n    one = counted on one.o_custkey == n_nationkey\n"
+    )
+    files = {
+        "base.pietto": BASE,
+        "one.pietto": counted.format("o_custkey"),
+        "two.pietto": counted.format("o_orderkey"),
+        "model.pietto": model,
+        "again.pietto": 'from "model.pietto" import model customer, model nation\n\n'
+        "export model customer\n\nquery own:\n    from nation\n    select n = one.n\n",
+        "reader.pietto": 'from "again.pietto" import model customer\n\n'
+        "query q:\n    from customer\n    select a = one.n, b = two.n\n",
     }
     assert _check(tmp_path, capsys, files) == []
 
@@ -563,6 +646,79 @@ def test_a_member_of_a_model_of_a_package_is_told_its_import(
         "import that model in place of lineitem: "
         'from "package:example/base/model.pietto" import model lineitem'
     )
+
+
+@pytest.mark.parametrize("packaged", [False, True])
+def test_a_path_exports_no_relation_to_a_written_import(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], packaged: bool
+) -> None:
+    """A query that reads a path needs no import of the path's relation. For every item that a
+    module writes, that relation is as private as without the query."""
+    base = (
+        SHAPES
+        + SOURCES
+        + "table few:\n    from customer\n    where c_custkey < 3\n    select c_custkey, c_mktsegment\n\n"
+        + "model orders:\n    buyer = customer on buyer.c_custkey == o_custkey\n"
+        + "    fewer = few on fewer.c_custkey == o_custkey\n    n = count()\n\n"
+        + "export model orders\nexport source nation\n"
+    )
+    middle = (
+        'from "base.pietto" import source nation\n\nshape Row:\n    id: Int\n    row_key = unique(id)\n\n'
+        'source rows: Row = postgres.table("rows")\n\n'
+        "model rows:\n    home = nation on home.n_nationkey == id\n\nexport model rows\n"
+    )
+    module = '"package:example/base/{}.pietto"' if packaged else '"{}.pietto"'
+    path = (
+        f"from {module.format('base')} import model orders\n"
+        f"from {module.format('middle')} import model rows\n\n"
+        "query by_path:\n    from orders\n"
+        "    select a = orders.buyer.c_mktsegment, b = orders.fewer.c_mktsegment\n\n"
+        "query by_other:\n    from rows\n    select rows.home.n_name\n"
+    )
+    read = "from {} import {}\n\nquery reader:\n    from {}\n    select {}\n"
+
+    def found(name: str, files: dict[str, str]) -> list[tuple[str, str, int, int, str]]:
+        directory = tmp_path / name
+        directory.mkdir()
+        below = {"base.pietto": base, "middle.pietto": middle}
+        if not packaged:
+            return _check(directory, capsys, below | files)
+        return _check_packages(
+            directory,
+            capsys,
+            _package("packages/base", "base", below),
+            _package(".", "root", files, ("packages/base",)),
+        )
+
+    assert found("path", {"path.pietto": path}) == []
+    refused = [
+        ("base", "source customer", "customer", "c_mktsegment"),
+        ("base", "source customer as mine", "mine", "c_mktsegment"),
+        ("base", "table few", "few", "c_mktsegment"),
+        # The wrong kind, and names that are near to the private one.
+        ("base", "table customer", "customer", "c_mktsegment"),
+        ("base", "source custome", "custome", "c_mktsegment"),
+        # A module that imports a relation does not export it either.
+        ("middle", "source nation", "nation", "n_name"),
+    ]
+    for place, (target, item, relation, field) in enumerate(refused):
+        reader = {
+            "reader.pietto": read.format(module.format(target), item, relation, field)
+        }
+        alone = found(f"alone{place}", reader)
+        assert [item[:3] for item in alone] == [("PIE-S2705", "reader.pietto", 1)]
+        assert "private" in alone[0][4] or item in ("table customer", "source custome")
+        assert found(f"beside{place}", {"path.pietto": path, **reader}) == alone, item
+    # An unknown name is told that the relation is private, not that it is exported.
+    unknown = {
+        "reader.pietto": "query reader:\n    from customer\n    select c_mktsegment\n"
+    }
+    alone = found("alone", unknown)
+    assert [item[0] for item in alone] == ["PIE-S2301"]
+    assert "declared but not exported" in alone[0][4]
+    assert found("beside", {"path.pietto": path, **unknown}) == alone
+    exported = read.format(module.format("base"), "source nation", "nation", "n_name")
+    assert found("exported", {"path.pietto": path, "reader.pietto": exported}) == []
 
 
 def test_a_schema_1_project_has_no_models(

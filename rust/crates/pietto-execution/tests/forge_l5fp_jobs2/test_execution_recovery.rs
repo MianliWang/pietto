@@ -586,6 +586,7 @@ fn live_r2_owner(
     binding: &Arc<ExecutionBinding>,
     inputs: &[R2SourceInput],
     authority: Option<&Arc<LiveR2Preparation>>,
+    isolation: &str,
 ) -> Rc<RefCell<dyn CaptureOwner>> {
     use super::jobs::_project::project_job_runtime as rt;
     use pietto_exec::_project::project_public_r2_proposal::prepare_refinement_for_binding;
@@ -609,7 +610,7 @@ fn live_r2_owner(
         verify: pietto_exec::_project::project_execution::Verify::Trust,
         schemas: vec!["fixture".to_owned(), "pg_catalog".to_owned()],
         limits: Default::default(),
-        isolation: "stable".to_owned(),
+        isolation: isolation.to_owned(),
         refinement: Some(Arc::clone(&prepared.refinement)),
         live_r2: None,
         witness: prepared.witness.clone(),
@@ -619,11 +620,11 @@ fn live_r2_owner(
     rt::_owner(binding, &source).expect("_owner").0
 }
 
-/// `since`'s job on a v8 workspace with its saved binding (`live`), one generation and the R2
-/// extraction its first attempt began (`probe.synthetic` over `live_r2_owner`); that attempt's
-/// process ends before any page. Returns (query, workspace ref, root, identity, job,
-/// generation).
-fn extracted(tag: &str) -> Option<(Value, Value, String, String, String, String)> {
+/// `since`'s job on a v8 workspace with its saved binding (`live`), one generation of the given
+/// isolation and the R2 extraction its first attempt began (`probe.synthetic` over
+/// `live_r2_owner`); that attempt's process ends before any page. Returns (query, workspace ref,
+/// root, identity, job, generation).
+fn extracted(tag: &str, isolation: &str) -> Option<(Value, Value, String, String, String, String)> {
     use super::jobs::_project::{
         forge_seam, project_job_extraction as x, project_job_store as store,
         project_job_workspace as w,
@@ -652,8 +653,16 @@ fn extracted(tag: &str) -> Option<(Value, Value, String, String, String, String)
             .expect("register_binding"),
         "binding",
     );
-    let generation = super::forge::generation(&publisher, &record, &live.binding);
-    let owner = live_r2_owner(&since, &live.binding, &live.inputs, None);
+    let generation = store::register_generation(
+        &publisher,
+        &record,
+        &live.binding,
+        "postgres_rows",
+        isolation,
+        &super::forge::op(),
+    );
+    let generation = super::forge::text(&generation.expect("register_generation"), "generation");
+    let owner = live_r2_owner(&since, &live.binding, &live.inputs, None, isolation);
     let attempt = store::open_attempt(&publisher, &generation, &live.binding, &super::forge::op());
     let attempt = Arc::new(attempt.expect("open_attempt"));
     forge_seam::SYNTHETIC.set(Some(synthetic_frame));
@@ -701,7 +710,8 @@ fn refuse() -> super::jobs::_project::project_job_workspace::JobResult<()> {
 #[test]
 fn test_public_recovery_refuses_preflight_before_runtime() {
     use super::jobs::_project::project_job_extraction as x;
-    let Some((since, workspace, root, identity, job, generation)) = extracted("recover-preflight")
+    let Some((since, workspace, root, identity, job, generation)) =
+        extracted("recover-preflight", "stable")
     else {
         return;
     };
@@ -742,6 +752,74 @@ fn test_public_recovery_refuses_preflight_before_runtime() {
     );
 }
 
+/// A generation keeps the isolation that it was saved with. `recover` with the other one is refused
+/// before a run begins, so no attempt stays open: the right call still runs.
+#[test]
+fn recover_refuses_another_isolation_and_leaves_the_job_free() {
+    use super::jobs::_project::project_job_store as store;
+    // The route's pinned drivers are installed.
+    let _ = pietto_exec::_project::project_execution::PIN_CHECK.set(|_, _, _| Ok(()));
+    for (own, other) in [("stable", "serializable"), ("serializable", "stable")] {
+        let Some((since, workspace, root, identity, job, generation)) =
+            extracted(&format!("recover-from-{own}"), own)
+        else {
+            return;
+        };
+        let opened = super::forge::open_workspace(&root, &identity).expect("open");
+        let publisher =
+            store::claim_publisher(&opened, &job, &super::forge::op()).expect("claim_publisher");
+        for item in (store::job_record(&opened, &job).expect("job_record")).attempts {
+            store::interrupt_attempt(&publisher, &item.identity, &super::forge::op())
+                .expect("interrupt_attempt");
+        }
+        publisher.close().expect("publisher.close");
+        opened.close().expect("close");
+        let trust = export_bundle(&since).expect("export_bundle");
+        let call = |isolation: &str| {
+            recover(
+                &workspace,
+                &s(&job),
+                &s(&generation),
+                &Value::None,
+                &since,
+                &declarations(&since).expect("live"),
+                &op(),
+                &s("postgres_rows"),
+                &super::test_execution_api_live_relay::access_to("isolation"),
+                &premise(),
+                &limits(),
+                &s(&trust.pin),
+                &s(&trust.producer),
+                &s(&trust.compatibility),
+                &s("recovery"),
+                &int(60),
+                &s(isolation),
+                &Value::None,
+                &saved_parameters(),
+                supported(),
+            )
+        };
+        let refused = call(other).expect_err("another isolation").failure;
+        assert_eq!(
+            (&*refused.code, refused.detail.as_deref()),
+            ("PIE-R1009", Some("internal_acceptance_isolation"))
+        );
+        let text = refused.__str__().expect("text");
+        assert!(
+            text.contains("pass the isolation of the generation"),
+            "{text}"
+        );
+        assert_eq!(runtime_owners(&root, &identity), 0, "a run began");
+        // No server listens at the access's port. Each run of the right call ends there, and
+        // records its end: the next one opens an attempt of its own.
+        for _ in 0..2 {
+            let reply = call(own).expect("a reply");
+            let failure = reply.failure.as_ref().expect("a failure");
+            assert_eq!(failure.code, "PIE-R2004", "{own}: {failure:?}");
+        }
+    }
+}
+
 /// tests/test_execution_recovery.py::test_saved_output_rebuilds_recorded_r2_shape_over_guarded_output
 ///
 /// Python replaces every collaborator of `capture.verified_stored_output` with sentinels. Here
@@ -755,7 +833,7 @@ fn test_public_recovery_refuses_preflight_before_runtime() {
 fn test_saved_output_rebuilds_recorded_r2_shape_over_guarded_output() {
     use super::jobs::_project::{project_job_capture as cap, project_job_workspace as w};
     let Some((since, _workspace, root, identity, job, generation)) =
-        extracted("saved-output-r2-shape")
+        extracted("saved-output-r2-shape", "stable")
     else {
         return;
     };
@@ -824,7 +902,8 @@ fn test_public_recovery_replays_before_current_predecessor_acceptance() {
         forge_seam, project_job_extraction as x, project_job_store as store,
     };
     use pietto_execution::execution::_r2::_recovery_trust;
-    let Some((since, workspace, root, identity, job, generation)) = extracted("recover-replay")
+    let Some((since, workspace, root, identity, job, generation)) =
+        extracted("recover-replay", "stable")
     else {
         return;
     };
@@ -879,7 +958,13 @@ fn test_public_recovery_replays_before_current_predecessor_acceptance() {
         &super::forge::op(),
     );
     let attempt = Arc::new(attempt.expect("open_attempt"));
-    let fresh = live_r2_owner(&since, &acceptance.binding, &live.inputs, Some(&prepared));
+    let fresh = live_r2_owner(
+        &since,
+        &acceptance.binding,
+        &live.inputs,
+        Some(&prepared),
+        "stable",
+    );
     forge_seam::SYNTHETIC.set(Some(synthetic_frame));
     let session =
         x::begin_continuation(&publisher, &acceptance, &attempt, &fresh, Some(&operation))
@@ -1134,7 +1219,7 @@ fn test_public_recover_binds_the_recorded_statement_time() {
         "binding",
     );
     let generation = super::forge::generation(&publisher, &record, &binding);
-    let owner = live_r2_owner(&query, &binding, &inputs, None);
+    let owner = live_r2_owner(&query, &binding, &inputs, None, "stable");
     let attempt = store::open_attempt(&publisher, &generation, &binding, &super::forge::op());
     let attempt = Arc::new(attempt.expect("open_attempt"));
     forge_seam::SYNTHETIC.set(Some(synthetic_frame));

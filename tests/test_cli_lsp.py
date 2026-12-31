@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import queue
 import re
 import sqlite3
@@ -272,6 +273,117 @@ def test_main_raises_what_its_caller_stdout_raises(
         assert err.startswith(stderr) and (err == "") == (stderr == "")
 
 
+@pytest.mark.parametrize("fields", (1, 400))
+def test_a_closed_output_ends_the_session_with_status_1(fields: int) -> None:
+    """Of whatever size the frame is that the output refuses: a small one stays in the
+    buffer of standard output, a large one does not."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", PROGRAM, "lsp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    text = "shape X:\n" + "".join(f"    f{n}: Nope{n}\n" for n in range(fields))
+    with process:
+        assert process.stdin and process.stdout and process.stderr
+        process.stdin.write(frame(INIT))
+        process.stdin.flush()
+        assert process.stdout.readline().startswith(b"Content-Length: ")
+        process.stdout.close()
+        process.stdin.write(frame(opened("untitled:Untitled-1", text)))
+        process.stdin.flush()
+        # The input stays open: only the output ends the session.
+        assert (process.wait(DEADLINE), process.stderr.read()) == (1, b"")
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full")
+def test_an_output_that_fails_otherwise_ends_the_session_with_its_reason() -> None:
+    with open("/dev/full", "wb") as full:
+        done = subprocess.run(
+            [sys.executable, "-c", PROGRAM, "lsp"],
+            input=frame(INIT),
+            stdout=full,
+            stderr=subprocess.PIPE,
+            timeout=DEADLINE,
+        )
+    assert (done.returncode, done.stderr) == (
+        2,
+        b"pietto: error: standard output could not be written: "
+        b"No space left on device (errno 28)\n",
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs sh")
+@pytest.mark.parametrize(("closing", "name"), (("<&-", b"input"), (">&-", b"output")))
+def test_a_session_without_a_standard_stream_ends_with_status_1(
+    closing: str, name: bytes
+) -> None:
+    done = subprocess.run(
+        [
+            "sh",
+            "-c",
+            f'exec "$@" {closing}',
+            "sh",
+            sys.executable,
+            "-c",
+            PROGRAM,
+            "lsp",
+        ],
+        input=frame(INIT) + frame(SHUTDOWN) + frame(EXIT),
+        capture_output=True,
+        timeout=DEADLINE,
+        check=False,
+    )
+    notice = b"pietto: error: standard " + name + b" is closed\n"
+    assert (done.returncode, done.stdout, done.stderr) == (1, b"", notice)
+
+
+def test_main_returns_1_after_its_callers_stdout_refused_a_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Refusing(io.RawIOBase):
+        refuses = True
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, data: Any) -> int:
+            if self.refuses:
+                raise BrokenPipeError
+            return len(data)
+
+    raw = Refusing()
+    data = tmp_path / "stdin"
+    data.write_bytes(frame(INIT) + frame(SHUTDOWN) + frame(EXIT))
+    # The reader of the first session can outlive it, so the second has an input of its own.
+    with data.open("rb") as stream, data.open("rb") as again:
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(stream))
+        out = io.TextIOWrapper(io.BufferedWriter(raw))
+        monkeypatch.setattr(sys, "stdout", out)
+        assert cli.main(["lsp"]) == 1
+        # The refused frame stays the caller's; an output that takes it serves a session.
+        raw.refuses = False
+        out.flush()
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(again))
+        assert cli.main(["lsp"]) == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux enforces RLIMIT_AS")
+def test_a_deep_document_ends_no_session_in_a_limited_address_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server then has a smaller stack, but not just the 2 MiB of its own thread."""
+    monkeypatch.setitem(globals(), "PROGRAM", public.in_room(800))
+    source = "shape Row:\n    id: Int\n\n"
+    source += 'source rows: Row = postgres.table("app.rows")\n\n'
+    source += "query q:\n    from rows\n    where {}\n    select:\n        id\n"
+    deep = source.format(" or ".join(f"id == {n}" for n in range(3000)))
+    session = Editing(tmp_path)
+    assert session.edit("q.pietto", deep) == ["PIE-S2006"]
+    assert session.edit("q.pietto", source.format("id == 1")) == []
+    assert session.finish() == 0
+
+
 def formatting(request_id: int, uri: object, **options: object) -> Message:
     return {
         "jsonrpc": "2.0",
@@ -503,6 +615,150 @@ def test_a_schema_3_package_root_is_still_refused_by_the_server(
             ],
         }
     ]
+
+
+SELECTS_ALL = 'schema_version = 2\n\n[sources]\ninclude = ["**/*.pietto"]\n'
+ROWS = 'shape R:\n    id: Int\nsource r: R = postgres.table("r")\nexport source r\n'
+READS_ROWS = 'from "{}.pietto" import (source r)\ntable t:\n    from r\n    select:\n        id\n'
+
+
+@pytest.mark.parametrize("schema", [2, 1])
+@pytest.mark.parametrize(
+    "case", ["dangling link", "second name", "directory", "unreadable directory"]
+)
+def test_a_name_that_a_root_cannot_use_hides_no_error_of_another_module(
+    tmp_path: Path, case: str, schema: int
+) -> None:
+    (tmp_path / "pietto.toml").write_text(SELECTS_ALL.replace("2", str(schema), 1))
+    (tmp_path / "rows.pietto").write_text(ROWS)
+    (tmp_path / "closed.pietto").write_text("shape S:\n    id: Nope\n")
+    (tmp_path / "open.pietto").write_text("")
+    (tmp_path / "reader.pietto").write_text("")
+    name = "x.pietto"
+    if case == "dangling link":
+        (tmp_path / name).symlink_to(tmp_path / "gone")
+    elif case == "second name":
+        os.link(tmp_path / "rows.pietto", tmp_path / name)
+    elif case == "directory":
+        (tmp_path / name).mkdir()
+    elif sys.platform == "win32" or os.geteuid() == 0:
+        pytest.skip("this user reads every directory")
+    else:
+        name = "volume"
+        (tmp_path / name).mkdir(mode=0)
+    [error] = cli_json("check", "--project", str(tmp_path))["cli_errors"]
+    client = Editing(tmp_path, tmp_path)
+    try:
+        assert client.edit("open.pietto", "table t: from\n") == ["PIE-P1000"]
+        # A module without an error stays clean, also beside the name.
+        assert client.edit("open.pietto", "shape Open:\n    id: Int\n") == []
+        reader = client.edit("reader.pietto", READS_ROWS.format("x"))
+    finally:
+        assert client.finish() == 0
+        if name == "volume":
+            (tmp_path / name).chmod(0o700)
+    shown = {
+        item["uri"].rpartition("/")[2]: [
+            found.get("code") or found["message"] for found in item["diagnostics"]
+        ]
+        for item in publishes(client.received)
+    }
+    assert error["path"] == name
+    assert shown[name] == [f"project error: {error['kind']}: {error['message']}"]
+    if schema == 1:  # the root selects no module, and an open one is checked alone
+        assert "closed.pietto" not in shown and reader == ["PIE-S2708", "PIE-S2301"]
+    else:
+        assert shown["closed.pietto"] == ["PIE-S2002"]
+        assert shown["reader.pietto"] == (
+            ["PIE-S2701"]
+            if name == "volume"
+            else ["Not checked: this module imports x.pietto, which has errors."]
+        )
+
+
+@pytest.mark.parametrize("change", ["deleted", "renamed", "excluded", "broken"])
+def test_an_open_module_that_its_root_leaves_is_checked_alone(
+    tmp_path: Path, change: str
+) -> None:
+    config = tmp_path / "pietto.toml"
+    config.write_text(SELECTS_ALL)
+    (tmp_path / "rows.pietto").write_text(ROWS)
+    text = READS_ROWS.format("rows")
+    (tmp_path / "reader.pietto").write_text(text)
+    client = Editing(tmp_path, tmp_path)
+    assert client.edit("reader.pietto", text) == []
+    assert client.edit("rows.pietto", ROWS + "# read again\n") == []
+    uri = (tmp_path / "reader.pietto").as_uri()
+    # Its root still selects it: no other analysis of it.
+    assert all(item["diagnostics"] == [] for item in publishes(client.received, uri))
+    if change == "deleted":
+        (tmp_path / "reader.pietto").unlink()
+    elif change == "renamed":
+        (tmp_path / "reader.pietto").rename(tmp_path / "moved.pietto")
+    elif change == "excluded":
+        config.write_text(SELECTS_ALL + 'exclude = ["reader.pietto"]\n')
+    else:
+        config.write_text("[sources\n")
+    client.edit("rows.pietto", ROWS)
+    client.request("hover", "reader.pietto", position={"line": 0, "character": 0})
+    assert client.finish() == 0
+    last = publishes(client.received, uri)[-1]
+    assert [item["code"] for item in last["diagnostics"]] == ["PIE-S2708", "PIE-S2301"]
+    assert last["version"] == 1
+
+
+@pytest.mark.parametrize("conflict", ["two project roots", "two URIs"])
+def test_a_document_without_an_error_is_told_of_a_new_conflict(
+    tmp_path: Path, conflict: str
+) -> None:
+    outer, inner = tmp_path / "outer", tmp_path / "outer" / "inner"
+    inner.mkdir(parents=True)
+    text = "shape {}:\n    id: Int\n"
+    for path in (outer / "main", inner / "rows", inner / "other"):
+        path.with_suffix(".pietto").write_text(text.format(path.name.title()))
+    (inner / "pietto.toml").write_text(SELECTS_ALL.replace("**/*", "other"))
+    uri = (inner / "rows.pietto").as_uri()
+    sent = [opened(uri, text.format("Rows"))]
+    if conflict == "two URIs":  # the outer root does not select the document
+        (outer / "pietto.toml").write_text(SELECTS_ALL.replace("**/*", "*"))
+        roots, edited = [outer, inner], outer / "main.pietto"
+        other = uri.replace("/inner/", "/inner/./")
+        sent.append(opened(other, text.format("Rows")))
+    else:  # it does, and the inner root is configured by a link beside it
+        (outer / "pietto.toml").write_text(SELECTS_ALL)
+        (tmp_path / "link").symlink_to(inner, target_is_directory=True)
+        roots, edited = [outer, tmp_path / "link"], tmp_path / "link" / "other.pietto"
+    client = Editing(edited.parent, *roots)
+    client.send(*sent, opened(edited.as_uri(), edited.read_text()))
+    assert client.receive() is not None
+    start = {"line": 0, "character": 0}
+    client.request("hover", edited.name, position=start)
+    assert all(item["diagnostics"] == [] for item in publishes(client.received, uri))
+    # Only the root of the edited document has an event.
+    (inner / "pietto.toml").write_text(SELECTS_ALL)
+    client.send(changed(edited.as_uri(), edited.read_text() + "# again\n", 2))
+    client.request("hover", edited.name, position=start)
+    assert client.finish() == 0
+    for document in sent:
+        uri = document["params"]["textDocument"]["uri"]
+        [shown] = publishes(client.received, uri)[-1]["diagnostics"]
+        assert conflict in shown["message"]
+
+
+def test_a_refusal_carries_the_version_of_its_document(tmp_path: Path) -> None:
+    uri = (tmp_path / "typing.pietto").as_uri()
+    unversioned = changed(uri, "", 0, ranged=True)
+    del unversioned["params"]["textDocument"]["version"]
+    client = ProcessClient()
+    client.send(init(), notify("initialized"), opened(uri, "", 11), unversioned)
+    while not any(item["diagnostics"] for item in publishes(client.received, uri)):
+        assert client.receive() is not None
+    assert client.finish() == 0
+    [refusal] = [
+        item for item in publishes(client.received, uri) if item["diagnostics"]
+    ]
+    assert refusal["version"] == 11
+    assert "whole-document" in refusal["diagnostics"][0]["message"]
 
 
 @pytest.mark.parametrize(
@@ -1050,6 +1306,23 @@ def test_an_invalid_check_block_is_published(
     (diagnostic,) = _published(tmp_path, text, schema)
     assert diagnostic["code"] == "PIE-S2808"
     assert diagnostic["range"]["start"] == {"line": 7, "character": 11}
+
+
+def test_a_check_that_calls_an_imported_relationship_has_no_error(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "base.pietto").write_text(
+        "export source orders, relationship Placed\n"
+        "shape Order:\n    id: Int\n    paid: Bool\n"
+        'source orders: Order = postgres.table("orders")\n'
+        "relationship Placed(o: Order): o.paid\n",
+        encoding="utf-8",
+    )
+    text = (
+        'from "base.pietto" import source orders, relationship Placed\n'
+        "check placed:\n    from orders\n    where Placed(orders)\n    ensure id > 0\n"
+    )
+    assert _published(tmp_path, text, 2) == []
 
 
 @pytest.mark.parametrize("schema", [1, 2])
@@ -2132,7 +2405,7 @@ def uses(base: Path, field: str, *arguments: str) -> list[Message]:
     for reader in found["readers"]:
         at = reader["location"]
         place = {
-            "uri": (base / reader["module"] if reader["module"] else base).as_uri(),
+            "uri": (base / at["path"] if reader["module"] else base).as_uri(),
             "range": {
                 "start": {"line": at["line"] - 1, "character": at["column"] - 1},
                 "end": {"line": at["end_line"] - 1, "character": at["end_column"] - 1},
@@ -2337,6 +2610,78 @@ def test_a_project_shows_the_source_fields_of_outputs_and_their_readers(
         },
     }
     assert found[-1] == [declaration, *expected[5]]
+
+
+def test_the_reads_of_an_imported_model_stand_in_its_module(tmp_path: Path) -> None:
+    model = """shape Order:
+    id: Int
+    buyer_id: Int
+    total: Int
+    order_key = unique(id)
+
+shape Buyer:
+    id: Int
+    region: Text
+    buyer_key = unique(id)
+
+source orders: Order = postgres.table("orders")
+
+source buyers: Buyer = postgres.table("buyers")
+
+model orders:
+    buyer = buyers on buyer.id == buyer_id
+    amount = sum(total)
+    big = total > 100
+
+query sums:
+    from orders
+    select orders.amount
+
+export (model orders, source orders)
+"""
+    # The first reader is a module before the model's, and shorter than the model's text.
+    reader = """from "model.pietto" import model orders
+
+query flags:
+    from orders
+    select big = orders.big, raw = orders.total, region = orders.buyer.region
+"""
+    texts = {
+        "pietto.toml": 'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n',
+        "a_reader.pietto": reader,
+        "model.pietto": model,
+        "z_reader.pietto": reader.replace("query flags", "query again"),
+    }
+    for name, text in texts.items():
+        (tmp_path / name).write_text(text)
+    uri = (tmp_path / "model.pietto").as_uri()
+    project = ("--project", str(tmp_path), "--module", "model.pietto")
+    fields = {
+        "    total": ["orders.total"],
+        "    buyer_id: Int": ["orders.buyer_id"],
+        "    region": ["buyers.region"],
+        "    buyer_key": [],
+    }
+    found = answers(
+        [tmp_path],
+        [],
+        [
+            references(uri, spot(model, line, line.strip().split(":")[0]))
+            for line in fields
+        ],
+    )
+    expected = []
+    for names in fields.values():
+        places = [place for name in names for place in uses(tmp_path, name, *project)]
+        places.sort(key=lambda at: (at["uri"], *at["range"]["start"].values()))
+        expected.append(places)
+    assert found == expected
+    assert [[Path(place["uri"]).name for place in places] for places in expected] == [
+        ["a_reader.pietto", "model.pietto", "model.pietto", "z_reader.pietto"],
+        ["model.pietto"],
+        ["a_reader.pietto", "z_reader.pietto"],
+        [],
+    ]
 
 
 def test_a_module_with_an_error_has_no_lineage_and_no_reader_of_it_has(
@@ -2886,6 +3231,71 @@ def test_only_negotiated_editor_methods_are_available(tmp_path: Path) -> None:
         ] * len(methods)
 
 
+@pytest.mark.parametrize("package", [False, True])
+def test_import_links_survive_inlining_and_supply_editor_help(
+    tmp_path: Path, package: bool
+) -> None:
+    library = """export (def twice, relationship Same, constant batch_size, model catalog)
+shape Ticket:
+    sid: Int
+source catalog: Ticket = postgres.table("catalog")
+model catalog:
+    total_count = count()
+def twice(n: Int) -> Int: return n + n
+relationship Same(a: Ticket, b: Ticket): a.sid == b.sid
+batch_size: Int = 10
+"""
+    name = "main.pietto"
+    target = "package:example/lib/base.pietto" if package else "base.pietto"
+    text = f'''from "{target}" import def twice
+from "{target}" import (relationship Same, constant batch_size)
+shape Local:
+    value: Int
+source local_rows: Local = postgres.table("local")
+query picked:
+    from local_rows
+    select num = twice(value)
+'''
+    if package:
+        _write_package_tree(
+            tmp_path,
+            _TreePackage("deps/lib", "lib", (("base.pietto", library.encode()),)),
+            _TreePackage(".", "owner", ((name, text.encode()),), ("deps/lib",)),
+        )
+        base = tmp_path / "deps/lib/base.pietto"
+    else:
+        (tmp_path / "pietto.toml").write_text(
+            'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+        )
+        base = tmp_path / target
+        base.write_text(library, encoding="utf-8")
+        (tmp_path / name).write_text(text, encoding="utf-8")
+
+    client = Editing(tmp_path, tmp_path, capabilities=TYPED_EDITOR)
+    # Each statement has one path, even when all its items disappear or a model brings a relation.
+    for extra in ("", f'from "{target}" import model catalog\n'):
+        source = extra + text
+        assert client.edit(name, source) == []
+        assert client.request("documentLink", name) == [
+            {
+                "range": {
+                    "start": {"line": line, "character": 5},
+                    "end": {"line": line, "character": 7 + len(target)},
+                },
+                "target": base.as_uri(),
+            }
+            for line, statement in enumerate(source.splitlines())
+            if statement.startswith("from ")
+        ]
+        label = "def twice(n: Int) -> Int"
+        assert client.offers(name, "import def ") == [("twice", label)]
+        at = spot(source, "select num", "value")
+        assert client.ask("signatureHelp", name, at)["signatures"][0]["label"] == label
+    assert "PIE-S2701" in client.edit(name, text.replace(target, "missing.pietto", 1))
+    assert client.request("documentLink", name) == []
+    assert client.finish() == 0
+
+
 def test_signature_help_uses_the_incomplete_call_and_keeps_nested_commas(
     tmp_path: Path,
 ) -> None:
@@ -2988,6 +3398,97 @@ def test_signature_help_uses_the_incomplete_call_and_keeps_nested_commas(
         "round([1), ",
     ):
         assert at_end(source) is None
+    assert client.finish() == 0
+
+
+@pytest.mark.parametrize("opened_sibling", [False, True])
+def test_signature_help_of_an_import_answers_right_after_the_change(
+    tmp_path: Path, opened_sibling: bool
+) -> None:
+    """An editor sends the change and then the request, before any analysis of the new text. The last
+    analysis has the header, also where the document has an error since it was opened."""
+
+    clauses_project(tmp_path)
+    name, models = "main.pietto", CLAUSES["models.pietto"]
+    before = CLAUSES[name].split("twice(orders.amount)")[0]
+    late = (
+        'from "models.pietto" import (source orders, def doubled as twice)\n\n'
+        "query late:\n    from orders\n    select x = "
+    )
+    (tmp_path / "late.pietto").write_text(f"{late}twice(amount)\n", encoding="utf-8")
+    late = late.replace("from orders", "from nowhere")
+    client = Editing(tmp_path, tmp_path, capabilities=TYPED_EDITOR)
+    if opened_sibling:
+        assert client.edit("models.pietto", models) == []
+    assert client.edit(name, CLAUSES[name]) == []
+    assert client.edit("late.pietto", f"{late}1\n") != []
+
+    def typed(name: str, text: str, *earlier: Message) -> str | None:
+        """The signature at the end of `text`, asked for with the change that makes it `name`."""
+        uri, lines = (tmp_path / name).as_uri(), text.split("\n")
+        client.version += 2
+        client.texts[name] = text
+        asked = notify(
+            "textDocument/signatureHelp",
+            textDocument={"uri": uri},
+            position={"line": len(lines) - 1, "character": len(lines[-1])},
+        )
+        change = changed(uri, text, client.version - 1)
+        client.send(*earlier, change, asked | {"id": client.version})
+        while client.received[-1].get("id") != client.version:
+            assert client.receive() is not None
+        answer = client.received[-1]["result"]
+        return answer and answer["signatures"][0]["label"]
+
+    label = "def doubled(value: Decimal) -> Decimal"
+    for call in ("twice(", "twice(orders.amount", "twice("):
+        assert typed(name, before + call) == label
+    assert typed("late.pietto", f"{late}twice(") == label
+    # The model file does not export this name.
+    assert typed(name, before + "doubled(") is None
+    renamed = models.replace("value", "other")
+    if opened_sibling:
+        # Its header is not known once its own text has changed, until that text is checked.
+        uri = (tmp_path / "models.pietto").as_uri()
+        change = changed(uri, renamed, client.version + 1)
+        assert typed(name, before + "twice(", change) is None
+    else:
+        (tmp_path / "models.pietto").write_text(renamed, encoding="utf-8")
+    # The next analysis reads the new header, whatever errors the document has.
+    assert client.edit(name, before + "twice(") != []
+    assert typed(name, before + "twice(o") == label.replace("value", "other")
+    assert client.finish() == 0
+
+
+def test_signature_help_repeats_the_last_parameter_of_an_open_list(
+    tmp_path: Path,
+) -> None:
+    client = Editing(tmp_path, capabilities=TYPED_EDITOR)
+    name = "calls.pietto"
+    for call, count, active in [
+        ("coalesce", 6, 2),
+        ("concat", 5, 2),
+        ("count_distinct", 4, 1),
+        ("grouping_id", 4, 1),
+        ("string_agg", 6, 3),
+        ("first", 5, 2),
+    ]:
+        parameters = []
+        for number in range(count):
+            text = f"{call}(" + "a, " * number
+            client.edit(name, text)
+            answer = client.ask(
+                "signatureHelp", name, {"line": 0, "character": len(text)}
+            )
+            parameters = answer["signatures"][answer["activeSignature"]]["parameters"]
+            assert answer["activeParameter"] == min(number, active), text
+            assert answer["activeParameter"] < len(parameters)
+        assert parameters[active]["label"] == "..."
+    # A closed list has no further argument.
+    text = 'round(1.25, 1, "half_even", '
+    client.edit(name, text)
+    end = {"line": 0, "character": len(text)}
+    assert client.ask("signatureHelp", name, end) is None
     assert client.finish() == 0
 
 
@@ -3208,6 +3709,39 @@ def test_rename_separates_a_same_named_output_from_its_input(tmp_path: Path) -> 
     right = spot(source, "select id =", "a.id")
     right["character"] += len("a.")
     assert renamed(right) == field
+    assert session.finish() == 0
+
+
+def test_rename_reaches_the_fields_of_a_nested_list(tmp_path: Path) -> None:
+    clauses_project(tmp_path)
+    session = Editing(tmp_path, tmp_path, capabilities=TYPED_EDITOR)
+    models, whole = CLAUSES["models.pietto"], CLAUSES["main.pietto"]
+    # `nested` shows a list of (id: Int, placed: Date), whose type names the field.
+    main = whole[: whole.index("\nquery expanded:")]
+    texts = {"models.pietto": models, "main.pietto": main}
+    for name, text in texts.items():
+        assert session.edit(name, text) == []
+    at = spot(models, "placed: Date", "placed")
+
+    def renamed(new: str) -> dict[str, str] | None:
+        answer = session.request("rename", "models.pietto", position=at, newName=new)
+        if answer is None:
+            return None
+        found = {}
+        for document in answer["documentChanges"]:
+            name = Path(document["textDocument"]["uri"]).name
+            found[name] = changed_source(texts[name], document["edits"])
+        return found
+
+    word = re.compile(r"\bplaced\b")
+    assert renamed("ordered") == {
+        name: word.sub("ordered", text) for name, text in texts.items()
+    }
+    # `state` is a field of the same rows, and no link leads to a read of the list's rows.
+    assert renamed("state") is None
+    texts["main.pietto"] = whole
+    assert session.edit("main.pietto", whole) == []
+    assert renamed("ordered") is None
     assert session.finish() == 0
 
 
@@ -3784,6 +4318,26 @@ def test_every_name_of_a_model_shows_what_it_is_and_leads_to_it(
 
 
 @pytest.mark.parametrize("project", [False, True], ids=["file", "project"])
+def test_a_measure_names_repeated_rows_by_the_key_as_it_is_declared(
+    tmp_path: Path, project: bool
+) -> None:
+    """Also where the key lists its fields in another order than the shape."""
+
+    session = over_models(tmp_path, project)
+    module = "models.pietto" if project else "main.pietto"
+    text = session.texts[module]
+    declared = text.replace("unique(o_orderkey)", "unique(o_custkey, o_orderkey)")
+    assert session.edit(module, declared) == []
+    main = session.texts["main.pietto"]
+    query = main[: main.index("latest = max(month)\n        order_total")]
+    line = query.count("\n") + 1
+    shown, _ = session.names("main.pietto", {"line": line, "character": 8})
+    assert shown and shown.startswith("measure order_total: ")
+    assert "rows of each group by order_key(o_custkey, o_orderkey), " in shown
+    assert session.finish() == 0
+
+
+@pytest.mark.parametrize("project", [False, True], ids=["file", "project"])
 def test_a_key_over_a_path_and_a_measure_say_what_their_groups_hold(
     tmp_path: Path, project: bool
 ) -> None:
@@ -3867,11 +4421,16 @@ def test_a_key_over_a_path_and_a_measure_say_what_their_groups_hold(
     text = session.texts["main.pietto"] + (
         "\nquery both:\n    from orders\n    group by lines.l_shipmode\n    select:\n"
         "        lines.l_shipmode\n        each = mixed\n"
+        # Beside a total a guard reads each of its aggregates by itself.
+        "\nquery guarded:\n    from orders\n    group by lines.l_shipmode\n    select:\n"
+        "        lines.l_shipmode\n        some = mixed if order_count < total(order_count) else 0\n"
     )
     assert session.edit("main.pietto", text) == []
-    found, _ = session.names("main.pietto", spot(text, "each = mixed", "mixed"))
     of = "grouped by l_shipmode, one orders or lineitem row can fall in several groups"
-    assert found is not None and f"\nnot additive: {of}" in found
+    for read in ("each = mixed", "some = mixed"):
+        found, _ = session.names("main.pietto", spot(text, read, "mixed"))
+        assert found is not None and f"\nnot additive: {of}" in found, read
+        assert "\ncomputed from several branches, grouped by l_shipmode\n" in found
     assert session.finish() == 0
 
 
@@ -4119,6 +4678,73 @@ def test_a_path_that_reads_itself_ends_no_session(tmp_path: Path) -> None:
     assert session.finish() == 0
 
 
+def test_a_long_chain_of_members_ends_no_session(tmp_path: Path) -> None:
+    """Each reads the one before it twice, and the walk follows none of them."""
+
+    session = over_models(tmp_path, True)
+    models, head = session.texts["models.pietto"], "model orders:\n"
+    assert models.count(head) == 1
+    chain = "".join(f"    d{n} = d{n - 1} + d{n - 1}\n" for n in range(1, 60))
+    chained = models.replace(head, f"{head}    d0 = o_custkey\n{chain}")
+    check = "\ncheck deep:\n    from orders\n    ensure d59 > 0\n"
+    assert session.edit("models.pietto", chained) == ["PIE-S2399"]
+    assert "PIE-S2399" in session.edit("models.pietto", chained + check)
+    assert session.edit("models.pietto", models) == []
+    assert session.finish() == 0
+
+
+@pytest.mark.parametrize("reader", ["query", "check", "model"])
+def test_a_table_keeps_its_names_where_a_member_leads_to_it_first(
+    tmp_path: Path, reader: str
+) -> None:
+    """The module that reads the member comes before the one that declares the table."""
+
+    tables = """shape Row:
+    id: Int
+    a: Int
+    row_key = unique(id)
+
+source rows: Row = postgres.table("app.rows")
+
+table large:
+    from rows
+    where a > 1
+    select:
+        id
+        big = a + 1
+
+export source rows, table large
+"""
+    models = """from "tables.pietto" import source rows, table large
+
+model rows:
+    twice = found + found
+    found = other.big
+    other = large on rows.id == other.id
+"""
+    models += {
+        "query": "\nquery first:\n    from rows\n    select found\n",
+        "check": "\ncheck first:\n    from rows\n    ensure found > 0\n",
+        "model": "",
+    }[reader]
+    (tmp_path / "pietto.toml").write_text(
+        'schema_version = 2\n[sources]\ninclude = ["*.pietto"]\n', encoding="utf-8"
+    )
+    texts = {"models.pietto": models, "tables.pietto": tables}
+    for name, text in texts.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    session = Editing(tmp_path, tmp_path)
+    for name, text in texts.items():
+        assert session.edit(name, text) == []
+    for line, word, shown, target in [
+        ("where a > 1", "a", "field a: Int", "a: Int"),
+        ("big = a + 1", "big", "output big: Int\nreads: rows.a", "big = a + 1"),
+    ]:
+        found = session.names("tables.pietto", spot(tables, line, word))
+        assert found == (shown, f"tables.pietto: {target}")
+    assert session.finish() == 0
+
+
 def test_an_error_in_another_model_takes_no_member_away(tmp_path: Path) -> None:
     """What the check proves of the models ends with it; their names, types and members do not."""
 
@@ -4206,6 +4832,18 @@ def test_a_refused_aggregate_is_repaired_by_its_measure(
         "orders.order_count"
     )
     assert session.edit("main.pietto", repairs["Read orders.order_count"]) == []
+    # The condition of a data rule reads a measure only as an output of the body.
+    rule = "\ncheck several:\n    from orders\n    group by lines.l_shipmode\n"
+    for body, title in [
+        ("    ensure count() > 1\n", None),
+        ("    select n = count()\n    ensure n > 1\n", "Read orders.order_count"),
+    ]:
+        assert session.edit("main.pietto", main + rule + body) == [code]
+        repairs = session.repairs("main.pietto")
+        assert [name for name in repairs if name.startswith("Read ")] == (
+            [title] if title else []
+        )
+    assert session.edit("main.pietto", repairs["Read orders.order_count"]) == []
     # Two measures of one text are a choice, which no edit makes.
     module = "models.pietto" if project else "main.pietto"
     twice = "order_total = sum(o_totalprice)"
@@ -4234,6 +4872,14 @@ def test_functions_show_the_row_of_the_language_page(tmp_path: Path) -> None:
             forms, gives = line.replace("\\|", "¦").strip("| ").split(" | ")
             shown = [form.strip("`") for form in forms.split("<br>")] + [gives]
             rows[shown[0].split("(")[0]] = "\n".join(shown).replace("¦", "|")
+    # The two tests are called as their forms stand there: `all` takes `group` alone.
+    test_any, test_all = (
+        rows[name]
+        .split(" -> ")[0]
+        .replace("condition", "row.id > 1")
+        .replace("relation", "paid")
+        for name in ("any", "all")
+    )
     calls = {
         "abs": "abs(id)",
         "coalesce": "coalesce(name, state)",
@@ -4248,14 +4894,15 @@ def test_functions_show_the_row_of_the_language_page(tmp_path: Path) -> None:
         "    amount: Decimal(9, 3)\n    placed: Date\n    key = unique(id)\n\n"
         'source orders: Order = postgres.table("shop.orders")\n\n'
         'source paid: Order = postgres.table("shop.paid")\n\n'
-        "query q:\n    from orders\n    where any(p.id == orders.id for p in paid)\n"
-        "    select:\n"
+        f"query q:\n    from orders\n    where {test_any}\n    select:\n"
         + "".join(f"        of_{name} = {call}\n" for name, call in calls.items())
+        + "\nquery g:\n    from orders\n    group by state\n"
+        f"    select state, of_all = {test_all}\n"
     )
     session = Editing(tmp_path)
     assert session.edit("q.pietto", text) == []
     # A test over a relation is a call of `any` too.
-    lines = {name: f"of_{name} =" for name in calls} | {"any": "where any("}
+    lines = {name: f"of_{name} =" for name in [*calls, "all"]} | {"any": "where any("}
     for name, line in lines.items():
         place = spot(text, line, f" {name}(")
         place["character"] += 1
@@ -4769,6 +5416,24 @@ def test_a_value_that_can_be_missing_says_so(tmp_path: Path) -> None:
             f"  odd: Bool {unknown}",
         ]
         assert ("next", "Int | None") in session.offers("q.pietto", "where id")
+        # A total leaves out its key, as the type of the output says.
+        totals = text[: text.index("query q")] + (
+            "query q:\n    from orders\n    let label = code\n    let kept = id\n"
+            "    let share = 2.0 / 3\n    group by kept, rollup(label)\n    select:\n"
+            "        label\n        kept\n        shown = label\n"
+            "        all_label = grouping(label)\n        part = round(share * count(), 2)\n"
+        )
+        assert session.edit("q.pietto", totals) == []
+        for line, word, shown in [
+            ("let label", "label", "let label: Text"),
+            ("        label", "label", "let label: Text | None"),
+            ("shown =", "label", "let label: Text | None"),
+            ("        kept", "kept", "let kept: Int"),
+            # The check does not see that `part` is never None. No total leaves the constant out.
+            ("part =", "share", "let share: Decimal(12, 12)"),
+        ]:
+            found = session.names("q.pietto", spot(totals, line, word))[0]
+            assert (found or "").split("\n")[0] == shown
         assert session.finish() == 0
 
 
@@ -4877,6 +5542,30 @@ def test_completion_offers_the_names_that_the_place_can_read(tmp_path: Path) -> 
         ]
         row = ("g", f"row of source {name}")
         assert row in session.offers("main.pietto", before)
+    assert session.finish() == 0
+
+
+def test_completion_offers_a_walk_without_its_private_layers(tmp_path: Path) -> None:
+    text = (
+        "shape Edge:\n    src: Int\n    dst: Int\n\n"
+        'source edges: Edge = postgres.table("edges")\n\n'
+        "query reach:\n    let walk:\n        recursive union distinct:\n"
+        "            anchor edges.src\n            step edges.src, edges.dst\n"
+        "    from walk\n    select vertex\n"
+    )
+    session = Editing(tmp_path)
+    assert session.edit("walk.pietto", text) == []
+    assert session.offers("walk.pietto", "    from ") == [
+        ("walk", "let walk"),
+        ("edges", "source edges"),
+    ]
+    assert session.offers("walk.pietto", "    select ")[:2] == [
+        ("vertex", "Int"),
+        ("walk", "row of let walk"),
+    ]
+    for before in ("anchor edges.", "step edges.", "step edges.src, edges."):
+        found = session.offers("walk.pietto", before)
+        assert found == [("src", "Int"), ("dst", "Int")], before
     assert session.finish() == 0
 
 
@@ -5021,6 +5710,50 @@ def test_an_editor_edits_a_contract_that_was_open_before_the_first_request(
     [action] = client.actions(nation)
     assert client.apply(action) == ["region", "nation"]
     assert json.loads(client.buffer)["sources"][0] == entry
+    assert client.finish() == 0
+
+
+def test_an_editor_limits_the_unsaved_contract_before_trimming(tmp_path: Path) -> None:
+    client = UnsavedEditor(contract_root(tmp_path, "postgres"))
+    region = source_line("region", "postgres")
+    client.buffer = " " * (2**20 + 1)
+    assert client.actions(region) == []
+    client.buffer = client.buffer[:-1]
+    client.show()
+    [action] = client.actions(region)
+    assert client.apply(action) == ["region"]
+    assert client.buffer is not None
+    client.buffer = client.buffer.ljust(2**20 + 1)
+    client.show()
+    assert client.actions(source_line("nation", "postgres")) == []
+    assert client.finish() == 0
+
+
+def test_an_unsaved_contract_stands_in_for_a_file_that_does_not_read(
+    tmp_path: Path,
+) -> None:
+    root, document = drafted_contract(tmp_path)
+    good = (root / "contract.json").read_bytes()
+    config = contract_config("postgres", "made/contract.json")
+    (root / "pietto.toml").write_text(config, encoding="utf-8")
+    nation = source_line("nation", "postgres")
+    client = UnsavedEditor(root)
+    client.contract = root / "made/contract.json"
+    client.seen = PurePosixPath("/c:/shop/made/contract.json")
+    client.buffer = json.dumps({**document, "sources": document["sources"][:1]})
+    client.contract.parent.mkdir()
+    [offered] = client.actions(nation)
+    for saved in (good.ljust(2**20 + 1), b"\xff" + good, good):
+        client.contract.write_bytes(saved)
+        assert client.actions(nation) == [offered]
+    # The buffer changes nothing about where the file lies: a link leads out of the project.
+    for path in (client.contract, client.contract.parent):
+        path.rename(tmp_path / path.name)
+        path.symlink_to(tmp_path / path.name)
+        assert client.actions(nation) == []
+        path.unlink()
+        (tmp_path / path.name).rename(path)
+    assert client.actions(nation) == [offered]
     assert client.finish() == 0
 
 
@@ -5371,6 +6104,26 @@ NUMBER_REPAIRS: list[tuple[str, str, dict[str, str]]] = [
             ),
         )
     ),
+    # The member of a generator over the group keeps its name.
+    (
+        "PIE-S2105",
+        selected("sum(1 for o in group if o.exact * o.f > 1)"),
+        {
+            "Write Float(o.exact) * o.f": selected(
+                "sum(1 for o in group if Float(o.exact) * o.f > 1)"
+            )
+        },
+    ),
+    (
+        "PIE-S2106",
+        selected("sum(1 for o in group if o.qty / o.id > 1)"),
+        {
+            f"Write {name}(o.qty) for o.qty": selected(
+                f"sum(1 for o in group if {name}(o.qty) / o.id > 1)"
+            )
+            for name in ("Float", "Decimal")
+        },
+    ),
     # HAVING reads a total as a column of the query below, whose name nobody wrote.
     (
         "PIE-S2105",
@@ -5520,7 +6273,9 @@ def test_a_word_of_python_is_repaired_by_its_quick_fix(
 ) -> None:
     source = (
         "shape Item:\n    id: Int\n    code: Text\n    qty: Int\n    rate: Float\n    paid: Bool | None\n    cap: Int | None\n"
+        "    fee: Decimal(10, 2)\n    at: Timestamp\n    price: Cents | None\n"
         '    item_key = unique(id)\n\nsource items: Item = postgres.table("items")\n\n'
+        "type Cents = Int\n\n"
     )
     select = "query q:\n    from items\n    select:\n        id\n        v = 1 + {}\n"
     text = select.replace("1 + ", "")
@@ -5529,6 +6284,15 @@ def test_a_word_of_python_is_repaired_by_its_quick_fix(
         "    let b = items\n    left join b on items.id == b.id\n    select:",
     ).replace("        id\n", "        id = items.id\n")
     where = "query q:\n    from items\n    where {}\n    select id\n"
+    group = "query q:\n    from items\n    group by code\n    select code, v = {}\n"
+    counted = group.format('sum(1 for o in group if {} > "2026-01-01")')
+    tested = group.format("sum(1 for o in group if {})")
+    of_let = group.replace("    group by", "    let z = qty * 2\n    group by")
+    of_flag = where.replace("    where", "    let z = qty > 1\n    where")
+    of_other = (
+        "shape Other:\n    id: Int\n    price: Elsewhere\n\n"
+        'source others: Other = postgres.table("others")\n\n'
+    ) + where.replace("items", "others")
     root = public.project(tmp_path, {"main.pietto": source})
     client = Editing(root, *([root] if project else []))
     for clause, code, written, right in [
@@ -5563,14 +6327,57 @@ def test_a_word_of_python_is_repaired_by_its_quick_fix(
         (select, "PIE-P1000", "qty ** 2", "qty * qty"),
         (text, "PIE-P1000", "qty + 0x10", "qty + 16"),
         (text, "PIE-P1000", 'concat(code, "a" "b")', 'concat(code, "ab")'),
+        (
+            text,
+            "PIE-P1000",
+            "concat(code, 'a' '\"b\"')",
+            'concat(code, "a\\"b\\"")',
+        ),
+        # A change takes no text between `'`.
+        (
+            "change c:\n    insert into t:\n        name = {}\n",
+            "PIE-P1000",
+            "'a' 'b'",
+            '"ab"',
+        ),
         (where, "PIE-P1000", 'code in ["a", "b"]', 'code in ("a", "b")'),
+        # The parser stops at the `)`, before the list that is the fault.
+        (
+            where,
+            "PIE-P1000",
+            "any((o.id == items.id) and o.qty in [1, 2] for o in items)",
+            "any((o.id == items.id) and o.qty in (1, 2) for o in items)",
+        ),
         (where, "PIE-P1005", "qty not in {1, 2}", "qty not in (1, 2)"),
         (where, "PIE-P1000", "paid is True", "coalesce(paid, False)"),
         (where, "PIE-P1000", "paid is not True", "not coalesce(paid, False)"),
+        (where, "PIE-P1000", "paid is true", "coalesce(paid, False)"),
+        (
+            joined,
+            "PIE-P1000",
+            "items.paid is true",
+            "coalesce(items.paid, False)",
+        ),
+        (of_flag, "PIE-P1000", "z is True", "coalesce(z, False)"),
+        # The member of a generator over the group keeps its name.
+        (counted, "PIE-S2103", "date(o.at)", "date_of(o.at)"),
+        (
+            tested,
+            "PIE-S2103",
+            'o.code.startswith("a")',
+            'starts_with(o.code, "a")',
+        ),
+        (tested, "PIE-S2103", "o.qty.clip(0, 5) > 1", "min(max(o.qty, 0), 5) > 1"),
+        (tested, "PIE-P1000", "o.paid is true", "coalesce(o.paid, False)"),
+        (group, "PIE-S2103", "max_by(cap, qty)", "first(cap, order by qty desc, id)"),
+        (text, "PIE-S2103", "isnull(cap, 0)", "coalesce(cap, 0)"),
+        (text, "PIE-S2103", "trunc(fee, 1)", 'round(fee, 1, "toward_zero")'),
         (select, "PIE-S2103", "np.abs(qty)", "abs(qty)"),
         (text, "PIE-S2103", "code.startswith('`')", 'starts_with(code, "`")'),
         (text, "PIE-S2103", 'code.str.contains("a|b")', 'matches(code, "a|b")'),
         (select, "PIE-P1000", "qty ** 3", "qty * qty * qty"),
+        (group, "PIE-S2103", "count_if(paid)", "sum(1 if paid else 0)"),
+        (group, "PIE-S2103", "sum_if(qty, paid)", "sum(qty if paid else 0)"),
     ]:
         assert client.edit("main.pietto", source + clause.format(written)) == [code]
         (repaired,) = client.repairs("main.pietto").values()
@@ -5581,12 +6388,38 @@ def test_a_word_of_python_is_repaired_by_its_quick_fix(
     # No edit has the same value, or the whole operand cannot be told.
     for clause, written in [
         (text, 'code.strip("0")'),
+        # The name of what the row gives is an example.
+        (group, "arg_max(qty)"),
+        (group, "qty.idxmin()"),
+        # `first` reads fields.
+        (of_let, "max_by(z, id)"),
+        (of_let, "arg_max(id, z)"),
+        (text, "trunc(fee, qty)"),
+        # Python's `n is True` is no test of a number, and a Text is neither.
+        (where, "cap is true"),
+        (where, "qty is not False"),
+        (where, "code is true"),
+        (tested, "o.qty is true"),
+        (joined, "items.cap is true"),
+        # A sum is a number, an alias is what it names, and a type of another file can be any.
+        (where, "qty - 1 is True"),
+        (where, "price is not True"),
+        (of_other, "price is True"),
+        # The type behind a `let` is not known there, and SQL tests a number too.
+        (joined, "b.cap is true"),
+        (of_flag, "z is true"),
+        # What the function refuses of a member.
+        (tested, "o.rate.sign() > 0"),
+        (tested, "o.rate.round(2) > 1"),
+        (where, 'code ~ "^a"'),
         (text, "code.title()"),
         (text, "code.casefold()"),
         (text, "code.str.casefold()"),
+        (text, "code.expandtabs()"),
         (text, "str.casefold(code)"),
         (text, "lpad(code, 1, code).strip()"),
         (text, "2 * qty // 2"),
+        (where, "-qty // 2 == 1"),
         (text, "qty // max(id, 1)"),
         (text, "qty ** 5"),
         (text, 'code.startswith("a", 1)'),
@@ -5630,6 +6463,9 @@ def test_a_word_of_python_is_repaired_by_its_quick_fix(
         (text, 'code.endswith("b", 0, 3)'),
         (text, "qty.round(2)"),
         (text, 'f"{code}"'),
+        # SQL writes one text with a quote so, and Python two texts without it.
+        (text, "concat(code, 'it''s')"),
+        (text, "1 if qty > 1 AND id > 1 else 0"),
         (where, "code in [id, 1]"),
     ]:
         client.edit("main.pietto", source + clause.format(written))
@@ -6588,6 +7424,9 @@ def test_a_flag_name_must_be_free_in_the_query_and_its_readers(
         + "\nquery r:\n    from q\n    cross join sales\n    select all_nation\n",
         joined
         + "\nquery r:\n    from sales\n    where any(t.n > all_nation for t in q)\n    select all_nation\n",
+        # Over the rows of a JOIN the member of a generator names no input.
+        joined + "\nquery r:\n    from q\n    cross join sales\n    group by q.n\n"
+        "    select q.n, v = sum(1 for o in group if o.all_nation > 1)\n",
     ):
         assert client.edit("a.pietto", source) == ["PIE-S2393"]
         assert client.repairs("a.pietto") == {}

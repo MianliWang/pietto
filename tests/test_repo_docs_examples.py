@@ -584,6 +584,20 @@ def test_orders_and_lines_keep_their_grain_across_bindings(
         ("line_quantity", True, []),
     ]
     assert outputs(total) == [("order_total", True, [])]
+    # The table of "Inspect what you can add" in docs/models.md.
+    advice = [
+        (title, item["output"], item["rollup"], item["reason"])
+        for title, document in (
+            ("By nation", request),
+            ("By shipping method", modes),
+            ("Total", total),
+        )
+        for item in document["measures"]["rollups"]
+    ]
+    page = (REPO_ROOT / "docs/models.md").read_text(encoding="utf-8")
+    for title, *shown in advice:
+        assert f"| {title} | " + " | ".join(f"`{word}`" for word in shown) in page
+    assert len(advice) == 6
     statements = {}
     for name in ("m03", "by_ship_mode", "air_orders", "shares", "m09"):
         doc = emit("--module", "main.pietto", "--kind", "query", "--name", name)

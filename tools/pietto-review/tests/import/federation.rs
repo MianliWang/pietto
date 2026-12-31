@@ -230,6 +230,19 @@ fn both_join_kinds_match_sqlite_for_nulls_duplicates_extremes_and_projection_ord
 }
 
 #[test]
+fn a_byte_order_mark_is_no_part_of_the_report() {
+    let w = Workspace::new("federation-mark");
+    fixture(&w, REPORT_SQL);
+    let plain = w.ok(RUN);
+    fixture(&w, &format!("\u{feff}{REPORT_SQL}"));
+    let marked = w.ok(RUN);
+    assert_ne!(marked["plan_sha256"], plain["plan_sha256"]);
+    for part in ["columns", "rows"] {
+        assert_eq!(marked[part], plain[part]);
+    }
+}
+
+#[test]
 fn the_first_input_can_be_the_transferred_side() {
     let w = Workspace::new("federation-order");
     let previous = fixture(&w, REPORT_SQL);

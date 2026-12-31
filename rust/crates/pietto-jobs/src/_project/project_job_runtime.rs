@@ -42,9 +42,9 @@ use crate::_project::project_job_publication as p;
 use crate::_project::project_job_replay::{self as r, Delivery};
 use crate::_project::project_job_sink::open_sink;
 use crate::_project::project_job_store::{
-    _json, AttemptHandle, CONTROL_OPERATIONS, Publisher, cancel_job, charge, claim_publisher,
-    interrupt_attempt, job_record, limit_of, new_operation, object, open_attempt, record_attempt,
-    record_not_executed,
+    _json, _terminal, AttemptHandle, CONTROL_OPERATIONS, Publisher, cancel_job, charge,
+    claim_publisher, interrupt_attempt, interrupted, job_record, limit_of, new_operation, object,
+    open_attempt, record_attempt, record_not_executed,
 };
 use crate::_project::project_job_workspace::{
     CONTROL_RESERVE, JobError, JobResult, JobStoreError, Number, Workspace, identity_of,
@@ -2330,8 +2330,25 @@ impl Runtime {
                 record_not_executed(&publisher, &attempt, &new_operation()).map(drop)
             })),
             Some(owner) => steps.push(Box::new(move || {
-                let held = owner.borrow();
-                record_attempt(&publisher, &attempt, &*held, &new_operation()).map(drop)
+                let (held, operation) = (owner.borrow(), new_operation());
+                if held.closed() {
+                    return record_attempt(&publisher, &attempt, &*held, &operation).map(drop);
+                }
+                // The run has to end, but a cancel that has no answer still keeps the owner's
+                // connection. An attempt without an end blocks the job, so the run ends this one as a
+                // later epoch ends that of a dead process: with every remote layer UNKNOWN.
+                publisher.close()?;
+                let next = claim_publisher(&publisher.workspace, &publisher.job, &new_operation())?;
+                let ended = _terminal(
+                    &next,
+                    &attempt.identity,
+                    "INTERRUPTED",
+                    &interrupted(),
+                    &operation,
+                    None,
+                    Some(&*attempt._reason()),
+                );
+                next.close().and(ended.map(drop))
             })),
         }
         steps
@@ -2517,6 +2534,15 @@ impl Runtime {
         context: &mut Context,
     ) -> Result<(), Raised> {
         use crate::_project::project_job_delivery as d;
+        /// The refusals that no wait changes: the sink has no room, its retention has ended, or the
+        /// row's key holds another row.
+        const LAST: &[&str] = &[
+            "SINK_BUDGET",
+            "RETENTION_EXPIRED",
+            "SINK_RETENTION_EXPIRED",
+            "SINK_CONFLICT",
+            "SINK_PRESENT_CONFLICT",
+        ];
         let unit = Arc::clone(&context.unit);
         let workspace = Arc::clone(context.workspace.as_ref().expect("the worker's workspace"));
         let publisher = Arc::clone(context.publisher.as_ref().expect("the worker's publisher"));
@@ -2607,13 +2633,20 @@ impl Runtime {
             closing.close();
             Ok(())
         }));
+        // The seconds are over. The acceptance also ends by the wall clock, which goes on while the
+        // host sleeps or can be set forward: no later try could send a row then.
+        let over = |record: &_Record| {
+            let accepted = d::_accepted(&*accepted).map(drop);
+            monotonic() >= record.deadline
+                || accepted.is_err_and(|error| error.category() == Some("ACCEPTANCE_EXPIRED"))
+        };
         // Once the seconds are over, the rows that the sink took find their acceptance expired: the
         // wait for the row that it refused is the reason.
         let waited = |_: &JobError| {
             if let Some(refusal) = session.pending().and_then(|pending| pending.refusal()) {
                 let mut state = self._lock();
                 let record = state.at(handle);
-                if monotonic() >= record.deadline {
+                if over(record) {
                     Self::_explain(record, Some(&refusal), None);
                 }
             }
@@ -2632,8 +2665,13 @@ impl Runtime {
             // makes the step wait.
             while let Some(pending) = session.pending() {
                 let refusal = match pending.refusal() {
-                    // No wait gives a sink room: it keeps every row.
-                    Some(full) if full.category() == Some("SINK_BUDGET") => return Err(full.into()),
+                    // Nothing opens the handle again that an unknown commit retired.
+                    Some(last)
+                        if sink._retired()
+                            || last.category().is_some_and(|word| LAST.contains(&word)) =>
+                    {
+                        return Err(last.into());
+                    }
                     refusal => refusal,
                 };
                 {
@@ -2641,7 +2679,7 @@ impl Runtime {
                     let record = state.at(handle);
                     Self::_explain(record, refusal.as_ref(), None);
                     // The control lane can be a little late: no wait begins after the deadline.
-                    if monotonic() >= record.deadline {
+                    if over(record) {
                         return Err(Raised::Stop(_Stop {}));
                     }
                 }
@@ -2922,16 +2960,22 @@ fn stopped(_stop: Raised) -> JobError {
 /// A worker's stack, `pietto_cli_core::cli::COMMAND_STACK_BYTES`: loading a job compiles its query.
 pub const WORKER_STACK_BYTES: usize = 512 << 20;
 
-/// `threading.Thread(target=..., name=...).start()`: a thread that cannot start raises CPython's
+/// `threading.Thread(target=..., name=...).start()`: a thread that cannot start, or for whose
+/// stack a limit of the address space leaves no room, raises CPython's
 /// `RuntimeError("can't start new thread")`.
-fn _start(
+pub(crate) fn _start(
     name: String,
     _root: &str,
     target: impl FnOnce() + Send + 'static,
 ) -> JobResult<JoinHandle<()>> {
-    let builder = std::thread::Builder::new()
-        .name(name)
-        .stack_size(WORKER_STACK_BYTES);
+    let unstarted = || {
+        JobError::Raised(pietto_plan::_project::project_sql_plan::Raised::new(
+            "RuntimeError",
+            "can't start new thread",
+        ))
+    };
+    let stack = pyvalue::threading::stack_in_room(WORKER_STACK_BYTES).ok_or_else(unstarted)?;
+    let builder = std::thread::Builder::new().name(name).stack_size(stack);
     // Test seam (ruling Q2(b)): Python's runtime tests make `Thread.start` fail.
     #[cfg(test)]
     let started = match crate::_project::project_job_workspace::fault::at("spawn", _root, None) {
@@ -2942,12 +2986,7 @@ fn _start(
     };
     #[cfg(not(test))]
     let started = builder.spawn(target);
-    started.map_err(|_| {
-        JobError::Raised(pietto_plan::_project::project_sql_plan::Raised::new(
-            "RuntimeError",
-            "can't start new thread",
-        ))
-    })
+    started.map_err(|_| unstarted())
 }
 
 /// Test-only (L5 ruling Q2(b): Python's tests collect `threading.excepthook`): the root and

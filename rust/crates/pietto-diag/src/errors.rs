@@ -7,6 +7,7 @@
 //! own methods read. `isinstance(ctx, PiettoParser.XContext)` is a rule index
 //! test (every such class was a rule's own context class).
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -419,10 +420,31 @@ fn expected_display_name(token_type: i32) -> Option<&'static str> {
         p::IDENTIFIER => Some("a name"),
         p::NUMBER => Some("a number"),
         p::STRING => Some("a string"),
-        p::CONSTANT => Some("'constant'"),
-        p::MODEL => Some("'model'"),
         _ => None,
     }
+}
+
+/// A keyword in quotes. The vocabulary names a contextual one in capitals alone.
+fn keyword(token_type: i32) -> Option<Cow<'static, str>> {
+    let at = usize::try_from(token_type).ok()?;
+    // CONSTANT_NAME marks a name and is no word.
+    if token_type > p::CONSTANT_NAME {
+        let name = p::SYMBOLIC_NAMES.get(at)?;
+        return Some(format!("'{}'", name.to_lowercase()).into());
+    }
+    p::LITERAL_NAMES
+        .get(at)
+        .map(|literal| Cow::Borrowed(*literal))
+}
+
+/// Whether an `else` is expected as such: where a name may stand, each word is one.
+fn holds_else(expected: &TokenSet) -> bool {
+    expected.contains(&p::ELSE) && !expected.contains(&p::IDENTIFIER)
+}
+
+/// Whether `expected` holds the keyword `word`, which is in quotes.
+fn holds_keyword(expected: &TokenSet, word: &str) -> bool {
+    (expected.iter()).any(|item| keyword(*item).as_deref() == Some(word))
 }
 
 /// Characters echoed from source that a terminal could act on or hide.
@@ -483,8 +505,7 @@ const CHECK_CLAUSE_ORDER: &str = "a check body lists from, joins, let, where, gr
 having and ensure in that order.";
 const OVER_HINT: &str = "Write a window function as `rank() window(order by ...)` or `rank() window name`, not OVER (...).";
 const CASE_HINT: &str = "Write `a if condition else b` instead of CASE.";
-const WITH_HINT: &str = "Write a relation let `let x:` at the start of the body instead of \
-WITH (EXPLICIT_MODULES projects).";
+const WITH_HINT: &str = "Write a relation let `let x:` at the start of the body instead of WITH.";
 
 /// Habits from SQL and other languages, recognized from the offending token.
 fn word_hint(word: &str) -> Option<&'static str> {
@@ -507,7 +528,6 @@ fn retired_word(word: &str) -> Option<Option<&'static str>> {
         "true" => Some(Some("True")),
         "false" => Some(Some("False")),
         "between" => Some(Some("lower <= value <= upper")),
-        "cast" => Some(Some("Float(value)")),
         "nullable" => Some(Some("T | None")),
         "satisfying" => Some(Some("having")),
         "via" => Some(None),
@@ -516,6 +536,8 @@ fn retired_word(word: &str) -> Option<Option<&'static str>> {
 }
 
 const COMMENT_HINT: &str = "Comments start with `#`.";
+/// How a type says that it holds no None.
+pub const NOT_NULL_HINT: &str = "Write 'T' instead of 'T not null'; a bare type is never None.";
 const OFFSET_HINT: &str = "Pietto has no OFFSET: start after the last row of the page before, as \
 `where key > last` with `order by key` and `limit`, or number the rows in one query, \
 `n = row_number() window(order by key)`, and test `n` in another that reads it.";
@@ -543,10 +565,10 @@ fn extract_hint(part: &str) -> String {
 
 const SUBQUERY_HINT: &str = "A subquery is not written in parentheses: declare it as a relation let \
 `let x:` at the start of the body and read it with `in x`, `exists x` or \
-`scalar x.c` (EXPLICIT_MODULES projects).";
+`scalar x.c` (EXPLICIT_MODULES projects). A test that also reads the outer row is \
+`any(u.id == o.id for u in users)`, in a single file too.";
 const FROM_HINT: &str = "A FROM reads a named relation: declare a subquery as a relation let \
-`let x:` at the start of the body and write `from x` (EXPLICIT_MODULES \
-projects).";
+`let x:` at the start of the body and write `from x`.";
 /// A computed GROUP BY key, such as `group by date_trunc("month", d)`; a
 /// single file has only the two-query route, which projects accept too.
 const GROUP_BY_HINT: &str = "`group by` lists names: select the value under a name in one query, then \
@@ -576,10 +598,28 @@ fn is_callable_keyword(token_type: i32) -> bool {
 
 /// Words that an expression follows, so a '(' after them is not a call's;
 /// `exists` and `scalar` read a relation, as a subquery would.
-const EXPRESSION_WORDS: [&str; 12] = [
-    "else", "ensure", "exists", "if", "in", "is", "limit", "on", "return", "scalar", "when",
-    "where",
+pub(crate) const EXPRESSION_WORDS: [&str; 19] = [
+    "by", "derive", "distinct", "else", "ensure", "exists", "having", "if", "in", "is", "like",
+    "limit", "on", "qualify", "return", "scalar", "select", "when", "where",
 ];
+
+/// The rules of an expression, which the grammar keeps in two blocks, and those that read one to
+/// its end before they choose. A named window reads some between its parentheses.
+fn reads_values(rule: usize, expected: &TokenSet) -> bool {
+    matches!(
+        rule,
+        p::RULE_expression..=p::RULE_callSuffix
+            | p::RULE_qualifyExpression..=p::RULE_qualifyCallSuffix
+            | p::RULE_selectClause
+            | p::RULE_selectLine
+            | p::RULE_selectItem
+            | p::RULE_qualifyInlineWindowSpec
+            | p::RULE_constraintBody
+            | p::RULE_deriveBody
+            | p::RULE_checkDefinition
+            | p::RULE_modelItem
+    ) || rule == p::RULE_namedWindowDeclaration && expected.contains(&p::RPAREN)
+}
 
 /// Clause headers whose block needs ':' at the end of the header line (not
 /// QUALIFY: its condition never follows `qualify:` on that line).
@@ -730,8 +770,8 @@ fn out_of_order(clause: &str) -> String {
 }
 
 /// `_expected_display`: name an expected-token set briefly, categories first,
-/// then tokens.
-fn expected_display(expected: &TokenSet) -> String {
+/// then tokens; `found` is the text in their place.
+fn expected_display(expected: &TokenSet, found: &str) -> String {
     // TRUE and FALSE have no single literal in the generated vocabulary.
     if expected.len() == 6
         && [p::NONE, p::TRUE, p::FALSE, p::MINUS, p::NUMBER, p::STRING]
@@ -766,6 +806,10 @@ fn expected_display(expected: &TokenSet) -> String {
         parts.push("a declaration".to_owned());
         rest.retain(|item| !sets.declaration.contains(item));
     }
+    // Only `migrate`'s reader of old source, which refuses `None`, reads its retired spelling.
+    if rest.contains(&p::NONE) && found != "None" {
+        rest.remove(&p::NULL);
+    }
     let mut ordered: Vec<i32> = rest.into_iter().collect();
     // A module item kind list names `def` before `relationship`.
     ordered.sort_by_key(|item| {
@@ -777,13 +821,10 @@ fn expected_display(expected: &TokenSet) -> String {
         (is_layout(*item), major, minor)
     });
     for token_type in ordered {
-        let mut display = expected_display_name(token_type);
-        if display.is_none() && 0 < token_type && (token_type as usize) < p::LITERAL_NAMES.len() {
-            display = Some(p::LITERAL_NAMES[token_type as usize]);
-        }
-        parts.push(match display {
-            Some(text) if !text.is_empty() => text.to_owned(),
-            _ => (*py_get(&p::SYMBOLIC_NAMES, i64::from(token_type))).to_owned(),
+        let display = expected_display_name(token_type).map(Cow::Borrowed);
+        parts.push(match display.or_else(|| keyword(token_type)) {
+            Some(text) => text.into_owned(),
+            None => (*py_get(&p::SYMBOLIC_NAMES, i64::from(token_type))).to_owned(),
         });
     }
     match parts.split_last() {
@@ -973,8 +1014,14 @@ impl<'a> SyntaxErrorReporter<'a> {
         self.begin_error_condition();
         let token = recognizer.current_token();
         let mut expected = recognizer.expected_tokens();
-        if expected.iter().any(|item| is_layout(*item)) {
-            // A missing line or block end is an unexpected token to an author.
+        // A missing line or block end is an unexpected token to an author, and so is a word in the
+        // place of an `else`, or the missing keyword in capitals.
+        let text = token.text_or_empty();
+        let word = lower(text);
+        if expected.iter().any(|item| is_layout(*item))
+            || matches!(token.token_type, p::IDENTIFIER | p::FOR) && holds_else(&expected)
+            || word != text && holds_keyword(&expected, &format!("'{word}'"))
+        {
             self.record(recognizer, &token, Some(&expected));
             return;
         }
@@ -984,7 +1031,7 @@ impl<'a> SyntaxErrorReporter<'a> {
         let asof = self.asof_hint(&token);
         let mut message = format!(
             "Missing {} before {}.",
-            expected_display(&expected),
+            expected_display(&expected, token.text_or_empty()),
             token_display(&token)
         );
         let way = self.python_way(&token, &expected, false);
@@ -1027,6 +1074,23 @@ impl<'a> SyntaxErrorReporter<'a> {
         usize::try_from(index)
             .ok()
             .and_then(|index| self.tokens.get(index))
+    }
+
+    /// Whether an `if` without its `else` stands before `index` in its parentheses, and no `for`.
+    fn test_in_front(&self, index: i64) -> bool {
+        let (mut depth, mut test) = (0u64, false);
+        for at in (self.line_start(index)..index).rev() {
+            match self.token(at).map(|token| token.token_type) {
+                Some(p::RPAREN) => depth += 1,
+                Some(p::LPAREN) if depth == 0 => return test,
+                Some(p::LPAREN) => depth -= 1,
+                Some(p::FOR) if depth == 0 => return false,
+                Some(p::ELSE) if depth == 0 && !test => return false,
+                Some(p::IF) if depth == 0 => test = true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// `_line_start`: the index of the first token of the logical line
@@ -1121,7 +1185,7 @@ impl<'a> SyntaxErrorReporter<'a> {
         if first.is_none_or(|first| first.token_type != p::ASOF) || start == index {
             return None;
         }
-        if token.token_type == p::JOIN && index == start + 1 {
+        if is_word(token, "join") && index == start + 1 {
             return Some(ASOF_KIND_HINT.to_owned());
         }
         if !self.asof_join_line(start) {
@@ -1131,7 +1195,10 @@ impl<'a> SyntaxErrorReporter<'a> {
         }
         let kind = self.token(start + 1);
         let target = self.token(start + 3);
-        if let (p::AS, Some(kind), Some(target)) = (token.token_type, kind, target) {
+        if is_word(token, "as")
+            && index == start + 4
+            && let (Some(kind), Some(target)) = (kind, target)
+        {
             let name = match self.token(index + 1) {
                 Some(alias) if !alias.text_or_empty().is_empty() => alias.text_shown(),
                 _ => "p",
@@ -1162,8 +1229,8 @@ impl<'a> SyntaxErrorReporter<'a> {
         let (asof, following) = (self.token(index - 1), self.token(index + 1));
         asof.is_some_and(|asof| asof.token_type == p::ASOF)
             && self.line_start(index) == index - 1
-            && (token.token_type == p::JOIN
-                || following.is_some_and(|following| following.token_type == p::JOIN))
+            && (is_word(token, "join")
+                || following.is_some_and(|following| is_word(following, "join")))
     }
 
     /// `_asof_join_line`: whether the logical line at `start` begins
@@ -1186,8 +1253,8 @@ impl<'a> SyntaxErrorReporter<'a> {
         let asof = asof.filter(|asof| asof.token_type == p::ASOF)?;
         (recognizer.rule_index() == p::RULE_joinKind
             && before.is_none_or(|before| is_layout(before.token_type))
-            && token.token_type != p::JOIN
-            && following.is_none_or(|following| following.token_type != p::JOIN))
+            && !is_word(token, "join")
+            && !following.is_some_and(|following| is_word(following, "join")))
         .then_some(asof)
     }
 
@@ -1342,7 +1409,7 @@ impl<'a> SyntaxErrorReporter<'a> {
         if rule == p::RULE_fromClause
             && head.token_type == p::FROM
             && index == start + 2
-            && token.token_type == p::AS
+            && is_word(token, "as")
         {
             let input = name(start + 1)?;
             let alias = name(index + 1)?;
@@ -1352,17 +1419,25 @@ impl<'a> SyntaxErrorReporter<'a> {
             ));
         }
         if rule != p::RULE_joinClause
-            || !matches!(head.token_type, p::INNER | p::LEFT | p::RIGHT | p::FULL)
+            || !matches!(
+                head.token_type,
+                p::INNER | p::LEFT | p::RIGHT | p::FULL | p::CROSS
+            )
             || self.token(start + 1)?.token_type != p::JOIN
         {
             return None;
         }
+        let input = name(start + 2)?;
         let at = self.token(start + 3)?;
-        let alias = if index == start + 5 && at.token_type == p::AS && token.token_type == p::ON {
+        // The parser stops at an `AS` in capitals, but at the `on` behind an `as`.
+        let alias = if is_word(at, "as")
+            && (index == start + 3 || index == start + 5 && is_word(token, "on"))
+        {
             name(start + 4)?
         } else if index == start + 3
-            && at.token_type != p::AS
-            && self.token(index + 1)?.token_type == p::ON
+            // SQL's `lateral` and `only` stand before a relation.
+            && !matches!(lower(input).as_str(), "lateral" | "only")
+            && is_word(self.token(index + 1)?, "on")
             && first_sets()
                 .expression
                 .contains(&self.token(index + 2)?.token_type)
@@ -1371,12 +1446,13 @@ impl<'a> SyntaxErrorReporter<'a> {
         } else {
             return None;
         };
-        let input = name(start + 2)?;
         let kind = head.text_shown();
-        Some((
-            at,
-            advice(alias, input, format!("{kind} join {alias} on ...")),
-        ))
+        let on = if head.token_type == p::CROSS {
+            ""
+        } else {
+            " on ..."
+        };
+        Some((at, advice(alias, input, format!("{kind} join {alias}{on}"))))
     }
 
     /// `_record`.
@@ -1420,6 +1496,10 @@ impl<'a> SyntaxErrorReporter<'a> {
         let body_line = line_start && RELATION_BODY_CONTEXTS.contains(&recognizer.rule_index());
         let mut located = token;
         let mut way = self.python_way(token, &expected_types, body_line);
+        if matches!(rule, p::RULE_changeAssignment | p::RULE_changePredicate) {
+            // A change takes no text with a backslash.
+            way = way.filter(|way| !way.text.contains('\\'));
+        }
         let hint = |way: Option<&SyntaxWay>, expected: &TokenSet| {
             way.map(|way| sentence(&way.text))
                 .or_else(|| self.hint(recognizer, token, previous, expected, line_start))
@@ -1433,6 +1513,13 @@ impl<'a> SyntaxErrorReporter<'a> {
                 message += &sentence(&way.text);
             }
             message
+        } else if expected_types.contains(&p::INDENT)
+            && expected_types
+                .iter()
+                .all(|item| matches!(*item, p::INDENT | p::NEWLINE))
+        {
+            way = None;
+            "Expected an indented block after ':'.".to_owned()
         } else if let (true, Some(clause)) = (body_line, clause) {
             way = None;
             out_of_order(clause)
@@ -1451,13 +1538,6 @@ impl<'a> SyntaxErrorReporter<'a> {
                 message += ASOF_LINE_HINT;
             }
             message
-        } else if expected_types.contains(&p::INDENT)
-            && expected_types
-                .iter()
-                .all(|item| matches!(*item, p::INDENT | p::NEWLINE))
-        {
-            way = None;
-            "Expected an indented block after ':'.".to_owned()
         } else if expected_types.contains(&p::SELECT)
             && !expected_types.contains(&p::ENSURE)
             && matches!(token.token_type, p::DEDENT | p::EOF)
@@ -1470,7 +1550,10 @@ impl<'a> SyntaxErrorReporter<'a> {
             }
             let mut message = format!("Unexpected {}", token_display(token));
             if !expected_types.is_empty() {
-                message += &format!("; expected {}", expected_display(&expected_types));
+                message += &format!(
+                    "; expected {}",
+                    expected_display(&expected_types, token.text_or_empty())
+                );
             }
             message += ".";
             if let Some(hint) = hint(way.as_ref(), &expected_types) {
@@ -1482,6 +1565,20 @@ impl<'a> SyntaxErrorReporter<'a> {
         self.append(located, message, way);
     }
 
+    /// Whether the value `x if test` ends at `token`, which stands at `at`, and no `else` follows
+    /// on the next line or behind the parenthesis.
+    fn wants_else(&self, token: &Token, at: usize, expected: &TokenSet) -> bool {
+        let ends = is_layout(token.token_type)
+            || matches!(
+                token.token_type,
+                p::COMMA | p::RPAREN | p::AS | p::ASC | p::DESC
+            );
+        let mut rest = self.tokens.iter().skip(at + 1);
+        ends && holds_else(expected)
+            && (rest.find(|item| !is_layout(item.token_type)))
+                .is_none_or(|item| lower(item.text_or_empty()) != "else")
+    }
+
     /// The way of a word of Python that stands at `token`.
     fn python_way(
         &self,
@@ -1491,21 +1588,18 @@ impl<'a> SyntaxErrorReporter<'a> {
     ) -> Option<SyntaxWay> {
         let index = index_of(token);
         let at = usize::try_from(index).ok()?;
-        let source = python_words::relation_at(self.tokens, at).map(|name| {
-            let keys = self
-                .source_keys
-                .get_or_init(|| python_words::source_keys(self.tokens));
-            (name, keys)
-        });
+        let known = (self.source_keys).get_or_init(|| python_words::source_keys(self.tokens));
+        let (source, shape) = python_words::rows_at(self.tokens, at, known);
         python_words::syntax_way(python_words::Place {
             tokens: self.tokens,
             at,
             start: usize::try_from(self.line_start(index)).ok()?,
-            // Where a name may stand, each word is one.
-            wants_else: expected.contains(&p::ELSE) && !expected.contains(&p::IDENTIFIER),
+            wants_else: self.wants_else(token, at, expected),
             in_relation,
             in_function: expected.contains(&p::RETURN) && !expected.contains(&p::IDENTIFIER),
             source,
+            shape,
+            known: Some(known),
         })
     }
 
@@ -1598,9 +1692,26 @@ impl<'a> SyntaxErrorReporter<'a> {
                 return Some(GROUP_BY_HINT.to_owned());
             }
         }
-        if ty == p::ASSIGN && (expected.contains(&p::NEWLINE) || expected.contains(&p::EQ)) {
+        // A `=` behind a value compares, also in a call, in parentheses and in the test of a
+        // conditional.
+        let compares = || {
+            reads_values(rule, expected)
+                && (expected.is_empty() || expected.contains(&p::RPAREN) || holds_else(expected))
+                // The clause word of `select = 1` is no value.
+                && !previous_is(p::SELECT)
+                && previous.is_some_and(|item| {
+                    let value = [p::RPAREN, p::NUMBER, p::STRING, p::NONE, p::TRUE, p::FALSE];
+                    value.contains(&item.token_type) || sets.name.contains(&item.token_type)
+                })
+        };
+        if ty == p::ASSIGN
+            && (expected.contains(&p::NEWLINE) || expected.contains(&p::EQ) || compares())
+        {
             if rule == p::RULE_changePredicate {
                 return Some("Use `==` to compare a column with a value.".to_owned());
+            }
+            if let Some(sign) = following.filter(|t| matches!(t.token_type, p::LT | p::GT)) {
+                return Some(format!("Write `{}=`.", sign.text_or_empty()));
             }
             return Some(
                 "Compare with `==`; `=` only names a select output, a let binding or a type \
@@ -1608,9 +1719,21 @@ impl<'a> SyntaxErrorReporter<'a> {
                     .to_owned(),
             );
         }
-        if ty == p::NEWLINE && sets.operand.is_subset(expected) {
+        if ty == p::NEWLINE && (sets.operand.is_subset(expected) || holds_else(expected)) {
             return Some(
                 "A line break ends the clause unless it is inside parentheses.".to_owned(),
+            );
+        }
+        // A generator with its test in front, or with SQL's `where`.
+        if ty == p::FOR && (holds_else(expected) || self.test_in_front(index))
+            || lower(text) == "where"
+                && reads_values(rule, expected)
+                && *py_get(self.parenthesized(), index)
+        {
+            return Some(
+                "The test of a generator is an `if` behind its source, as in \
+                 `sum(o.m for o in group if o.b)`."
+                    .to_owned(),
             );
         }
         if ty == p::RPAREN
@@ -1631,7 +1754,7 @@ impl<'a> SyntaxErrorReporter<'a> {
                     .to_owned(),
             );
         }
-        if ty == p::AS
+        if lower(text) == "as"
             && matches!(
                 rule,
                 p::RULE_selectClause | p::RULE_selectLine | p::RULE_selectItem
@@ -1639,7 +1762,7 @@ impl<'a> SyntaxErrorReporter<'a> {
         {
             return Some("Name a select output with `name = expression`.".to_owned());
         }
-        if ty == p::JOIN {
+        if ty == p::JOIN || line_start && lower(text) == "join" {
             return Some(
                 "A JOIN starts with its kind: `inner`, `left`, `cross`, `right` or `full`."
                     .to_owned(),
@@ -1683,19 +1806,25 @@ impl<'a> SyntaxErrorReporter<'a> {
         if ty == p::GT && previous_is(p::LT) {
             return Some("Write `!=` for not-equal.".to_owned());
         }
-        if ty == p::COLON && following.is_some_and(|item| item.token_type == p::COLON) {
+        if ty == p::COLON && following.is_some_and(|item| item.token_type == p::COLON)
+            || lower(text) == "cast"
+        {
             return Some(format!("{}.", python_words::CAST));
         }
-        if ty == p::FROM
+        if lower(text) == "from"
             && self
                 .token(index - 3)
-                .is_some_and(|item| lower(item.text_or_empty()) == "extract")
+                .is_some_and(|item| is_word(item, "extract"))
         {
             let part = previous.map_or_else(String::new, |item| lower(item.text_or_empty()));
             return Some(extract_hint(&part));
         }
         if text == "["
             && previous.is_some_and(|item| matches!(item.token_type, p::IDENTIFIER | p::RPAREN))
+            || lower(text) == "from"
+                && self
+                    .token(index - 3)
+                    .is_some_and(|item| is_word(item, "substring"))
         {
             return Some(
                 "A part of a Text is `substr(x, start, count)`, whose first character is at 1."
@@ -1719,7 +1848,10 @@ impl<'a> SyntaxErrorReporter<'a> {
             );
         }
         let before = self.token(index - 2);
-        if previous_is(p::DISTINCT) && before.is_some_and(|item| item.token_type == p::LPAREN) {
+        if previous.is_some_and(|item| is_word(item, "distinct"))
+            && before.is_some_and(|item| item.token_type == p::LPAREN)
+            && (self.token(index - 3)).is_some_and(|callee| is_word(callee, "count"))
+        {
             return Some(
                 "Write `count_distinct(x)` for COUNT(DISTINCT x), or `count_distinct(x, y)` for \
                  several columns."
@@ -1763,7 +1895,7 @@ impl<'a> SyntaxErrorReporter<'a> {
         if previous_is(p::LPAREN) && before.is_some_and(|item| item.token_type == p::VALUES) {
             return Some(
                 "A VALUES body has a typed header, `values(id: Int, label: Text | None):`, and \
-                 one row per line below it (EXPLICIT_MODULES projects)."
+                 one row per line below it."
                     .to_owned(),
             );
         }
@@ -1799,6 +1931,18 @@ impl<'a> SyntaxErrorReporter<'a> {
         if previous.is_some_and(|item| lower(item.text_or_empty()) == "case") {
             return Some(CASE_HINT.to_owned());
         }
+        // SQL says behind the type of a field or a column whether it holds NULL. The parser reads
+        // the `not` of the lowercase `not null` itself.
+        let null = |item: &Token| lower(item.text_or_empty()) == "null";
+        let typed = matches!(rule, p::RULE_fieldDefinition | p::RULE_changeColumn)
+            && expected.contains(&p::NEWLINE);
+        let not = ty == p::IDENTIFIER && lower(text) == "not" && following.is_some_and(null);
+        if rule == p::RULE_nullabilityModifier && previous_is(p::NOT) || typed && not {
+            return Some(NOT_NULL_HINT.to_owned());
+        }
+        if typed && null(token) {
+            return Some("Write `T | None`.".to_owned());
+        }
         if ty == p::IDENTIFIER {
             let lowered = lower(text);
             // `collect` is a word only in a Collect item (D71.01), so `Collect`
@@ -1806,6 +1950,10 @@ impl<'a> SyntaxErrorReporter<'a> {
             if lowered != text && lowered != "collect" && {
                 let literal = format!("'{lowered}'");
                 p::LITERAL_NAMES.contains(&literal.as_str())
+                    || holds_keyword(expected, &literal)
+                    // An import or export line without parentheses has no expected words.
+                    || MODULE_ITEM_CONTEXTS.contains(&rule)
+                        && matches!(lowered.as_str(), "constant" | "model")
             } {
                 if let Some(modern) = retired_word(&lowered) {
                     return modern.map(|modern| format!("Write `{modern}`."));
@@ -1820,6 +1968,12 @@ impl<'a> SyntaxErrorReporter<'a> {
             if let Some(hint) = word_hint(&lowered) {
                 return Some(hint.to_owned());
             }
+        }
+        if previous.is_some_and(|item| {
+            item.token_type == p::IDENTIFIER && lower(item.text_or_empty()) == "not"
+        }) {
+            // `NOT b` reads as the name NOT, and a word after it.
+            return Some("Keywords are lowercase: write `not`.".to_owned());
         }
         // D71.01: a select line that goes wrong right after the word `collect`
         // points to the Collect item, unless a hint above explains the token.
@@ -1888,6 +2042,11 @@ pub fn sentence(way: &str) -> String {
         first.map_or_else(String::new, String::from),
         letters.as_str()
     )
+}
+
+/// Whether `token` is `word` in any letter case, as SQL writes its keywords.
+fn is_word(token: &Token, word: &str) -> bool {
+    lower(token.text_or_empty()) == word
 }
 
 /// `str.lower()`.

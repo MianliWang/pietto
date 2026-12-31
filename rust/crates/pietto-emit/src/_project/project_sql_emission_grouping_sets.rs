@@ -18,7 +18,8 @@ use super::project_sql_emission_aggregation::{
     AggregateStage, AggregateValueColumn, COUNTING_FUNCTIONS, StageKey, function_name, ranks,
 };
 use super::project_sql_emission_ast::{Producer, RowBody, RowColumn, Unit};
-use super::project_sql_emission_joins::JoinOutput;
+use super::project_sql_emission_joins::{JoinOutput, value_id};
+use super::project_sql_emission_rendering::{captures, merged_inputs, reads_only};
 use super::project_sql_emission_rows::{PlanRef, RowValue};
 use super::project_sql_emission_unread::scanned;
 use crate::py::ResultColumnOrResultGroupColumn::ResultColumn;
@@ -201,48 +202,203 @@ fn origin(mut producer: Producer, mut terminal: PlanRef) -> Option<PlanRef> {
         let Producer::Unit(unit) = &producer else {
             return Some(terminal);
         };
-        let below = match unit {
-            Unit::Row(body) => {
-                let column =
-                    (body.columns.iter()).find(|column| column.column().terminal == terminal)?;
-                let read = match column {
-                    RowColumn::Carry(column) => &column.read.terminal,
-                    RowColumn::AggregateProjection(column) => &column.read.terminal,
-                    RowColumn::WindowProjection(column) => &column.read.terminal,
-                    RowColumn::Value(column) => match &column.value {
-                        RowValue::SQLStageReference(read) => &read.column.terminal,
-                        _ => return None,
-                    },
-                    _ => return Some(terminal),
-                };
-                (scanned(&body.scan), read.clone())
-            }
-            Unit::Result(body) => {
-                let read = body.columns.iter().find_map(|column| match column {
-                    ResultColumn(own) if own.column.terminal == terminal => Some(&own.read),
-                    _ => None,
-                })?;
-                let below = Unit::Row(body.scan.body.clone());
-                (Producer::Unit(below), read.terminal.clone())
-            }
-            Unit::Join(join) => {
-                let column = join.columns.iter().find_map(|column| match column {
-                    JoinOutput::Column(column) if column.column.terminal == terminal => {
-                        Some(column)
-                    }
-                    _ => None,
-                })?;
-                let mut sides = [&join.inputs.0, &join.inputs.1].into_iter();
-                let side = sides.find(|side| {
-                    let scope = column.scope.as_ref();
-                    scope.is_some_and(|scope| Arc::ptr_eq(scope, &side.symbol))
-                })?;
-                (side.producer.clone(), column.read.terminal.clone())
-            }
-            Unit::Set(_) | Unit::Values(_) => return Some(terminal),
+        (producer, terminal) = match given(unit, &terminal)? {
+            Given::Column(producer, terminal) => (producer, terminal),
+            Given::Value(_) => return None,
+            Given::Own => return Some(terminal),
         };
-        (producer, terminal) = below;
     }
+}
+
+/// Whether the column `terminal` that a body reads is one of a table, through relations that MySQL merges.
+pub(super) fn is_of_table(body: &RowBody, terminal: &PlanRef) -> bool {
+    let (mut producer, mut terminal) = (scanned(&body.scan), terminal.clone());
+    loop {
+        let unit = match &producer {
+            Producer::Source(_) => return true,
+            Producer::Unit(unit) if merged_inputs(unit).is_some() => unit,
+            _ => return false,
+        };
+        let Some(Given::Column(input, read)) = given(unit, &terminal) else {
+            return false;
+        };
+        (producer, terminal) = (input, read);
+    }
+}
+
+/// What a column of a unit is.
+enum Given<'a> {
+    /// A column of a relation that the unit reads.
+    Column(Producer, PlanRef),
+    /// A value of the row that it reads.
+    Value(&'a RowValue),
+    /// One of the unit itself, such as a group key.
+    Own,
+}
+
+fn given<'a>(unit: &'a Unit, terminal: &PlanRef) -> Option<Given<'a>> {
+    match unit {
+        Unit::Row(body) => {
+            let column =
+                (body.columns.iter()).find(|column| column.column().terminal == *terminal)?;
+            let read = match column {
+                RowColumn::Carry(column) => &column.read.terminal,
+                RowColumn::AggregateProjection(column) => &column.read.terminal,
+                RowColumn::WindowProjection(column) => &column.read.terminal,
+                RowColumn::Value(column) => match &column.value {
+                    RowValue::SQLStageReference(read) => &read.column.terminal,
+                    value => return Some(Given::Value(value)),
+                },
+                _ => return Some(Given::Own),
+            };
+            Some(Given::Column(scanned(&body.scan), read.clone()))
+        }
+        Unit::Result(body) => {
+            let read = body.columns.iter().find_map(|column| match column {
+                ResultColumn(own) if own.column.terminal == *terminal => Some(&own.read),
+                _ => None,
+            })?;
+            let below = Unit::Row(body.scan.body.clone());
+            Some(Given::Column(Producer::Unit(below), read.terminal.clone()))
+        }
+        Unit::Join(join) => {
+            let column = join.columns.iter().find_map(|column| match column {
+                JoinOutput::Column(column) if column.column.terminal == *terminal => Some(column),
+                _ => None,
+            })?;
+            let mut sides = [&join.inputs.0, &join.inputs.1].into_iter();
+            let side = sides.find(|side| {
+                let scope = column.scope.as_ref();
+                scope.is_some_and(|scope| Arc::ptr_eq(scope, &side.symbol))
+            })?;
+            Some(Given::Column(
+                side.producer.clone(),
+                column.read.terminal.clone(),
+            ))
+        }
+        Unit::Set(_) | Unit::Values(_) => Some(Given::Own),
+    }
+}
+
+/// The null tests, by the address of what they test, that MySQL must not know in the keys of the
+/// grouping sets of `unit`. For a column that is NOT NULL it takes `x IS NULL` for a constant. Beside a JOIN
+/// or a subquery, also one in a view, a key of constants alone that a GROUPING reads then ends the
+/// server where no output shows it, and MySQL drops a test of it by a column of another table. It tests
+/// `x <=> NULL` for each row, and knows `x IS NOT NULL` without harm.
+// server fault: rollup-by-a-null-test-without-its-column, tested-key-known-under-rollup
+pub(super) fn known_null_tests(ast: &Ast, unit: &Unit) -> Vec<usize> {
+    let Unit::Row(body) = unit else {
+        return Vec::new();
+    };
+    let Some(stage) = body
+        .aggregation
+        .as_ref()
+        .filter(|stage| !stage.sets.is_empty())
+    else {
+        return Vec::new();
+    };
+    let selects = stage.selects();
+    let any = |is: &dyn Fn(&RowColumn) -> bool| body.columns.iter().any(is);
+    let mut found = Vec::new();
+    for (at, key) in stage.keys.iter().enumerate() {
+        let StageKey::Key(key) = key else { continue };
+        let flagged = any(
+            &|column| matches!(column, RowColumn::AggregateValue(value) if value.flags.contains(&at)),
+        );
+        // A rollup with more sets than the stage has tells them apart by a GROUPING of all its keys.
+        let mut rollups = selects.iter().filter(|select| select.rolls_up());
+        let asked = rollups
+            .any(|select| select.keys.contains(&at) && (flagged || select.numbers().is_some()));
+        let (input, mut tests) = (scanned(&body.scan), Vec::new());
+        if asked && column_tests(ast, &input, &key.read.terminal, &mut tests) {
+            found.extend(tests);
+        }
+    }
+    found
+}
+
+/// Whether a column of a relation that MySQL merges is a constant but for null tests. Takes in those
+/// that MySQL reads as `x IS NULL`. It parses each relation by itself, and moves no NOT of a reader into
+/// the column.
+fn column_tests(
+    ast: &Ast,
+    producer: &Producer,
+    terminal: &PlanRef,
+    found: &mut Vec<usize>,
+) -> bool {
+    let Producer::Unit(unit) = producer else {
+        return false;
+    };
+    if merged_inputs(unit).is_none() {
+        return false;
+    }
+    match given(unit, terminal) {
+        Some(Given::Column(producer, terminal)) => column_tests(ast, &producer, &terminal, found),
+        Some(Given::Value(value)) => value_tests(ast, unit, value, false, found),
+        _ => false,
+    }
+}
+
+/// `column_tests` of a value of the rows that `unit` reads. `negated`: whether MySQL moves a NOT into it.
+fn value_tests(
+    ast: &Ast,
+    unit: &Unit,
+    value: &RowValue,
+    negated: bool,
+    found: &mut Vec<usize>,
+) -> bool {
+    match value {
+        RowValue::SQLStageReference(read) => match unit {
+            Unit::Row(body) => {
+                let input = scanned(&body.scan);
+                column_tests(ast, &input, &read.column.terminal, found)
+            }
+            _ => false,
+        },
+        RowValue::SQLOperation(test) if test.kind == "null_test" => {
+            // MySQL knows what null tests give, and so a null test of it.
+            each_tests(ast, unit, &test.operands, false, found);
+            if negated == test.original.negated(ast) {
+                found.extend(test.operands.iter().map(value_id));
+            }
+            true
+        }
+        RowValue::SQLOperation(operation) => {
+            // MySQL moves a NOT into an AND or an OR, and into nothing else.
+            let negated = match operation.kind.as_str() {
+                "not" => !negated,
+                "logical" => negated,
+                _ => false,
+            };
+            each_tests(ast, unit, &operation.operands, negated, found)
+        }
+        RowValue::SQLNull(_)
+        | RowValue::SQLAnchor(_)
+        | RowValue::SQLUnary(_)
+        | RowValue::SQLParameterRead(_) => true,
+        // It knows an `any` or an `in` that reads the row in the value that it looks for at most.
+        RowValue::SQLBlockRead(read) => {
+            each_tests(ast, unit, &read.operands, false, found)
+                && !captures(&read.target.producer)
+                && reads_only(&read.target.symbol, read.predicate.iter())
+        }
+        RowValue::SQLCapturedReference(_) | RowValue::SQLListOperation(_) => false,
+    }
+}
+
+/// `value_tests` of each of these, whatever the ones before it are.
+fn each_tests(
+    ast: &Ast,
+    unit: &Unit,
+    values: &[RowValue],
+    negated: bool,
+    found: &mut Vec<usize>,
+) -> bool {
+    let mut all = true;
+    for value in values {
+        all &= value_tests(ast, unit, value, negated, found);
+    }
+    all
 }
 
 #[cfg(test)]

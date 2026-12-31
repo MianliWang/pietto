@@ -462,7 +462,7 @@ pub(super) fn with_imported_constants(
         return script;
     }
     node.constants.extend(&imported.declared);
-    super::check::retain_items(ast, &mut node, |kind| !constant(kind));
+    super::check::retain_items(ast, &mut node, |kind, _| !constant(kind));
     ast.push(node)
 }
 

@@ -2722,7 +2722,8 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
         " contract_fields_mismatch (main.pietto:9:1)\n"
         "  related: main.pietto:6:5\n"
         '  hint: map every field of the source\'s shape once in "fields", in shape'
-        " order; related lists the fields left out or out of order\n",
+        " order; related lists each field that is not at its place there, beginning"
+        " with the first one left out or out of order\n",
     )
     arguments = argv(tmp_path / "reasons", "postgres", kind="query")
     arguments[8] = "plain"
@@ -2760,6 +2761,15 @@ def test_blockers_name_their_own_reason_place_and_remedy(tmp_path: Path) -> None
         ("contract_field_missing", 9),
         ("contract_fields_mismatch", 9),
     ]
+    # The fields after a missing one are not at their place either. Where two
+    # are exchanged, only these two are not.
+    for kept, places in (((0, 2, 3, 4), (3, 4, 5, 6)), ((0, 2, 1, 3, 4), (3, 4))):
+        moved = _reasons_contract()
+        fields = moved["sources"][0]["fields"]
+        moved["sources"][0]["fields"] = [fields[ordinal] for ordinal in kept]
+        code, err = _reasons(tmp_path, "plain", moved)
+        related = ", ".join(f"main.pietto:{line}:5" for line in places)
+        assert (code, f"  related: {related}\n  hint: map every" in err) == (1, True)
 
 
 def test_a_plain_decimal_field_names_the_decimal_type_to_declare(

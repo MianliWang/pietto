@@ -31,6 +31,7 @@ use crate::sql::relations::{
     _exists_reads, _qualify_outer_stage, _relation_dependencies, _validate_exists_targets,
     Relations, Sources, casefold, generated, group_key_fields, is_key, one_zero,
     relation_expressions, render_group_key, render_order_item, select_keyword, set_reads,
+    source_order,
 };
 use crate::sql::render::{self, FILE_ONE_ZERO, SqlError, SqlResultOf, from_py_error};
 use crate::sql::sets::render_sqlite_set;
@@ -39,14 +40,15 @@ use crate::sql::sqlite_calendar::{
     joins, leaves_range, spelled_literal,
 };
 use crate::sql::sqlite_ctes::{
-    Ctes, Way, early, null_keys, order_value, read_outputs, same_key, way,
+    Ctes, Place, Way, early, fields_read, last_input, null_keys, order_value, read_outputs,
+    same_key, way,
 };
-use crate::sql::sqlite_order::{JoinOrder, Lookup, Unique, fixed, is_column};
+use crate::sql::sqlite_order::{JoinOrder, Lookup, Unique, fixed, is_column, sides};
 use crate::sql::sqlite_parser::{MAX_PARSER_DEPTH, MAX_TABLE_READS, parser_depth, table_reads};
 use crate::sql::sqlite_range::{self as range, Bounds};
 use crate::sql::sqlite_render::{
-    HIDDEN, early_range, glob_pattern, moves_null, padding, quote_identifier, render_literal,
-    sqlite_error,
+    HIDDEN, check_derived_name, early_range, glob_pattern, moves_null, padding, quote_identifier,
+    render_literal, sqlite_error,
 };
 use crate::sql::sqlite_stages::{Alone, holds_window, staged, with_group_tests};
 use crate::sql::sqlite_times::{is_time_call, time_call, time_calls};
@@ -112,7 +114,7 @@ fn typed_or_null(expression: &ExpressionIR, expected: &str) -> bool {
 
 /// The type among the operands of a test as which it reads another: `Date` or `Timestamp`, where a
 /// Text literal spells such a value, or `Float`, where an Int is the nearest one.
-fn read_as<'e>(operands: impl IntoIterator<Item = &'e ExpressionIR>) -> Option<&'e str> {
+pub(crate) fn read_as<'e>(operands: impl IntoIterator<Item = &'e ExpressionIR>) -> Option<&'e str> {
     (operands.into_iter())
         .map(|operand| operand.value_type().canonical_name.as_str())
         .find(|tag| matches!(*tag, "Date" | "Timestamp" | "Float"))
@@ -130,8 +132,19 @@ fn text_literal(expression: &ExpressionIR) -> Option<&str> {
 
 /// Whether a test beside the `tag` of [`read_as`] reads `operand`, an Int, as a Float. SQLite's own
 /// comparison of the two is exact, which no other target's is.
-fn floated(operand: &ExpressionIR, tag: Option<&str>) -> bool {
+pub(crate) fn floated(operand: &ExpressionIR, tag: Option<&str>) -> bool {
     tag == Some("Float") && operand.value_type().canonical_name == "Int"
+}
+
+/// Whether `node` compares its operands, and so reads them by the tag of [`read_as`].
+pub(crate) fn is_test(node: &ExpressionIR) -> bool {
+    match node {
+        ExpressionIR::ComparisonIR(_)
+        | ExpressionIR::BetweenIR(_)
+        | ExpressionIR::MembershipIR(_) => true,
+        ExpressionIR::CallIR(call) => matches!(&*call.callee, "nullif" | "same_value"),
+        _ => false,
+    }
 }
 
 /// The type that a test beside the `tag` of [`read_as`] reads `operand` as.
@@ -190,6 +203,8 @@ pub(crate) fn joined(call: &CallIR) -> Option<[&ExpressionIR; 2]> {
 /// The most tables that SQLite joins, and the most levels that it reads in one expression.
 pub(crate) const TABLES: usize = 64;
 const LEVELS: usize = 1000;
+/// One row more, beside those of a CTE. SQLite keeps the order of a CROSS JOIN, not of this one.
+const ONE_ROW: &str = "INNER JOIN (SELECT 1)";
 /// `abs` of the least integer: SQLite's own `integer overflow`.
 pub const OVERFLOW: &str = "ABS(-9223372036854775807 - 1)";
 /// The call that stands for a value in a subquery of its own ([`_Statement::alone`]).
@@ -391,6 +406,12 @@ pub(crate) fn skips_beside_null(operands: [&ExpressionIR; 2]) -> bool {
     (operands.iter()).any(|operand| checked(operand) && holds_exists(operand))
 }
 
+/// Whether SQLite can leave out `operand`, one of two that the SQL joins, beside a NULL in the `other`:
+/// it does so with one that holds a subquery.
+pub(crate) fn can_skip(operand: &ExpressionIR, other: &ExpressionIR) -> bool {
+    holds_exists(operand) && !known(other, false)
+}
+
 /// The start of a CASE whose test runs the checks of both operands.
 fn null_beside(left: &str, right: &str) -> String {
     format!("({left} IS NULL) + ({right} IS NULL) THEN NULL")
@@ -528,11 +549,10 @@ pub(crate) fn render_sqlite_relation(
     render_statement(relation, file, false)
 }
 
-/// The rows of a check (`check_shapes`): a relation over the check's body, or over its source,
-/// each field it only selects as the source stores it, whatever its type.
+/// The rows of a check (`check_shapes`): each field that a relation of the statement only selects is
+/// as the source stores it, whatever its type.
 pub(crate) fn render_check_rows(rows: &Arc<RelationIR>, file: File<'_>) -> SqlResultOf<String> {
-    let stored = file.sources.contains_key(&rows.source.target);
-    render_statement(rows, file, stored)
+    render_statement(rows, file, true)
 }
 
 /// `error` as the class that the SQLite emitter raises.
@@ -564,6 +584,13 @@ fn render_statement(
     let statement = statement.collect::<SqlResultOf<Vec<_>>>()?;
     let (statement, alone) = with_group_tests(read_outputs(statement, file));
     let (statement, stages) = staged(statement, file)?;
+    let own = statement.len() - 1;
+    let ctes: BTreeSet<_> = statement[..own].iter().map(|cte| &cte.symbol).collect();
+    for (owner, name) in statement.iter().flat_map(|reader| fields_read(reader)) {
+        if owner.is_some_and(|owner| ctes.contains(&owner)) {
+            check_derived_name(&name)?;
+        }
+    }
     let values = value_ranges(&statement, file.blocks);
     let scope = Scope {
         file,
@@ -572,17 +599,10 @@ fn render_statement(
         ctes: Ctes::of(&statement, file, &stages, &alone),
         alone,
     };
-    let own = statement.len() - 1;
     let mut definitions = Vec::new();
     for (at, cte) in statement[..own].iter().enumerate() {
         let casts = |name: &str| scope.ctes.casts(at, name);
-        // The rows of the last relation that are a CTE of their own (`staged`).
-        let rows = at + 1 == own && !file.relations.contains_key(&cte.symbol);
-        let body = match &scope.ctes.join_order(at).lookup {
-            Some(Lookup::Single(single)) => single,
-            _ => cte,
-        };
-        let sql = scope.select(body, at, stored && rows, &casts)?;
+        let sql = scope.select(cte, at, stored, &casts)?;
         let once = if scope.ctes.is_materialized(at) {
             "MATERIALIZED "
         } else {
@@ -744,7 +764,7 @@ impl Scope<'_> {
             check_output_names(relation)?;
             let tables = set_reads(relation).map(|target| Ok(self.input(target, None)?.0));
             let tables = tables.collect::<SqlResultOf<Vec<_>>>()?;
-            return render_sqlite_set(relation, set, &tables, casts);
+            return render_sqlite_set(relation, set, &tables, stored, casts);
         }
         _validate_exists_targets(relation, self.file.sources, self.file.relations)
             .map_err(as_sqlite)?;
@@ -754,7 +774,7 @@ impl Scope<'_> {
             ));
         }
         if relation.qualify.is_some() {
-            return self.qualified(relation, position, casts);
+            return self.qualified(relation, position, stored, casts);
         }
         let inputs = self.inputs(relation)?;
         let statement = _Statement {
@@ -772,6 +792,8 @@ impl Scope<'_> {
             lists: None,
             position: Some(position),
             enclosing: None,
+            place: (position, Place::Own),
+            plus: false,
         };
         let behind = self.ctes.join_order(position);
         let looped = (self.ctes.looped(position), self.ctes.is_listed(position));
@@ -791,9 +813,13 @@ impl Scope<'_> {
         &self,
         relation: &RelationIR,
         position: usize,
+        stored: bool,
         casts: &dyn Fn(&str) -> bool,
     ) -> SqlResultOf<String> {
         check_output_names(relation)?;
+        for output in &relation.projections {
+            check_derived_name(output.name.as_deref().unwrap_or_default())?;
+        }
         let (derived, hidden, predicate, order_by) =
             _qualify_outer_stage(relation).map_err(as_sqlite)?;
         let mut inner = RelationIR {
@@ -805,13 +831,23 @@ impl Scope<'_> {
         inner.projections.extend(hidden);
         inner.__post_init__().map_err(from_py_error)?;
         let inner = Arc::new(inner);
-        let rows = self.select(&inner, position, false, casts)?;
+        // The outer SELECT reads its columns without a look at their types.
+        let tested =
+            std::iter::once(&predicate).chain(order_by.iter().map(|item| &item.expression));
+        let stored = stored
+            && source_order(tested.cloned().collect()).all(|node| match node {
+                ExpressionIR::FieldRefIR(read) => {
+                    is_bytes(&read.value_type) || _value_type(&read.value_type, "").is_ok()
+                }
+                _ => true,
+            });
+        let rows = self.select(&inner, position, stored, casts)?;
         let table = quote_identifier(&derived, "derived table identifier")?;
         let scope = Scope {
             file: self.file,
             values: self.values,
             names: self.names.clone(),
-            ctes: self.ctes.qualified(&inner),
+            ctes: self.ctes.qualified(position, &inner),
             alone: Alone::new(),
         };
         let outer = _Statement {
@@ -829,6 +865,8 @@ impl Scope<'_> {
             lists: None,
             position: None,
             enclosing: None,
+            place: (position, Place::Derived),
+            plus: false,
         };
         // A bare name is an output of the derived table.
         let of_derived = |value: &ExpressionIR| {
@@ -850,11 +888,14 @@ impl Scope<'_> {
             "SELECT".to_owned(),
             outputs.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
             format!("FROM (\n{rows}\n) AS {table}"),
-            format!(
-                "WHERE {}",
-                outer.condition(&of_derived(&predicate), false, None)?
-            ),
         ];
+        if self.ctes.joins_one(position, true) {
+            lines.push(ONE_ROW.to_owned());
+        }
+        lines.push(format!(
+            "WHERE {}",
+            outer.condition(&of_derived(&predicate), false, None)?
+        ));
         if !order_by.is_empty() {
             let items = order_by.iter().map(|item| {
                 let item = OrderItemIR {
@@ -935,7 +976,7 @@ pub(crate) fn cast(sql: &str, value_type: &TypeRefIR) -> String {
 
 /// What SQLite's parser makes of the SQL of `expression` where that is an integer: whether it is not
 /// 0. So it reads the NULL test of a literal, and an `AND` beside a 0.
-fn folded(expression: &ExpressionIR) -> Option<bool> {
+pub(crate) fn folded(expression: &ExpressionIR) -> Option<bool> {
     match expression {
         ExpressionIR::LiteralIR(literal) => match literal.value {
             StaticValue::Int(value) => Some(value != 0),
@@ -991,11 +1032,12 @@ fn target<'a>(
     }
 }
 
-/// Whether `value` reads a field of an input that `found` finds.
+/// Whether `value` reads a field of an input that `found` finds. A relation without a JOIN has the
+/// input 0 alone.
 fn reads(value: &ExpressionIR, found: &impl Fn(i64) -> bool) -> bool {
     match value {
         ExpressionIR::FieldRefIR(read) => {
-            (read.field.as_ref()).is_some_and(|field| field.input.is_some_and(found))
+            (read.field.as_ref()).is_some_and(|field| found(field.input.unwrap_or(0)))
         }
         _ => (value.nested_expressions().into_iter()).any(|value| reads(value, found)),
     }
@@ -1014,6 +1056,19 @@ fn partnered(relation: &RelationIR, input: i64) -> bool {
     })
 }
 
+/// Whether `test` is an `or` of `==` alone: SQLite makes a list of one over one column. It reads a list
+/// of one constant as `==`.
+fn equates(test: &ExpressionIR) -> bool {
+    match test {
+        ExpressionIR::ComparisonIR(node) => node.operator == "==",
+        ExpressionIR::MembershipIR(node) => !node.negated && node.options.len() == 1,
+        ExpressionIR::BinaryIR(node) => {
+            node.operator == "or" && equates(&node.left) && equates(&node.right)
+        }
+        _ => false,
+    }
+}
+
 /// A value that is not NULL and that no value of the type of `value` equals.
 fn empty(value: &ExpressionIR) -> &'static str {
     match value.value_type().canonical_name.as_str() {
@@ -1030,16 +1085,19 @@ fn known(value: &ExpressionIR, filled: bool) -> bool {
 /// `sql` of the `value` with which an outer JOIN compares a column of `own` input, if SQLite can find
 /// the rows of that by a list too (`project_sqlite_sql`: `side`).
 fn filled(value: &ExpressionIR, own: Option<(i64, bool)>, sql: String) -> String {
-    match own {
-        Some((own, filled))
-            if !known(value, filled)
-                && reads(value, &|_| true)
-                && !reads(value, &|input| input == own) =>
-        {
-            format!("COALESCE({sql}, {})", empty(value))
-        }
-        _ => sql,
+    match fills(value, own) {
+        true => format!("COALESCE({sql}, {})", empty(value)),
+        false => sql,
     }
+}
+
+fn fills(value: &ExpressionIR, own: Option<(i64, bool)>) -> bool {
+    own.is_some_and(|(own, filled)| {
+        !known(value, filled)
+            // A constant that can be NULL stands in a list that SQLite makes of an `or`.
+            && (reads(value, &|_| true) || !known(value, false))
+            && !reads(value, &|input| input == own)
+    })
 }
 
 fn limit_line(relation: &RelationIR) -> SqlResultOf<Option<String>> {
@@ -1117,6 +1175,10 @@ struct _Statement<'a> {
     position: Option<usize>,
     /// The SELECT whose columns a test inside EXISTS can read.
     enclosing: Option<usize>,
+    /// The SELECT whose condition is being written, and where that stands.
+    place: (usize, Place),
+    /// This part of a condition stands behind a `+` ([`Ctes::forgets`]).
+    plus: bool,
 }
 
 impl _Statement<'_> {
@@ -1135,12 +1197,10 @@ impl _Statement<'_> {
         casts: &dyn Fn(&str) -> bool,
     ) -> SqlResultOf<String> {
         // As SQLite takes such a JOIN by itself, so no value of its condition is filled.
-        let drive = matches!(lookup, Some(Lookup::Drive));
         let narrow = |join: &JoinIR| {
-            join.kind == JoinKindIR::Left
-                && (drive
-                    || (looped.iter().any(|(input, _)| *input == join.target_input)
-                        && partnered(relation, join.target_input)))
+            looped.iter().any(|(input, _)| *input == join.target_input)
+                && join.kind == JoinKindIR::Left
+                && partnered(relation, join.target_input)
         };
         let page = matches!(lookup, Some(Lookup::Page));
         let group_first = matches!(lookup, Some(Lookup::GroupFirst));
@@ -1218,9 +1278,16 @@ impl _Statement<'_> {
                 let found = (looped.iter())
                     .filter(|_| relation.joins[at].kind != JoinKindIR::Inner)
                     .find(|(input, _)| *input == own);
+                // The `on` of a RIGHT JOIN takes the tests of the semi JOINs before it.
+                let right = |join: &Arc<JoinIR>| join.kind == JoinKindIR::Right;
+                let place = match relation.joins[at].kind {
+                    JoinKindIR::Semi if !relation.joins[at..].iter().any(right) => Place::Semi(own),
+                    _ => Place::On,
+                };
                 let on = Self {
                     looped: found.map(|_| (own, filled)),
                     lists: found.filter(|(_, lists)| *lists).map(|_| filled),
+                    place: (self.place.0, place),
                     ..after(&relation.joins[..at])
                 };
                 let condition = on.condition(test, false, None)?;
@@ -1303,15 +1370,10 @@ impl _Statement<'_> {
             select_keyword(relation).to_owned(),
             projection_sql.join(",\n"),
         ];
-        let mut tables: Vec<String> = (self.inputs.iter())
+        let tables: Vec<String> = (self.inputs.iter())
             .map(|input| input.table.clone())
             .collect();
-        if drive {
-            // The reader rejects the NULLs of the second input. Keep the
-            // aliases and ON condition when putting that input first.
-            tables.reverse();
-        }
-        let (joins, mut conditions) = render_join_sql(
+        let (mut joins, mut conditions) = render_join_sql(
             relation,
             &tables,
             &target(&row, behind, self.scope.file.early),
@@ -1319,6 +1381,21 @@ impl _Statement<'_> {
             false,
             false,
         )?;
+        // The first table drives both lookups of such a page, so SQLite can stop in the order of
+        // its key. By declaration no two rows share a key, but the table can break that, and then
+        // the later sort keys decide. If one of them reads another input, SQLite forgets the order
+        // at an input that it indexes itself, such as the group, unless it scans another input
+        // before that: then it sorts only the rows of one key. One row is enough. Further back
+        // than here, SQLite could scan a whole looked-up table for each row to keep the order.
+        let paged = *page_by_key && behind.len() == relation.joins.len();
+        let by_first = (relation.order_by.iter())
+            .all(|item| last_input(order_value(relation, &item.expression)) == Some(0));
+        if paged && !by_first {
+            joins.insert(1, "CROSS JOIN (SELECT 1)".to_owned());
+        }
+        if (self.position).is_some_and(|cte| self.scope.ctes.joins_one(cte, false)) {
+            joins.push(ONE_ROW.to_owned());
+        }
         lines.extend(joins);
         if matches!(lookup, Some(Lookup::EmptyGroup)) {
             // Keep the table, column reads and JOIN for authorization.
@@ -1338,7 +1415,7 @@ impl _Statement<'_> {
             let probe = quote_identifier(probe, "lookup value")?;
             let key = on.render_value(key, false, None, true)?;
             conditions.push(format!(
-                "{key} = (SELECT {probe} FROM {source} WHERE {column} = {number})"
+                "{key} IN (SELECT {probe} FROM {source} WHERE {column} = {number})"
             ));
         }
         if let Some(Lookup::Range {
@@ -1346,7 +1423,6 @@ impl _Statement<'_> {
             summary,
             key,
             value,
-            direct,
         }) = lookup
         {
             let first = self.scope.input(first, None)?.0;
@@ -1356,16 +1432,12 @@ impl _Statement<'_> {
             // Empty inputs cannot produce an inner match. In particular,
             // do not walk all probe values when the first input is empty.
             conditions.push(format!("EXISTS (SELECT 1 FROM {first})"));
-            let high = format!("(SELECT MAX({key}) FROM {summary})");
-            conditions.push(if *direct {
-                format!("{probe} BETWEEN (SELECT MIN({key}) FROM {summary}) AND {high}")
-            } else {
-                // A second bound would rescan the entire stored group.
-                format!("{probe} <= {high}")
-            });
+            // A second bound would rescan the entire stored group.
+            conditions.push(format!("{probe} <= (SELECT MAX({key}) FROM {summary})"));
         }
         if let Some(filter) = &relation.filter {
             let own = Self {
+                looped: listed.then_some((0, false)),
                 lists: listed.then_some(false),
                 ..*self
             };
@@ -1431,8 +1503,7 @@ impl _Statement<'_> {
             // Only remove the + if the first table already drives every lookup.
             // A small group can otherwise find a few matches by index much
             // sooner than a scan of the first table in page order.
-            let fixed = *page_by_key && behind.len() == relation.joins.len();
-            let first = !fixed && group.is_empty() && self.takes_product(&order, early);
+            let first = !paged && group.is_empty() && self.takes_product(&order, early);
             let turned = turned.or(first.then_some(0));
             let items = relation.order_by.iter().enumerate().map(|(at, item)| {
                 let value = order_value(relation, &item.expression);
@@ -1468,14 +1539,16 @@ impl _Statement<'_> {
                 let sort = if sort { "+" } else { "" };
                 Ok(format!("    {sort}{}", self.order_item(item, keys)?))
             });
-            // Check every authored key even when only the first needs to be written.
-            let mut items = items.collect::<SqlResultOf<Vec<_>>>()?;
-            if *page_by_key {
-                items.truncate(1);
-            }
-            lines.extend(["ORDER BY".to_owned(), items.join(",\n")]);
+            lines.extend([
+                "ORDER BY".to_owned(),
+                items.collect::<SqlResultOf<Vec<_>>>()?.join(",\n"),
+            ]);
         }
-        lines.extend(limit_line(relation)?);
+        // SQLite counts on a cheap sort of all rows where it knows the LIMIT. It then leaves the
+        // order of the key if two more keys follow, or for a range test of another index. It does
+        // not know `n + 0`.
+        let hide = paged && (!by_first || relation.order_by.len() > 2);
+        lines.extend(limit_line(relation)?.map(|limit| if hide { limit + " + 0" } else { limit }));
         Ok(lines.join("\n"))
     }
 
@@ -1670,6 +1743,17 @@ impl _Statement<'_> {
                 let right = next.conjunction(&node.right, true, keys, guarded, later)?;
                 Ok(finished(format!("{left} AND {right}"), nested))
             }
+            _ if !self.plus
+                && (self.scope.ctes).forgets(self.place.0, self.place.1, expression) =>
+            {
+                // SQLite uses no index for a value behind a `+`, and so copies no such test.
+                let test = Self {
+                    plus: true,
+                    ..*self
+                };
+                let test = test.conjunction(expression, false, keys, guarded, later)?;
+                Ok(format!("+({test})"))
+            }
             _ if guarded == Some(true) && self.scope.ctes.holds(expression).check => {
                 let test = self.expression(expression, false, keys)?;
                 Ok(format!("(SELECT {test})"))
@@ -1688,6 +1772,21 @@ impl _Statement<'_> {
             _ if let Some(carried) = self.carried(expression).filter(|_| keys.is_none()) => {
                 self.expression(&carried, nested, keys)
             }
+            _ if let Some((column, value)) = self.apart(expression).filter(|_| keys.is_none()) => {
+                let (tag, value_type) = (read_as([column, value]), column.value_type());
+                let own = self.operand(column, tag, keys)?;
+                let sql = self.comparison_operand(column, value, tag, keys)?;
+                let looped = self.looped_by(column);
+                let test = match value_type.canonical_name.as_str() {
+                    // In a CAST the value for a NULL would be an empty text. SQLite carries none by an IS.
+                    _ if fills(value, looped) => {
+                        format!("{own} IS {}", filled(value, looped, sql))
+                    }
+                    "Text" | "Date" | "Timestamp" => format!("{own} = {}", cast(&sql, value_type)),
+                    _ => format!("{own} COLLATE BINARY = {sql}"),
+                };
+                Ok(finished(test, nested))
+            }
             _ => {
                 let moved = keys.is_none() && self.moves(expression);
                 let moved = moved.then(|| self.alone(expression));
@@ -1698,11 +1797,14 @@ impl _Statement<'_> {
                     test => Self {
                         test: true,
                         column: false,
-                        // Within a `not` or an `or` a comparison gives its NULL on.
-                        looped: (self.looped)
-                            .filter(|_| matches!(test, ExpressionIR::ComparisonIR(_))),
-                        lists: (self.lists)
-                            .filter(|_| matches!(test, ExpressionIR::MembershipIR(_))),
+                        // Within a `not` or another `or` a comparison or a list gives its NULL on.
+                        looped: (self.looped).filter(|_| {
+                            matches!(test, ExpressionIR::ComparisonIR(_))
+                                || self.lists.is_some() && equates(test)
+                        }),
+                        lists: (self.lists).filter(|_| {
+                            matches!(test, ExpressionIR::MembershipIR(_)) || equates(test)
+                        }),
                         ..*self
                     }
                     .expression(test, nested, keys),
@@ -1744,6 +1846,24 @@ impl _Statement<'_> {
                 right: value.clone(),
             }))
         })
+    }
+
+    /// The column and the constant that `test`, a part of a condition, compares, if SQLite must carry the
+    /// constant nowhere ([`Ctes::calls`]). A CTE can give this. SQLite carries none in a CAST, nor by an IS or
+    /// beside a COLLATE at the column. A text keeps the collation of its column, by which a file compares it.
+    fn apart<'e>(&self, test: &'e ExpressionIR) -> Option<(&'e ExpressionIR, &'e ExpressionIR)> {
+        let [left, right] = sides(test).filter(|_| !matches!(test, ExpressionIR::CallIR(_)))?;
+        let (ctes, at) = (&self.scope.ctes, self.place.0);
+        ([(left, right), (right, left)].into_iter())
+            .filter(|(own, value)| ctes.calls(at, own) && ctes.gives(at, value))
+            // A column in a COALESCE takes no constant.
+            .find(|(own, value)| !fills(own, self.looped_by(value)))
+            .filter(|_| !self.moves(test))
+    }
+
+    /// The `looped` input, if `value` reads it.
+    fn looped_by(&self, value: &ExpressionIR) -> Option<(i64, bool)> {
+        (self.looped).filter(|(own, _)| reads(value, &|input| input == *own))
     }
 
     /// Whether `test`, a part of a condition, needs a subquery that SQLite sees. SQLite 3.53.1 runs the
@@ -1844,8 +1964,9 @@ impl _Statement<'_> {
         };
         let mut sql = "CASE".to_owned();
         for test in before {
-            let test = self.expression(test, true, None)?;
-            sql += &format!(" WHEN {test} IS NOT TRUE THEN 0");
+            let test = self.expression(test, false, None)?;
+            // `IS NOT TRUE` would compare with a column or an output of the name TRUE.
+            sql += &format!(" WHEN NOT COALESCE({test}, 0) THEN 0");
         }
         let last = self.expression(last, false, None)?;
         Ok(format!("{sql} ELSE {last} END"))
@@ -1924,6 +2045,8 @@ impl _Statement<'_> {
                 let below = Self {
                     position: None,
                     enclosing: self.position.or(self.enclosing),
+                    place: (self.place.0, Place::Any),
+                    plus: false,
                     failing: self.failing || self.scope.ctes.fails_in(&exists.target),
                     ..*self
                 };
@@ -1969,10 +2092,8 @@ impl _Statement<'_> {
                     let value = sides.operand(left, tag, keys)?;
                     (value, sides.comparison_operand(left, right, tag, keys)?)
                 };
-                let own = self.looped.filter(|(own, _)| {
-                    let found = |input| input == *own;
-                    operator == "=" && (reads(left, &found) || reads(right, &found))
-                });
+                let own = self.looped_by(left).or(self.looped_by(right));
+                let own = own.filter(|_| operator == "=");
                 let (value, other) = (filled(left, own, value), filled(right, own, other));
                 format!("{value} {operator} {other}")
             }
@@ -1983,6 +2104,7 @@ impl _Statement<'_> {
             ExpressionIR::MembershipIR(test) => {
                 let tag = read_as(std::iter::once(&test.value).chain(&test.options));
                 let own = Self {
+                    looped: None,
                     lists: None,
                     ..*self
                 };
@@ -2225,6 +2347,16 @@ impl _Statement<'_> {
         }
     }
 
+    /// Whether SQLite [would skip](skips_beside_null) a check in one of `operands`, also one that comes in
+    /// with a column. It computes what a value of a group reads before that value.
+    fn skips(&self, operands: [&ExpressionIR; 2], keys: Option<&[ExpressionIR]>) -> bool {
+        let [left, right] = operands;
+        let brings = |operand: &ExpressionIR, other: &ExpressionIR| {
+            keys.is_none() && can_skip(operand, other) && self.scope.ctes.holds(operand).check
+        };
+        !self.plain && (skips_beside_null(operands) || brings(left, right) || brings(right, left))
+    }
+
     /// Arithmetic of two numbers with the checks of PostgreSQL's operators. For a `Float` result
     /// SQLite returns an infinity past the finite range, a zero for a product or quotient that
     /// underflows and NULL for a zero divisor.
@@ -2246,7 +2378,7 @@ impl _Statement<'_> {
             Ok((left?, right?))
         };
         let null = |(left, right): &(String, String)| null_beside(left, right);
-        let skipped = !self.plain && skips_beside_null(operands);
+        let skipped = self.skips(operands, keys);
         let first = if skipped { self.unchecked() } else { *self };
         let whole = |sql: String| -> SqlResultOf<String> {
             Ok(match skipped {
@@ -2299,7 +2431,7 @@ impl _Statement<'_> {
         let value = format!("({left} {operator} {right})");
         // The first test runs the checks inside each operand once, left to right. The rest
         // repeats plain values.
-        let operands = if checked == plain {
+        let operands = if checked == plain && !skipped {
             String::new()
         } else {
             null(&checked) + " WHEN "
@@ -2329,7 +2461,7 @@ impl _Statement<'_> {
         let args = call.arguments.as_slice();
         if let Some((reads, close)) = call_form(call, !self.plain) {
             _value_type(&call.value_type, "a function result")?;
-            let skipped = joined(call).filter(|sides| !self.plain && skips_beside_null(*sides));
+            let skipped = joined(call).filter(|sides| self.skips(*sides, keys));
             let parts = reads.iter().enumerate().map(|(i, (text, at))| {
                 let arg = args.get(*at).ok_or_else(refused)?;
                 // Only the first read of a value runs its checks.
@@ -2371,10 +2503,14 @@ impl _Statement<'_> {
                 (name == "nullif" && args.iter().any(null_literal))
                     || kind(lhs, tag) == kind(rhs, tag)
             }
+            ("lpad", [_, width, fill]) if padded(width, fill).is_none() => {
+                return Err(sqlite_error(
+                    "SQLite single-file SQL has `lpad` only with a literal width from 0 to 256 and a literal fill character",
+                ));
+            }
             ("trim" | "lower" | "upper" | "len", [_])
             | ("contains" | "starts_with" | "ends_with", [_, _])
-            | ("substr" | "replace", [_, _, _]) => true,
-            ("lpad", [_, width, fill]) => padded(width, fill).is_some(),
+            | ("substr" | "replace" | "lpad", [_, _, _]) => true,
             _ => false,
         };
         if !admitted {
@@ -2585,7 +2721,11 @@ impl _Statement<'_> {
         if !expression.order_by.is_empty()
             || !(matches!(function, "count" | "count_distinct" | "avg") || extremum.is_some())
         {
-            return Err(_unsupported(&format!("aggregate {function}")));
+            let written = match function {
+                "count_distinct_tuple" => "count_distinct of several values",
+                _ => function,
+            };
+            return Err(_unsupported(&format!("aggregate {written}")));
         }
         if arguments
             .iter()
@@ -2812,8 +2952,10 @@ impl _Statement<'_> {
         let over = self.over(&call.spec, keys)?;
         if first {
             // With exactly one plain MIN or MAX, SQLite takes every bare
-            // column from the extremal row. The order key is unique and
-            // non-null. Keep its read and the original rank predicate.
+            // column from the extremal row, or from one of the rows if the
+            // table breaks the key and has only NULL there. Each group has
+            // a first row. Keep the read of the order key and the original
+            // rank predicate.
             let [order] = call.spec.order_by.as_slice() else {
                 return Err(refused());
             };
@@ -2822,7 +2964,9 @@ impl _Statement<'_> {
                 OrderDirectionIR::Desc => "MAX",
             };
             let key = self.key(&order.expression, keys)?;
-            return Ok(format!("CASE WHEN {pick}({key}) IS NOT NULL THEN 1 END"));
+            return Ok(format!(
+                "CASE WHEN {pick}({key}) IS NOT NULL THEN 1 ELSE 1 END"
+            ));
         }
         Ok(format!("{function}({}){over}", arguments.join(", ")))
     }

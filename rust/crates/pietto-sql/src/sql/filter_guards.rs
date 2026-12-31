@@ -35,22 +35,28 @@
 //! JOIN (`Risk`). In one condition a test of another table counts for a zero divisor alone: an index can
 //! serve `r.at < o.at + hours(1)`, but not a CASE that reads `r`. A condition that reads another
 //! relation stands once, since the server could compute a second one for each row by itself: the relation
-//! with it ends in an OFFSET, into which the server takes no condition of a reader.
+//! with it ends in an OFFSET, into which the server takes no condition of a reader, but in the SQL of a
+//! data rule (`check_shapes`).
+//! In a data rule a condition on the rows before an asof JOIN alone chooses them. The window of the JOIN
+//! carries their columns, which a test behind it therefore does not guard. It guards a quotient of the
+//! condition itself, which then has a copy before the JOIN (`Place::early_copy`).
 // server fault: output-computed-before-its-filter
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    _field_refs, AnyFieldIR, BinaryIR, ConditionalIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR,
-    FilterIR, IsNullIR, JoinIR, JoinKindIR, LiteralIR, NullabilityIR, ProjectionIR, RelationIR,
-    SetKindIR, SourceSpan, StaticValue, SymbolId, TypeRefIR,
+    _EXISTENCE_JOIN_KINDS, _field_refs, AnyFieldIR, BetweenIR, BinaryIR, ComparisonIR,
+    ConditionalIR, ExistsIR, ExpressionIR, FieldId, FieldRefIR, FilterIR, IsNullIR, JoinIR,
+    JoinKindIR, LiteralIR, MembershipIR, NullabilityIR, ProjectionIR, RelationIR, SetKindIR,
+    SourceSpan, StaticValue, SymbolId, TypeRefIR,
 };
 
 use crate::sql::decimals::can_be_none;
 use crate::sql::early_tests::{row_wise, same_head};
 use crate::sql::expressions::{_builtin_type_name, _signed_int_literal};
 use crate::sql::grouping_sets;
+use crate::sql::latest_rows::{goes_before, reads_table};
 use crate::sql::mysql_ctes::{input_of, input_ordinal};
 use crate::sql::mysql_durations::read_through;
 use crate::sql::mysql_expressions::{
@@ -135,6 +141,8 @@ pub struct Told {
     required: Vec<Name>,
     keys: Vec<Name>,
     asked: Asked,
+    /// What a data rule tests of the rows before its asof JOIN beside its WHERE (`Place::early_copy`).
+    early: Option<ExpressionIR>,
 }
 
 impl Told {
@@ -172,6 +180,8 @@ struct Kept {
     tests: Vec<Test>,
     /// Whether it is one more key of the groups and windows, as no test of a HAVING can be.
     is_key: bool,
+    /// Whether it tells of a row that only the EXISTS of an `any` reads: no value can ask it.
+    hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -187,8 +197,8 @@ struct Test {
     tested: bool,
     /// The CTE whose column it is, None for a condition of the relation itself.
     asks: Option<Name>,
-    /// The CTE's `Told::row` that tells a row that a JOIN leaves out.
-    tells: Option<Name>,
+    /// The `Told::row` of each CTE by which it tells a row that a JOIN leaves out.
+    tells: Vec<Name>,
     /// None where the statement leaves out each row that fails it, else the inputs of outer JOINs of
     /// which it says something.
     under: Option<Tables>,
@@ -293,6 +303,8 @@ struct Output {
     is_key: bool,
     /// Whether it reads a column of a stored relation that MySQL never computes for a condition.
     stored: bool,
+    /// Whether a relation with an `order by` that a data rule reads computes it.
+    sorted: bool,
     /// The name of the column that has its value without Pietto's failures, empty where it has none.
     bare: String,
     /// What PostgreSQL can fail on in it, under its guard.
@@ -349,7 +361,7 @@ pub fn computes(value: &ExpressionIR, can_fail: fn(&ExpressionIR) -> bool) -> bo
         || (parts(value).into_iter()).any(|part| computes(part, can_fail))
 }
 
-fn reads_relation(expression: &ExpressionIR) -> bool {
+pub fn reads_relation(expression: &ExpressionIR) -> bool {
     matches!(expression, ExpressionIR::ExistsIR(_))
         || parts(expression).into_iter().any(reads_relation)
 }
@@ -544,19 +556,21 @@ fn is_test(condition: &ExpressionIR) -> bool {
 
 /// TRUE where a condition is, else FALSE.
 pub fn truth(condition: ExpressionIR) -> ExpressionIR {
-    let value = |value| {
-        ExpressionIR::LiteralIR(Arc::new(LiteralIR {
-            span: condition.span().clone(),
-            value_type: condition.value_type().clone(),
-            value: StaticValue::Bool(value),
-        }))
-    };
     ExpressionIR::ConditionalIR(Arc::new(ConditionalIR {
         span: condition.span().clone(),
         value_type: condition.value_type().clone(),
-        when_true: value(true),
-        when_false: value(false),
+        when_true: constant(&condition, true),
+        when_false: constant(&condition, false),
         condition,
+    }))
+}
+
+/// A constant in place of a condition.
+fn constant(condition: &ExpressionIR, value: bool) -> ExpressionIR {
+    ExpressionIR::LiteralIR(Arc::new(LiteralIR {
+        span: condition.span().clone(),
+        value_type: condition.value_type().clone(),
+        value: StaticValue::Bool(value),
     }))
 }
 
@@ -682,6 +696,88 @@ fn related(test: &ExpressionIR, negated: bool) -> Option<&'static str> {
     Some(relations[usize::from(negated)])
 }
 
+/// An expression in the form that MySQL gives it, by which it knows two as one: without a unary plus,
+/// with each NOT in the test behind it (`related`), with nested ANDs or ORs as one list, and with a range
+/// of one constant as an equality. A Bool that is no test is `flag <> 0` there where it is a condition,
+/// for which two NOTs stand here.
+// server fault: two-keys-of-one-item-under-rollup
+pub fn parsed(expression: &ExpressionIR) -> ExpressionIR {
+    expression.rewrite(&mut |part| {
+        let is_test = match part {
+            ExpressionIR::UnaryIR(node) if node.operator == "+" => {
+                return Some(parsed(&node.operand));
+            }
+            ExpressionIR::UnaryIR(node) => node.operator == "not",
+            ExpressionIR::BinaryIR(node) => matches!(&*node.operator, "and" | "or"),
+            ExpressionIR::MembershipIR(node) => node.options.len() == 1,
+            ExpressionIR::BetweenIR(node) => holds_one(node),
+            _ => false,
+        };
+        is_test.then(|| parsed_test(part, false))
+    })
+}
+
+/// Whether a range holds one constant.
+fn holds_one(range: &BetweenIR) -> bool {
+    columns(&range.lower).is_empty() && same(&range.lower, &range.upper)
+}
+
+/// A test, or with `negated` its NOT, so.
+fn parsed_test(test: &ExpressionIR, negated: bool) -> ExpressionIR {
+    let compared = |left, operator: &str, right| {
+        ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
+            span: test.span().clone(),
+            value_type: test.value_type().clone(),
+            left: parsed(left),
+            operator: operator.to_owned(),
+            right: parsed(right),
+        }))
+    };
+    match (test, related(test, negated)) {
+        (ExpressionIR::UnaryIR(node), _) if node.operator == "not" => {
+            parsed_test(&node.operand, !negated)
+        }
+        (ExpressionIR::BinaryIR(_), Some(operator)) => {
+            let or = operator == "or";
+            let tests = steps(test, negated != or).into_iter();
+            tests
+                .map(|(part, negated)| parsed_test(part, negated != or))
+                .reduce(|left, right| logical(left, operator, right))
+                .unwrap_or_else(|| test.clone())
+        }
+        (ExpressionIR::ComparisonIR(node), Some(operator)) => {
+            compared(&node.left, operator, &node.right)
+        }
+        (ExpressionIR::MembershipIR(node), Some(operator)) => match node.options.as_slice() {
+            [option] => compared(&node.value, operator, option),
+            options => ExpressionIR::MembershipIR(Arc::new(MembershipIR {
+                value: parsed(&node.value),
+                options: options.iter().map(parsed).collect(),
+                negated: operator == "not in",
+                ..(**node).clone()
+            })),
+        },
+        (ExpressionIR::IsNullIR(node), Some(operator)) => {
+            ExpressionIR::IsNullIR(Arc::new(IsNullIR {
+                value: parsed(&node.value),
+                negated: operator == "is not",
+                ..(**node).clone()
+            }))
+        }
+        (ExpressionIR::BetweenIR(node), _) if !negated && holds_one(node) => {
+            compared(&node.value, "==", &node.lower)
+        }
+        _ => {
+            let own = test.map_expression_fields(parsed);
+            match negated {
+                true => marked("not", &own),
+                false if is_flag(test) => marked("not", &marked("not", &own)),
+                false => own,
+            }
+        }
+    }
+}
+
 /// Whether two values, each `negated` or not, are one to MySQL, wherever they stand in the source,
 /// where `are_columns` says it of two columns, and None of two others.
 fn are_one(
@@ -783,12 +879,12 @@ fn case(
     }))
 }
 
-/// A constant that is true.
-fn one(span: &Arc<SourceSpan>) -> ExpressionIR {
+/// A constant number.
+fn int(span: &Arc<SourceSpan>, value: i128) -> ExpressionIR {
     ExpressionIR::LiteralIR(Arc::new(LiteralIR {
         span: span.clone(),
         value_type: int_type(),
-        value: StaticValue::Int(1),
+        value: StaticValue::Int(value),
     }))
 }
 
@@ -885,6 +981,8 @@ struct Place<'a> {
     mysql: bool,
     /// Whether no guard may test another relation again.
     once: bool,
+    /// The asof JOIN of a data rule on PostgreSQL, before which it tests what reads only those rows.
+    asof: Option<usize>,
     relation: &'a RelationIR,
     /// What a relation that MySQL merges tells, None for another.
     told: &'a dyn Fn(&SymbolId) -> Option<&'a Told>,
@@ -927,6 +1025,12 @@ impl<'a> Place<'a> {
             return (self.told)(&relation)?.outputs.get(&name);
         }
         computed_output(self.relation, self.told, column)
+    }
+
+    /// Whether a sorted relation computes a value that this one reads (`Output::sorted`).
+    fn is_sorted(&self, value: &ExpressionIR) -> bool {
+        let mut read = columns(value).into_iter();
+        read.any(|column| self.output(column).is_some_and(|read| read.sorted))
     }
 
     /// The input of a column on which MySQL pushes no condition into the relation that stores it.
@@ -1120,6 +1224,15 @@ impl<'a> Place<'a> {
         joins.any(|join| leaves_out(join, row))
     }
 
+    /// Whether only the EXISTS of an `any` before a JOIN reads the row of an input.
+    fn is_hidden(&self, row: usize) -> bool {
+        let mut joins = self.relation.joins.iter();
+        joins.any(|join| {
+            _EXISTENCE_JOIN_KINDS.contains(&join.kind)
+                && usize::try_from(join.target_input) == Ok(row)
+        })
+    }
+
     /// The columns of an input that have a value in each row that it reads.
     fn valued(&self, of: &SymbolId) -> &'a [(String, Arc<TypeRefIR>)] {
         let told = (self.told)(of).map(|told| &told.valued);
@@ -1149,7 +1262,9 @@ impl<'a> Place<'a> {
     ) -> Vec<Arc<FieldRefIR>> {
         let mut seen = HashSet::new();
         let columns = columns.filter(|field| {
-            input_ordinal(field).unwrap_or(0) == row
+            // A name of an output, as that of a window in the ORDER BY, is no column of an input.
+            field.field.is_some()
+                && input_ordinal(field).unwrap_or(0) == row
                 && !(self.filled)(field)
                 && !self.fails(&ExpressionIR::FieldRefIR(field.clone()))
                 && seen.insert(field.name.clone())
@@ -1242,6 +1357,7 @@ impl<'a> Place<'a> {
         if !columns.is_empty() {
             columns.insert((vec![row], String::new()));
         }
+        let tells = test.tells.into_iter().chain(tells).collect();
         Some(Test {
             under: test.under.or_else(|| Some(Tables::from([vec![row]]))),
             expression: logical(missing, "or", test.expression),
@@ -1313,6 +1429,7 @@ impl<'a> Place<'a> {
                 found.map(|found| found.into_iter().flatten().collect::<Tables>())
             };
             let kept: Vec<_> = kept
+                .filter(|(kept, _)| !kept.hidden || matches!(asked, Asks::Of(_)))
                 .filter(|(kept, of)| asked.take(of, under(&kept.tests).as_ref()))
                 .collect();
             let largest = kept.iter().filter(|(_, of)| {
@@ -1331,7 +1448,7 @@ impl<'a> Place<'a> {
                         .collect(),
                     tested: !told.stored && kept.tests.iter().any(|test| test.tested),
                     asks: Some((relation.clone(), kept.name.clone())),
-                    tells: None,
+                    tells: Vec::new(),
                     under: under(&kept.tests),
                     nonzero: (kept.tests.iter().flat_map(|test| &test.nonzero))
                         .map(|(table, name)| (beneath(row, table), name.clone()))
@@ -1382,7 +1499,7 @@ impl<'a> Place<'a> {
                     columns: reach.columns,
                     tested: true,
                     asks: None,
-                    tells: None,
+                    tells: Vec::new(),
                     // One of an `any` says nothing of a value that reads only the row around.
                     under: (self.in_any).then(|| Tables::from([vec![usize::MAX]])),
                     nonzero: match self.mysql {
@@ -1406,16 +1523,66 @@ impl<'a> Place<'a> {
         let (of, all) = (Asks::Of(&reach.tables), Asks::All(&reach.tables));
         let found = self.tests_asked(value, &reach, [of, of]);
         let risk = self.risk(value, &Columns::new(), true);
-        if self.mysql || risk.after(&found).is_none() {
+        // A test of another table protects nothing in a sorted one, and keeps the condition out of it.
+        let sorted = || self.is_sorted(value) && !self.raises_itself(value);
+        if self.mysql || risk.after(&found).is_none() || sorted() {
             return (found, false);
         }
         let own = match risk {
             Risk::Any if self.in_condition => of,
             _ => all,
         };
-        let all = self.tests_asked(value, &reach, [own, all]);
+        let mut all = self.tests_asked(value, &reach, [own, all]);
+        // The window of an asof JOIN carries each value of the rows before it. A test behind it protects
+        // none of them, and keeps the condition from these rows. A condition that reads a table has no
+        // `early_copy`, since PostgreSQL stores a table that a statement reads twice, with each of its values.
+        if self.in_condition
+            && self.is_early(value)
+            && (reads_table(value) || !self.raises_itself(value))
+        {
+            all.retain(|test| self.is_early(&test.expression));
+        }
         let far = (all.iter()).any(|test| !outermost(&test.of).is_subset(&reach.tables));
         (all, far)
+    }
+
+    /// Whether such a test of the WHERE stands before the asof JOIN of a data rule.
+    fn is_early(&self, test: &ExpressionIR) -> bool {
+        self.asof
+            .is_some_and(|asof| goes_before(self.relation, asof, test))
+    }
+
+    /// A test of the WHERE whose guard keeps it `behind` the asof JOIN, as one of the rows before the JOIN,
+    /// so that few of them reach it: TRUE where the test divides by 0.
+    fn early_copy(&mut self, test: &ExpressionIR, behind: &ExpressionIR) -> Option<ExpressionIR> {
+        if !self.is_early(test) || self.is_early(behind) || reads_table(test) {
+            return None;
+        }
+        let Risk::Zeros(divisors) = self.risk(test, &Columns::new(), false) else {
+            return None;
+        };
+        let read = columns(test);
+        let zero = divisors.iter().map(|divisor| {
+            let is_divisor = |column: &&&ExpressionIR| self.base(column).as_ref() == Some(divisor);
+            let column = read.iter().find(is_divisor)?;
+            Some(ExpressionIR::ComparisonIR(Arc::new(ComparisonIR {
+                span: test.span().clone(),
+                value_type: test.value_type().clone(),
+                left: (*column).clone(),
+                operator: "==".to_owned(),
+                right: int(test.span(), 0),
+            })))
+        });
+        let zero = zero.collect::<Option<Vec<_>>>()?.into_iter();
+        // A divisor of None fails nothing, so its test counts there too.
+        let copy = ExpressionIR::ConditionalIR(Arc::new(ConditionalIR {
+            span: test.span().clone(),
+            value_type: test.value_type().clone(),
+            condition: zero.reduce(|left, right| logical(left, "or", right))?,
+            when_true: constant(test, true),
+            when_false: self.guard_reads(test),
+        }));
+        Some(settled(&copy, &mut None::<fn(&ExpressionIR)>))
     }
 
     fn tests_asked(
@@ -1481,7 +1648,7 @@ impl<'a> Place<'a> {
             return Vec::new();
         }
         let is_early = (columns(value).into_iter()).all(|column| self.source(column).is_some());
-        let keys = kept.iter().filter(|kept| is_early && kept.is_key);
+        let keys = (kept.iter()).filter(|kept| is_early && kept.is_key && !kept.hidden);
         let keys: Vec<_> = keys
             .clone()
             .filter(|one| {
@@ -1496,7 +1663,7 @@ impl<'a> Place<'a> {
                 fails: one.tests.iter().any(|test| test.fails),
                 size: one.tests.iter().map(|test| test.size).sum(),
                 asks: Some((self.relation.symbol.clone(), one.name.clone())),
-                tells: None,
+                tells: Vec::new(),
                 ..one.tests.first()?.clone()
             })
         });
@@ -1556,7 +1723,10 @@ impl<'a> Place<'a> {
     /// them, and gives the columns for `Told::keys`.
     fn guard_keys(&mut self, written: &mut RelationIR) -> Vec<Name> {
         let relation = self.relation;
-        let order = relation.order_by.iter().map(|item| &item.expression);
+        // The group of no key is one row, which needs no order. A guard there would read fields of rows.
+        let is_one = relation.group_keys.is_empty() && is_grouped(relation);
+        let order = (relation.order_by.iter()).filter(|_| !is_one);
+        let order = order.map(|item| &item.expression);
         let keys: Vec<_> = (order.chain(&relation.group_keys))
             .map(|key| named(relation, key))
             .collect();
@@ -1756,10 +1926,11 @@ impl<'a> Place<'a> {
         let mut rows = (inputs.iter().enumerate()).filter(|_| read == Reading::Merged);
         let teller = rows.find_map(|(row, (_, of))| {
             let read = self.telling(row, self.reads.iter().cloned());
-            (!self.is_extended(row)).then(|| self.teller(row, of, read.into_iter()))?
+            let shows = !self.is_extended(row) && !self.is_hidden(row);
+            shows.then(|| self.teller(row, of, read.into_iter()))?
         });
         let (value, asks) = teller.map_or_else(
-            || (one(&relation.span), None),
+            || (int(&relation.span, 1), None),
             |(field, asks)| (ExpressionIR::FieldRefIR(field), asks),
         );
         found.row = Some((generated(&mut row, &mut names), value, asks));
@@ -1767,11 +1938,14 @@ impl<'a> Place<'a> {
         for (input, told) in
             (inputs.iter()).filter_map(|(input, of)| Some((input, (self.told)(of)?)))
         {
-            let kept = told.kept.iter();
-            sets.extend(kept.map(|kept| all_beneath(input.place(), &kept.of, told.stored)));
+            let row = input.place();
+            sets.extend(told.kept.iter().map(|kept| {
+                let hidden = kept.hidden || self.is_hidden(row);
+                (all_beneath(row, &kept.of, told.stored), hidden)
+            }));
         }
         sets.truncate(KEPT_SETS);
-        sets.extend(self.own.iter().map(|test| test.of.clone()));
+        sets.extend(self.own.iter().map(|test| (test.of.clone(), false)));
         // PostgreSQL tests no condition below groups with several sets.
         let several = !self.mysql && !relation.grouping_sets.is_empty();
         // The one group of no key is there without a row too.
@@ -1786,14 +1960,14 @@ impl<'a> Place<'a> {
             .any(|((of, _), here)| of == &relation.symbol && *here);
         let of = Tables::from([Vec::new()]);
         let read = Test {
-            expression: one(&relation.span),
+            expression: int(&relation.span, 1),
             fails: false,
             size: 1,
             of: of.clone(),
             columns: BTreeSet::new(),
             tested: false,
             asks: None,
-            tells: None,
+            tells: Vec::new(),
             under: None,
             nonzero: Columns::new(),
         };
@@ -1805,12 +1979,13 @@ impl<'a> Place<'a> {
                     of,
                     tests,
                     is_key: false,
+                    hidden: false,
                 });
             }
             return;
         }
         let mut seen = HashSet::new();
-        for set in sets {
+        for (set, hidden) in sets {
             let mut tests = self.below(&inputs, Asks::Of(&set));
             tests.extend(
                 self.own
@@ -1825,6 +2000,7 @@ impl<'a> Place<'a> {
                     of: set,
                     tests,
                     is_key: true,
+                    hidden,
                 });
             }
         }
@@ -1834,6 +2010,7 @@ impl<'a> Place<'a> {
                 of,
                 tests,
                 is_key: false,
+                hidden: false,
             });
         }
         // PostgreSQL moves a condition of a reader below the groups, before these tests.
@@ -1849,6 +2026,7 @@ impl<'a> Place<'a> {
                 of: Tables::from([NO_TABLE.to_vec()]),
                 tests: after.clone(),
                 is_key: false,
+                hidden: false,
             });
         }
         let is_late = !self.mysql && !relation.group_keys.is_empty() && relation.qualify.is_none();
@@ -1909,6 +2087,7 @@ impl<'a> Place<'a> {
                 stored: columns(value)
                     .into_iter()
                     .any(|column| self.stored(column).is_some()),
+                sorted: self.is_sorted(value),
                 bare,
             };
             found.outputs.insert(output.clone(), told);
@@ -2091,10 +2270,10 @@ fn values(relation: &mut RelationIR) -> impl Iterator<Item = &mut ExpressionIR> 
         .chain(&mut relation.group_keys)
 }
 
-/// A relation with the values of its conditions guarded, and what it tells its readers: on MySQL, and
-/// where its guards may read another relation `once` only.
+/// A relation with the values of its conditions guarded, and what it tells its readers: on MySQL, where
+/// its guards may read another relation `once` only, and with the `asof` JOIN of a `Place`.
 pub fn keep<'a>(
-    (mysql, once): (bool, bool),
+    (mysql, once, asof): (bool, bool, Option<usize>),
     relation: &'a Arc<RelationIR>,
     read: Reading,
     told: &'a dyn Fn(&SymbolId) -> Option<&'a Told>,
@@ -2107,6 +2286,7 @@ pub fn keep<'a>(
     let mut place = Place {
         mysql,
         once,
+        asof,
         relation,
         told,
         filled,
@@ -2161,6 +2341,10 @@ pub fn keep<'a>(
     if let Some(filter) = &relation.filter {
         tests.push(filter.expression.clone());
         let expression = place.guard_in_order(&filter.expression, &|_, _| true);
+        let guarded = conjuncts(&expression).into_iter();
+        let early = (conjuncts(&filter.expression).into_iter().zip(guarded))
+            .filter_map(|(test, guarded)| place.early_copy(test, guarded));
+        found.early = early.reduce(|left, right| logical(left, "and", right));
         written.filter = Some(Arc::new(FilterIR {
             expression,
             ..(**filter).clone()
@@ -2381,7 +2565,13 @@ pub fn guard_tested<'a>(
     statement: &mut [Arc<RelationIR>],
     told: &dyn Fn(&SymbolId) -> Option<&'a Told>,
 ) {
-    apply_guards(mysql, statement, told, &mut BTreeSet::new());
+    apply_guards(
+        mysql,
+        statement,
+        told,
+        &mut BTreeSet::new(),
+        &HashSet::new(),
+    );
 }
 
 /// A plain projection can pass a set column on without any reader needing it.
@@ -2442,6 +2632,7 @@ fn apply_guards<'a>(
     statement: &mut [Arc<RelationIR>],
     told: &dyn Fn(&SymbolId) -> Option<&'a Told>,
     fenced: &mut BTreeSet<String>,
+    alone: &HashSet<String>,
 ) {
     let has_outer_join = mysql && has_outer_join(statement);
     // Whether a condition of a reader reads each output where MySQL merges the relation, or only
@@ -2502,7 +2693,7 @@ fn apply_guards<'a>(
                         })
                 }
             };
-            if protect {
+            if protect && !alone.contains(&relation.name) {
                 fenced.insert(relation.name.clone());
             }
         }
@@ -2719,16 +2910,18 @@ fn apply_guards<'a>(
 }
 
 /// `relation` and the relations of its PostgreSQL statement with their guards, and the names of those
-/// that end in an `OFFSET 0`. None where no value needs a guard.
+/// that end in an `OFFSET 0`. Without `fences`, in the SQL of a data rule, these are set operations alone, and
+/// none whose rows a `where` chooses. None where no value needs a guard.
 pub fn for_postgres(
     relation: &Arc<RelationIR>,
     relations: &Relations,
     declared: &HashMap<Arc<SymbolId>, Valued>,
+    fences: bool,
 ) -> Option<(Arc<RelationIR>, Relations, BTreeSet<String>)> {
     // A relation that this refuses, its SQL refuses too.
     let mut statement = _relation_dependencies(relation, relations).ok()?;
     statement.push(relation.clone());
-    let (written, fenced) = guarded_statement(&statement, declared);
+    let (written, fenced) = guarded_statement(&statement, declared, fences);
     if written == statement && fenced.is_empty() {
         return None;
     }
@@ -2736,7 +2929,7 @@ pub fn for_postgres(
     let narrowed: Vec<_> = narrowed.collect();
     let (mut written, mut fenced) = match narrowed == statement {
         true => (written, fenced),
-        false => guarded_statement(&narrowed, declared),
+        false => guarded_statement(&narrowed, declared, fences),
     };
     let mut all = relations.clone();
     for item in &written {
@@ -2868,6 +3061,7 @@ fn joined_rows(
 fn guarded_statement(
     statement: &[Arc<RelationIR>],
     declared: &HashMap<Arc<SymbolId>, Valued>,
+    fences: bool,
 ) -> (Vec<Arc<RelationIR>>, BTreeSet<String>) {
     let fails = |items: &[Arc<RelationIR>]| {
         let mut parts = items.iter().flat_map(|item| relation_expressions(item));
@@ -2877,9 +3071,20 @@ fn guarded_statement(
         return (statement.to_vec(), BTreeSet::new());
     }
     let (mut fenced, mut alone) = (BTreeSet::new(), HashSet::new());
+    // An index of an operand finds the rows that a data rule, or a table that it reads, asks for.
+    let mut chosen = false;
+    for (at, item) in statement.iter().enumerate().rev() {
+        if chosen && !fences && item.set.is_some() {
+            alone.insert(item.name.clone());
+        }
+        chosen |= item.filter.as_ref().is_some_and(|filter| {
+            at + 1 < statement.len() || conjuncts(&filter.expression).len() > 1
+        });
+    }
     loop {
         let previous = fenced.len();
-        let written = with_guards(statement, declared, &fails, &mut fenced, &alone);
+        let (mut written, early) =
+            with_guards(statement, declared, &fails, &mut fenced, &alone, fences);
         if fenced.len() != previous {
             continue;
         }
@@ -2894,12 +3099,22 @@ fn guarded_statement(
         let asked = pairs.filter(|(item, written)| tests(written) > tests(item));
         let more: Vec<_> = asked.map(|(item, _)| item.name.clone()).collect();
         if more.is_empty() {
+            fenced.retain(|name| {
+                fences || (statement.iter()).any(|item| item.name == *name && item.set.is_some())
+            });
+            for (item, early) in written.iter_mut().zip(early) {
+                let Some(early) = early else { continue };
+                if let Some(filter) = &mut Arc::make_mut(item).filter {
+                    let filter = Arc::make_mut(filter);
+                    filter.expression = logical(early, "and", filter.expression.clone());
+                }
+            }
             return (written, fenced);
         }
         for name in more {
             // Where the relation itself sorts by the value, no OFFSET stands between.
             let is_last = statement.last().is_some_and(|last| last.name == name);
-            if is_last || !fenced.insert(name.clone()) {
+            if is_last || !fences || !fenced.insert(name.clone()) {
                 alone.insert(name);
             }
         }
@@ -2907,14 +3122,15 @@ fn guarded_statement(
 }
 
 /// The same with the relations that are `fenced` so far, and those that are sets. Those that stand `alone`
-/// test another relation in no guard.
+/// test another relation in no guard, and end in no OFFSET as sets. With each its `Told::early`.
 fn with_guards(
     statement: &[Arc<RelationIR>],
     declared: &HashMap<Arc<SymbolId>, Valued>,
     fails: &dyn Fn(&[Arc<RelationIR>]) -> bool,
     fenced: &mut BTreeSet<String>,
     alone: &HashSet<String>,
-) -> Vec<Arc<RelationIR>> {
+    fences: bool,
+) -> (Vec<Arc<RelationIR>>, Vec<Option<ExpressionIR>>) {
     let mut reads: HashMap<Arc<SymbolId>, usize> = HashMap::new();
     for item in statement {
         // The FROM input of a relation with JOINs is one of its inputs too.
@@ -2960,8 +3176,11 @@ fn with_guards(
             Reading::Merged
         };
         let found = |of: &SymbolId| told.get(of);
+        // A query keeps such a condition behind the JOIN: PostgreSQL could make it before an earlier JOIN,
+        // for a row that has no match there.
+        let asof = (item.joins.iter()).position(|join| join.latest.is_some());
         let (kept, mut tells) = keep(
-            (false, alone.contains(&item.name)),
+            (false, alone.contains(&item.name), asof.filter(|_| !fences)),
             item,
             read,
             &found,
@@ -2998,9 +3217,17 @@ fn with_guards(
                 }
             }
         }
+        // PostgreSQL computes a sorted relation by itself, and takes into it a condition that reads no other.
+        let is_sorted = !fences && !item.order_by.is_empty();
+        for output in tells.outputs.values_mut() {
+            output.sorted |= is_sorted;
+        }
         written.push(kept);
         told.insert(item.symbol.clone(), tells);
     }
-    apply_guards(false, &mut written, &|of| told.get(of), fenced);
-    written
+    apply_guards(false, &mut written, &|of| told.get(of), fenced, alone);
+    let early = statement
+        .iter()
+        .map(|item| told.remove(&item.symbol)?.early);
+    (written, early.collect())
 }

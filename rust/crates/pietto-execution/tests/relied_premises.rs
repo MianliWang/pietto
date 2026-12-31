@@ -108,7 +108,7 @@ const TARGETS: [Target; 3] = [
     Target {
         family: "sqlite",
         source: "sqlite.table",
-        release: "3.53.1",
+        release: "3.53.2",
         namespace: "main",
         scan: "relation_rows",
         int: "sqlite_integer",

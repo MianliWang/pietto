@@ -98,9 +98,6 @@ pub fn sort_order(descending: bool, nulls_first: bool) -> String {
     format!("{direction}{}", order.suffix())
 }
 
-/// py: `_project/project_duckdb_sql.py:49`
-pub const MAX_LIMIT: i64 = i64::MAX;
-
 /// py: `_project/project_duckdb_sql.py:51`
 pub const AGGREGATES: &[(&str, &[&str])] = &[
     ("count", &["count(", ")"]),
@@ -520,11 +517,17 @@ pub(super) enum Guard {
     /// DuckDB takes a test away where the range that it knows of the value decides it, as that of
     /// `CASE WHEN .. THEN 1 ELSE 2 END`, and it knows none of an `xor`, which changes no value.
     Nested,
+    /// The same, where no operand reads a column. DuckDB knows such a value before the query runs.
+    Known,
 }
 impl Guard {
+    /// Whether the test alone reads an operand with the guards inside it.
+    pub(super) fn hidden(self) -> bool {
+        matches!(self, Self::Nested | Self::Known)
+    }
     /// The text on both sides of the tested number.
     pub(super) fn around(self) -> [&'static str; 2] {
-        if self == Self::Nested {
+        if self.hidden() {
             ["xor(", ", 0)"]
         } else {
             ["", ""]
@@ -602,7 +605,7 @@ pub(super) fn calendar_form(
         // Only the week of the first five days starts before the range.
         ("date_trunc", 2, "Date") if guarded && unit == Some("week") => {
             let raise = raise(DATE_OUT_OF_RANGE);
-            let (test, raise) = if guard == Guard::Nested {
+            let (test, raise) = if guard.hidden() {
                 let days = format!(" - DATE '1000-01-01'{end} < 5{raise}CAST(date_trunc(");
                 (format!("CASE WHEN {open}"), days)
             } else {
@@ -613,7 +616,7 @@ pub(super) fn calendar_form(
         }
         ("date_trunc", 2, "Timestamp") if guarded && unit == Some("week") => {
             let raise = raise(TIMESTAMP_OUT_OF_RANGE);
-            let (test, raise) = if guard == Guard::Nested {
+            let (test, raise) = if guard.hidden() {
                 let first = MIN_TIMESTAMP_TICKS + 5 * DAY;
                 let ticks = format!("){end} < {first}{raise}date_trunc(");
                 (format!("CASE WHEN {open}epoch_us("), ticks)

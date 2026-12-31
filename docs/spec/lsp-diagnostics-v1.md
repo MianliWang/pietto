@@ -130,20 +130,46 @@ dependency's module is always read from the bytes its pin verified. The
 overlay changes no source file and is never a trusted source read,
 compilation input, emission input, package input, or execution input. When the
 package step refuses the tree, such as for a pin that no longer matches, the
-server publishes that `check --project` error at the package's
-`pietto-package.toml` and the root selects no module; it never writes a pin.
+server publishes that `check --project` error at its path, here the package's
+`pietto-package.toml`, and the root selects no module; it never writes a pin.
 
 For a schema-version-2 project and a schema-version-4 package root, partial
 analysis may omit an erroneous module and its direct or transitive importers,
 then check the remaining modules; in a package root an import target,
 `package:` included, names the module it resolves to by its project-relative
-path. It uses at most five passes. An omitted importer receives the
+path. It uses at most five passes, and an error that only a further pass would
+find is not shown. An omitted importer receives the
 Information diagnostic described below. Schema version 1 retains the
 command-line all-or-nothing project behavior, and schema version 3 is
 refused at `pietto.toml` with `config_schema`.
 
+The selection of a schema-version-1 or -2 project can meet a path that it cannot
+use, such as a link without a target or out of the project, a second name of a
+selected file (the first in path order stays), a directory whose name ends in
+`.pietto`, or a directory that it cannot list. `pietto check --project` then
+stops with an input error at that path and checks no module. The server
+publishes the same error there, but not at a path that another root selects. In
+a schema-version-2 project partial analysis omits the path like an erroneous
+module and checks the others. A module below a directory that the root cannot
+list is not selected, so its importers show an unresolved import. A
+schema-version-1 root selects no module until the path is gone or excluded.
+
+The server does not watch the disk. While another program changes a directory,
+the server lists it again for up to about a tenth of a second. A directory that
+still changes then shows an input error like the paths above, and so does a file
+that changes while the server selects and reads it. On Windows so does a file
+whose directory, or one between that and the root, changes while the server
+opens the file. These errors stay until the next document event in that root. If
+the directory is the root itself, or the file is `pietto.toml`, the root selects
+no module until then.
+
+A document event starts the analysis of each root whose directory contains the
+document. Each analysis also lists the roots above and below its own. If one of
+them now selects other files than before, the server analyses that root again.
+
 A document that no configured root selects is checked as the equivalent of
-`pietto check FILE` against its whole open text. An isolated module can
+`pietto check FILE` against its whole open text, also from the analysis on in
+which its root stops selecting it. An isolated module can
 therefore show unresolved-import diagnostics until its root is configured.
 A document that one root selects gets that root's project check, with its
 open buffer; one that two or more roots select gets only the roots-conflict
@@ -242,7 +268,10 @@ diagnostics, and a version when one is available. Compiler diagnostics preserve
 the existing diagnostic code, compiler order, source range, and `source` value
 `pietto`. Error severity is LSP `1`; warning severity is LSP `2`. The displayed
 message is the compiler message plus a newline and suggestion only when that
-suggestion is not already a substring of the message.
+suggestion is not already a substring of the message. One message differs from
+that of the command line: in a document that is checked alone, PIE-S2902 names
+the lines of the two models, `line 4 and line 6`, where `pietto check FILE` names
+`FILE:4 and FILE:6`.
 
 For PIE-S2308 in HAVING and PIE-S2321 in ORDER BY, the compiler can suggest
 an existing SELECT alias when exactly one selected aggregate matches the
@@ -289,8 +318,9 @@ buffer winner.
 When partial project analysis skips an importer, it instead receives one
 Information diagnostic: `Not checked: this module imports <file>, which has
 errors.` It has LSP severity `3`, `source: "pietto"`, no `code`, and the
-range of the import. More than one file is listed in code-point order using
-the ordinary English list form.
+range of the import. `<file>` is an omitted module that has errors: another
+import can have errors of its own and is not named. More than one file is
+listed in code-point order using the ordinary English list form.
 
 ## Resource and trust boundaries
 

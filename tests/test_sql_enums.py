@@ -139,6 +139,32 @@ def test_mysql_compares_the_numbers_of_an_enum_that_relations_hand_on(
     assert "FIELD" not in sql
 
 
+@pytest.mark.parametrize("policy", ["preserve", "bind-safe"])
+@pytest.mark.parametrize(
+    ("condition", "counted"),
+    [
+        ("id % 2 == 1", True),
+        ("id > 1", False),
+        # An ENUM holds each label, so that a list or an `or` of them gives exact ranges.
+        ('mood in ("sad", "happy")', False),
+        ('mood == "sad" or mood == "happy"', False),
+        ('mood == "sad" or mood > "ok"', True),
+        ('mood in ("sad", "happy") and mood != "sad"', True),
+    ],
+)
+def test_mysql_reads_the_rows_for_the_distinct_labels_of_a_query(
+    tmp_path: Path, policy: str, condition: str, counted: bool
+) -> None:
+    """It could read them from one key of each label in an index, and test the condition on it alone."""
+    query = f"query result:\n    from people\n    where {condition}\n    select distinct mood\n"
+    root = enums.write(tmp_path, "mysql", query)
+    document = enums.emitted(root, "mysql", literal_policy=policy)
+    assert document["status"] == "VERIFIED", document.get("blockers")
+    sql = _short(document["sql"])
+    assert re.search(r" GROUP BY c\d( HAVING COUNT\(\*\) > 0)?$", sql), sql
+    assert sql.endswith(" HAVING COUNT(*) > 0") == counted
+
+
 # What a query of groups computes of its keys, which a file and a project take alike.
 GROUPED = {
     "coalesce": "x = coalesce(was, mood)",
@@ -163,6 +189,40 @@ def test_a_query_of_groups_computes_an_enum_of_its_keys(
     # Each label is a text.
     kinds = [column["logical_type"]["name"] for column in document["columns"]]
     assert kinds == ["Text", "Int", "Int" if form == "rank" else "Text"]
+
+
+@pytest.mark.parametrize("collation", ["en_US.utf8", "C"])
+def test_postgres_sorts_a_distinct_of_a_label_and_a_text(
+    tmp_path: Path, collation: str
+) -> None:
+    """A label makes the DISTINCT a GROUP BY, whose key of another collation has one COLLATE."""
+    text = {
+        "storage": {"kind": "pg_text"},
+        "nullable": False,
+        "domain": {
+            "kind": "text",
+            "max_characters": 20,
+            "encoding": "UTF8",
+            "collation": collation,
+            "padding": "NO PAD",
+        },
+    }
+    document = enums.contract("postgres")
+    names = json.loads(json.dumps(document["sources"][0]))
+    names["selector"]["name"] = names["relation"]["name"] = "names"
+    names["fields"][0] |= {"name": "name", "column": "name", "representation": text}
+    document["sources"].append(names)
+    query = (
+        "shape Name:\n    name: Text\n    mood: Mood\n    was: Mood | None\n\n"
+        'source names: Name = postgres.table("app.names")\n\n'
+        "query result:\n    from names\n    select distinct name, mood\n    order by name\n"
+    )
+    root = enums.write(tmp_path, "postgres", query, document=document)
+    result = enums.emitted(root, "postgres")
+    assert result["status"] == "VERIFIED", result
+    mark = "" if collation == "C" else " COLLATE C"
+    sql = _short(result["sql"])
+    assert sql.endswith(f"GROUP BY c0{mark}, c1 ORDER BY c0{mark} ASC"), sql
 
 
 @pytest.mark.parametrize("target", SERVERS)

@@ -327,7 +327,7 @@ fn nullable(value_type: &TypeRefIR, digits: Option<DecimalType>) -> Arc<TypeRefI
 }
 
 /// `expression` with this type.
-fn typed(mut expression: ExpressionIR, value_type: Arc<TypeRefIR>) -> ExpressionIR {
+pub(crate) fn typed(mut expression: ExpressionIR, value_type: Arc<TypeRefIR>) -> ExpressionIR {
     match &mut expression {
         ExpressionIR::AggregateCallIR(node) => Arc::make_mut(node).value_type = value_type,
         ExpressionIR::WindowCallIR(node) => Arc::make_mut(node).value_type = value_type,
@@ -340,7 +340,12 @@ fn typed(mut expression: ExpressionIR, value_type: Arc<TypeRefIR>) -> Expression
         ExpressionIR::CallIR(node) => Arc::make_mut(node).value_type = value_type,
         ExpressionIR::CastIR(node) => Arc::make_mut(node).value_type = value_type,
         ExpressionIR::LiteralIR(node) => Arc::make_mut(node).value_type = value_type,
-        _ => {}
+        ExpressionIR::ComparisonIR(node) => Arc::make_mut(node).value_type = value_type,
+        ExpressionIR::MembershipIR(node) => Arc::make_mut(node).value_type = value_type,
+        ExpressionIR::BetweenIR(node) => Arc::make_mut(node).value_type = value_type,
+        ExpressionIR::IsNullIR(node) => Arc::make_mut(node).value_type = value_type,
+        ExpressionIR::ExistsIR(node) => Arc::make_mut(node).value_type = value_type,
+        ExpressionIR::ExpressionIRBase(node) => Arc::make_mut(node).value_type = value_type,
     }
     expression
 }

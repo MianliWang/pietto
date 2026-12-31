@@ -96,13 +96,14 @@ impl RowBytes<'_> {
             (None, Producer::Unit(unit)) => {
                 let producer = unit_subject(unit)?;
                 if self.member_sets.contains(value) {
-                    self.syn("member_set_open", &producer, "(SELECT DISTINCT * FROM ")?;
+                    let [open, close] = member_set(self.ast, unit);
+                    self.syn("member_set_open", &producer, open)?;
                     self.ident(
                         "in_reference",
                         &producer,
                         &unit.symbol().ok_or("AttributeError: symbol")?.name,
                     )?;
-                    self.syn("member_set_close", &producer, ")")?;
+                    self.syn("member_set_close", &producer, close)?;
                 } else {
                     copied = self.unit_read(unit, "in_reference", &producer)?;
                 }

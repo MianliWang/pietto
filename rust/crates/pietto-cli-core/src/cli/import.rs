@@ -1,11 +1,11 @@
 //! `pietto import scan | convert | dbt | compare-contracts | compare-results` (alpha): existing
 //! SQL read into Pietto, and the rows of two result files compared.
-//! No command connects to a server, runs SQL or follows a link; `convert` and `dbt` write only the
+//! No command connects to a server or executes a report. `convert` and `dbt` write only the
 //! new directory that `--output` names, and `convert --project` a new module and new contract entries.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
-use std::fs::Permissions;
+use std::fs::{File, Permissions};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
@@ -13,7 +13,7 @@ use pietto_argparse::argparse::{Arg, ArgumentParser, Type, TypeError, Value as A
 use pietto_cli_text::_batch_output::{self, Tree};
 use pietto_cli_text::cli_json::{json_object, json_opt_str, json_str, render_json_document};
 use pietto_contract::columnar;
-use pietto_contract::draft::{find_column, merge};
+use pietto_contract::draft::merge;
 use pietto_contract::snapshot::Snapshot;
 use pietto_emit::_project::project_sql_emission_cli::{
     DEFAULT_RULES, DIRECTORY_PLATFORM, checks_of_inputs, emit_inputs, serialize_emission,
@@ -23,10 +23,11 @@ use pietto_import::convert::{self, Source};
 use pietto_import::json::{array, get, text};
 use pietto_import::map::{self, Certificate, Converted, Key, Original};
 use pietto_import::refusal::Refusal;
-use pietto_import::{bind, contracts, inventory, parse, review};
+use pietto_import::{bind, contracts, inventory, parse, review, tsql};
 use pietto_project_base::_project::project_compiled_schema::CompileInputs;
+use pietto_project_core::_project::query_parameters::MAX_QUERY_PARAMETERS;
 use pyvalue::hashlib::sha256_hexdigest;
-use pyvalue::json::Value;
+use pyvalue::json::{Key as JsonKey, Value};
 use pyvalue::json_read::{Hooks, loads};
 use pyvalue::{PyInt, PyStr};
 
@@ -47,6 +48,7 @@ const SCAN_ENTRIES: usize = 20_000;
 const SCAN_DEPTH: usize = 32;
 const CONFIG: &str = "schema_version = 2\n\n[sources]\ninclude = [\"*.pietto\"]\n";
 const MODULE: &str = "main.pietto";
+const NORMALIZED: &str = "normalized.sql";
 
 /// The `import` command group of the `pietto` parser.
 pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
@@ -57,6 +59,7 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
         return;
     };
     group.add_subparsers(Some("import_command"), columns);
+    let inputs = [DIALECTS, &["tsql"]].concat();
     if let Some(scan) = group.add_parser(
         "scan",
         Some("list the SQL files of a directory and whether each one parses"),
@@ -66,7 +69,7 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
                 .type_(super::PATH)
                 .help("a directory or one .sql file"),
         );
-        scan.add_argument(Arg::option(&["--dialect"]).choices(DIALECTS));
+        scan.add_argument(Arg::option(&["--dialect"]).choices(&inputs));
         scan.add_argument(super::format_argument(super::_FORMAT_TEXT));
     }
     if let Some(convert) = group.add_parser(
@@ -78,7 +81,12 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
                 .type_(super::PATH)
                 .help("a .sql file with one SELECT statement"),
         );
-        convert.add_argument(Arg::option(&["--dialect"]).choices(DIALECTS).required());
+        convert.add_argument(Arg::option(&["--dialect"]).choices(&inputs).required());
+        convert.add_argument(
+            Arg::option(&["--target"])
+                .choices(DIALECTS)
+                .help("required only with --dialect tsql. Use a new project without --project, --module, --draft or --parameter-types"),
+        );
         convert.add_argument(
             Arg::option(&["--emission-contract"])
                 .required()
@@ -108,11 +116,9 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
                 .metavar("DIR")
                 .help("directory to write the project to, or with --project the review: a new one or an empty one"),
         );
-        convert.add_argument(
-            Arg::option(&["--database"]).metavar("NAME").help(
-                "the database that the SQL names before a table; needed on postgres and mysql",
-            ),
-        );
+        convert.add_argument(Arg::option(&["--database"]).metavar("NAME").help(
+            "the target database that the SQL names before a table. Required on postgres and mysql",
+        ));
         convert.add_argument(
             Arg::option(&["--parameter-types"])
                 .metavar("TYPES")
@@ -123,7 +129,7 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
                 .append()
                 .default(Some(ArgValue::List(Vec::new())))
                 .metavar("FILE")
-                .help("a catalog snapshot or a schema dump of --dialect: the module declares the unique keys of the tables or, with --project, the tables that the project has no source for; repeatable"),
+                .help("a catalog snapshot or a schema dump for the target dialect, or with --project on duckdb an Arrow or Parquet file. The module declares the unique keys of the tables or, with --project, the tables that the project has no source for. Repeatable"),
         );
         convert.add_argument(Arg::option(&["--draft"]).store_true().help(
             "where a part has no rule or the target refuses the query, write to --output a module with a comment at each such place; the command still exits 1",
@@ -344,6 +350,24 @@ fn argument(args: &Namespace, name: &str) -> Result<String, Failure> {
         .ok_or_else(|| Failure::new("input_path", "A path must be UTF-8 text.", None))
 }
 
+/// Opens a regular file that the caller found at `path`. Another process can have put a link or a
+/// pipe there since: where the platform can, this follows no link and waits for no writer.
+fn open(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
 /// The text of a regular file of at most `limit` bytes; a link is not followed.
 fn read(path: &Path, limit: usize) -> Result<String, &'static str> {
     let meta = path
@@ -352,7 +376,7 @@ fn read(path: &Path, limit: usize) -> Result<String, &'static str> {
     if !meta.is_file() {
         return Err("The path is not a regular file.");
     }
-    let file = std::fs::File::open(path).map_err(|_| "The file could not be read.")?;
+    let file = open(path).map_err(|_| "The file could not be read.")?;
     let mut data = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut data)
@@ -436,6 +460,7 @@ struct Entry {
     queries: Option<usize>,
     sha256: Option<String>,
     finding: Option<Finding>,
+    batches: Option<Vec<tsql::Batch>>,
 }
 
 /// The entries below `prefix`; an error names the directory in which the scan stops.
@@ -506,6 +531,7 @@ fn scanned(args: &Namespace) -> Result<(String, Option<String>, Vec<Entry>), Sto
         return Err(refuse("The path is neither a directory nor a .sql file.").into());
     }
     let mut bytes = 0;
+    let mut batches_left = SCAN_ENTRIES;
     let mut entries = Vec::new();
     for (path, status) in found {
         let file = if path.is_empty() {
@@ -520,6 +546,7 @@ fn scanned(args: &Namespace) -> Result<(String, Option<String>, Vec<Entry>), Sto
             queries: None,
             sha256: None,
             finding: None,
+            batches: None,
         };
         if status == "sql" {
             match read(&file, parse::SQL_BYTES) {
@@ -530,14 +557,31 @@ fn scanned(args: &Namespace) -> Result<(String, Option<String>, Vec<Entry>), Sto
                         return Err(refuse("The SQL files hold more than 32 MiB.").into());
                     }
                     entry.sha256 = Some(sha256_hexdigest(text.as_bytes()));
-                    let (status, queries) = inventory::classify(&text, dialect.as_deref());
-                    (entry.status, entry.queries) = (status, queries);
-                    if queries.is_none()
-                        && let Some(dialect) = &dialect
-                        && let Err(refusal) =
-                            parse::parsed(&text, dialect, |_| Ok::<_, Refusal>(()))
-                    {
-                        entry.finding = Finding::of(&refusal, dialect, &entry.path);
+                    if dialect.as_deref() == Some("tsql") {
+                        let scan = tsql::scan(&text);
+                        batches_left =
+                            batches_left
+                                .checked_sub(scan.batches.len())
+                                .ok_or_else(|| {
+                                    refuse("The SQL files hold more than 20000 T-SQL batches.")
+                                })?;
+                        (entry.status, entry.queries) = (scan.status, scan.queries);
+                        entry.batches = Some(scan.batches);
+                        entry.finding = scan
+                            .refusal
+                            .as_ref()
+                            .and_then(|r| Finding::of(r, "tsql", &entry.path));
+                    } else {
+                        let text = parse::unmarked(&text);
+                        let (status, queries) = inventory::classify(text, dialect.as_deref());
+                        (entry.status, entry.queries) = (status, queries);
+                        if queries.is_none()
+                            && let Some(dialect) = &dialect
+                            && let Err(refusal) =
+                                parse::parsed(text, dialect, |_| Ok::<_, Refusal>(()))
+                        {
+                            entry.finding = Finding::of(&refusal, dialect, &entry.path);
+                        }
                     }
                 }
             }
@@ -553,16 +597,33 @@ fn run_scan(args: &Namespace) -> Out<i64> {
         Err(stop) => return stopped(args, "scan", &stop),
     };
     if json_asked(args) {
+        let count = |n: usize| Value::Int(PyInt::from(n));
         let files = entries.iter().map(|e| {
-            json_object([
+            let [path, status, queries, sha256] = [
                 ("path", json_str(e.path.as_str())),
                 ("status", json_str(e.status)),
-                (
-                    "queries",
-                    e.queries
-                        .map_or(Value::Null, |n| Value::Int(PyInt::from(n))),
-                ),
+                ("queries", e.queries.map_or(Value::Null, count)),
                 ("sha256", json_opt_str(e.sha256.as_deref())),
+            ];
+            let Some(batches) = &e.batches else {
+                return json_object([path, status, queries, sha256]);
+            };
+            let batches = batches.iter().enumerate().map(|(index, batch)| {
+                json_object([
+                    ("ordinal", count(index + 1)),
+                    ("start_line", count(batch.start_line)),
+                    ("end_line", count(batch.end_line)),
+                    ("status", json_str(batch.status)),
+                    ("queries", batch.queries.map_or(Value::Null, count)),
+                    ("construct", json_opt_str(batch.construct)),
+                ])
+            });
+            json_object([
+                path,
+                status,
+                queries,
+                sha256,
+                ("batches", Value::Array(batches.collect())),
             ])
         });
         let findings = entries.iter().filter_map(|e| e.finding.as_ref());
@@ -582,16 +643,36 @@ fn run_scan(args: &Namespace) -> Out<i64> {
         return Ok(0);
     }
     let mut out = String::new();
-    for entry in &entries {
-        let queries = entry
-            .queries
+    let count = |queries: Option<usize>| {
+        queries
             .map(|n| format!(" ({n} {})", if n == 1 { "query" } else { "queries" }))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    for entry in &entries {
+        let queries = count(entry.queries);
         out.push_str(&super::_escape_cli_text(&format!(
             "{}: {}{queries}",
             entry.path, entry.status
         )));
         out.push('\n');
+        if let Some(batches) = &entry.batches {
+            for (index, batch) in batches.iter().enumerate() {
+                let construct = batch
+                    .construct
+                    .map(|c| format!(" [{c}]"))
+                    .unwrap_or_default();
+                let line = format!(
+                    "  batch {} (lines {}-{}): {}{}{construct}",
+                    index + 1,
+                    batch.start_line,
+                    batch.end_line,
+                    batch.status,
+                    count(batch.queries)
+                );
+                out.push_str(&super::_escape_cli_text(&line));
+                out.push('\n');
+            }
+        }
         if let Some(finding) = &entry.finding {
             for line in finding.lines() {
                 out.push_str(&format!("  {line}\n"));
@@ -745,7 +826,7 @@ impl Keys {
     }
 
     /// The way to the `missing` keys, which no emission contract holds.
-    fn hint(&self, missing: &[Key]) -> String {
+    fn hint(&self, missing: &[Key], allow_draft: bool) -> String {
         let (known, unknown): (Vec<&Key>, Vec<&Key>) = missing
             .iter()
             .partition(|(source, _)| self.known.contains(source));
@@ -766,9 +847,12 @@ impl Keys {
                 false => "name a catalog snapshot or a schema dump of the database with --from",
             };
             hint.push_str(&format!(
-                "; the importer knows no unique key over {}: {files}, whose unique keys the module then declares, or let --draft write the module, where a comment in the shape shows the line for the key",
+                "; the importer knows no unique key over {}: {files}, whose unique keys the module then declares",
                 list(&unknown)
             ));
+            if allow_draft {
+                hint.push_str(", or let --draft write the module, where a comment in the shape shows the line for the key");
+            }
         }
         hint
     }
@@ -858,6 +942,7 @@ fn compiler_findings(
     (sources, keys): (&[Source], &Keys),
     (module, read): (Option<&str>, &Named<'_>),
     (path, contract): (&str, (&str, &str)),
+    allow_draft: bool,
 ) -> (Vec<Failure>, Vec<(Finding, usize)>, Vec<Key>) {
     let (mut faults, mut findings) = (Vec::<Failure>::new(), Vec::new());
     let mut wanted: Vec<Key> = Vec::new();
@@ -875,7 +960,7 @@ fn compiler_findings(
         finding.suggestion.push_str(&match module {
             Some(_) if !missing.is_empty() => project::KEYS_HINT.to_owned(),
             Some(_) => String::new(),
-            None => keys.hint(&missing),
+            None => keys.hint(&missing, allow_draft),
         });
         for key in missing {
             // The shapes of a project are not in the module.
@@ -883,11 +968,46 @@ fn compiler_findings(
                 wanted.push(key);
             }
         }
-        if !findings.contains(&(finding.clone(), line)) {
+        // The count beside a sum, say, repeats the refusal of the sum: the SQL has one call.
+        let same = |(other, at): &(Finding, usize)| {
+            (*at, &other.code, other.start, other.end)
+                == (line, &finding.code, finding.start, finding.end)
+        };
+        if !findings.iter().any(same) {
             findings.push((finding, line));
         }
     }
+    // A call of a refused value has no valid arguments, such as the `round` that a quotient gets on
+    // MySQL: its own refusal says nothing more.
+    let all = findings.clone();
+    findings.retain(|(call, line)| {
+        let within = |(other, at): &(Finding, usize)| {
+            at == line && other != call && call.start <= other.start && other.end <= call.end
+        };
+        call.code != "PIE-S2104" || !all.iter().any(within)
+    });
     (faults, findings, wanted)
+}
+
+/// The part of an intermediate text that a finding is about, up to 80 characters of it; empty for
+/// one without a place. The text is one line of names, integers and keywords.
+fn excerpt(sql: &str, finding: &Finding) -> String {
+    let [from, to] = [finding.start, finding.end].map(|at| at.1.saturating_sub(1) as usize);
+    let mut part: String = sql.chars().take(to).skip(from).collect();
+    if part.is_empty() {
+        return part;
+    }
+    // The parser's place of a call ends before its last parenthesis.
+    let mut rest = sql.chars().skip(to);
+    while part.matches('(').count() > part.matches(')').count() && rest.next() == Some(')') {
+        part.push(')');
+    }
+    if part.chars().count() > 80 {
+        part = part.chars().take(77).chain("...".chars()).collect();
+    }
+    // MySQL has names in backticks.
+    let quote = if part.contains('`') { '"' } else { '`' };
+    format!(", at {quote}{part}{quote}")
 }
 
 /// The refusals to print. Two lines of the module can come from one part of the SQL.
@@ -914,9 +1034,9 @@ fn about(refusal: &Refusal, contract: &str) -> Failure {
     let usage = |message: &str| Failure::new("usage", message, None);
     let message = match refusal.word {
         "sql_parameters" => {
-            return usage(
-                "--parameter-types is for postgres: int8 for each parameter, at most 256, and the statement reads them in the order $1, $2 and so on.",
-            );
+            return usage(&format!(
+                "--parameter-types is for postgres: int8 for each parameter, at most {MAX_QUERY_PARAMETERS}, and the statement reads them in the order $1, $2 and so on.",
+            ));
         }
         "parameter_taken" => {
             return usage(
@@ -940,6 +1060,9 @@ fn about(refusal: &Refusal, contract: &str) -> Failure {
             "The file is no emission contract of the dialect for the release that Pietto accepts."
         }
         "contract_sources" => "The importer reads a contract of one to 256 sources.",
+        "contract_key_table" => {
+            "The table supplying a key in --from does not establish the contract's columns, nullability or required storage. Check the schema and contract against the same version of the table."
+        }
         "contract_source" => {
             "Each source of the contract needs the module main.pietto, a namespace and the scan of the dialect."
         }
@@ -978,19 +1101,11 @@ fn keys(snapshot: &Snapshot, sources: &[Source]) -> Keys {
             continue;
         };
         keys.known.insert(source.name.clone());
-        for key in relation.keys.iter().filter(|k| k.unproven.is_none()) {
-            // The field of the contract that holds each column of the key.
-            let field = |column: &String| {
-                let of = |f: &&convert::Field| {
-                    find_column(snapshot, relation, &f.column).is_some_and(|c| c.name == *column)
-                };
-                Some(source.fields.iter().find(of)?.name.clone())
-            };
-            if let Some(fields) = key.columns.iter().map(field).collect::<Option<Vec<_>>>()
-                && !fields.is_empty()
-                && !keys.held.contains(&(source.name.clone(), fields.clone()))
-            {
-                keys.held.push((source.name.clone(), fields));
+        for key in bind::key_fields(snapshot, relation, source) {
+            let fields = key.into_iter().map(|f| f.name.clone()).collect();
+            let item = (source.name.clone(), fields);
+            if !keys.held.contains(&item) {
+                keys.held.push(item);
             }
         }
     }
@@ -1050,23 +1165,46 @@ struct Done {
     module: Option<(String, Vec<String>)>,
 }
 
-fn converted(args: &Namespace) -> Result<Done, Stop> {
+/// Resolve the target before the shell opens any target-specific schema inputs.
+fn destination(args: &Namespace) -> Result<(String, bool), Failure> {
+    let usage = |message| Failure::new("usage", message, None);
+    let dialect = option(args, "dialect")?.ok_or_else(|| usage("--dialect is required."))?;
+    match (dialect.as_str(), option(args, "target")?) {
+        ("tsql", None) => Err(usage("--dialect tsql requires --target.")),
+        ("tsql", Some(target)) => {
+            if ns_bool(args, "draft")
+                || ["project", "module", "parameter_types"]
+                    .iter()
+                    .any(|name| ns_str(args, name).is_some())
+            {
+                return Err(usage(
+                    "--dialect tsql cannot be used with --project, --module, --draft or --parameter-types.",
+                ));
+            }
+            Ok((target, true))
+        }
+        (_, Some(_)) => Err(usage("--target requires --dialect tsql.")),
+        (_, None) => Ok((dialect, false)),
+    }
+}
+
+fn converted(args: &Namespace, dialect: &str, migrate: bool) -> Result<Done, Stop> {
     let path = argument(args, "path")?;
     let given = |name| Ok::<_, Failure>(option(args, name)?.unwrap_or_default());
-    let (dialect, query, output) = (given("dialect")?, given("name")?, given("output")?);
+    let (query, output) = (given("name")?, given("output")?);
     let contract_path = given("emission_contract")?;
     if !is_sql(&path) {
         return Err(Failure::new("input_path", "The file is no .sql file.", Some(&path)).into());
     }
-    let sql = input(&path, parse::SQL_BYTES)?;
-    let inputs = super::contract::read_inputs(args, &dialect, false)?;
+    let original = input(&path, parse::SQL_BYTES)?;
+    let inputs = super::contract::read_inputs(args, dialect, false)?;
     let stated = merge(inputs).map_err(|e| Failure::new(e.kind, e.message, None))?;
-    let mut joined = project::open(args, &dialect, &contract_path, stated.clone())?;
+    let mut joined = project::open(args, dialect, &contract_path, stated.clone())?;
     let mut contract = match &joined {
         Some(joined) => joined.contract.clone(),
         None => input(&contract_path, CONTRACT_BYTES)?,
     };
-    let database = match (option(args, "database")?, dialect.as_str()) {
+    let database = match (option(args, "database")?, dialect) {
         (Some(name), _) => {
             if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
                 let message = "--database takes a name of at most 63 bytes.";
@@ -1077,7 +1215,8 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
         (None, "duckdb") => "arrow".to_owned(),
         (None, "sqlite") => "main".to_owned(),
         (None, _) => {
-            let message = format!("--dialect {dialect} needs --database.");
+            let option = if migrate { "--target" } else { "--dialect" };
+            let message = format!("{option} {dialect} needs --database.");
             return Err(Failure::new("usage", message, None).into());
         }
     };
@@ -1086,13 +1225,18 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
     convert::query_name(&query).map_err(named)?;
     let mut sources = match &joined {
         Some(joined) => joined.sources(),
-        None => bind::sources(&contract, &dialect).map_err(input_error)?,
+        None => {
+            bind::sources_from(&contract, dialect, stated.as_ref(), migrate).map_err(input_error)?
+        }
     };
     let parameters: Vec<String> = match option(args, "parameter_types")? {
         None => Vec::new(),
         Some(types) => {
             let types: Vec<&str> = types.split(',').collect();
-            if dialect != "postgres" || types.len() > 256 || types.iter().any(|t| *t != "int8") {
+            if dialect != "postgres"
+                || types.len() as i64 > MAX_QUERY_PARAMETERS
+                || types.iter().any(|t| *t != "int8")
+            {
                 return Err(named("sql_parameters"));
             }
             (1..=types.len()).map(|i| format!("arg{i}")).collect()
@@ -1112,10 +1256,31 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
             ..Keys::default()
         },
     };
+    let translated = if migrate {
+        Some(
+            tsql::prepare(&original, dialect, &database, &sources).map_err(|refusal| {
+                match Finding::of(&refusal, "tsql", &path) {
+                    Some(finding) => Stop {
+                        findings: vec![finding],
+                        ..Stop::default()
+                    },
+                    None => input_error(refusal),
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+    // The target parser, compiler certificates and review all cite the same bytes.
+    let (written, sql_path) = match &translated {
+        Some(t) => (t.sql.as_str(), NORMALIZED),
+        None => (original.as_str(), path.as_str()),
+    };
+    let sql = parse::unmarked(written);
     let attempt = |sources: &[Source], joined: Option<&project::Joined>| {
         map::convert_from(&Original {
-            sql: &sql,
-            dialect: &dialect,
+            sql,
+            dialect,
             database: &database,
             query: &query,
             sources,
@@ -1124,13 +1289,14 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
             parameters: &parameters,
             stored: true,
             bytes: keys.bytes,
+            translated: migrate,
             project: joined.map(|joined| &joined.reuse),
         })
     };
     let mut candidate = attempt(&sources, joined.as_ref());
     if let (Some(joined), Err(refused)) = (&mut joined, &candidate)
         && refused.refusals.iter().any(project::missing)
-        && joined.draft(args, &dialect, (&path, &sql))?
+        && joined.draft(args, dialect, (sql_path, sql))?
     {
         sources = joined.sources();
         contract = joined.contract.clone();
@@ -1142,17 +1308,17 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
     }
     let joined = joined.as_ref();
     let conversion = review::Conversion {
-        dialect: &dialect,
-        input: &path,
-        file: Path::new(&path)
+        dialect,
+        input: sql_path,
+        file: Path::new(sql_path)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(&path),
+            .unwrap_or(sql_path),
         database: &database,
         query: &query,
         config: joined.map_or(CONFIG, |joined| &joined.config),
         contract: &contract,
-        sql: &sql,
+        sql: written,
         sources: &sources,
         keys: &keys.held,
         key_notes: &keys.notes,
@@ -1173,7 +1339,10 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
             .map_err(|_| Failure::new("internal", "review.json does not render.", None))
             .and_then(|review| {
                 let module = joined.map_or(MODULE.to_owned(), project::Joined::draft_file);
-                let mut files = vec![(module.as_str(), text.as_str()), ("original.sql", &sql)];
+                let mut files = vec![
+                    (module.as_str(), text.as_str()),
+                    ("original.sql", original.as_str()),
+                ];
                 if joined.is_none_or(|joined| joined.drafted.is_some()) {
                     files.push(("contract.json", &contract));
                 }
@@ -1191,42 +1360,66 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
         }
         stop
     };
-    let candidate = candidate.map_err(|refused| {
-        let mut findings = Vec::new();
-        for refusal in &refused.refusals {
-            match Finding::of(refusal, &dialect, &path) {
-                Some(mut finding) => {
-                    if let Some(joined) = joined {
-                        joined.explain(refusal, &mut finding);
-                    }
-                    findings.push(finding);
-                }
-                None => return input_error(refusal.clone()),
+    // A source can itself be named normalized.sql. Always say which stage failed, and quote the
+    // part of the intermediate text, which a refusal does not write.
+    let target_error = |mut stop: Stop| {
+        if migrate {
+            let stage = format!("Checking {NORMALIZED} for {dialect} after T-SQL normalization");
+            for finding in &mut stop.findings {
+                let part = excerpt(sql, finding);
+                finding.message = format!("{stage}{part}. {}", finding.message);
+            }
+            for error in &mut stop.errors {
+                error.message = format!("{stage}. {}", error.message);
             }
         }
-        stop(findings, refused.draft, &[])
-    })?;
+        stop
+    };
+    let candidate = candidate
+        .map_err(|refused| {
+            let mut findings = Vec::new();
+            for refusal in &refused.refusals {
+                match Finding::of(refusal, dialect, sql_path) {
+                    Some(mut finding) => {
+                        if let Some(joined) = joined {
+                            joined.explain(refusal, &mut finding);
+                        }
+                        findings.push(finding);
+                    }
+                    None => return input_error(refusal.clone()),
+                }
+            }
+            stop(findings, refused.draft, &[])
+        })
+        .map_err(target_error)?;
     let module = joined.map(|joined| joined.module.as_str());
     let modules = match joined {
         Some(joined) => joined.modules(&candidate.text),
         None => vec![(MODULE.into(), candidate.text.clone())],
     };
     let owner = (module.unwrap_or(MODULE), "query", query.as_str());
-    let artifact = emitted(&compile_inputs(modules, &contract, owner, &dialect))?;
+    let artifact = emitted(&compile_inputs(modules, &contract, owner, dialect))
+        .map_err(|e| target_error(e.into()))?;
     let generated = match (
         word(get(&artifact, "status")).as_deref(),
         word(get(&artifact, "sql")),
     ) {
         (Some("VERIFIED"), Some(sql)) => sql,
         _ => {
-            let files = (path.as_str(), (contract_path.as_str(), contract.as_str()));
+            let files = (sql_path, (contract_path.as_str(), contract.as_str()));
             let about = (sources.as_slice(), &keys);
             let read = match joined {
                 Some(joined) => joined.named(&candidate.sources),
                 None => sources.iter().map(|s| (s.name.clone(), s)).collect(),
             };
-            let (faults, mut findings, wanted) =
-                compiler_findings(&artifact, &candidate, about, (module, &read), files);
+            let (faults, mut findings, wanted) = compiler_findings(
+                &artifact,
+                &candidate,
+                about,
+                (module, &read),
+                files,
+                !migrate,
+            );
             if joined.is_some_and(|joined| joined.drafted.is_some()) {
                 let limit = Some("generated_structure_limit_exceeded");
                 for (finding, _) in &mut findings {
@@ -1236,15 +1429,16 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
                 }
             }
             if !faults.is_empty() {
-                return Err(Stop {
+                return Err(target_error(Stop {
                     errors: faults,
                     findings: distinct(findings),
                     draft: None,
-                });
+                }));
             }
             if !findings.is_empty() {
-                let text = marked(&candidate, &findings, &sources, &wanted);
-                return Err(stop(distinct(findings), Some(text), &wanted));
+                let text = ns_bool(args, "draft")
+                    .then(|| marked(&candidate, &findings, (&sources, &query), &wanted));
+                return Err(target_error(stop(distinct(findings), text, &wanted)));
             }
             let mut errors: Vec<Failure> = items(get(&artifact, "cli_errors"))
                 .iter()
@@ -1261,17 +1455,23 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
             if errors.is_empty() {
                 errors.push(Failure::new("internal", "The query has no SQL.", None));
             }
-            return Err(Stop {
+            return Err(target_error(Stop {
                 errors,
                 ..Stop::default()
-            });
+            }));
         }
     };
-    let review = review::review(&conversion, &candidate, &artifact, &generated).map_err(named)?;
+    let review = review::review(&conversion, &candidate, &artifact, &generated)
+        .map_err(named)
+        .map_err(target_error)?;
+    let review = match &translated {
+        Some(t) => tsql::review(&original, dialect, t, review),
+        None => review,
+    };
     let review = render_json_document(&review)
         .map_err(|_| Failure::new("internal", "review.json does not render.", None))?;
     let texts = [
-        ("original.sql", sql.as_str()),
+        ("original.sql", original.as_str()),
         ("generated.sql", &generated),
     ];
     let module = match joined {
@@ -1286,6 +1486,9 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
                 ("contract.json", &contract),
             ];
             files.extend(texts);
+            if translated.is_some() {
+                files.push((NORMALIZED, sql));
+            }
             files.push(("review.json", &review));
             write(&output, &files, ("pietto.toml", CONFIG))?;
             None
@@ -1305,10 +1508,20 @@ fn converted(args: &Namespace) -> Result<Done, Stop> {
 fn marked(
     candidate: &Converted,
     findings: &[(Finding, usize)],
-    sources: &[Source],
+    (sources, query): (&[Source], &str),
     wanted: &[Key],
 ) -> String {
     let gap = findings.iter().all(|(f, _)| !f.code.starts_with("PIE-S"));
+    let mut keys = Vec::new();
+    for (source, shape) in sources.iter().zip(convert::shapes(sources, query)) {
+        let own = wanted.iter().filter(|(name, _)| *name == source.name);
+        for ((_, fields), name) in own.zip(convert::key_names(&source.fields)) {
+            keys.push((
+                format!("shape {shape}:"),
+                format!("{name} = unique({})", fields.join(", ")),
+            ));
+        }
+    }
     let mut text = String::new();
     for (n, line) in candidate.text.lines().enumerate() {
         let indent = &line[..line.len() - line.trim_start().len()];
@@ -1324,15 +1537,10 @@ fn marked(
         }
         text.push_str(line);
         text.push('\n');
-        for (source, fields) in wanted {
-            let shape = (sources.iter().position(|s| s.name == *source))
-                .map(|i| format!("shape {}:", convert::shape_name(i)));
-            if shape.as_deref() == Some(line) {
-                text.push_str(&format!(
-                    "    # pietto import: if the database holds this key, take the # from the next line\n    # imported_key = unique({})\n",
-                    fields.join(", ")
-                ));
-            }
+        for (_, key) in keys.iter().filter(|(shape, _)| shape == line) {
+            text.push_str(&format!(
+                "    # pietto import: if the database holds this key, take the # from the next line\n    # {key}\n"
+            ));
         }
     }
     if gap {
@@ -1428,11 +1636,14 @@ fn write(output: &str, files: &[(&str, &str)], last: (&str, &str)) -> Result<(),
 }
 
 fn run_convert(args: &Namespace) -> Out<i64> {
-    let dialect = option(args, "dialect").ok().flatten().unwrap_or_default();
+    let (dialect, migrate) = match destination(args) {
+        Ok(destination) => destination,
+        Err(failure) => return stopped(args, "convert", &failure.into()),
+    };
     if super::contract::await_schemas(args, &dialect) {
         return Ok(0);
     }
-    let done = match converted(args) {
+    let done = match converted(args, &dialect, migrate) {
         Ok(done) => done,
         Err(stop) => return stopped(args, "convert", &stop),
     };
@@ -1441,7 +1652,7 @@ fn run_convert(args: &Namespace) -> Out<i64> {
         None => (None, &[][..]),
     };
     if json_asked(args) {
-        print_document(&json_object([
+        let mut result = json_object([
             ("format", json_str(FORMAT)),
             ("command", json_str("convert")),
             ("ok", Value::Bool(true)),
@@ -1458,7 +1669,16 @@ fn run_convert(args: &Namespace) -> Out<i64> {
             ("equivalence", json_str("unknown")),
             ("diagnostics", Value::Array(Vec::new())),
             ("errors", Value::Array(Vec::new())),
-        ]))?;
+        ]);
+        if migrate && let Value::Object(fields) = &mut result {
+            let extra = [
+                ("source_dialect", "tsql"),
+                ("target_dialect", dialect.as_str()),
+                ("intermediate", NORMALIZED),
+            ];
+            fields.extend(extra.map(|(key, value)| (JsonKey::Str(key.into()), json_str(value))));
+        }
+        print_document(&result)?;
         return Ok(0);
     }
     let wrote = match module {
@@ -1469,10 +1689,17 @@ fn run_convert(args: &Namespace) -> Out<i64> {
         ),
         None => format!("Pietto project {}", done.output),
     };
-    let line = format!(
-        "Wrote {wrote}: query {}, VERIFIED. Review it before you use it: nothing has compared its rows with the original's.{}",
-        done.query, done.rounding
-    );
+    let line = if migrate {
+        format!(
+            "Wrote {wrote} for query {}. Preserved T-SQL in original.sql and used {NORMALIZED} as the {dialect} intermediate. Only target emission to generated.sql is VERIFIED. No report was executed. Equivalence is unknown and review is pending. Read review.json, compare saved rows with pietto import compare-results and check order separately.{}",
+            done.query, done.rounding
+        )
+    } else {
+        format!(
+            "Wrote {wrote}: query {}, VERIFIED. Review it before you use it: nothing has compared its rows with the original's.{}",
+            done.query, done.rounding
+        )
+    };
     _write_stdout(format!("{}\n", super::_escape_cli_text(&line)).as_bytes())?;
     Ok(0)
 }
@@ -1588,7 +1815,7 @@ pub struct CompareFailure {
 fn result_format(path: &str) -> Result<Option<ResultFormat>, Failure> {
     let refuse = |message: &str| Failure::new("file_read", message, Some(path));
     let file = match Path::new(path).symlink_metadata() {
-        Ok(meta) if meta.is_file() => std::fs::File::open(path),
+        Ok(meta) if meta.is_file() => open(Path::new(path)),
         Ok(_) => return Err(refuse("The path is not a regular file.")),
         Err(error) => Err(error),
     };
@@ -1804,4 +2031,55 @@ fn run_results(args: &Namespace) -> Out<i64> {
     }
     _write_stdout(out.as_bytes())?;
     Ok(code)
+}
+
+#[cfg(test)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)] // tests
+mod tests {
+    use super::*;
+
+    /// What a scan or a conversion meets where the path changes behind its first look.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_or_a_pipe_in_the_place_of_a_file_does_not_open() {
+        use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+        let name = format!("pietto-import-open-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let [file, link, pipe] = ["file.sql", "link.sql", "pipe.sql"].map(|name| root.join(name));
+        std::fs::write(&file, "SELECT 1").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        mknodat(CWD, &pipe, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        // Without NONBLOCK the pipe would wait for a writer.
+        let opened = [&file, &link, &pipe].map(|path| open(path).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(opened, [true, false, false]);
+    }
+
+    #[test]
+    fn an_excerpt_is_short_and_empty_without_a_place() {
+        let sql =
+            "SELECT SUM(DISTINCT `l`.`qty`), 125 AS `n` FROM `app`.`lines` AS `l`, ".repeat(3);
+        let of = |start, end| {
+            let finding = Finding {
+                path: NORMALIZED.to_owned(),
+                start: (1, start),
+                end: (1, end),
+                code: String::new(),
+                construct: String::new(),
+                detail: None,
+                message: String::new(),
+                suggestion: String::new(),
+            };
+            excerpt(&sql, &finding)
+        };
+        for end in [30, 31] {
+            assert_eq!(of(8, end), r#", at "SUM(DISTINCT `l`.`qty`)""#);
+        }
+        assert_eq!(of(33, 36), ", at `125`");
+        assert_eq!(of(1, 1), "");
+        assert_eq!(of(1, 81), format!(r#", at "{}""#, &sql[..80]));
+        assert_eq!(of(1, 82), format!(r#", at "{}...""#, &sql[..77]));
+    }
 }

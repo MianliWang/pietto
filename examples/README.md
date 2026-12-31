@@ -1,7 +1,7 @@
 # Pietto by example
 
-Run these commands from the repository root with the
-[0.2.9 wheel](../README.md#install) or a [matching local build](../docs/development.md#install-from-a-checkout).
+Run these commands from the [repository root](#get-the-files) with the
+[0.2.10 wheel](../README.md#install) or a [matching local build](../docs/development.md#install-from-a-checkout).
 No database is needed. Start with [one file](#single-files), try
 [two join mistakes](#which-customers-should-stay), or choose a project
 for [PostgreSQL](#postgresql), [MySQL](#mysql), [DuckDB](#duckdb) or [SQLite](#sqlite).
@@ -12,11 +12,32 @@ For reusable measures, [try three model requests in 15 minutes](../docs/models.m
 **Using Pietto 0.2.6?** Try the [quick start](../README.md#quick-start),
 [active email addresses](queries/active_user_emails.pietto) or the
 `check` and `emit-sql` commands for [PostgreSQL order totals](#postgresql).
-Use 0.2.9 for the other commands.
+Use 0.2.10 for the other commands.
+
+**Using Pietto 0.2.9?** That release takes contracts for SQLite 3.53.1, so
+the [SQLite example](#sqlite) here gives `PIE-B1003`. Run the
+[examples of 0.2.9](https://github.com/MianliWang/pietto/tree/v0.2.9/examples)
+instead.
+
+## Get the files
+
+The wheel holds neither the examples nor the guides. Take them from the tag of
+the release that you installed:
+
+```bash
+git clone --depth 1 --branch v0.2.10 https://github.com/MianliWang/pietto.git
+cd pietto
+```
+
+## SQL Server reports
+
+[Convert a T-SQL report](import/tsql/README.md) offline into a PostgreSQL
+project, and find a missing duplicate row in two result files. The import
+commands are alpha.
 
 ## Offline warehouse SQL
 
-With a local build after 0.2.9, [compile a BigQuery report](../docs/spec/warehouse-sql-v1.md#try-it)
+[Compile a BigQuery report](../docs/spec/warehouse-sql-v1.md#try-it)
 from [sales.pietto](projects/bigquery/sales.pietto) and its
 [contract](projects/bigquery/contract.json). The same guide covers
 Snowflake, Trino and Redshift.
@@ -161,7 +182,7 @@ pietto emit-sql --project examples/models --module main.pietto \
 
 ## MySQL
 
-With a wheel built from this checkout, review [candidate index keys](../docs/spec/index-advice-v1.md)
+Review [candidate index keys](../docs/spec/index-advice-v1.md)
 for [the first ten events and a filtered text join](index-advice/main.pietto).
 The example uses a synthetic statistics snapshot. No database is needed.
 
@@ -212,7 +233,7 @@ pietto emit-sql --project examples/projects/sqlite --module main.pietto \
 groups the remaining rows by region and shows the top four by peak amount.
 The [offline contract](projects/bigquery/contract.json) maps the logical
 columns to BigQuery. This [compilation](../docs/spec/warehouse-sql-v1.md)
-requires a build from this checkout. It reads no data or credentials.
+reads no data or credentials.
 
 ```bash
 pietto emit-sql --project examples/projects/bigquery --module sales.pietto \

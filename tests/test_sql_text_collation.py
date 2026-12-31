@@ -28,6 +28,7 @@ DECLARED = {
     ("mysql", "one"): ("utf8mb4_0900_ai_ci",) * 3,
     ("mysql", "two"): ("utf8mb4_0900_ai_ci", "utf8mb4_general_ci", "utf8mb4_0900_bin"),
     ("postgres", "binary"): ("C",) * 3,
+    ("postgres", "posix"): ("POSIX",) * 3,
     ("postgres", "one"): ("en_US.utf8",) * 3,
     ("postgres", "two"): ("en_US.utf8", "en-US-x-icu", "C"),
 }
@@ -961,6 +962,30 @@ def test_a_project_writes_collate_by_the_declared_collation(
 
 
 @pytest.mark.parametrize(
+    ("test", "written"),
+    [
+        ("a <= p <= q", "($1 BETWEEN s0.a AND $2~)"),
+        ("q <= p <= c", "($1 BETWEEN ($2~) AND s0.c)"),
+        ('a <= "x" <= "y"', "('x' BETWEEN s0.a AND 'y'~)"),
+        ('"w" <= p <= a', "($1 BETWEEN ('w'~) AND s0.a)"),
+        # The value stands beside a column in both comparisons, or is one.
+        ("a <= p <= c", "($1 BETWEEN s0.a AND s0.c)"),
+        ("p <= a <= q", "(s0.a BETWEEN $1 AND $2)"),
+    ],
+)
+def test_postgres_compares_each_bound_of_a_range_with_its_value_alone(
+    tmp_path: Path, test: str, written: str
+) -> None:
+    """Without a COLLATE two constants would sort by the collation of the database. One on the value
+    too would shut out an index over the bound that is a column."""
+    names = ", ".join(f"{name}: Text" for name in "pq" if f"{name} " in f"{test} ")
+    head = f"query result({names}):" if names else "query result:"
+    text = f"{head}\n    from items\n    where {test}\n    select id\n"
+    sql = _project(tmp_path, "postgres", "binary", text, "query")
+    assert written in re.sub(r"CAST\((\S+) AS pg_catalog\.text\)", r"\1", sql)
+
+
+@pytest.mark.parametrize(
     ("family", "operation", "declared", "sides"),
     [
         ("mysql", "union distinct", "one", ["~", "~"]),
@@ -982,6 +1007,30 @@ def test_a_set_operation_compares_text_by_its_bytes(
     text += f"table result:\n    {operation}:\n        from one\n        from two\n"
     sql = _project(tmp_path, family, declared, text)
     assert re.findall(r"SELECT o\d\.c0(~?) AS s", sql) == sides
+
+
+@pytest.mark.parametrize(
+    ("declared", "side", "column"),
+    [("posix", "", "~"), ("binary", "", ""), ("one", "~", "")],
+)
+@pytest.mark.parametrize("operation", ["union distinct", "intersect distinct"])
+def test_a_column_of_a_set_has_the_collation_that_its_sql_gives_it(
+    tmp_path: Path, operation: str, declared: str, side: str, column: str
+) -> None:
+    """`t` has the binary one from `Text(id)`. PostgreSQL compares no two columns that have two
+    (42P22)."""
+    text = "".join(
+        f"query {name}:\n    from {source}\n    select s = a, t = {value}\n"
+        for name, source, value in (
+            ("one", "items", "c"),
+            ("two", "others", "Text(id)"),
+        )
+    )
+    text += f"query both:\n    {operation}:\n        from one\n        from two\n"
+    text += "query result:\n    from both\n    where s == t\n    select s\n"
+    sql = _project(tmp_path, "postgres", declared, text, "query")
+    assert re.findall(r"SELECT o\d\.c0(~?) AS c0", sql) == [side] * 2
+    assert f"s4.c0{column} = s4.c1)" in sql
 
 
 _NESTED = """query nested:
@@ -1197,6 +1246,43 @@ def test_a_mysql_project_maps_letters_under_the_binary_collation(
 
 
 @pytest.mark.parametrize(
+    ("family", "collation", "most"),
+    [
+        # `ß` is `SS` there, and `ΐ` has three characters.
+        ("postgres", "en-US-x-icu", 192),
+        ("postgres", "unicode", 192),
+        ("postgres", "pg_unicode_fast", 192),
+        # The database's own can be one of these.
+        ("postgres", "default", 192),
+        ("postgres", "en_US.utf8", 64),
+        ("postgres", "pg_c_utf8", 64),
+        ("postgres", "C", 64),
+        ("mysql", "utf8mb4_0900_ai_ci", 64),
+    ],
+)
+def test_a_text_with_other_letters_has_room_for_those_of_its_collation(
+    tmp_path: Path, family: str, collation: str, most: int
+) -> None:
+    (tmp_path / "pietto.toml").write_text(cli_public.PROJECT_CONFIG)
+    (tmp_path / "main.pietto").write_text(
+        _source(family) + "query result:\n    from items\n    select:\n"
+        '        low = lower(a)\n        up = concat(upper(a), "!")\n'
+        "        part = substr(upper(a), 1, 70)\n        n = len(upper(a))\n        a\n",
+        encoding="utf-8",
+    )
+    contract = _contract(family, (collation,) * 3)
+    (tmp_path / "contract.json").write_text(json.dumps(contract))
+    domains = [
+        column["representation"]["domain"]
+        for column in _emitted(tmp_path, family, "query")["columns"]
+    ]
+    widths = [domain.get("max_characters") for domain in domains]
+    assert widths == [most, most + 1, min(most, 70), None, 64]
+    assert int(domains[3]["max"]) == most
+    _compiled(tmp_path, family, "query")
+
+
+@pytest.mark.parametrize(
     ("family", "declared", "written"),
     [
         ("mysql", "one", "REGEXP_LIKE(s0.a~, s0.b~, 'c')"),
@@ -1284,3 +1370,213 @@ def test_a_contract_with_a_name_that_no_collation_has_is_no_contract(
     assert {error["kind"] for error in run.json["cli_errors"]} == {
         "emission_contract_schema"
     }
+
+
+@pytest.mark.parametrize(
+    ("condition", "extreme", "count"),
+    [
+        ('a == "x"', True, True),
+        ('"x" == a', True, True),
+        ('a == "x" and id > 3', True, True),
+        ('not a != "x"', True, True),
+        ('a in ("x",)', True, True),
+        ('same_value(a, "x")', True, True),
+        ('"x" <= a <= "x"', True, True),
+        # MySQL reads the rows for a MIN or MAX without groups.
+        ('a in ("x", "y")', False, True),
+        # It finds no keys by these.
+        ('a != "x"', False, False),
+        ('a not in ("x",)', False, False),
+        ('a < "x"', False, False),
+        ('"a" <= a <= "x"', False, False),
+        ("a is not None", False, False),
+        ("id == 3", False, False),
+    ],
+)
+def test_mysql_takes_no_extreme_or_count_from_the_keys_of_another_collation(
+    tmp_path: Path, condition: str, extreme: bool, count: bool
+) -> None:
+    """MySQL finds the keys of `a = 'x' COLLATE utf8mb4_0900_bin` by the collation of the column, which
+    can hold 'X' for equal: it gave the greatest id of a row with 'X', and lost ids."""
+    text = f"table result:\n    from items\n    where {condition}\n    select "
+    for family, declared in (
+        ("mysql", "one"),
+        ("mysql", "binary"),
+        ("postgres", "one"),
+    ):
+        folds = (family, declared) == ("mysql", "one")
+        sql = _project(tmp_path, family, declared, f"{text}m = max(id), n = count()\n")
+        assert ("MAX(COALESCE(" in sql) == (folds and extreme), sql
+        # Groups whose count nobody reads.
+        groups = (
+            f"{text.replace('result', 'groups').replace('select ', 'group by id')}\n"
+            "    select id, n = count()\ntable result:\n    from groups\n    select id\n"
+        )
+        sql = _project(tmp_path, family, declared, groups)
+        assert (" HAVING COUNT(*) > 0" in sql) == (folds and count), sql
+        sql = _project(tmp_path, family, declared, f"{text}n = count_distinct(id)\n")
+        assert ("COUNT(DISTINCT COALESCE(" in sql) == (folds and count), sql
+
+
+@pytest.mark.parametrize(
+    ("rest", "coalesced"),
+    [
+        # MySQL first leaves out a side of an OR that is false for each row, as a test for None over a
+        # NOT NULL column.
+        ('    where a is None or a == "x"\n', True),
+        ('    where a == "x" or not (id is not None)\n', True),
+        ('    where not (id is not None and a != "x")\n', True),
+        ('    where a == "x" or id > 3 and any(o.id < 0 for o in others)\n', True),
+        ('    where a != "x" or a in ("x", "y")\n', False),
+        # It writes the constant of one table into the test of the other, which then links none.
+        (
+            '    inner join others on others.id >= items.id and items.a == "x"\n'
+            "    where same_value(items.id, 3)\n",
+            True,
+        ),
+        (
+            '    inner join others on others.id >= items.id and items.a == "x"'
+            " and (same_value(others.id, 3) or items.b is None)\n",
+            True,
+        ),
+        # Behind a JOIN the column is none of a table, and a LEFT JOIN keeps the rows that fail its test.
+        (
+            "    inner join others on others.id >= items.id\n"
+            '    where items.a == "x" and same_value(items.id, 3)\n',
+            False,
+        ),
+        (
+            '    left join others on others.id >= items.id and items.a == "x"\n'
+            "    where same_value(items.id, 3)\n",
+            False,
+        ),
+    ],
+)
+def test_a_mysql_project_reads_an_extreme_from_the_rows_beside_an_equal_text(
+    tmp_path: Path, rest: str, coalesced: bool
+) -> None:
+    """MySQL looked `max(id)` up where nothing but the equality was left, and gave the id of a row
+    with 'X'."""
+    body = f"table result:\n    from items\n{rest}    select high = max(items.id)\n"
+    sql = _project(tmp_path, "mysql", "one", body)
+    assert ("MAX(COALESCE(" in sql) == coalesced, sql
+    sql = _project(tmp_path, "mysql", "binary", body)
+    assert "MAX(COALESCE(" not in sql
+
+
+def _plain_constants(sql: str) -> str:
+    """The SQL with each written text in quotes, of a file or of a project."""
+    sql = re.sub(
+        r"JSON_VALUE\('\[(\w+), \d+\]', _utf8mb4'\$\[0\]' RETURNING CHAR\(\d+\)\)",
+        r"'\1'",
+        sql,
+    )
+    return re.sub(r"CAST\(_binary('\w+') AS CHAR CHARACTER SET utf8mb4\)", r"\1", sql)
+
+
+@pytest.mark.parametrize(
+    ("condition", "file", "project"),
+    [
+        (
+            '(id < 5 and a == "x" or id == 7) and a == "X"',
+            "(a = 'x'~ AND COALESCE(a = 'x'~))",
+            "(s0.a IN ('x'~, NULL))",
+        ),
+        (
+            '(id < 5 and "x" == a or id == 7) and "X" == a',
+            "('x'~ = a AND COALESCE('x'~ = a))",
+            "(s0.a IN ('x'~, NULL))",
+        ),
+        (
+            '(id < 5 and a in ("x",) or id == 7) and a == "X"',
+            "(a IN ('x'~) AND COALESCE(a IN ('x'~)))",
+            "(s0.a IN ('x'~, NULL))",
+        ),
+        (
+            '(id < 5 and same_value(a, "x") or id == 7) and a == "X"',
+            "(a <=> 'x'~ AND COALESCE(a <=> 'x'~))",
+            "(s0.a IN ('x'~, NULL))",
+        ),
+        (
+            '(id < 5 and "x" <= a <= "x" or id == 7) and a == "X"',
+            "(a BETWEEN 'x'~ AND 'x'~ AND COALESCE(a BETWEEN 'x'~ AND 'x'~))",
+            "(s0.a >= 'x'~ AND s0.a <= 'x'~)",
+        ),
+        (
+            'not ((id > 4 or a != "x") and id != 7) and a == "X"',
+            "(COALESCE(a <> 'x'~))",
+            "(s0.a NOT IN ('x'~, NULL))",
+        ),
+        (
+            '(id < 5 and trim(a) == "x" or id == 7) and trim(a) == "X"',
+            "(TRIM(a) = 'x'~ AND COALESCE(TRIM(a) = 'x'~))",
+            "(TRIM(s0.a) IN ('x'~, NULL))",
+        ),
+    ],
+)
+def test_mysql_compares_no_two_constants_by_the_collation_of_a_column(
+    tmp_path: Path, condition: str, file: str, project: str
+) -> None:
+    """MySQL puts the 'X' of the last test in the place of `a` in the first one, whose own constant has
+    lost its COLLATE there: 'X' = 'x' was TRUE, and the condition kept rows with 'X'."""
+    in_file = _plain_constants(_file(tmp_path, _where(condition)))
+    assert file in in_file
+    # The test that an index serves stays as it is.
+    assert in_file.endswith(
+        ("AND (a = 'X'~)", "AND ('X'~ = a)", "AND (TRIM(a) = 'X'~)")
+    )
+    table = "table result:\n" + _where(condition)
+    sql = _plain_constants(_project(tmp_path, "mysql", "one", table))
+    assert project in sql
+    assert re.search(r"AND \((s0\.a|TRIM\(s0\.a\)) = 'X'~\)|AND \('X'~ = s0\.a\)", sql)
+    # Under the binary collation the two constants differ.
+    assert ", NULL)" not in _project(tmp_path, "mysql", "binary", table)
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        # No collation holds the two texts equal.
+        '(id < 5 and a == "x" or id == 7) and a == "y"',
+        # Beside it in one AND, or alone in an OR, a constant keeps its COLLATE.
+        'a == "x" and a == "X"',
+        '(a == "x" or a == "X") and id < 5',
+        # MySQL puts no constant into a list, and an order takes the COLLATE of its own constant.
+        '(id < 5 and a in ("x", "y") or id == 7) and a == "X"',
+        '(id < 5 and a < "x" or id == 7) and a == "X"',
+    ],
+)
+def test_mysql_keeps_an_equality_that_compares_the_column(
+    tmp_path: Path, condition: str
+) -> None:
+    assert "COALESCE(" not in _file(tmp_path, _where(condition))
+    table = "table result:\n" + _where(condition)
+    assert ", NULL)" not in _project(tmp_path, "mysql", "one", table)
+
+
+def test_mysql_writes_an_output_with_two_alike_texts_once(tmp_path: Path) -> None:
+    """MySQL puts a constant into a condition alone."""
+    outputs = (
+        "    from items\n"
+        '    select small = a == "x" or id == 7 and a == "X", big = not (a == "X")\n'
+    )
+    assert "COALESCE(" not in _file(tmp_path, outputs)
+    sql = _project(tmp_path, "mysql", "one", "table result:\n" + outputs)
+    assert ", NULL)" not in sql
+
+
+@pytest.mark.parametrize("on", ["more.gone == some.gone", "more.id == some.id"])
+def test_mysql_takes_no_extreme_beside_a_join_that_it_can_know(
+    tmp_path: Path, on: str
+) -> None:
+    """MySQL knows `b IS NULL` where the database declares b NOT NULL, and a column that a view of the
+    database fills with a constant. It then looked the MAX up by the text in the first table."""
+    text = (
+        'table some:\n    from items\n    where a == "x"\n    select id, gone = b is None\n'
+        "table more:\n    from others\n    select id, gone = b is None\n"
+        f"table result:\n    from some\n    inner join more on {on}\n"
+        "    select high = max(some.id)\n"
+    )
+    for declared, folds in (("one", True), ("binary", False)):
+        sql = _project(tmp_path, "mysql", declared, text)
+        assert ("MAX(COALESCE(" in sql) == folds, sql

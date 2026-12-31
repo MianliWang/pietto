@@ -62,12 +62,14 @@ fn earlier(
     if reader <= at {
         return None;
     }
-    let mut original = reader;
+    let (home, mut original) = (reader, reader);
     let mut remap = aliases(tree, reader, at, &test, copies)?;
     let mut filters = Some(Vec::new());
     while reader > at {
         let select = tree.relations.get(reader).map_or(tree, |r| &r.select);
-        if !select.joins.is_empty() || select.distinct.is_some() || !select.per_row() {
+        // The SELECT that holds the test runs it for each row, also where it counts or groups them.
+        let per_row = reader == home || select.per_row();
+        if !select.joins.is_empty() || select.distinct.is_some() || !per_row {
             return None;
         }
         // A test that itself can fail must not run before the filters of its readers.
@@ -272,8 +274,16 @@ pub(super) fn guard(
         let nested = from.nested.get(offset).ok_or(Missing)?.clone();
         let values = from.values.get(&input).cloned();
         let read = from.reads.get(&input).copied();
+        let column = |alias: usize| i64::try_from(alias).map_err(|_| Missing);
+        let old = column(input)?;
+        let texts: Vec<_> = (from.texts.iter())
+            .filter(|(alias, _)| *alias == old)
+            .map(|(_, field)| *field)
+            .collect();
         let target = &mut tree.relations[at].select;
         let alias = 1 + target.joins.len() + target.nested.len();
+        let new = column(alias)?;
+        (target.texts).extend(texts.into_iter().map(|field| (new, field)));
         target.nested.push(nested);
         if let Some(values) = values {
             target.values.insert(alias, values);

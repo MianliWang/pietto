@@ -1410,8 +1410,18 @@ pub(super) struct Changes {
 
 /// `units` with these changes.
 pub(super) fn changed(units: &[Unit], changes: Changes) -> Vec<Unit> {
+    changed_apart(units, changes, HashMap::new())
+}
+
+/// `changed`, where MySQL has to store the stages `stored`.
+pub(super) fn changed_apart(
+    units: &[Unit],
+    changes: Changes,
+    stored: HashMap<Unit, Lost>,
+) -> Vec<Unit> {
     let mut written = Written {
         changes,
+        stored,
         ..Written::default()
     };
     units.iter().map(|unit| written.unit(unit)).collect()

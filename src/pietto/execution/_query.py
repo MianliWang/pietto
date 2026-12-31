@@ -140,8 +140,8 @@ class QueryBundle:
     values and names, never an access, premise or credential. ``pin`` is the
     content identity of exactly these bytes, ``producer`` the identity of the
     project inputs and code that built them, and ``compatibility`` the
-    identity of the Pietto and ANTLR runtime files installed when the query
-    was compiled, which the installed code must have to load them. Each is 64
+    identity of the Pietto code installed when the query was compiled, which
+    the installed code must have to load them. Each is 64
     lowercase hexadecimal characters; none is a signature or a secret, since
     each deterministically identifies the content. Keep the records in your
     own trusted records, apart from the bytes, and pass them to
@@ -178,7 +178,7 @@ def compile_query(
     root, the logical module, the declaration kind and name, the dialect
     (``postgres``, ``mysql``, ``duckdb`` or ``sqlite``), the project-relative emission
     contract, the literal policy (``preserve`` or ``bind-safe``) and the
-    rewrite rules (``v2``, or ``off`` for the statement as authored).
+    rewrite rules (``v2``, or ``off`` to turn them off).
     ``constants`` gives top-level constants of the project the values that
     the command's ``--set NAME=VALUE`` gives them, each as that option's text.
     Compiling reads the project files and the installed Pietto code.

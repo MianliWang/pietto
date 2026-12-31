@@ -14,6 +14,7 @@ import pytest
 import _pietto_cli_public as cli_public
 import _pietto_sql_emission as probe
 import _pietto_sql_emission_public as emission_public
+from pietto import execution
 
 SOURCES = """shape User:
     id: Int
@@ -754,6 +755,35 @@ def test_the_rows_that_a_total_counts_are_no_reason_against_the_check(tmp_path):
         assert " AND (CASE WHEN " in sql
         # The third one gives a sum over no rows its 0.
         assert sql.count("COALESCE(") == 2 + sql.count("COALESCE(SUM("), sql
+
+
+@pytest.mark.parametrize(
+    "matches",
+    [
+        "e.user_id == u.id",
+        "e.user_id == u.id and e.kind == u.country",
+        # Each names a field of one side twice.
+        "e.user_id == u.id and e.kind == u.id",
+        "e.user_id == u.id and e.user_id == u.country",
+        "e.user_id == u.id and e.user_id == u.id",
+    ],
+)
+def test_a_check_leaves_each_query_of_its_two_sources_executable(tmp_path, matches):
+    """No query depends on a check, whatever its relationship names."""
+    checked = CHECK.replace("e.user_id == u.id", matches)
+    body = checked + PROGRAMS["children of every parent"][0]
+    sql = json.loads(emitted(tmp_path, body))["sql"]
+    query = execution.compile_query(
+        tmp_path,
+        module="main.pietto",
+        kind="query",
+        name="result",
+        dialect="mysql",
+        emission_contract="contract.json",
+    )
+    assert json.loads(query.emission or "")["sql"] == sql
+    # The check chooses between two texts where it names the fields of the JOIN and no other.
+    assert hidden_keys(sql) == (2 if matches == "e.user_id == u.id" else 0)
 
 
 @pytest.mark.parametrize(

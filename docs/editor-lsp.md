@@ -179,6 +179,10 @@ The server chooses the current open buffer or disk text for each path
 before checking for a match. Closing a buffer restores the disk version.
 Each pass still checks the project together and computes fresh diagnostics
 and editor facts, including for unchanged files that import an edited one.
+Each edit also lists the directories that the `include` patterns of its root
+reach. To keep edits fast, name in [`exclude`](spec/pietto-config-v1.md) each
+directory without sources that is large, such as `node_modules/**`, or that a
+build writes.
 
 Formatting a document formats the text in the editor, not the file on disk:
 the server answers with one edit of the whole buffer that gives what
@@ -195,7 +199,7 @@ Completion offers first the names that the place can read, each with its type or
 what it is:
 
 - in a table or query, the columns of the relations that it reads, written
-  `row.name` where two of them have the name, then its row names, `let` names
+  `row.name` where two of them have the name or `capture` brings the row, then its row names, `let` names
   and parameters, and the functions, relationships and constants in
   scope; in `having`, `qualify`, `order by` and `ensure` the outputs of its
   `select` too;
@@ -207,7 +211,9 @@ what it is:
   queries, sources and relation `let`s in scope;
 - after a dot, only the columns and members of the input or the path before it, as
   after `orders.` and `orders.customer.`, and nothing where neither stands before it; behind a
-  path to many rows, as after `orders.lines.`, a column only where the query can read one;
+  path to many rows, as after `orders.lines.`, a column only where the query can read one.
+  After `scalar`, and in the `anchor` and `step` lines of a recursive `let`, the columns of the
+  relation before the dot;
 - after `for l in`, the paths too, whose rows an `any(...)` tests;
 - after `from "module" import`, what that module exports.
 
@@ -245,7 +251,8 @@ asks for them during initialization. Check the
 advertised capabilities when two builds have the same version number.
 
 - **Signature help.** Type `round(` or `quantile(` to see the parameter
-  list. A comma advances the active parameter of that call. Commas inside
+  list. A comma advances the active parameter of that call, up to a last
+  `...`, which stands for all further arguments. Commas inside
   nested calls and strings do not. The server can show a `def` or
   `relationship` signature from a local declaration or a resolved import
   while the call is incomplete. A signature does not prove that a call will
@@ -259,8 +266,15 @@ advertised capabilities when two builds have the same version number.
 - **Semantic highlighting.** A theme can distinguish measures, dimensions,
   model paths, constants and unresolved names. Exact colors depend on the
   client and theme. Diagnostics still explain any error.
-- **Rename.** Start on a `let` name, field, named output or table. The
-  server follows the binding through imports and implicit output names.
+- **Rename.** Start on the name of a `let` that holds a value or a relation, a
+  field, a named output or a table. The server does not rename a query, a source,
+  an input row or a window. It also refuses a table that has a `model`, a field
+  that a query reads from the rows of a list, by `unnest` or as in
+  `sum(o.total for o in row.list)`, and one that a data rule reads in an
+  `any(... for o in group)`. Where a relationship compares the rows of a table or
+  query, their outputs and the fields of its shape need the same names, and the
+  server refuses to rename one side alone. It follows the binding through imports
+  and implicit output names.
   For example, changing a field in `select id` can also rename the result
   column. An explicit `select item = id` keeps `item`. The server checks
   the proposed buffers together and refuses a collision, changed binding,
@@ -292,7 +306,8 @@ decision offers it as a quick fix, and PIE-S2106 one for each of its two ways:
 | PIE-S2393, a key of [subtotals](language.md#subtotals-and-totals) that is selected without its flag, as in `select nation, n = count()` | `Select all_nation`, which writes `, all_nation = grouping(nation)` after the key |
 
 The edit replaces that text alone, in your editor; the server writes no file.
-`pietto check` states the same repair in its message.
+`pietto check` states the same repair in its message. `code.strip()` becomes `trim(code)`, which takes
+spaces alone and keeps tabs and line ends.
 
 A total that adds a row more than once (PIE-S2381, PIE-S2333) can mean two things, and has a
 quick fix for each where the text of the query can be moved for both:
@@ -308,7 +323,8 @@ field of the line, and where a table has to select a key first.
 Where a [model](language.md#aggregates-beside-a-model) has a measure for the refused aggregate,
 the fix `Read orders.order_total` writes that measure in its place. It is
 there where exactly one measure has the same aggregate and argument, and for a `count()` beside
-a path to many rows where the model has a measure `count()`.
+a path to many rows where the model has a measure `count()`. In the `ensure` of a data rule there is
+no such fix: it reads a measure only as an output of the rule's `select`.
 
 There is no quick fix:
 
@@ -317,7 +333,8 @@ There is no quick fix:
 
 - for `code.zfill(5)` or `code.zfill(width)`. With a leading sign, `lpad` would give `00-12`
   where Python gives `-0012`. For `code.casefold()`, `lower` would keep a `ß` that Python
-  turns into `ss`. A call whose message leaves out an argument also has no edit.
+  turns into `ss`. For `code.expandtabs()`, `replace` writes the same number of spaces for each tab,
+  while Python fills to the next multiple of 8 columns. A call whose message leaves out an argument also has no edit.
 
 - for PIE-S2393, where the proposed name could clash with a binding, output or bare
   read in the file or project, including a reader's `let`, JOIN or `any(...)`. The name must
@@ -331,6 +348,8 @@ There is no quick fix:
   offers no edit, even if the test imports it under another name.
   If you need the flag, have the test read a separate table that selects only
   `nation` from `places`. The quick fix can then add the flag to `places`.
+- for a truth test of a value that is no `Bool`, such as `n is True` of a number: the message alone names
+  `coalesce(n, 0) != 0`;
 - where it would replace text of several lines;
 - where the text at that place is not what the message names: a constant that Pietto
   computes, as the `60 * 60` of `60 * 60 / qty`, a name of a constant, a `let` name that
@@ -456,8 +475,8 @@ acceptance, which the [Phase75 route](phases/phase-75/route.md) requires, ran
 in VS Code 1.145.2 on the batch-1 head `ff1aa713`. The independent extension
 has since published newer versions; [status](status.md) records its current
 repository state separately from the owner's Marketplace upload. Follow
-its repository's installation instructions or use a generic LSP client as
-the next section shows. The extension `0.1.0` accepted only Pietto `0.1.2`.
+its repository's installation instructions. The extension `0.1.0` accepted
+only Pietto `0.1.2`.
 
 The extension starts the server by calling
 `pietto.cli.main(argv: Sequence[str] | None = None) -> int`, the documented
@@ -534,9 +553,11 @@ semantic catalogs. The file is a JSON object:
 - `lexer` and `parser` hold the generated lexer's and parser's
   `symbolicNames` and `literalNames`, and `parser` its `ruleNames`, as the
   generated classes list them. A token's type is the index of its name in
-  `symbolicNames`; the parser's list adds `INDENT`, `DEDENT` and
-  `CONSTANT_NAME` to the lexer's. The lexer's `literalNames` lists only the
-  tokens of one literal, so from `TRUE` on its index is not a token type.
+  `symbolicNames`. The parser's list extends the lexer's with the names in
+  the `tokens` block of `grammar/Pietto.g4`, including `INDENT`, `DEDENT`,
+  `CONSTANT_NAME` and contextual tokens such as `MODEL` and `ROLLUP`.
+  The lexer's `literalNames` lists only the tokens of one literal, so from
+  `TRUE` on its index is not a token type.
 - `builtins` holds, each sorted, the built-in `functions`, the
   `specialFunctions`, the built-in `types`, the `aggregates`, the
   `groupTestAggregates`, the `windowFunctions` and the `measureFunctions`, which take a
@@ -546,55 +567,33 @@ semantic catalogs. The file is a JSON object:
 From `0.2.4` read names from the vocabulary. It carries no lexer or
 parse tree. When regenerating fixtures from trusted sources, use the
 matching native parser and the development oracle in `tools/parser_oracle`.
-For syntax checks use `parse_source(text).diagnostics` or
+For syntax checks use `pietto.parser_api.parse_source(text).diagnostics` or
 `pietto check FILE --format json` ([CLI JSON v1](spec/cli-json-v1.md)).
 
 The file is alpha and for the editor extension only: its name, location and
 format may change in any release, and its content follows the release's
 grammar and catalogs.
 
-## VS Code with a generic LSP client
+## Another editor
 
-These steps use a fictional project at `/home/ada/work/harbor-sales` (on
-Windows, `C:\Users\ada\work\harbor-sales`) with its `pietto.toml` at that
-root.
+Any client that can start a command over stdio can run the server. In VS Code
+use the [Pietto extension](#the-pietto-extension-for-vs-code), which registers
+the language `pietto`. Where no extension does, VS Code opens a `.pietto` file
+as `plaintext`, also when `files.associations` names `pietto`.
 
-1. Install Pietto into a Python environment and note the full path of its
-   `pietto` command, for example `/home/ada/.venvs/pietto/bin/pietto` (on
-   Windows, `C:\Users\ada\.venvs\pietto\Scripts\pietto.exe`).
-2. Give `.pietto` files a language id in your user or workspace
-   `settings.json`:
+These settings use a fictional project at `/srv/harbor-sales` with
+its `pietto.toml` at that root:
 
-   ```json
-   {
-     "files.associations": { "*.pietto": "pietto" }
-   }
-   ```
+- **Command:** `/opt/venvs/pietto/bin/pietto` with the argument `lsp`, the
+  `pietto` of your Python environment. On Windows it is a path such as
+  `C:\venvs\pietto\Scripts\pietto.exe`.
+- **Documents:** the `*.pietto` files. The server takes any language id.
+- **Initialization options:**
+  `{"projectRoots": ["/srv/harbor-sales"]}`. JSON writes a Windows
+  path as `"C:\\work\\harbor-sales"`. The server takes no root
+  from the folder that is open in the editor.
 
-3. Install a generic LSP client extension, for example *Generic LSP Client
-   (v2)* (`llllvvuu.glspc`), and point it at the server. With that extension
-   the settings are (check the names in the extension's own README if they
-   differ in your version):
-
-   ```json
-   {
-     "glspc.server.command": "/home/ada/.venvs/pietto/bin/pietto",
-     "glspc.server.commandArguments": ["lsp"],
-     "glspc.server.languageId": ["pietto"],
-     "glspc.initializationOptions": {
-       "projectRoots": ["/home/ada/work/harbor-sales"]
-     }
-   }
-   ```
-
-   On Windows the root is written as a JSON string, for example
-   `"C:\\Users\\ada\\work\\harbor-sales"`.
-4. Reload the window. Open `harbor-sales/models.pietto`; its errors, and the
-   errors of the project's other modules, appear in the Problems panel.
-5. Run only one Pietto diagnostics source for a file. If another extension
-   already runs `pietto check` on save, turn that off, or the two sets of
-   diagnostics mix.
-
-Any other client that can start a command over stdio works the same way:
-the command is `pietto lsp`, the documents are `*.pietto` files, and the
-initialization options are `{"projectRoots": [...]}`.
+Open `harbor-sales/models.pietto`. The server reports its errors and those of
+the project's other modules. Run only one Pietto diagnostics source for a file:
+if another tool of the editor runs `pietto check` on save, turn that off, or the
+two sets of diagnostics mix.

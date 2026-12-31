@@ -106,13 +106,16 @@ pub(super) fn read_models(
     let mut pending: Vec<Vec<usize>> = vec![(0..reads.len()).collect()];
     while let Some(places) = pending.pop() {
         match analysed(context, rules, reads, &places) {
-            Ok(with) => {
+            Ok(with) => entry(|| {
+                // One scope checks the bundle once for all of them.
+                let _ =
+                    pietto_plan::_project::project_sql_plan::check_analysis_bundle(&with.bundle);
                 for place in places {
                     if let (Some(read), Some(slot)) = (reads.get(place), found.get_mut(place)) {
                         *slot = emitted(&with, read, place);
                     }
                 }
-            }
+            }),
             Err(_) if places.len() > 1 => {
                 let (first, second) = places.split_at(places.len() / 2);
                 pending.extend([second.to_vec(), first.to_vec()]);
@@ -200,7 +203,7 @@ fn analysed(
         script.definitions.push(query);
         scripts.insert(read.module.clone(), ast.push(script));
     }
-    with_scripts(context, rules, ast, &scripts)
+    with_scripts(context, rules, ast, &scripts, None)
 }
 
 /// A divisor may be inside a def, so use the query reader's expression with each def and
@@ -306,53 +309,50 @@ fn emitted(context: &_EmissionContext, read: &ModelRead, place: usize) -> Result
                 && *module_path(&context.modules, owner) == read.module
         })
         .ok_or(NOT_READ)?;
-    entry(|| {
-        item(|| {
-            let outcome = _emit_owner_at(
-                EMIT_OWNER_FRAMES - 1,
-                context,
-                owner,
-                "postgres",
-                ProjectSQLLiteralPolicy::PreserveLiterals,
-                "off",
-                false,
-            );
-            let Outcome::EmissionOutcome(emission) = &outcome else {
-                return Err(NOT_READ.to_owned());
-            };
-            if emission.status != "VERIFIED" {
-                return Err(reason(emission));
-            }
-            let completion = &context.completed.effective_outputs.base;
-            let reads = model_reads(completion, owner);
-            let paths: Vec<Vec<String>> = (reads.queries.iter())
-                .filter(|query| query.name == name)
-                .flat_map(|query| query.paths.iter().map(|path| path.path.clone()))
-                .collect();
-            let artifact = emission.artifact.as_ref().and_then(|held| held.base());
-            let rendered = &artifact.ok_or(NOT_READ)?.rendered;
-            let sql = std::str::from_utf8(&rendered.sql).map_err(|_| NOT_READ)?;
-            let output = model(emission);
-            let lineage = read
-                .lineage
-                .then(|| {
-                    model_lineage(context, owner, &output)
-                        .ok_or("its column lineage is unavailable")
-                })
-                .transpose()?;
-            let mut columns = output.columns.into_iter();
-            let (Some((_, representation)), None) = (columns.next(), columns.next()) else {
-                return Err(NOT_READ.to_owned());
-            };
-            let (value, steps) = Statement::new(sql, &rendered.events, paths)
-                .and_then(|statement| statement.value())
-                .ok_or(NOT_READ)?;
-            Ok(ModelSql {
-                value,
-                representation,
-                lineage,
-                steps,
+    item(|| {
+        let outcome = _emit_owner_at(
+            EMIT_OWNER_FRAMES - 1,
+            context,
+            owner,
+            "postgres",
+            ProjectSQLLiteralPolicy::PreserveLiterals,
+            "off",
+            false,
+        );
+        let Outcome::EmissionOutcome(emission) = &outcome else {
+            return Err(NOT_READ.to_owned());
+        };
+        if emission.status != "VERIFIED" {
+            return Err(reason(emission));
+        }
+        let completion = &context.completed.effective_outputs.base;
+        let reads = model_reads(completion, owner);
+        let paths: Vec<Vec<String>> = (reads.queries.iter())
+            .filter(|query| query.name == name)
+            .flat_map(|query| query.paths.iter().map(|path| path.path.clone()))
+            .collect();
+        let artifact = emission.artifact.as_ref().and_then(|held| held.base());
+        let rendered = &artifact.ok_or(NOT_READ)?.rendered;
+        let sql = std::str::from_utf8(&rendered.sql).map_err(|_| NOT_READ)?;
+        let output = model(emission);
+        let lineage = read
+            .lineage
+            .then(|| {
+                model_lineage(context, owner, &output).ok_or("its column lineage is unavailable")
             })
+            .transpose()?;
+        let mut columns = output.columns.into_iter();
+        let (Some((_, representation)), None) = (columns.next(), columns.next()) else {
+            return Err(NOT_READ.to_owned());
+        };
+        let (value, steps) = Statement::new(sql, &rendered.events, paths)
+            .and_then(|statement| statement.value())
+            .ok_or(NOT_READ)?;
+        Ok(ModelSql {
+            value,
+            representation,
+            lineage,
+            steps,
         })
     })
 }

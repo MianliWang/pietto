@@ -5,6 +5,8 @@
 
 #[path = "differential.rs"]
 mod differential;
+#[path = "threading.rs"]
+mod threading;
 #[path = "typed_text.rs"]
 mod typed_text;
 

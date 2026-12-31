@@ -709,6 +709,87 @@ def test_a_def_imported_as_another_kind_is_told_its_kind(
     ]
 
 
+RULE_ROWS = (
+    "export source rows, relationship Paid, relationship Large, relationship Due, "
+    "relationship Same, relationship Unread\n"
+    "shape Row:\n    id: Int\n    paid: Bool\n    amount: Int\n"
+    'source rows: Row = postgres.table("rows")\n'
+    "relationship Paid(r: Row): r.paid\n"
+    "relationship Large(r: Row): r.amount > 10 and r.amount < 100\n"
+    "relationship Due(r: Row): Paid(r) and Large(r)\n"
+    "relationship Same(a, b: Row): a.id == b.id\n"
+    "relationship Unread(r: Row): r.paid\n"
+)
+RULE_IMPORT = (
+    'from "a.pietto" import (\n'
+    "    source rows,\n"
+    "    relationship Paid,\n"
+    "    relationship Large as large,\n"
+    "    relationship Due,\n"
+    "    relationship Same,\n"
+    ")\n"
+    "def twice(x: Bool) -> Bool:\n    return x and x\n"
+)
+
+
+def _rules(*bodies: str) -> str:
+    return "".join(f"check c{at}:\n{body}" for at, body in enumerate(bodies))
+
+
+# The analysis adds queries to a check that hold copies of its calls, and a `def` can hold two of one.
+COPIED = _rules(
+    "    from rows\n    where Paid(rows)\n    ensure amount > 0\n",
+    "    from rows\n    where large(rows)\n    select id, amount\n    ensure amount > 0\n",
+    "    from rows\n    where Due(rows)\n    group by paid\n    ensure count() > 0\n",
+    "    from rows\n    select due = Due(rows)\n    ensure due or not due\n",
+    "    from rows\n    let due = Due(rows)\n    where due\n    ensure Paid(rows)\n",
+    "    from rows\n    where any(Same(rows, r) and large(r) for r in rows)\n"
+    "    ensure amount > 0\n",
+    "    let other = rows\n    from rows\n    inner join other on Same(rows, other)\n"
+    "    where other.amount > 1\n    ensure large(other)\n",
+    "    from rows\n    where twice(Due(rows))\n    ensure amount > 0\n",
+) + ("query q:\n    from rows\n    where twice(Due(rows))\n    select id\n")
+
+
+@pytest.mark.parametrize("package", (False, True), ids=("module", "package"))
+def test_a_copy_of_a_call_reads_the_imported_relationship_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], package: bool
+) -> None:
+    if package:
+        text = RULE_IMPORT.replace('"a.pietto"', f'"{MODEL_TARGET}"') + COPIED
+        packages = _model({"a.pietto": RULE_ROWS}), _root({"b.pietto": text})
+        found = _check_packages(tmp_path, capsys, *packages)
+    else:
+        files = {"a.pietto": RULE_ROWS, "b.pietto": RULE_IMPORT + COPIED}
+        found = _check(tmp_path, capsys, files)
+    assert found == []
+
+
+def test_a_wrong_call_in_a_check_is_reported_once_at_its_place(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = (
+        "Unread(rows)",
+        "nothing(rows)",
+        "Paid(rows, rows)",
+        "Paid(id)",
+        "Paid(rows) and id",
+    )
+    text = RULE_IMPORT + _rules(
+        *(f"    from rows\n    where {call}\n    ensure id > 0\n" for call in calls)
+    )
+    first = RULE_IMPORT.count("\n") + 3
+    found = _check(tmp_path, capsys, {"a.pietto": RULE_ROWS, "b.pietto": text})
+    assert [(code, path, line, column) for code, path, line, column, _ in found] == [
+        ("PIE-S2103", "b.pietto", first, 11),
+        ("PIE-S2103", "b.pietto", first + 4, 11),
+        ("PIE-S2604", "b.pietto", first + 8, 11),
+        ("PIE-S2604", "b.pietto", first + 12, 16),
+        ("PIE-S2105", "b.pietto", first + 16, 11),
+    ]
+    assert "import it with" in found[0][4]
+
+
 MODEL = "deps/model"
 MODEL_TARGET = "package:example/model/a.pietto"
 PACKAGE_IMPORT = IMPORT.replace('"a.pietto"', f'"{MODEL_TARGET}"')

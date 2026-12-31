@@ -24,7 +24,7 @@ use pietto_execution::execution::_errors::RequestRejected;
 use pietto_execution::execution::_handle::execute;
 use pietto_execution::execution::_query::{CompiledQuery, Template, compile_query, export_bundle};
 use pietto_execution::execution::_r2::{recover, save_recoverable};
-use pietto_execution::execution::_relay::{RelayError, relay_live};
+use pietto_execution::execution::_relay::relay_live;
 use pietto_execution::execution::_saved::save;
 use pietto_execution::execution::_workspace::{WorkspaceRef, new_operation};
 use pietto_execution::py::{Instance, Value};
@@ -256,10 +256,6 @@ fn relayed(
         &supported(),
     )
     .map(|_| ())
-    .map_err(|error| match error {
-        RelayError::RequestRejected(rejected) => rejected,
-        RelayError::Raised(raised) => panic!("not a RequestRejected: {raised:?}"),
-    })
 }
 
 /// The `R2SourceInput` of every source the query's template reads.

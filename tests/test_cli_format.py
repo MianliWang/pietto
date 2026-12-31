@@ -66,6 +66,23 @@ def test_fmt_writes_the_formatted_source_to_stdout_or_the_file(
     assert cli.main(["fmt", "--check", str(path)]) == 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX file locks")
+@pytest.mark.parametrize("project", [False, True])
+def test_fmt_writes_a_file_that_its_caller_has_locked(
+    tmp_path: Path, project: bool
+) -> None:
+    """As in `flock a.pietto pietto fmt --write a.pietto`."""
+    import fcntl
+
+    root = _project(tmp_path, {"a.pietto": MESSY})
+    path = root / "a.pietto"
+    target = ["--project", str(root)] if project else [str(path)]
+    with path.open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert cli.main(["fmt", "--write", *target]) == 0
+    assert path.read_bytes() == FORMATTED
+
+
 def test_fmt_check_reports_an_unformatted_file_and_never_writes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

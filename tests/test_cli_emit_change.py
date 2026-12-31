@@ -480,6 +480,114 @@ def test_change_rejects_an_invalid_sibling_before_reporting_sql(
     assert result.json["statements"] == result.json["external_tables"] == []
 
 
+ONE = "def one(x: Int) -> Int: return x\n"
+IMPORT = 'from "other.pietto" import def one\n\n'
+
+
+@pytest.mark.parametrize(
+    ("other", "main", "code", "places"),
+    [
+        (
+            'from "main.pietto" import def two\n\n'
+            "def one(x: Int) -> Int: return two(x)\n\nexport def one\n",
+            f"{IMPORT}def two(x: Int) -> Int: return one(x)\n\nexport def two\n\n",
+            "PIE-S2703",
+            [("main.pietto", 1)],
+        ),
+        (
+            f"{ONE}\nexport def one\nexport def one\n",
+            IMPORT,
+            "PIE-S2704",
+            [("other.pietto", 3)],
+        ),
+        (ONE, IMPORT, "PIE-S2705", [("other.pietto", 1)]),
+        (
+            f"{ONE}\nexport def one\n",
+            f"{IMPORT}{ONE}\n",
+            "PIE-S2706",
+            [("main.pietto", 3)],
+        ),
+        (ONE, IMPORT.replace("other", "missing"), "PIE-S2701", []),
+    ],
+    ids=["cycle", "exported twice", "private", "bound twice", "no module"],
+)
+def test_change_project_keeps_the_other_place_of_a_module_error(
+    tmp_path: Path, other: str, main: str, code: str, places: list[tuple[str, int]]
+):
+    """An error in the import of a def stops the project check before its
+    semantics. The report still has the diagnostics of `check --project`, with
+    the other declaration or import that each one names."""
+    root = cli.project(tmp_path, {"main.pietto": main + SOURCE, "other.pietto": other})
+    checked = cli.run("check", "--project", ".", "--format", "json", cwd=root)
+    emitted = cli.run("emit-change", *PROJECT, "--dialect=postgres", cwd=root)
+    assert checked.code == emitted.code == 1
+    assert emitted.json["diagnostics"] == checked.json["diagnostics"]
+    [diagnostic] = emitted.json["diagnostics"]
+    related = [place["location"] for place in diagnostic["related_locations"]]
+    assert diagnostic["code"] == code
+    assert [(place["path"], place["line"]) for place in related] == places
+    assert emitted.json["statements"] == emitted.json["external_tables"] == []
+
+
+SOURCES = '\n[sources]\ninclude = ["*.pietto"]\n'
+PACKAGE = (
+    '\n[package]\npath = "."\nnamespace = "example"\nname = "shop"\nversion = "1.0.0"\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("version", "tables", "refused"),
+    [
+        (1, SOURCES, False),
+        (2, SOURCES, False),
+        (3, PACKAGE, True),
+        (4, f"{PACKAGE}\n[capability_environment]\n", True),
+    ],
+    ids=["1", "2", "3", "4"],
+)
+def test_change_refuses_a_package_root_and_names_the_way_out(
+    tmp_path: Path, version: int, tables: str, refused: bool
+):
+    """Other project commands read a package root. emit-change does not, and says
+    so of itself. The single-file form that it names works for the same module."""
+    config = f"schema_version = {version}\n{tables}"
+    root = cli.project(tmp_path, {"main.pietto": SOURCE}, config)
+    project = cli.run("emit-change", *PROJECT, "--dialect=postgres", cwd=root)
+    file = cli.run("emit-change", *FILE, "--dialect=postgres", cwd=root)
+    assert file.code == 0 and file.json["statements"]
+    if not refused:
+        assert project == file
+        return
+    assert (project.code, project.err) == (2, b"")
+    assert project.json["errors"] == [
+        {
+            "kind": "config_schema",
+            "message": "emit-change --project needs schema_version = 1 or 2; this"
+            " project is a package root (schema_version = 3 or 4). Run pietto"
+            " emit-change FILE on the file that declares the change. If that file"
+            " does not check on its own, put the change and any shape it names in a"
+            " separate file.",
+            "path": "pietto.toml",
+        }
+    ]
+    assert project.json["statements"] == project.json["external_tables"] == []
+
+
+@pytest.mark.parametrize("version", [4, 5])
+def test_change_keeps_the_message_of_another_configuration_error(
+    tmp_path: Path, version: int
+):
+    """Version 4 without its tables, and a version that no command reads."""
+    config = f"schema_version = {version}\n"
+    root = cli.project(tmp_path, {"main.pietto": SOURCE}, config)
+    checked = cli.run("check", "--project", ".", "--format", "json", cwd=root)
+    emitted = cli.run("emit-change", *PROJECT, "--dialect=postgres", cwd=root)
+    assert checked.code == emitted.code == 2
+    assert [error["kind"] for error in emitted.json["errors"]] == ["config_schema"]
+    assert emitted.json["errors"] == checked.json["cli_errors"]
+    assert "emit-change" not in emitted.json["errors"][0]["message"]
+
+
 def test_change_checks_other_project_queries_and_keeps_warnings(tmp_path: Path):
     query = """shape Item:
     id: Int

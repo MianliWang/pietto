@@ -35,20 +35,24 @@ the conditions for further work.
 
 ## Additions in the 0.2.10 candidate
 
+The candidate also repairs queries that
+[could give wrong rows](upgrading.md#find-the-queries-that-could-give-wrong-rows)
+in 0.2.9 and closes [security faults](upgrading.md#act-on-the-security-repairs)
+of earlier releases.
 See the [scope and evidence](spec/support-matrix-v1.md#changes-in-0210).
 The [review tools](../tools/pietto-review/README.md), including the MCP
 server, still require a separate Linux build.
 
 | Work | Scope and limits |
 | --- | --- |
-| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile bounded expressions, selected window frames and filters, keyed date ASOF joins and explicit project parameters. All checks are offline. No live service has been qualified. |
+| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile bounded expressions, selected window frames and filters, keyed date ASOF joins and explicit project parameters. [Separate smoke tests](spec/support-matrix-v1.md#offline-warehouse-compilation) ran SQL from an earlier candidate on BigQuery, Snowflake and local Trino. All four targets remain compile-only. No live service has been qualified. |
 | Model requests | [MCP](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) supports structured filters, grouping, sorting, limits and cursors over authorized fields. A model can report the inputs of a ratio and why a total needs to be recomputed. SQL stays hidden by default. |
 | Explain and lineage | Single-file `explain` covers explicit joins and mixed ordinary and recursive lets. The [MCP server](../tools/pietto-review/MCP.md) can trace an output column when the launcher enables query details. |
 | Recursive queries | [Graph walks](language.md#recursive-relation-lets) accept integer and text keys with up to four components. [Paths and distances](language.md#paths-and-distances) distinguish a walk bounded at 0–12 steps from complete shortest distances over literal or table edges. Engine recursion limits still apply. |
 | Cross-database reports | [Review plans](../tools/pietto-review/FEDERATION.md) offline. The standalone tool can also test joins, filters, groups and ordering over two to four approved synthetic SQLite inputs in memory. The caller attests snapshot consistency. No live provider access. |
 | Export one report | [dbt or Cube](models.md#export-one-report-at-its-original-grain) can receive a fixed PostgreSQL request or one model member at its original grain. Cube can also take [selected SQLite reports](spec/cube-export-v1.md). |
 | Incremental compilation | [Project sessions](references/incremental-compilation.md) can reuse plans across independent declaration edits and alternating model requests. The language server accepts opt-in UTF-16 range edits. The Linux review cache can explain a miss. |
-| SQL migration | [Grouped reports](import.md) can sort on an aggregate outside the projection. Review precision changes and supply the intended tie order before limiting a report. |
+| SQL migration | [Grouped reports](import.md) can sort on an aggregate outside the projection. Review precision changes and supply the intended tie order before limiting a report. The scan can list the batches of [T-SQL scripts](import.md#convert-a-sql-server-report), and `import convert` turns one read-only SQL Server report into a new project to review. SQL Server is an input only. No SQL Server has run an original in Pietto's tests. |
 
 ## Alpha features in `0.2.9`
 

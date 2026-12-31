@@ -524,6 +524,20 @@ fn test_slice4_reports_complete_independent_root_semantic_errors() {
             "Project package activation sha256 must be exactly 64 lowercase hexadecimal characters.",
         ]
     );
+    // Each value lies at its own file, and one on which the two files differ at the manifest.
+    let paths: Vec<_> = (result.errors.iter())
+        .filter_map(|error| error.path.as_ref())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "pietto-package.toml",
+            "pietto-package.toml",
+            "pietto.toml",
+            "pietto-package.toml",
+            "pietto.toml",
+        ]
+    );
 }
 
 /// tests/test_project_package_manifest.py::test_slice4_declared_digest_pin_requires_exact_lowercase_hex

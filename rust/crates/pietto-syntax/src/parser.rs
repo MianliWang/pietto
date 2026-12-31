@@ -63,6 +63,8 @@ pub struct Fail {
     pub kind: FailKind,
     /// Offending token index.
     pub at: usize,
+    /// The first token of the declaration that the parser stands in, or `at` between two.
+    pub declaration: usize,
     /// Decision start token (NoViable only).
     pub start: usize,
     pub expected: TS,
@@ -295,9 +297,12 @@ impl<'a> P<'a> {
     }
     fn fail_here(&self, kind: FailKind, expected: TS) -> Fail {
         let (ctx, parent_ctx) = self.ctx_rules();
+        // Below `script` stands the rule of the declaration.
+        let declaration = (self.stack.get(1)).map(|&rule| self.nodes[rule as usize].start as usize);
         Fail {
             kind,
             at: self.pos,
+            declaration: declaration.unwrap_or(self.pos),
             start: self.pos,
             expected,
             ctx,
@@ -1060,6 +1065,7 @@ impl<'a> P<'a> {
         Fail {
             kind: FailKind::TooDeep,
             at,
+            declaration: at,
             start: at,
             expected: TS::EMPTY,
             ctx: u16::MAX,
@@ -1086,17 +1092,7 @@ impl<'a> P<'a> {
             if self.rec && self.pending_error() {
                 return Err(());
             }
-            let (ctx, parent_ctx) = self.ctx_rules();
-            self.fail = Some(Fail {
-                kind: FailKind::Mismatch,
-                at: self.pos,
-                start: self.pos,
-                expected: self.cand,
-                ctx,
-                parent_ctx,
-                matched: false,
-                site: 0,
-            });
+            self.fail = Some(self.fail_here(FailKind::Mismatch, self.cand));
         }
         Err(())
     }
@@ -1116,16 +1112,10 @@ impl<'a> P<'a> {
             if self.rec && self.pending_error() {
                 return Err(());
             }
-            let (ctx, parent_ctx) = self.ctx_rules();
             self.fail = Some(Fail {
-                kind: FailKind::NoViable,
                 at,
                 start,
-                expected,
-                ctx,
-                parent_ctx,
-                matched: false,
-                site: 0,
+                ..self.fail_here(FailKind::NoViable, expected)
             });
         }
         Err(())

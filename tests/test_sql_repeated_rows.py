@@ -179,6 +179,63 @@ def test_an_accepted_total_adds_each_stored_row_once(tmp_path: Path) -> None:
             assert program.totals(data, once=True) == program.totals(data, once=False)
 
 
+def test_a_total_over_a_walk_adds_each_visit(tmp_path: Path) -> None:
+    """A visit is a row of its own, whichever edges a step joins to find it. An order that stands
+    beside several visits is none."""
+    walk = (
+        "    let walk:\n        recursive union all limit {}:\n"
+        "            anchor orders.id\n            step orders.id, orders.fee\n"
+    )
+    totals = "n = count(vertex), total = sum(vertex)"
+    text = "".join(
+        f"query q{number}:\n{walk.format(limit)}    from walk\n    select {columns}\n\n"
+        for number, (limit, columns) in enumerate(
+            [
+                ("0", totals),
+                ("2", totals),
+                ("2 as paths", "n = count(path_1), total = sum(path_0)"),
+            ]
+        )
+    )
+    assert _checked(tmp_path, text) == {"file": [], "project": []}
+    for mode, queries in _statements(tmp_path, "sqlite", text).items():
+        for seed in range(4):
+            data = repeated.stored(seed)
+            fees = {row["id"]: row["fee"] for row in data["orders"]}
+            paths: list[list[Any]] = [[vertex] for vertex in fees]
+            for path in paths:  # which grows
+                if len(path) < 3 and path[-1] in fees:
+                    paths.append([*path, fees[path[-1]]])
+            database = _database(data)
+            for name, kept, column in (("q0", 1, -1), ("q1", 3, -1)):
+                visits = [path[column] for path in paths if len(path) <= kept]
+                rows = database.execute(queries[name]).fetchall()
+                assert rows == [(len(visits), sum(visits))], (mode, name)
+            (row,) = database.execute(queries["q2"]).fetchall()
+            assert row == (
+                sum(len(path) > 1 for path in paths),
+                sum(path[0] for path in paths),
+            )
+            database.close()
+
+    beside = (
+        f"query beside:\n{walk.format(2)}    from orders\n"
+        "    inner join walk on walk.vertex == orders.fee\n"
+        "    select total = sum(orders.amount)\n"
+    )
+    for mode, errors in _checked(tmp_path, beside).items():
+        assert [item["code"] for item in errors] == [_REFUSED[mode]]
+    # Each vertex stands once in a walk to its end, so each order does beside it.
+    once = beside.replace("all limit 2", "distinct")
+    assert _checked(tmp_path, once) == {"file": [], "project": []}
+    for mode, queries in _statements(tmp_path, "sqlite", once).items():
+        for seed in range(4):
+            data = repeated.stored(seed)
+            amounts = [row["amount"] or 0 for row in data["orders"]]
+            (total,) = _database(data).execute(queries["beside"]).fetchone()
+            assert total == sum(amounts), mode
+
+
 def test_a_constant_that_a_table_shows_is_no_row_beside_an_amount(
     tmp_path: Path,
 ) -> None:

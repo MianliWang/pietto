@@ -7,9 +7,9 @@ and WHEEL tag are cp313-abi3-<the platform's release tag>, not purelib; Requires
 >=3.13 (the abi3 floor, SW-28); exactly one extension pietto/_native.<abi3.so|pyd>, its type stub and
 the implementation marker; RECORD lists every file with its sha256; the extension holds none of
 the FORBIDDEN strings (build-host paths); the licence notices: the dist-info's licenses/ holds
-every LICENSES/ path that THIRD_PARTY_NOTICES.md's native-wheel section names, the ASF NOTICE
-files of DuckDB's parquet extension, and this platform's C++ runtime: its section row and,
-where its licence asks for one, its texts. Prints one JSON object; exit 1 on any failure.
+every LICENSES/ path that THIRD_PARTY_NOTICES.md names up to the end of its native-wheel section,
+the ASF NOTICE files of DuckDB's parquet extension, and this platform's C++ runtime: its section row
+and, where its licence asks for one, its texts. Prints one JSON object; exit 1 on any failure.
 """
 
 import base64
@@ -68,11 +68,12 @@ def notice_problems(whl: zipfile.ZipFile, info: str, platform: str) -> list[str]
         if "THIRD_PARTY_NOTICES.md" in carried
         else ""
     )
-    section = notices.partition(f"\n{SECTION}\n")[2].split("\n## ", 1)[0]
+    before, _, rest = notices.partition(f"\n{SECTION}\n")
+    section = rest.split("\n## ", 1)[0]
     if not section:
         return [f"licenses: no {SECTION!r} section in THIRD_PARTY_NOTICES.md"]
     phrase, texts = CXX_RUNTIME[platform]
-    named = set(re.findall(r"`(LICENSES/[^`]+)`", section))
+    named = set(re.findall(r"`(LICENSES/[^`]+)`", before + section))
     problems = [
         f"licenses: missing {path}"
         for path in sorted(named | set(ALWAYS) | set(texts))
@@ -116,7 +117,7 @@ def check(path: Path, platform: str, forbidden: list[str]) -> list[str]:
                 f"RECORD and archive differ: {sorted(set(record) ^ set(names))}"
             )
         for name in names:
-            if name in record and record[name]:
+            if name in record and name != f"{info}/RECORD":
                 digest = base64.urlsafe_b64encode(
                     hashlib.sha256(whl.read(name)).digest()
                 ).rstrip(b"=")

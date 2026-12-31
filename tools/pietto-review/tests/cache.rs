@@ -118,6 +118,19 @@ fn all_targets_match_fresh_json_across_processes() {
 }
 
 #[test]
+fn unavailable_output_is_a_failure() {
+    let p = Project::new("full", "duckdb");
+    let full = || fs::File::options().write(true).open("/dev/full").unwrap();
+    for (out, err) in [
+        (full().into(), Stdio::piped()),
+        (Stdio::piped(), full().into()),
+    ] {
+        let got = p.command(false).stdout(out).stderr(err).output().unwrap();
+        assert_eq!(got.status.code(), Some(2), "{got:?}");
+    }
+}
+
+#[test]
 fn explanation_is_optional_and_never_opens_a_store_on_its_own() {
     let p = Project::new("no-store", "postgres");
     let flag = "--explain-cache";

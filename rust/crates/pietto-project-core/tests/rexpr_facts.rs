@@ -1711,12 +1711,22 @@ fn row_expression_type_facts_replay_the_oracle() {
                     }
                     _ => false,
                 };
-            // Its hint named a constant among the columns of a later query.
+            // Its hint named a constant among the columns of a later query. A selected or grouped name
+            // had no near name, the test of a `let` read a member that no row has, and the `max` of a
+            // computed `let` named an example in place of a field.
             let reworded = || {
-                format!("{found:?}").replace(
-                    "add the other columns in another",
-                    "add the other columns, such as a constant, in another",
-                ) == format!("{want:?}")
+                (format!("{found:?}"))
+                    .replace(
+                        "add the other columns in another",
+                        "add the other columns, such as a constant, in another",
+                    )
+                    .replace("labl; did you mean `label`?", "labl")
+                    .replace("Str('did you mean `label`?')", "Null")
+                    .replace("field: k; did you mean `n`?", "field: k")
+                    .replace("Str('did you mean `n`?')", "Null")
+                    .replace("sum(0 if b else 1) == 0", "all(o.b for o in group)")
+                    .replace("first(..., order by ... desc", "first(x, order by x desc")
+                    == format!("{want:?}")
             };
             let typed_since = || {
                 let found = format!("{found:?}");

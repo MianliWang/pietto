@@ -2,10 +2,12 @@
 after it has begun to group them, read off the SQL text alone: a value that holds a subquery, a
 placeholder or the time of the statement and no column of a row, but in a null test, which MySQL folds
 for a NOT NULL one. MySQL counts one that is NULL, so a COUNT of its own stands before it in a LEAST,
-as one does for each argument that binds a value."""
+as one does for each argument that binds a value. Under `big_tables=on` it counts one for each row, so 1
+stands in place of the COUNT(DISTINCT ..) where no row can have another one."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from _pietto_sql_emission_pushed import (
@@ -20,11 +22,12 @@ from _pietto_sql_emission_pushed import (
 
 
 class _Statement:
-    """A relation gives each column that has one value in all rows, with whether that is late."""
+    """A relation gives each column that has one value in all rows, with whether that is late, and
+    whether it is one whatever a row holds, in a relation that MySQL merges."""
 
     def __init__(self, sql, never_null):
         self.never_null = never_null
-        self.relations: dict[Any, dict[Any, bool]] = {}
+        self.relations: dict[Any, dict[Any, tuple[bool, bool]]] = {}
         self.single: set[tuple[str, str]] = set()
         self.wrong: list[Any] = []
         tokens = _tree(sql)
@@ -77,17 +80,28 @@ class _Statement:
         if items == [["*"]]:
             (relation,) = self.inputs(clauses["FROM"], outer).values()
             return relation
+        merges = not (
+            {"GROUP", "HAVING", "WINDOW", "LIMIT"} & set(clauses)
+            or items[0][:1] == ["DISTINCT"]
+            or any(
+                token == "OVER" or isinstance(token, str) and AGGREGATES.match(token)
+                for item in items
+                for token in item
+            )
+        )
         columns = {}
         for at, item in enumerate(items):
             value = item[:-2] if item[-2:-1] == ["AS"] else item
             late = None if "GROUP" in clauses else self.late(value, scope)
             if late is not None:
-                columns[names[at][0] if names else str(item[-1])] = late
+                known = (late[0], late[1] and merges)
+                columns[names[at][0] if names else str(item[-1])] = known
         return columns
 
     def inputs(self, tokens, outer):
         found, at = {}, 0
         while at < len(tokens):
+            joined = [t for t in tokens[:at] if t != "LATERAL"][-2:]
             name, at = tokens[at], at + 1
             if not isinstance(name, list) and name[0] != "`":
                 continue
@@ -99,20 +113,29 @@ class _Statement:
             names = None
             if tokens[at : at + 1] and isinstance(tokens[at], list):
                 names = _split(tokens[at], {","})
-            found[alias] = (
+            columns = (
                 self.query(name, outer, names)
                 if isinstance(name, list)
                 else {}
                 if tokens[at - 4 : at - 3] == ["."]
                 else self.relations.get(name, {})
             )
+            # A row of an outer JOIN can lack them.
+            if joined == ["LEFT", "JOIN"]:
+                columns = _filled(columns)
+            elif joined == ["RIGHT", "JOIN"]:
+                found = {alias: _filled(read) for alias, read in found.items()}
+            found[alias] = columns
         return found
 
     def late(self, value, scope, inside=False):
-        """Whether the one value in all rows is late; None where a row has its own."""
+        """Whether the one value in all rows is late, and whether it is one whatever a row holds; None
+        where a row has its own."""
         if value[-2:] == ["IS", "NULL"] or value[-3:] == ["IS", "NOT", "NULL"]:
-            return bool(self.late(value[: value.index("IS")], scope, True))
+            tested = self.late(value[: value.index("IS")], scope, True)
+            return tested or (False, False)
         late = _is_query(value) or "?" in value or "UTC_TIMESTAMP" in value
+        same = True
         for at, token in enumerate(value):
             after = value[at + 1] if at + 1 < len(value) else None
             if isinstance(token, list):
@@ -127,10 +150,17 @@ class _Statement:
                 continue
             if read is None:
                 return None
-            late |= read
-        return late
+            late |= read[0]
+            same &= read[1]
+        return late, same
 
     def counts(self, tokens, scope, least=False):
+        *counted, last = _split(tokens, {","})
+        if least and last == ["1"] and counted[0][:1] == ["COUNT"]:
+            arguments = [argument for _, argument in counted]
+            if not self.same(arguments, scope):
+                self.wrong.append((arguments, "1"))
+            return
         for at, token in enumerate(tokens):
             if isinstance(token, list):
                 if _is_query(token):
@@ -158,17 +188,29 @@ class _Statement:
                     argument
                     for argument in arguments
                     if bound
-                    or self.late(argument, scope)
+                    or (self.late(argument, scope) or (False,))[0]
                     and _text(argument) not in self.never_null
                 ]
                 before = _split(tokens[:at], {","})[:-1] if least else []
                 if [["COUNT", argument] for argument in needed] != before:
                     self.wrong.append((needed, before))
+                elif not bound and self.same(arguments, scope):
+                    self.wrong.append((arguments, "DISTINCT"))
+
+    def same(self, arguments, scope):
+        """Whether each row has the same `arguments`, one of them late at least."""
+        read = [self.late(argument, scope) or (False, False) for argument in arguments]
+        return all(same for _, same in read) and any(late for late, _ in read)
+
+
+def _filled(columns):
+    return {name: (late, False) for name, (late, _) in columns.items()}
 
 
 def _text(tokens):
+    """The text without spaces and quotes, as the decoder gives those that are never NULL."""
     return "".join(
-        f"({_text(token)})" if isinstance(token, list) else token.replace(" ", "")
+        f"({_text(token)})" if isinstance(token, list) else re.sub("[ `]", "", token)
         for token in tokens
     )
 
@@ -193,5 +235,6 @@ def single_position(sides, same, single):
 
 def miscounted(sql, never_null):
     """The arguments that need a COUNT before their COUNT(DISTINCT ..), with the COUNTs before it,
-    where the two differ; `never_null` has the texts of arguments that are never NULL."""
+    where the two differ, and those that have a COUNT(DISTINCT ..) in place of 1, or 1 in place of it;
+    `never_null` has the texts of arguments that are never NULL."""
     return _Statement(sql, {text.replace(" ", "") for text in never_null}).wrong

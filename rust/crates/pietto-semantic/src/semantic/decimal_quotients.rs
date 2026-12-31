@@ -55,6 +55,8 @@ pub enum Part<V> {
     Signed(V),
     /// A value of its own: a name, a literal, `round(...)`, an aggregate other than `avg`.
     Whole,
+    /// A value of its own that holds a quotient, which is rounded already.
+    Rounded,
     /// Any other operation over these values.
     Of(Vec<V>),
 }
@@ -92,7 +94,7 @@ pub enum Step<V> {
 pub fn quotients<V>(value: &V, part: &impl Fn(&V) -> Part<V>) -> usize {
     let (own, parts) = match part(value) {
         Part::Quotient(left, right) => (1, vec![left, right]),
-        Part::Average(_) => (1, Vec::new()),
+        Part::Average(_) | Part::Rounded => (1, Vec::new()),
         Part::Times(left, right) | Part::Plus(left, right) | Part::Minus(left, right) => {
             (0, vec![left, right])
         }

@@ -373,6 +373,8 @@ class _FixedDecoder(
         # Phase70 S10: the reading body row each inline let's captured fields read,
         # and the definitions of the inline lets a reading body renders.
         self.capture_frames: list[dict[str, Any]] = []
+        # The body of the `let` whose captured values the ON being read may name.
+        self.captured_let: list[Any] = [None]
         self.inputs_apart: set[str] = set()
         self.inline_owners: list[Any] = []
         # Phase71 S08: each parsed Collect lateral, in emission order, and the
@@ -1028,6 +1030,9 @@ class _FixedDecoder(
 
     def source_within(self, reference, owner):
         if self.within(self.cause(reference), self.cause(owner)):
+            return True
+        let = self.captured_let[0]
+        if let is not None and self.within(self.cause(reference), self.cause(let)):
             return True
         context = self.having_context[0]
         locations = self.bridge_sources.get(

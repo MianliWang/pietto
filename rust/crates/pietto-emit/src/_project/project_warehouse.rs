@@ -223,11 +223,13 @@ pub(super) fn bindings<'d>(
             problem("premises", "Use an empty warehouse premise list.");
         }
         let name = format!("{}.{}", raw.namespace, raw.name);
-        if raw.name.contains('.') || d.table(&name).is_err() {
+        if raw.name.contains('.') {
             problem(
                 "relation",
                 "Use one or two namespace components and a simple table name.",
             );
+        } else if let Err(reason) = d.table(&name) {
+            problem("relation", reason);
         }
         let connector = match &raw.owner.definition {
             OwnerDefinition::Definition(Definition::SourceDef(source)) => {
@@ -248,7 +250,7 @@ pub(super) fn bindings<'d>(
         if let Some(i) = raw.fields.iter().position(Option::is_none) {
             problem(
                 &format!("fields/{i}/representation"),
-                "The representation must match the field's type, nullability and target storage.",
+                "The representation must match the field's type, nullability and target storage. Only Int, Text, Bool, Date and Decimal(p, s) with up to 18 digits and 9 places have one. Leave other fields out of the shape.",
             );
             continue;
         }
@@ -309,8 +311,12 @@ fn bind(
     }
     let mut inputs = Tables::new();
     for source in &plan.sources {
-        let Some(table) = sources.remove(&Arc::as_ptr(&source.source.owner())) else {
-            return Err(refused("No binding for a source used by the query."));
+        let owner = source.source.owner();
+        let Some(table) = sources.remove(&Arc::as_ptr(&owner)) else {
+            let name = occ_def_name(ast, &owner.definition).unwrap_or_default();
+            return Err(refused(&format!(
+                "The contract has no entry for source {name}."
+            )));
         };
         inputs.insert(source.r#ref.clone(), table);
     }

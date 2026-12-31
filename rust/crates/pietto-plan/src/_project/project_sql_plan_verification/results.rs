@@ -557,12 +557,14 @@ pub fn _supplied_strict_proof(
         {
             return false;
         }
-        let derived: Vec<ValueClassRef> = fact
+        let mut derived: Vec<ValueClassRef> = fact
             .dependents
             .iter()
             .filter(|group| !known.contains(&id(group)))
             .cloned()
             .collect();
+        // The closure has them in the order of the universe.
+        derived.sort_by_key(|group| index.positions.get(group).copied());
         if !_same(&step.derived, &derived)
             || derived.is_empty()
             || fact

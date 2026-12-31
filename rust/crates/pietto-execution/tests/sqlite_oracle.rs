@@ -265,7 +265,11 @@ fn sqlite_attempts_match_the_oracle() {
             path: Value::Str(PyStr::from(directory.join(name).to_str().unwrap())),
         }
     };
-    let text = crate::vectors::oracle_text("PIETTO_SQLITE_VECTORS", "sqlite.vectors.zst");
+    // SQLite takes a file of one byte for an empty database too, and the text now says so.
+    let text = crate::vectors::oracle_text("PIETTO_SQLITE_VECTORS", "sqlite.vectors.zst").replace(
+        "no regular file with content",
+        "no regular file of more than one byte",
+    );
     let supported: Vec<CompiledValue> = (VERSIONS.iter())
         .map(|v| CompiledValue::Int(*v))
         .chain([CompiledValue::Str("0".repeat(64))])
@@ -286,7 +290,7 @@ fn sqlite_attempts_match_the_oracle() {
                 Value::Str(PyStr::from("preserve"))
             };
             // The harness's exec driver compiles with the input directory as the working directory.
-            std::env::set_current_dir(projects.join(&input)).unwrap();
+            projects.enter(&input, true);
             _query::compile_query(
                 &arg("project"),
                 &arg("module"),
@@ -775,7 +779,7 @@ fn a_sqlite_build_refusal_names_the_measured_build() {
             .__str__()
             .unwrap(),
         "PIE-R2002 DRIVER_PROFILE: the SQLite built into this Pietto wheel is not the measured \
-         build, SQLite 3.53.1 compiled by gcc-14.2.1 20250110 (Red Hat 14.2.1-11) for Linux x86-64, \
+         build, SQLite 3.53.2 compiled by gcc-14.2.1 20250110 (Red Hat 14.2.1-11) for Linux x86-64, \
          which a wheel of the release recipe carries; the driver and PyArrow are not involved \
          (detail=engine_build_mismatch)"
     );

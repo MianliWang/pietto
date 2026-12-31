@@ -9,8 +9,9 @@ use indexmap::IndexSet;
 use pietto_ast::ast_nodes::{Ast, Definition, Id, Script};
 use pietto_diag::errors::{Diagnostic, Severity, StrOrPath, source_path};
 use pietto_ir::ir::model::{
-    DefinitionIR, ExpressionIR, FieldId, FieldRefIR, JoinKindIR, OrderItemIR, ProjectionIR,
-    RelationIR, RelationKindIR, RowSchemaIR, ScriptIR, SourceIR, TypeKindIR, TypeRefIR,
+    DefinitionIR, ExpressionIR, FieldId, FieldRefIR, JoinKindIR, NullabilityIR, OrderItemIR,
+    ProjectionIR, RelationIR, RelationKindIR, RowSchemaIR, ScriptIR, SourceIR, TypeKindIR,
+    TypeRefIR,
 };
 use pietto_semantic::semantic::model::SemanticResult;
 use pietto_semantic::semantic::source_connectors::{FILE_SET, FILE_VALUES};
@@ -261,10 +262,13 @@ pub fn _relation_metadata(
             location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&join.span))),
         })
         .collect();
-    let projections: Vec<_> = relation
-        .projections
-        .iter()
-        .map(|projection| _projection_metadata(projection, names))
+    let fields = &relation.row_schema.fields;
+    let whole = fields.len() == relation.projections.len();
+    let projections: Vec<_> = (relation.projections.iter().enumerate())
+        .map(|(position, projection)| {
+            let field = fields.get(position).filter(|_| whole);
+            _projection_metadata(projection, field.map(|field| field.nullability), names)
+        })
         .collect();
     let lineage = projections
         .iter()
@@ -344,7 +348,7 @@ pub fn _schema_metadata(schema: &RowSchemaIR) -> Arc<SemanticMetadataSchema> {
             .map(|field| {
                 Arc::new(SemanticMetadataField {
                     name: field.name.clone(),
-                    r#type: _type_metadata(&field.type_ref),
+                    r#type: _field_type(&field.type_ref, field.nullability),
                     nullability: field.nullability.value().to_owned(),
                     location: _location_from_span(
                         field.span.as_deref().map(SpanOrSourceSpan::SourceSpan),
@@ -352,6 +356,15 @@ pub fn _schema_metadata(schema: &RowSchemaIR) -> Arc<SemanticMetadataSchema> {
                 })
             })
             .collect(),
+    })
+}
+
+/// The type of a field that is `nullability` where it stands: an outer JOIN can leave out a value
+/// whose declaration is never None.
+fn _field_type(type_ref: &TypeRefIR, nullability: NullabilityIR) -> Arc<SemanticMetadataType> {
+    _type_metadata(&TypeRefIR {
+        nullability,
+        ..type_ref.clone()
     })
 }
 
@@ -458,6 +471,7 @@ pub fn _order_by_metadata(
 /// py: `_metadata/builder.py:366`
 pub fn _projection_metadata(
     projection: &ProjectionIR,
+    nullability: Option<NullabilityIR>,
     names: &BTreeMap<String, String>,
 ) -> Arc<SemanticMetadataProjection> {
     let type_ref = projection
@@ -467,7 +481,10 @@ pub fn _projection_metadata(
     Arc::new(SemanticMetadataProjection {
         name: projection.name.clone(),
         expression_kind: _expression_kind(&projection.expression).to_owned(),
-        r#type: Some(_type_metadata(type_ref)),
+        r#type: Some(_field_type(
+            type_ref,
+            nullability.unwrap_or(type_ref.nullability),
+        )),
         field_leaves: _field_leaves(&projection.expression, None, names),
         location: _location_from_span(Some(SpanOrSourceSpan::SourceSpan(&projection.span))),
     })

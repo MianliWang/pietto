@@ -17,7 +17,7 @@ import pytest
 
 import _pietto_cli_public as cli
 import _pietto_sql_check_project as project
-from _pietto_semantic_public import Diagnostic, check, diagnostics_of
+from _pietto_semantic_public import Diagnostic, check, diagnostics_of, sql
 
 # No field is named `id`: a way that orders rows names the unique key that the shape has.
 FIELDS = {
@@ -58,6 +58,7 @@ TABLE = (
 SELECT = "query q:\n    from ev\n    select:\n        nr\n        v = {}\n"
 WHERE = "query q:\n    from ev\n    where {}\n    select nr\n"
 GROUP = "query q:\n    from ev\n    group by grp\n    select:\n        grp\n        v = {}\n"
+MEMBER = GROUP.format("sum(1 for o in group if {} > 1)")
 FILE = "{}"
 JOINED = "query q:\n    from ev\n    let b = ev\n    inner join b on ev.nr == b.nr\n"
 KEYS = "    ev_nr = unique(nr)\n    ev_ts = unique(usr, ts)\n"
@@ -194,6 +195,12 @@ CASES = [
     Case('b""', SELECT, 'b"a"', '"', None, ""),
     Case('"""', SELECT, '"""a"""', '"', None, ""),
     Case('"" ""', SELECT, '"a" "b"', '"ab"'),
+    Case('"" ""', SELECT, "'a' 'b'", '"ab"'),
+    Case("doubled quote", SELECT, "'it''s'", '"it\'s"'),
+    Case("doubled quote", SELECT, "''''", '"\'"'),
+    Case("doubled quote", SELECT, "'''s'", '"\'s"'),
+    Case("doubled quote", SELECT, "'say \"hi\"''s'", '"say \\"hi\\"\'s"'),
+    Case("doubled quote", SELECT, '"a""b""c"', r'"a\"b\"c"'),
     Case("* text", SELECT, "grp * 3", "concat(grp, grp, grp)"),
     Case("* text", SELECT, "2 * grp", "concat(grp, grp)"),
     Case("* text often", SELECT, "grp * m", "concat(grp, grp)"),
@@ -212,6 +219,10 @@ CASES = [
     Case("str", SELECT, "str(d)", "Text(n)"),
     Case("str", SELECT, "Text(f)", "Text(n)"),
     Case("isoformat", SELECT, "day.isoformat()", DAY.format("day")),
+    Case("cast", SELECT, "cast(m as text)", "Text(n)"),
+    Case("cast", SELECT, "cast(ts as date)", "date_of(ts)"),
+    Case("cast", SELECT, "CAST(m AS TEXT)", "Text(n)"),
+    Case("cast", SELECT, "Try_Cast(m as text)", "Text(n)"),
     Case("astype", SELECT, "m.astype(float)", "Float(m)"),
     Case("astype", SELECT, "d.astype(float)", "Float(d)"),
     Case("pow product", SELECT, "pow(f, 2)", "f * f"),
@@ -224,13 +235,26 @@ CASES = [
     Case("**", SELECT, "n ** -1", "n * n"),
     Case("//", SELECT, "n // 2", "(n - (n % 2 + 2) % 2) / 2"),
     Case("//", SELECT, "n // m", "(n - (n % m + m) % m) / m"),
+    Case("//", WHERE, "-n // 2 == 1", "(x - (x % y + y) % y) / y", None, ""),
     Case("&", SELECT, "m & 1", "m % 2"),
+    Case("&", WHERE, "m - n & 1 == 1", "`x % 2`", None, ""),
     Case("&", WHERE, "(m > 1) & (n > 1)", "and", None, WHERE.format("m > 1 and n > 1")),
     Case("|", WHERE, "(m > 1) | (n > 1)", "or", None, WHERE.format("m > 1 or n > 1")),
     Case("~", WHERE, "~b", "not", None, WHERE.format("not b")),
+    # SQL writes its keyword before a parenthesis too, where it reads as a call.
+    Case("not", WHERE, "NOT (b)", "not", None, WHERE.format("not (b)")),
+    # PostgreSQL's match by a pattern stands between two values.
+    Case("~ pattern", WHERE, 't ~ "^a"', 'matches(t, "^a")'),
+    Case("~ pattern", WHERE, 'lower(t) ~ "^a"', 'matches(..., "^a")', None, ""),
+    Case("~ pattern", WHERE, 't ~* "^a"', "matches(t, ...)", None, ""),
+    Case("!~ pattern", WHERE, 't !~ "^a"', 'not matches(t, "^a")'),
+    Case("~~ pattern", WHERE, 't ~~ "a%"', 't like "a%"'),
+    Case("!~~ pattern", WHERE, 't !~~ "a%"', 't not like "a%"'),
     Case("^", SELECT, "m ^ 1", "^", None, ""),
     Case("<<", SELECT, "m << 2", "m * 4"),
+    Case("<<", SELECT, "m + n << 2", "`x * 4`", None, ""),
     Case(">>", SELECT, "m >> 3", "m / 8"),
+    Case(">>", SELECT, "m >> 2 + 1", "m / ...", None, ""),
     Case("divmod", SELECT, "divmod(m, 3)", "m % 3"),
     Case("comb", SELECT, "comb(m, 2)", "m * (m - 1) / 2"),
     Case("gcd", SELECT, "gcd(m, 6)", "", None, ""),
@@ -305,10 +329,35 @@ CASES = [
     Case("clip", SELECT, "n.clip(-2, None)", "max(n, -2)"),
     Case("clip", SELECT, "numpy.clip(n, 2, None)", "max(n, 2)"),
     Case("clip", SELECT, "n.clip()", "min(max(n, 0), 5)"),
+    # `max` and `min` compare two values of a member too.
+    Case("clip", MEMBER, "o.m.clip(0, 5)", "min(max(o.m, 0), 5)"),
+    Case("clip", MEMBER, "clip(o.f, 2)", "max(o.f, 2)"),
+    Case("clip", MEMBER, "o.n.clip()", "min(max(o.n, 0), 5)"),
+    Case("clip upper", MEMBER, "o.d.clip(None, 5)", "min(o.d, 5)"),
+    Case(
+        "greatest",
+        MEMBER,
+        "greatest(0, o.m)",
+        "max(a, b)",
+        None,
+        MEMBER.format("max(0, o.m)"),
+    ),
+    Case(
+        "least",
+        MEMBER,
+        "least(o.f, 5)",
+        "min(a, b)",
+        None,
+        MEMBER.format("min(o.f, 5)"),
+    ),
     # None and choices.
     Case("fillna", SELECT, "n.fillna(0)", "coalesce(n, 0)"),
     Case("fillna", SELECT, "f.fillna(0)", "coalesce(f, 0)"),
     Case("fillna", SELECT, "day.fillna(0)", "coalesce(day, ...)", None, ""),
+    Case("isnull", SELECT, "isnull(n, 0)", "coalesce(n, 0)"),
+    Case("ifnull", SELECT, "ifnull(n, 0)", "coalesce(n, 0)"),
+    Case("nvl", SELECT, "nvl(day, 0)", "coalesce(day, ...)", None, ""),
+    Case("isnull", SELECT, "isnull(n)", "n is None"),
     Case("isna", SELECT, "t.isna()", "t is None"),
     Case("isna", SELECT, "pd.isna(t)", "t is None"),
     Case("notna", SELECT, "t.notna()", "t is not None"),
@@ -325,6 +374,12 @@ CASES = [
         "",
     ),
     Case("if without else", SELECT, '"big" if m > 5', '"big" if m > 5 else None'),
+    Case(
+        "if without else",
+        SELECT,
+        "1 if coalesce(2 if b else 3, 1) > 1",
+        "1 if coalesce(2 if b else 3, 1) > 1 else None",
+    ),
     Case(
         "cut",
         SELECT,
@@ -368,10 +423,43 @@ CASES = [
     Case("is False", WHERE, "b is False", "not coalesce(b, True)"),
     Case("is not True", WHERE, "b is not True", "not coalesce(b, False)"),
     Case("is not False", WHERE, "b is not False", "coalesce(b, True)"),
+    # SQL's `IS TRUE` of a number; no other type is true or false.
+    Case("is True", WHERE, "n is true", "coalesce(n, 0) != 0"),
+    Case("is False", WHERE, "ev.m is FALSE", "coalesce(ev.m, 1) == 0"),
+    Case("is not True", WHERE, "f is not True", "coalesce(f, 0) == 0"),
+    Case("is not False", WHERE, "d is not false", "coalesce(d, 1) != 0"),
+    Case("is True", WHERE, "t is true", "t == ...", None, ""),
+    # The file declares the type of a joined field, and of the row of an `any(...)`.
+    Case(
+        "is True",
+        JOINED + "    where {}\n    select nr = ev.nr\n",
+        "ev.n is TRUE",
+        "coalesce(ev.n, 0) != 0",
+    ),
+    Case(
+        "is False",
+        WHERE.format("any(o.nr == ev.nr and {} for o in ev)"),
+        "o.m is false",
+        "coalesce(o.m, 1) == 0",
+    ),
+    Case("is not False", WHERE, "day is not False", "day == ...", None, ""),
     Case("is value", WHERE, "m is 0", "m == 0"),
+    # `is` and `in` read a whole sum.
+    Case("is True", WHERE, "m + n is true", "coalesce(m + n, 0) != 0"),
+    Case("is False", WHERE, "len(t) - m is False", "coalesce(x, 1) == 0", None, ""),
+    # A product and a number behind a sign are numbers too.
+    Case("is True", WHERE, "+m is true", "coalesce(m, 0) != 0"),
+    *(
+        Case("is True", WHERE, f"{number} is true", "coalesce(x, 0) != 0", None, "")
+        for number in ("-m", "m * ev.n", "1 + m / 2", "m % -2")
+    ),
+    Case("is value", WHERE, "2 - ev.m + n is 5", "2 - ev.m + n == 5"),
+    Case("range", WHERE, "n - 1 in range(1, 5)", "1 <= n - 1 < 5"),
+    Case("range", WHERE, "-n in range(3)", "0 <= x < 3", None, ""),
     Case("in list", WHERE, 'kind in ["view", "buy"]', 'kind in ("view", "buy")'),
     Case("in list", WHERE, 'kind in {"view", "buy"}', 'kind in ("view", "buy")'),
     Case("in list", WHERE, 'kind in {"view"}', 'kind in ("view",)'),
+    Case("in list", WHERE, "m + n in [1, 2]", "m + n in (1, 2)"),
     Case("not in list", WHERE, "m not in [1, -2]", "m not in (1, -2)"),
     Case("in list", WHERE, 'kind.isin(("view", "buy"))', 'kind in ("view", "buy")'),
     Case("in list", WHERE, 'kind.isin(("view",))', 'kind in ("view",)'),
@@ -391,6 +479,20 @@ CASES = [
     Case("between", WHERE, "m.between(2, 5)", "2 <= m <= 5"),
     # Groups.
     Case("fmean", GROUP, "fmean(m)", "avg(m)"),
+    Case("count_if", GROUP, "count_if(b)", "sum(1 if b else 0)"),
+    Case("countif", GROUP, "countif(m > 5)", "sum(1 if m > 5 else 0)"),
+    Case("count_if", GROUP, "count_if(m)", "sum(1 if ... else 0)", None, ""),
+    Case(
+        "count_if for",
+        GROUP,
+        "count_if(1 for o in group if o.b)",
+        "sum(1 for o in group if",
+        None,
+        "",
+    ),
+    Case("count_if for", GROUP, "ev.count_if(b)", "sum(1 for o in group if", None, ""),
+    Case("sum_if", GROUP, "sum_if(m, kind == grp)", "sum(m if kind == grp else 0)"),
+    Case("sumif", GROUP, "sumif(m, b)", "sum(m if b else 0)"),
     Case("mean", GROUP, "b.mean()", "avg(1 if b else 0)"),
     *(
         Case(word, GROUP, written, way)
@@ -624,7 +726,19 @@ CASES = [
     Case("time", SELECT, "ts.time()", "hour(ts) * 60 + minute(ts)"),
     Case("strftime", SELECT, 'ts.strftime("%Y-%m")', MONTH.format("ts")),
     Case("strftime", SELECT, 'strftime(ts, "%Y-%m")', 'date_trunc("month", ts)'),
+    # SQLite writes the format first.
+    Case("strftime", SELECT, 'strftime("%Y-%m", ts)', MONTH.format("ts")),
+    Case("strftime", SELECT, 'strftime("%Y-%m", ts, "utc")', MONTH.format("ts")),
+    Case(
+        "strftime",
+        SELECT,
+        'strftime("%Y", "now")',
+        'date_trunc("month", ...)',
+        None,
+        "",
+    ),
     Case("strftime name", SELECT, 'day.strftime("%B")', "month(day)"),
+    Case("strftime name", SELECT, 'strftime("%B", day)', "month(day)"),
     Case("day_name", SELECT, "day.day_name()", "weekday(day)"),
     Case("weekday", SELECT, "day.weekday()", "weekday(day)"),
     Case("isoweekday", SELECT, "day.isoweekday()", "weekday(day) + 1"),
@@ -643,6 +757,9 @@ CASES = [
         'add_months(date_trunc("month", day), 1) - days(1)',
     ),
     Case("floor", SELECT, 'ts.dt.floor("h")', 'date_trunc("hour", ts)'),
+    Case("trunc", SELECT, "trunc(d, 1)", 'round(d, 1, "toward_zero")'),
+    Case("truncate", SELECT, "truncate(d, -1)", 'round(d, -1, "toward_zero")'),
+    Case("trunc", SELECT, "trunc(d, m)", 'round(d, ..., "toward_zero")', None, ""),
     Case("calendar part", SELECT, "ts.year", "year(ts)"),
     Case("calendar part", WHERE, "ts.dt.month == 2", "month(ts)", SELECT),
     Case("replace day=", SELECT, "day.replace(day=1)", 'date_trunc("month", day)'),
@@ -839,7 +956,14 @@ CASES = [
         None,
         FUNCTION.format("def f(x: Int) -> Int:\n    return x + 1", "f(m)"),
     ),
-    Case("import", FILE, "import math\n", 'from "file.pietto" import (name)', None, ""),
+    Case(
+        "import",
+        FILE,
+        "import math\n",
+        'from "file.pietto" import (source name)',
+        None,
+        "",
+    ),
     Case("print", SELECT, "print(nr)", "select", None, ""),
 ]
 
@@ -1258,6 +1382,87 @@ def test_first_is_named_with_a_key_over_the_rows_of_a_source_only(
     assert found == [[("PIE-S2314", way)], [("PIE-S2314", None)], [("PIE-S2314", None)]]
 
 
+@pytest.mark.parametrize(
+    ("test", "way"),
+    [
+        ('type ~ "^a"', 'matches(type, "^a")'),
+        ('ev.when !~ "^a"', 'not matches(ev.when, "^a")'),
+        ('source ~~ "a%"', 'source like "a%"'),
+        # An alias is read as its type, and an enum is neither true nor false.
+        ("total is True", "coalesce(total, 0) != 0"),
+        ("flag is true", "coalesce(flag, False)"),
+        ("state is True", "state == ..."),
+        ('state.startswith(("a", "b"))', 'starts_with(..., "a")'),
+        ('label.startswith("a")', 'starts_with(label, "a")'),
+        ("total.clip(0, 5) > 1", "min(max(total, 0), 5)"),
+        # The fields behind one that is named `shape` belong to the same shape.
+        ("nr is True", "coalesce(nr, 0) != 0"),
+    ],
+)
+def test_a_message_knows_the_names_and_types_of_the_file(test: str, way: str) -> None:
+    source = (
+        "type Pence = Cents\ntype Cents = Int\ntype Flag = Bool\n"
+        "type Label = Name\ntype Name = Text\n\n"
+        "enum State: open, closed\n\nshape Ev:\n    shape: Text\n    type: Text\n"
+        "    source: Text\n    when: Text\n    nr: Int\n    total: Pence | None\n"
+        "    flag: Flag | None\n    state: State\n    label: Label | None\n\n"
+        f"source ev: Ev = {CONNECTORS['postgres']}\n\n"
+    )
+
+    error = first_error(source + WHERE.format(test))
+
+    assert f"`{way}" in error.message
+    if "..." not in way:
+        fixed = test.replace("total.clip(0, 5)", way) if "clip" in test else way
+        assert check(source + WHERE.format(fixed)) == ()
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "shape Other:\n    n: Int | None\n    ok = check({})\n",
+        "model ev:\n    many = sum(1 if {} else 0)\n",
+    ],
+)
+def test_a_message_reads_the_fields_of_its_own_declaration(place: str) -> None:
+    """The last `from` before it belongs to a query whose rows have another field of the name."""
+    before = (
+        header("postgres") + "shape Flag:\n    n: Bool | None\n\n"
+        f"source flags: Flag = {CONNECTORS['postgres']}\n\n"
+        "query seen:\n    from flags\n    select n\n\n"
+    )
+    way = "coalesce(n, 0) != 0"
+
+    error = first_error(before + place.format("n is True"))
+
+    assert f"write `{way}`" in error.message
+    assert check(before + place.format(way)) == ()
+
+
+def test_a_message_knows_the_fields_behind_a_parenthesis_in_column_0() -> None:
+    """Such a line, which `pietto fmt` keeps, begins no declaration."""
+    query = "query q:\n    from ev\n    where any(\n        o.b for o in ev\n) and {}\n    select nr\n"
+    way = 'starts_with(t, "a") or starts_with(t, "b")'
+
+    error = first_error(header("postgres") + query.format('t.startswith(("a", "b"))'))
+
+    assert error.message.endswith(f"Write `{way}`.")
+    assert check(header("postgres") + query.format(f"({way})")) == ()
+
+
+def test_a_message_names_no_type_of_an_alias_that_has_none() -> None:
+    source = (
+        "type Price = Cents\ntype Cents = Price\n\n"
+        "shape Ev:\n    nr: Int\n    price: Price | None\n\n"
+        f"source ev: Ev = {CONNECTORS['postgres']}\n\n"
+    )
+
+    cycle, error = check(source + SELECT.format("price.sum()"))
+
+    assert cycle.code == "PIE-S2003"
+    assert error.message == "Unknown function: price.sum; write `sum(price)`"
+
+
 @pytest.mark.parametrize("name", ["time", "date", "np", "str"])
 def test_a_let_with_the_name_of_a_module_is_a_value(name: str) -> None:
     body = SELECT.format(f"{name}.strip()").replace(
@@ -1465,16 +1670,27 @@ def test_other_written_texts_stay_as_they_were(test: str) -> None:
             "PIE-P1005",
             "Braces are not supported as Pietto block delimiters.",
         ),
-        (
-            WHERE.format("m = 1"),
-            "PIE-P1000",
-            "Compare with `==`; `=` only names a select output, a let binding or a type "
-            "argument.",
+        *(
+            (
+                WHERE.format(test),
+                "PIE-P1000",
+                "Compare with `==`; `=` only names a select output, a let binding or a type "
+                "argument.",
+            )
+            for test in ("m = 1", "NOT (m = 1)")
         ),
         (
             "query q:\n    from ev\n    -- a note\n    select nr\n",
             "PIE-P1000",
             "Comments start with `#`.",
+        ),
+        *(
+            (
+                SELECT.format(text),
+                "PIE-P1000",
+                'A text stands on one line between `"`; a comment starts with `#`.',
+            )
+            for text in ("'''a'''", "''''''", '"""a "b" c"""')
         ),
     ],
 )
@@ -1483,6 +1699,116 @@ def test_other_habits_keep_their_messages(body: str, code: str, message: str) ->
 
     assert error.code == code
     assert error.message.endswith(message)
+
+
+# What SQL's habits write, and the program that was meant.
+HABITS = [
+    (SELECT, "1 if m > 1 AND b else 0", "1 if m > 1 and b else 0"),
+    (
+        SELECT,
+        '1 if kind = "a" OR m = 2 ELSE 0',
+        '1 if kind == "a" or m == 2 else 0',
+    ),
+    (SELECT, "1 if n IS NOT NULL else 0", "1 if n is not None else 0"),
+    (
+        SELECT,
+        '1 if m NOT IN (1, 2) AND (kind = "a") else 0',
+        '1 if m not in (1, 2) and (kind == "a") else 0',
+    ),
+    (
+        SELECT,
+        "1 if any(u.nr = ev.nr for u IN us) else 0",
+        "1 if any(u.nr == ev.nr for u in us) else 0",
+    ),
+    (
+        SELECT,
+        "rank() WINDOW(PARTITION BY kind ORDER BY nr DESC)",
+        "rank() window(partition by kind order by nr desc)",
+    ),
+    (GROUP, 'sum(1 if kind = "a" else 0)', 'sum(1 if kind == "a" else 0)'),
+    (
+        GROUP,
+        "sum(o.m FOR o IN group IF o.m = 1)",
+        "sum(o.m for o in group if o.m == 1)",
+    ),
+    (
+        WHERE,
+        "any(u.nr = ev.nr AND u.n IS NULL FOR u IN us)",
+        "any(u.nr == ev.nr and u.n is None for u in us)",
+    ),
+    (
+        WHERE,
+        "any((u.nr = ev.nr) AND (u.m = 1 OR u.b) for u IN us)",
+        "any((u.nr == ev.nr) and (u.m == 1 or u.b) for u in us)",
+    ),
+    (WHERE, '(kind = "a")', '(kind == "a")'),
+    (WHERE, "(m =< 5 OR m => 9) AND b", "(m <= 5 or m >= 9) and b"),
+    # The parentheses of a `check` hold a test, too.
+    *(
+        (
+            FILE,
+            f"shape S:\n    m: Int\n    c = check({habit})\n",
+            f"shape S:\n    m: Int\n    c = check({meant})\n",
+        )
+        for habit, meant in (("m => 1", "m >= 1"), ("m = 1", "m == 1"))
+    ),
+    (
+        FILE,
+        "change c:\n    ALTER TABLE ev RENAME COLUMN m TO k\n",
+        "change c:\n    alter table ev rename column m to k\n",
+    ),
+]
+
+
+@pytest.mark.parametrize(("clause", "habit", "meant"), HABITS)
+def test_each_hint_written_where_it_stands_leads_to_the_program_that_was_meant(
+    clause: str, habit: str, meant: str
+) -> None:
+    head = header("postgres") + 'source us: Ev = postgres.table("app.us")\n\n'
+    source = head + clause.format(habit)
+    for _ in range(10):
+        errors = [item for item in check(source) if item.severity == "error"]
+        if not errors:
+            break
+        lines = source.split("\n")
+        place, message = errors[0].located, errors[0].message
+        line = lines[place.line - 1]
+        # The message names the word at fault, which can stand behind the place.
+        named = re.search(r"'(.+?)'", message)
+        assert named, message
+        start = line.index(named[1], place.column - 1)
+        # A word takes the place of the same letters, `None` that of `NULL`, `<=` that of `=<`.
+        word = re.search(r"[Ww]rite `([^`]+)`\.$", message)
+        assert word or "Compare with `==`" in message, message
+        right, end = (word[1], start + len(word[1])) if word else ("==", start + 1)
+        lines[place.line - 1] = line[:start] + right + line[end:]
+        source = "\n".join(lines)
+
+    assert source == head + clause.format(meant)
+
+
+def test_a_doubled_quote_is_a_quote_in_the_text() -> None:
+    suggestion = first_error(header("postgres") + SELECT.format("'it''s'")).suggestion
+    assert suggestion is not None
+    way = suggestion[suggestion.index("write `") + len("write `") : -len("`.")]
+
+    assert "'it''s'" in sql(header("postgres") + SELECT.format(way))["q"]
+    # A change takes the same spelling.
+    change = f"change c:\n    insert into ev:\n        kind = {way}\n"
+    assert check(header("postgres") + change) == ()
+
+
+def test_the_way_of_a_python_import_is_an_import(tmp_path: Path) -> None:
+    (way,) = re.findall(r"`(from [^`]+)`", first_error("import names\n").message)
+    named = header("postgres").replace("source ev:", "source name:")
+    named += "export source name\n"
+    query = "\n\nquery q:\n    from name\n    select nr\n"
+    root = cli.project(tmp_path, {"file.pietto": named, "main.pietto": way + query})
+
+    assert cli.run("check", "--project", str(root), "--format", "json").codes == []
+    # An item without its kind is none.
+    unnamed = first_error(way.replace("source ", "") + query)
+    assert unnamed.message.startswith("Missing 'type', 'enum', 'shape', 'source', ")
 
 
 @pytest.mark.parametrize(
@@ -1558,6 +1884,7 @@ def test_clip_needs_at_least_one_bound(written: str) -> None:
         "t.sum()",
         "b.min()",
         "day.avg()",
+        "sum_if(day, b)",
     ],
 )
 def test_a_method_cannot_aggregate_a_known_wrong_type(written: str) -> None:
@@ -1738,6 +2065,111 @@ def test_aggregate_advice_checks_the_expression_under_a_let(
         assert error.code == "PIE-S2103"
         assert reason in error.message
         assert error.suggestion is None
+
+
+@pytest.mark.parametrize(
+    ("call", "way"),
+    [
+        ("max_by(z, nr)", "first(..., order by nr desc, nr)"),
+        ("arg_min(nr, z)", "first(nr, order by ..., nr)"),
+        ("any_value(z)", "first(..., order by nr)"),
+        ("z.last()", "last(..., order by nr)"),
+        ("max(z)", "first(..., order by ... desc, nr)"),
+        ("z.min()", "first(..., order by ..., nr)"),
+    ],
+)
+def test_first_and_last_read_no_computed_let(
+    tmp_path: Path, call: str, way: str
+) -> None:
+    clause = GROUP.replace("    group by", "    let z = {}\n    group by")
+    # `max` and `min` take a number themselves.
+    field = "grp" if call in ("max(z)", "z.min()") else "m"
+    computed = "lower(grp)" if field == "grp" else "m * 2"
+    for value, named in [(computed, way), (field, way.replace("...", "z"))]:
+        body = clause.format(value, call)
+        for error in (
+            first_error(header("postgres") + body),
+            in_project(tmp_path, body)[0],
+        ):
+            assert f"`{named}` (not on MySQL)" in error.message
+            assert (error.suggestion is None) == ("..." in named)
+    # A `let` of a field reads as that field.
+    assert check(header("postgres") + clause.format(field, named)) == ()
+    wrong = check(header("postgres") + clause.format(computed, named))
+    assert wrong[0].code in ("PIE-S2104", "PIE-S2315")
+
+
+@pytest.mark.parametrize("project_mode", [False, True])
+@pytest.mark.parametrize(
+    ("call", "why", "order"),
+    [
+        ("max_by(b.m, b.nr)", "", "b.nr desc, ..."),
+        ("arg_min(b.m)", "", "b.m, ..."),
+        ("b.kind.max()", "", "b.kind desc, ..."),
+        ("any_value(b.m)", "Pietto never picks an arbitrary row; ", "..."),
+        ("b.m.first()", "the rows of a group have no order: ", "..."),
+        ("b.m.last()", "the rows of a group have no order: ", "..."),
+    ],
+)
+def test_the_rows_of_a_join_are_numbered_in_place_of_first_and_last(
+    tmp_path: Path, project_mode: bool, call: str, why: str, order: str
+) -> None:
+    """`first` and `last` over JOIN rows are PIE-S2334, whose way this is."""
+    group = (
+        JOINED + "    group by ev.grp\n    select:\n        ev.grp\n        v = {}\n"
+    )
+    body = group.format(call)
+    errors = (
+        in_project(tmp_path, body) if project_mode else check(header("postgres") + body)
+    )
+
+    ends = "the reverse of an order" if "last" in call else "an order"
+    assert errors[0].message.endswith(
+        f"; {why}select `rn = row_number() window(partition by ... order by {order})` with the "
+        f"group keys and {ends} that ends in fields that together are unique in each group, "
+        "then keep the rows with `rn == 1` in another query that reads this one with `from`"
+    )
+    assert errors[0].suggestion is None
+    numbered = JOINED + (
+        "    select:\n        ev.grp\n        b.m\n"
+        "        rn = row_number() window(partition by ev.grp order by b.nr desc)\n\n"
+        "query first_rows:\n    from q\n    where rn == 1\n    select grp, m\n"
+    )
+    assert check(header("postgres") + numbered) == ()
+
+
+def test_a_key_over_the_rows_of_a_join_names_no_first() -> None:
+    body = JOINED + (
+        "    group by ev.grp\n    select:\n        ev.grp\n        v = max(ev.kind, key=ev.m)\n"
+    )
+
+    error = first_error(header("postgres") + body)
+
+    assert "`row_number() window(order by ... desc, ...)`" in error.message
+    assert "first(" not in error.message and error.suggestion is None
+
+
+@pytest.mark.parametrize(
+    ("having", "way"),
+    [
+        ("mean(m) > 1", "write `avg(m)`"),
+        (
+            'ev.grp.startswith("a")',
+            'for Text values write `starts_with(ev.grp, "a")`',
+        ),
+        ('ev.grp.contains("a")', 'for Text values write `contains(ev.grp, "a")`'),
+    ],
+)
+def test_a_clause_that_knows_no_type_still_names_the_way(having: str, way: str) -> None:
+    """A `having` reads the groups, whose row holds no type of `m` and no `ev.grp`."""
+    source = header("postgres") + GROUP.format("count()") + "    having {}\n"
+
+    error = first_error(source.format(having))
+
+    assert error.message.endswith(f"; {way}")
+    assert (error.suggestion is None) == way.startswith("for ")
+    written = having.replace(having.partition(" > ")[0], way.split("`")[1])
+    assert check(source.format(written)) == ()
 
 
 @pytest.mark.parametrize(

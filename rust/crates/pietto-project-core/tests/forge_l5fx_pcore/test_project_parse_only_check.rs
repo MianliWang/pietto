@@ -106,8 +106,7 @@ fn test_a_retired_cast_type_argument_is_refused_before_any_def_check() {
     let stages = Project::new("parse_only_retired_cast", &[("a.pietto", &source)]).parse();
     assert!(stages.parsed.errors.is_empty());
     assert_eq!(stages.parsed.inputs, [input("a.pietto", "error")]);
-    let suggestion = "Use 'Float(value)' or 'Decimal(value, precision, scale)'; \
-                      other conversions remain unsupported.";
+    let suggestion = format!("{}.", pietto_diag::python_words::CAST);
     let expected = Diagnostic {
         code: "PIE-P1000".to_owned(),
         severity: Severity::Error,
@@ -121,7 +120,7 @@ fn test_a_retired_cast_type_argument_is_refused_before_any_def_check() {
             end_line: None,
             end_column: None,
         }),
-        suggestion: Some(PyStr::from(suggestion)),
+        suggestion: Some(PyStr::from(suggestion.as_str())),
         fixes: Vec::new(),
         related: Vec::new(),
     };

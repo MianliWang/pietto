@@ -15,7 +15,7 @@ mod parses;
 pub use parses::{ModuleParses, NamedSelection, SQLPrior};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -46,6 +46,7 @@ use pietto_project_core::_project::model::{
 use pietto_project_core::_project::module_bindings::_import_target_path;
 use pietto_project_core::_project::module_bindings::{
     _build_project_module_binding_environment_set, ProjectModuleBindingEnvironmentSet,
+    ProjectModuleBindingIssue,
 };
 use pietto_project_core::_project::module_carrier::{
     _build_project_logical_modules, ProjectCompilationMode, ProjectLogicalModule,
@@ -90,7 +91,7 @@ use pietto_semantic::semantic::analyzer::{
 use pietto_semantic::semantic::constants::substitute_constants;
 use pietto_semantic::semantic::data_rules::{
     CheckSite, check_diagnostics, hidden_queries, relation_names, rule_texts, within,
-    without_checks,
+    without_checks, written_error,
 };
 use pietto_semantic::semantic::existence_generators::without_any;
 use pietto_semantic::semantic::existence_generators::{
@@ -130,7 +131,9 @@ use crate::_project::constants::{
 use crate::_project::models::{
     ImportedNames, ModelImport, ProjectModelRows, brought_tables, model_modules, written,
 };
-use crate::_project::source_selection::{_SELECTED_STATUS, select_project_sources};
+use crate::_project::source_selection::{
+    _SELECTED_STATUS, select_project_sources, select_usable_sources,
+};
 use crate::_project_explain::lineage::{EditorModule, editor_facts};
 use crate::py::ProjectOverlaySourceOrDiagnostic;
 
@@ -223,12 +226,6 @@ pub fn editor_diagnostics(
     parses: &mut ModuleParses,
 ) -> Arc<ProjectEditorDiagnostics> {
     let mut passes = vec![_check_pass(root, &BTreeSet::new(), overlays, parses)];
-    let paths: Vec<PyStr> = passes[0]
-        .parse
-        .inputs
-        .iter()
-        .map(|item| item.path.clone())
-        .collect();
     let mut imports: IndexMap<PyStr, Vec<_Import>> = IndexMap::new();
     let mut failed: BTreeSet<PyStr> = BTreeSet::new();
     let mut blocked: BTreeSet<PyStr> = BTreeSet::new();
@@ -243,37 +240,36 @@ pub fn editor_diagnostics(
             break;
         }
         failed.extend(last.stopped.iter().cloned());
-        blocked = paths
-            .iter()
+        blocked = imports
+            .keys()
             .filter(|path| {
                 !failed.contains(*path) && !_imported(&imports, path).is_disjoint(&failed)
             })
             .cloned()
             .collect();
         let left_out: BTreeSet<PyStr> = failed.union(&blocked).cloned().collect();
-        if paths.iter().all(|path| left_out.contains(path)) {
+        if (last.parse.inputs.iter()).all(|item| left_out.contains(&item.path)) {
             break;
         }
         passes.push(_check_pass(root, &left_out, overlays, parses));
     }
     let left_out: BTreeSet<PyStr> = failed.union(&blocked).cloned().collect();
-    let checked: HashMap<&PyStr, usize> = passes
-        .iter()
-        .enumerate()
-        .flat_map(|(position, pass)| {
-            pass.parse
-                .inputs
-                .iter()
-                .map(move |item| (&item.path, position))
-        })
-        .collect();
+    // Each selected module and its last pass: the files can change between two passes. A pass whose
+    // selection stopped read none. A module that a later pass no longer found has left the project.
+    let mut checked: IndexMap<&PyStr, usize> = IndexMap::new();
+    for (position, pass) in passes.iter().enumerate() {
+        if pass.parse.selected_input_index.is_some() {
+            checked.extend((pass.parse.inputs.iter()).map(|item| (&item.path, position)));
+        }
+    }
+    checked.retain(|path, position| *position + 1 == passes.len() || left_out.contains(*path));
+    let paths: Vec<PyStr> = checked.keys().map(|path| (*path).clone()).collect();
     let own_errors: HashMap<&PyStr, Vec<Arc<ProjectDiscoveryError>>> = paths
         .iter()
         .map(|path| {
-            let errors = passes[checked[path]]
-                .parse
-                .errors
+            let errors = passes[checked[path]..]
                 .iter()
+                .flat_map(|pass| &pass.parse.errors)
                 .filter(|error| error.path.as_ref() == Some(path))
                 .cloned()
                 .collect();
@@ -296,7 +292,10 @@ pub fn editor_diagnostics(
     // at least one failed module with an error.
     let erring: BTreeSet<PyStr> = failed
         .iter()
-        .filter(|path| !own_errors[path].is_empty() || _has_errors(&own[path]))
+        .filter(|path| {
+            // The selection refused a name that no pass could read.
+            !checked.contains_key(path) || !own_errors[path].is_empty() || _has_errors(&own[path])
+        })
         .cloned()
         .collect();
     let mut errors: Vec<Arc<ProjectDiscoveryError>> = Vec::new();
@@ -339,11 +338,11 @@ pub fn editor_diagnostics(
         }
     }
     let last = passes.last().expect("one pass");
-    let named = |path: Option<&PyStr>| path.is_some_and(|path| paths.contains(path));
+    let named = |path: Option<&PyStr>| path.is_some_and(|path| checked.contains_key(path));
     errors.extend(
-        last.parse
-            .errors
+        passes
             .iter()
+            .flat_map(|pass| &pass.parse.errors)
             .filter(|error| !named(error.path.as_ref()))
             .cloned(),
     );
@@ -372,7 +371,13 @@ pub fn editor_diagnostics(
         editable,
         report: Arc::new(ProjectDiagnosticsReport {
             errors,
-            paths,
+            // An error of the root itself, as where another program replaces its directory meanwhile,
+            // stops the reading: the root has no module, and the editor checks each open one alone.
+            paths: if last.parse.errors.iter().any(|error| error.path.is_none()) {
+                Vec::new()
+            } else {
+                paths
+            },
             diagnostics,
             related_locations: related,
             texts,
@@ -423,7 +428,7 @@ pub fn _check_pass(
         None,
         excluded,
         _PASS_FRAMES,
-        ProjectAdmission::PackageRoot,
+        ProjectAdmission::Partial,
         &[],
         Some(&mut editor),
         None,
@@ -472,22 +477,23 @@ pub fn _check_pass(
     }
     let paths: HashSet<&PyStr> = parse.inputs.iter().map(|item| &item.path).collect();
     let stopped = if !explicit
-        || parse
-            .errors
-            .iter()
-            .any(|error| !error.path.as_ref().is_some_and(|path| paths.contains(path)))
+        || parse.selected_input_index.is_none()
+        || parse.errors.iter().any(|error| error.path.is_none())
     {
         BTreeSet::new()
     } else {
-        _failed_modules(
-            &ast,
-            parse.module_diagnostic_facts.as_ref(),
-            &parse.errors,
-            &parse.diagnostics,
-        )
-        .into_iter()
-        .filter(|path| paths.contains(path))
-        .collect()
+        let failed = |facts| _failed_modules(&ast, facts, &parse.errors, &parse.diagnostics);
+        let mut stopped = failed(parse.module_diagnostic_facts.as_ref());
+        if stopped.is_empty() {
+            // Another error stands in place of the one that stops the check. Then each module with an
+            // error is left out.
+            stopped = failed(None);
+        }
+        stopped.retain(|path| {
+            let mut errors = parse.errors.iter();
+            paths.contains(path) || errors.any(|error| error.path.as_ref() == Some(path))
+        });
+        stopped
     };
     _Pass {
         diagnostics: parse.diagnostics.clone(),
@@ -501,7 +507,8 @@ pub fn _check_pass(
 
 /// py: `_project/check.py:330`: the modules a stopped explicit-module check fails: each member of
 /// an import cycle, and each module with a discovery error or an error diagnostic other than a
-/// module import or export error (unless one of a def, relationship or constant item).
+/// module import or export error (unless one of a def, relationship or constant item, or one that
+/// [`_stops_check`]).
 pub fn _failed_modules(
     ast: &Ast,
     facts: Option<&Arc<ProjectModuleDiagnosticSet>>,
@@ -527,11 +534,8 @@ pub fn _failed_modules(
             .export_issues
             .iter()
             .any(|issue| _callable_kind(ast.get(issue.request.source_item).declaration_kind))
-            || fact
-                .binding_issues
-                .iter()
-                .map(|issue| &issue.request)
-                .chain(fact.graph_issues.iter().flat_map(|issue| &issue.requests))
+            || (fact.binding_issues.iter()).any(|issue| _stops_check(ast, issue))
+            || (fact.graph_issues.iter().flat_map(|issue| &issue.requests))
                 .any(|request| _callable_kind(ast.get(request.source_item).declaration_kind));
         if cycles.is_empty() && !callable {
             kept.insert(&fact.diagnostic);
@@ -618,7 +622,10 @@ pub fn selected_project_paths(root: &PackageStrOrPath, frames: u32) -> Vec<PyStr
             },
         );
     }
-    let selection = select_project_sources(&config_result, &BTreeSet::new());
+    let selection = select_usable_sources(&config_result, &BTreeSet::new());
+    if selection.selected_input_index.is_none() {
+        return Vec::new();
+    }
     selection
         .inputs
         .iter()
@@ -857,34 +864,46 @@ pub fn _stopped_modules(
     _failed_modules(ast, Some(&facts), &[], &[])
 }
 
-/// The import paths of each module that the module graph resolved to one module. The graph has one
-/// evidence edge for each import item whose module path names a selected module, so the items of
-/// one import statement share its one path occurrence.
+/// One link per resolved import statement in source order. The binding requests are in that
+/// order too, but `_without_callable_items` can leave a statement with no items and no request.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub fn _project_editor_links(
     ast: &Ast,
     semantic_result: &ProjectSemanticResult,
 ) -> HashMap<PyStr, Vec<Arc<EditorLink>>> {
-    let mut links: HashMap<PyStr, BTreeMap<i64, Arc<EditorLink>>> = HashMap::new();
-    let edges = semantic_result.module_graph.iter();
-    for edge in edges.flat_map(|graph| &graph.evidence_edges) {
-        let request = &edge.request;
-        let origin = &edge.origin.identity.path;
-        links
-            .entry(origin.clone())
-            .or_default()
-            .entry(request.module_statement_position)
-            .or_insert_with(|| {
-                editor_link(
-                    ast,
-                    request.source_statement,
-                    &edge.target.identity.path,
+    let mut links: HashMap<PyStr, Vec<Arc<EditorLink>>> = HashMap::new();
+    let Some(graph) = &semantic_result.module_graph else {
+        return links;
+    };
+    let bindings = &graph.binding_authority;
+    for environment in &bindings.environments {
+        let origin = &environment.module.path;
+        let mut requests = environment.requests.iter();
+        for statement in environment.import_statements(ast) {
+            let import = ast.get(statement);
+            let path = if import.items.is_empty() {
+                PyStr::from(_import_target_path(
+                    bindings.package_compilation.as_deref(),
                     origin,
-                )
-            });
+                    &import.target,
+                ))
+            } else {
+                let Some(request) = requests.find(|item| item.source_statement == statement) else {
+                    continue;
+                };
+                PyStr::from(&request.target_module_path)
+            };
+            if let [target] = graph.find_path(&path).as_slice() {
+                links.entry(origin.clone()).or_default().push(editor_link(
+                    ast,
+                    statement,
+                    &target.identity.path,
+                    origin,
+                ));
+            }
+        }
     }
-    (links.into_iter())
-        .map(|(path, found)| (path, found.into_values().collect()))
-        .collect()
+    links
 }
 
 /// Python's frame depth at `build_project_completed_semantic_result` on the `check --project`
@@ -947,7 +966,7 @@ const _CHECK_FRAMES: u32 = 1000 - 7;
 /// `_Server.run`, `_analyse`, `_check_root`, `check_project_editor_diagnostics`, `_check_pass`,
 /// `check_project_parse_only` and `_check_project_parse_only` (CPython 3.13.13 refuses a
 /// pietto.toml nested 492 levels here, 494 on `check --project`).
-const _PASS_FRAMES: u32 = 1000 - 11;
+pub const _PASS_FRAMES: u32 = 1000 - 11;
 
 /// Native only (package compilation): which roots a parse-only check admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -956,6 +975,9 @@ pub enum ProjectAdmission {
     Default,
     /// Also a schema-4 package root, compiled as its package tree (PC4).
     PackageRoot,
+    /// As `PackageRoot`, and an explicit-module root is read without the names that its selection
+    /// refuses: partial analysis leaves each out like a module that cannot be read.
+    Partial,
     /// As `PackageRoot`, and a schema 1 root stops after its selection, before any source is
     /// read: `explain --project` refuses it whole (PC2.09).
     RelationColumns,
@@ -1322,7 +1344,7 @@ fn memory_source(
             path: path.clone(),
             status: _SELECTED_STATUS.to_owned(),
         }),
-        canonical_path: pyvalue::path::joinpath(root, path)?,
+        canonical_path: pyvalue::path::joinpath(root.to_path_buf(), path)?,
         logical_leaf_state: Arc::clone(&state),
         final_target_state: Arc::clone(&state),
         final_leaf_is_symlink: false,
@@ -1658,8 +1680,12 @@ impl Checked {
             let mut reads = self.reads;
             reads.extend(self.own.into_iter().filter(|_| refused));
             let of_reads = settle(ast, &facts, &reads, refused, "PIE-S2333", own);
+            rows.retain_source_keys(ast, &mut facts);
             diagnostics.extend(found);
-            diagnostics.extend(of_reads);
+            // Where an error stopped the semantics, no path is known to lead to one row at most.
+            if completed.is_some() {
+                diagnostics.extend(of_reads);
+            }
         }
         diagnostics.sort_by(|left, right| source_order(left).cmp(&source_order(right)));
         (diagnostics, facts)
@@ -1994,9 +2020,12 @@ fn read_project(
     };
     let (mut selection, snapshots) = match &package {
         Some((_, snapshots)) => _package_selection(&config_result, snapshots, exclude),
+        None if admission == ProjectAdmission::Partial => {
+            (select_usable_sources(&config_result, exclude), Vec::new())
+        }
         None => (select_project_sources(&config_result, exclude), Vec::new()),
     };
-    if !selection.errors.is_empty() {
+    if !selection.errors.is_empty() && selection.selected_input_index.is_none() {
         return selection_error(&selection, selection.errors.clone());
     }
     if admission == ProjectAdmission::RelationColumns
@@ -2140,7 +2169,8 @@ fn read_selection(
     let expanded = Cell::new(0);
     let mut checks = checks;
     let read_checks = checks.is_some() || rules.is_some();
-    let imports = (read_checks && explicit_modules && declares_models(ast, &read))
+    let bind = explicit_modules && selection.errors.is_empty();
+    let imports = (read_checks && bind && declares_models(ast, &read))
         .then(|| _def_imports(ast, index, &read, package.as_ref()))
         .flatten();
     // Imports that fail stop the project before its semantics, and its checks with it.
@@ -2217,7 +2247,8 @@ fn finish_project(
         .expect("selected inputs");
     let pinned_root = selection.pinned_root.as_ref().expect("pinned root");
     let explicit_modules = selection.compilation_mode == ProjectCompilationMode::ExplicitModules;
-    let def_imports = if explicit_modules {
+    // Nothing binds beside a name that the selection refused, as beside a module that was not read.
+    let def_imports = if explicit_modules && selection.errors.is_empty() {
         imports.or_else(|| _def_imports(ast, index, &read, package_compilation.as_ref()))
     } else {
         None
@@ -2282,7 +2313,7 @@ fn finish_project(
     }
     let mut inputs: Vec<Arc<ProjectInput>> = Vec::new();
     let mut parsed_inputs: Vec<Arc<ProjectParsedInput>> = Vec::new();
-    let mut errors: Vec<Arc<ProjectDiscoveryError>> = Vec::new();
+    let mut errors = selection.errors.clone();
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
     let mut raw_capture_diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
     let mut raw_parameter_positions: Vec<Arc<Diagnostic>> = Vec::new();
@@ -2451,7 +2482,9 @@ impl Named<'_> {
             let (found, ok, related, ..) =
                 _check_project_semantics_with_facts(ast, &project, None, Some(&mut completed));
             let next = match &completed {
-                Some(completed) if !_has_errors(&found) => next_plans(ast, completed, &plans),
+                Some(completed) if !found.iter().any(written_error) => {
+                    next_plans(ast, completed, &plans)
+                }
                 _ => Ok(None),
             };
             let reported = match (&plans.reported, &completed) {
@@ -2897,6 +2930,15 @@ pub struct _DefImports {
     pub stop: bool,
 }
 
+/// Whether an import that does not bind stops the check: of a def, a relationship, a constant or a
+/// model, or of a relation whose module exports only the model of that name.
+fn _stops_check(ast: &Ast, issue: &ProjectModuleBindingIssue) -> bool {
+    _callable_kind(ast.get(issue.request.source_item).declaration_kind)
+        // Once the model brings its relation, the item would name that.
+        || (issue.target_entries.iter())
+            .any(|entry| entry.declaration_kind == ProjectSymbolKind::Model)
+}
+
 /// py: `_project/check.py:1131`: bind the def, relationship and constant imports of an
 /// explicit-module project whose every module parsed and passed syntax admission, each a
 /// declaration of its module (the callable view). A project without an import or export item of
@@ -2983,12 +3025,7 @@ pub fn _def_imports(
             .environments
             .iter()
             .flat_map(|environment| &environment.issues)
-            .any(|issue| {
-                _callable_kind(ast.get(issue.request.source_item).declaration_kind)
-                    // Once the model brings its relation, the item would name that.
-                    || (issue.target_entries.iter())
-                        .any(|entry| entry.declaration_kind == ProjectSymbolKind::Model)
-            });
+            .any(|issue| _stops_check(ast, issue));
     let mut bound: IndexMap<PyStr, IndexMap<String, (PyStr, String)>> = IndexMap::new();
     let mut relationships: IndexMap<PyStr, Vec<(String, PyStr, String)>> = IndexMap::new();
     let mut constants: IndexMap<PyStr, Vec<(String, Id<ImportItem>, PyStr, String)>> =
@@ -3220,29 +3257,34 @@ pub fn _without_callable_items(ast: &mut Ast, script: Id<Script>) -> Id<Script> 
         return script;
     }
     let mut node = ast.get(script).clone();
-    retain_items(ast, &mut node, |kind| !_callable_kind(kind));
+    retain_items(ast, &mut node, |kind, _| !_callable_kind(kind));
     ast.push(node)
 }
 
-/// Keep the import and export items of the kinds `keep` admits; each statement stays, so a module
-/// still depends on every module it names.
-pub(super) fn retain_items(
+/// Keep the import and export items whose kind, and name in the module, `keep` admits; each
+/// statement stays, so a module still depends on every module it names.
+pub fn retain_items(
     ast: &mut Ast,
     script: &mut Script,
-    keep: impl Fn(ModuleDeclarationKind) -> bool,
+    keep: impl Fn(ModuleDeclarationKind, &str) -> bool,
 ) {
     for statement in &mut script.module_statements {
         *statement = match *statement {
             ModuleStatement::ImportStatement(id) => {
                 let mut kept = ast.get(id).clone();
-                kept.items
-                    .retain(|item| keep(ast.get(*item).declaration_kind));
+                kept.items.retain(|item| {
+                    let item = ast.get(*item);
+                    let name = item.local_name.as_ref().unwrap_or(&item.exported_name);
+                    keep(item.declaration_kind, name)
+                });
                 ModuleStatement::ImportStatement(ast.push(kept))
             }
             ModuleStatement::ExportStatement(id) => {
                 let mut kept = ast.get(id).clone();
-                kept.items
-                    .retain(|item| keep(ast.get(*item).declaration_kind));
+                kept.items.retain(|item| {
+                    let item = ast.get(*item);
+                    keep(item.declaration_kind, &item.local_name)
+                });
                 ModuleStatement::ExportStatement(ast.push(kept))
             }
         };

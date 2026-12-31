@@ -736,7 +736,7 @@ fn laid(root: &str) -> Arc<WorkspaceRef> {
     use pietto_jobs::_project::project_job_workspace as w;
     let (root, parent, name) = w::_canonical_root(root).unwrap();
     let profile = w::StorageProfile::new(
-        "3.53.1".into(),
+        "3.53.2".into(),
         "test".into(),
         "ext4".into(),
         "/".into(),

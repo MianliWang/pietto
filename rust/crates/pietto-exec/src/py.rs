@@ -229,14 +229,6 @@ pub enum SelectOrSetQuery {
     SetQuery(std::sync::Arc<crate::_project::project_refinement_rendering::SetQuery>),
 }
 
-/// Python `Any`: no Rust mapping in the skeleton.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Any;
-
-/// Python `Artifact`: no Rust mapping in the skeleton.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Artifact;
-
 /// Python `Object`: no Rust mapping in the skeleton.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Object;

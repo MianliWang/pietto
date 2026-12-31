@@ -6,6 +6,7 @@
 //! emitter's own table of those objects, so the AST and its tokens stay plain data.
 #![allow(clippy::upper_case_acronyms)] // Python names kept (RS-6)
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use pietto_sql::sql::sqlite_calendar::{
     gives_time, is_counted, joins, leaves_range, time_text,
 };
 use pietto_sql::sql::sqlite_relations::{OVERFLOW, guard_column};
-use pietto_sql::sql::sqlite_render::{self, EARLY, HIDDEN, moves_null};
+use pietto_sql::sql::sqlite_render::{self, EARLY, HIDDEN, is_truth_word, moves_null};
 
 use crate::_project::project_sql_emission_contract::MAX_SQL_BYTES;
 use crate::_project::project_sqlite_decimals::{
@@ -548,7 +549,7 @@ pub struct SQLiteWindow {
     pub function: String,
     pub argument: Option<Arc<SQLiteColumn>>,
     pub count: Option<(Count, Subject)>,
-    /// A literal or a parameter.
+    /// A literal, -0.0 as the product `-1.0 * 0.0`, or a parameter.
     pub default: Option<SQLiteExpression>,
     pub partition_by: Vec<Arc<SQLiteKey>>,
     pub order_by: Vec<Arc<SQLiteKey>>,
@@ -817,6 +818,8 @@ pub struct SQLiteSelect {
     pub float_picks: BTreeSet<Subject>,
     /// The fields of its inputs that hold no NULL, by input and field.
     pub known: BTreeSet<(i64, i64)>,
+    /// The fields of its inputs that a table or a relation holds as text, by input and field.
+    pub texts: BTreeSet<(i64, i64)>,
     /// The fields of its tables that hold no NULL and are a key by themselves, by input and field.
     pub unique: BTreeSet<(i64, i64)>,
     pub having: Option<SQLiteExpression>,
@@ -909,6 +912,8 @@ impl SQLiteSet {
 pub struct SQLiteRelation {
     /// SQLite computes the rows once, before anything reads them.
     pub materialized: bool,
+    /// Its FROM joins one row more, so that SQLite writes it into no JOIN before a RIGHT or FULL one.
+    pub joins_one: bool,
     /// The SQL type of each column.
     pub types: Vec<&'static str>,
     /// The computed columns that rows are found by. They are written with a CAST to their type,
@@ -932,6 +937,30 @@ impl SQLiteSelect {
         std::iter::once(&self.columns[..])
             .chain(self.joins.iter().map(|join| &join.columns[..]))
             .chain(self.nested.iter().map(|nested| &nested.columns[..]))
+            .collect()
+    }
+
+    /// The names by which the SELECT reads the columns of its inputs. It reads the table of an asof
+    /// JOIN, and that of a `first` or a `last`, through a derived table. There a column has another
+    /// name if SQLite [does not keep](is_truth_word) its own.
+    fn names(&self) -> Vec<Cow<'_, [String]>> {
+        let kept = |names: &[String], name: &String| {
+            let mut own = name.clone();
+            while is_truth_word(name) && names.iter().any(|name| name.eq_ignore_ascii_case(&own)) {
+                own.push('_');
+            }
+            own
+        };
+        let ranked = !self.picks().is_empty();
+        let derived = |at: usize| match at.checked_sub(1) {
+            None => ranked,
+            Some(join) => self.joins.get(join).is_some_and(|join| join.asof()),
+        };
+        (self.inputs().into_iter().enumerate())
+            .map(|(at, names)| match derived(at) {
+                true => names.iter().map(|name| kept(names, name)).collect(),
+                false => Cow::Borrowed(names),
+            })
             .collect()
     }
 
@@ -975,6 +1004,23 @@ impl SQLiteSelect {
                 (set.operands.iter()).filter_map(|operand| set.given(operand, column.field))
             })
             .collect()
+    }
+
+    /// The `count_distinct` of several fields, whose SQL counts the rows of a SELECT DISTINCT.
+    fn tuple(&self) -> Option<&Arc<SQLiteAggregate>> {
+        self.results.first().and_then(|result| match &result.value {
+            E::SQLiteAggregate(n)
+                if n.function == "count_distinct" && n.second_argument.is_some() =>
+            {
+                Some(n)
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether the SELECT that reads its inputs is a DISTINCT one.
+    fn distinct_rows(&self) -> bool {
+        self.distinct.is_some() || self.tuple().is_some()
     }
 
     /// How many SELECTs the SQL has for this one.
@@ -1597,6 +1643,8 @@ const ORDERED: i64 = 6;
 const TESTS: i64 = 40;
 /// SQLite joins at most 64 tables, with those of the relations that it takes in.
 const JOINED: i64 = 64;
+/// One row more, beside those of a relation. SQLite keeps the order of a CROSS JOIN, not of this one.
+const ONE_ROW: &str = " INNER JOIN (SELECT 1)";
 
 /// What an expression costs where SQLite writes a relation into its reader: the nodes with and
 /// without the repeats of a checked value, the depth, whether it holds a check, and whether an
@@ -1672,7 +1720,11 @@ impl Cost {
         })
     }
 
-    fn of(node: &SQLiteExpression, column: &dyn Fn(&SQLiteColumn) -> Self) -> Self {
+    fn of(
+        node: &SQLiteExpression,
+        column: &dyn Fn(&SQLiteColumn) -> Self,
+        never_null: &dyn Fn(&SQLiteColumn) -> bool,
+    ) -> Self {
         if let E::SQLiteColumn(n) = node {
             // A column of a relation is the expression that it names there.
             let [tests, ..] = column(n).tests;
@@ -1684,11 +1736,12 @@ impl Cost {
             };
         }
         let children: Vec<_> = (_children(node).iter())
-            .map(|child| Self::of(child, column))
+            .map(|child| Self::of(child, column, never_null))
             .collect();
         let below = Self::sum(children.iter().copied());
         // A call that stands over its operands ([`staged`]) computes each once.
-        let staged = writes_again(node, &|read| !read.converts() && column(read).plain > 1);
+        let again = |read: &SQLiteColumn| !read.converts() && column(read).plain > 1;
+        let staged = writes_again(node, &again);
         let written = match staged {
             true => vec![Self::COLUMN; children.len()],
             false => children,
@@ -1721,8 +1774,20 @@ impl Cost {
         // Charge a repeat before a last operand to which a column brings a check, also
         // where a nested guard can use a list instead.
         let guard = !own
-            && matches!(node, E::SQLiteLogical(_) | E::SQLiteBetween(_))
-            && written.last().is_some_and(|last| last.checks);
+            && match node {
+                E::SQLiteLogical(_) | E::SQLiteBetween(_) => {
+                    written.last().is_some_and(|last| last.checks)
+                }
+                // Its SQL can read both operands in a test first ([`Renderer::skips_beside_null`]).
+                E::SQLiteArithmetic(n) => {
+                    let skips = |cost: Self, operand, other| {
+                        cost.checks
+                            && can_skip(operand, other, &again, &|column| never_null(column))
+                    };
+                    skips(written[0], &n.left, &n.right) || skips(written[1], &n.right, &n.left)
+                }
+                _ => false,
+            };
         let repeats = if guard {
             below.plain
         } else if own || matches!(node, E::SQLiteAggregate(_) | E::SQLiteWindow(_)) {
@@ -1755,7 +1820,7 @@ mod planning;
 pub use planning::fence;
 use planning::{
     Origin, Step, Written, casts, compared, fences, first_tables, lifted, looked_for, mixed,
-    mixed_below, skipped, stored, turned, written,
+    mixed_below, non_null, skipped, stored, turned, written,
 };
 
 /// The decimal places of each column of a relation that holds a total as its text, by the relation
@@ -2320,7 +2385,7 @@ pub fn chained_depth(ast: &SQLiteSelect) -> i64 {
                 _ => Vec::new(),
             };
             let mut r = Renderer::new(ast);
-            (r.ast, r.inputs) = (select, select.inputs());
+            (r.ast, r.inputs) = (select, select.names());
             r.window_rows(n);
             rows.extend(r.chunks);
             let keys = n.partition_by.iter().chain(&n.order_by);
@@ -2408,6 +2473,12 @@ pub fn quoted(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
+/// Whether a literal is -0.0, which only a `negative_float` writes.
+#[must_use]
+pub fn is_negative_zero(value: &LiteralValue) -> bool {
+    matches!(value, LiteralValue::Float(zero) if *zero == 0.0 && zero.is_sign_negative())
+}
+
 /// py: `_project/project_sqlite_sql.py:316`
 #[must_use]
 pub fn literal_text(value: &LiteralValue, negated: bool) -> Option<String> {
@@ -2469,6 +2540,11 @@ const ALONE: &str = "alone";
 /// The same without [`HIDDEN`], where SQLite has to see the subquery ([`Holds::unseen`]).
 const SEEN: &str = "seen";
 
+/// Whether `value` stands in such a SELECT.
+fn seen(value: &SQLiteExpression) -> bool {
+    matches!(value, E::SQLiteScalar(n) if n.function == SEEN)
+}
+
 /// Whether the next node is a test by which SQLite jumps: it runs no right side of an `and` or `or`,
 /// and no upper end of a range, where what stands before it decides.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2491,9 +2567,9 @@ impl Jumps {
 }
 
 struct Renderer<'a> {
-    /// The SELECT being written, and its inputs' columns.
+    /// The SELECT being written, and the [names](SQLiteSelect::names) of its inputs' columns.
     ast: &'a SQLiteSelect,
-    inputs: Vec<&'a [String]>,
+    inputs: Vec<Cow<'a, [String]>>,
     /// The statement, and the FROM clauses of its SELECTs.
     tree: &'a SQLiteSelect,
     materialized: Vec<bool>,
@@ -2513,8 +2589,9 @@ struct Renderer<'a> {
     /// The input of the outer JOIN whose condition is being written, if SQLite can find its rows by a
     /// list ([`listed`]).
     looped: Option<i64>,
-    /// The same where the next comparison is a part of that condition ([`Self::side`]).
-    filled: Option<i64>,
+    /// The same where the next comparison is a part of that condition ([`Self::side`]), and whether it
+    /// is one of an `or` of which SQLite can make a list, where a constant can be a NULL of it too.
+    filled: Option<(i64, bool)>,
     /// The relations of which SQLite writes a list into an outer JOIN that finds rows by another too.
     listed: BTreeSet<usize>,
     /// Whether the condition being written has such lists, and whether the next one is one of them.
@@ -2540,6 +2617,25 @@ struct Renderer<'a> {
     apart: BTreeSet<usize>,
     /// Write the tests of the rows before an asof JOIN again in each read of these.
     early: bool,
+    /// The inputs of each SELECT that bring the collation of their columns ([`Collated`]), and the
+    /// place of the SELECT being written.
+    collated: Vec<Collated>,
+    place: usize,
+    /// The next comparison writes its COLLATE after the constant on its right.
+    behind_constant: bool,
+    /// The columns whose constants SQLite must carry nowhere, and those that a relation gives as constants
+    /// ([`calls`]).
+    called: [BTreeSet<Base>; 2],
+    /// Whether a test that can fail reads a text or a time ([`collations::risky`]).
+    risky: bool,
+    /// The `any(...)` in the outputs of the statement of which that is so.
+    shown: BTreeSet<Subject>,
+    /// By which inputs of each SELECT a test can lose the partners of a RIGHT or FULL JOIN, and whether
+    /// the next part of a condition stands behind a `+` for it ([`Self::loses`]).
+    forgotten: Vec<Forgotten>,
+    plus: bool,
+    /// The [`constants`], where there are such inputs.
+    constants: BTreeSet<Base>,
     /// The types of the columns of the SELECT that need a CAST, by position.
     casts: BTreeMap<usize, &'static str>,
     chunks: Vec<u8>,
@@ -2556,6 +2652,127 @@ struct Renderer<'a> {
     /// Write inside a SELECT without a table, to which SQLite gives an aggregate that reads no
     /// column.
     inner: bool,
+}
+
+/// The inputs of a SELECT by which a test can lose the partners of a RIGHT or FULL JOIN. SQLite 3.39
+/// to 3.53.4 copies each test that an index could serve into the branches of an `or` in an earlier
+/// `on`, or in the WHERE of a relation that it writes into an earlier JOIN. The rows that it leaves out
+/// there never reach that JOIN, which gives their partners as rows without one. So a test that holds
+/// where the inputs are NULL finds these too.
+struct Forgotten {
+    /// Its own before the last such JOIN, if SQLite can find the rows of one of them by an `or`.
+    before: i64,
+    /// Those that read a SELECT with such inputs into which SQLite writes a test.
+    read: BTreeSet<i64>,
+}
+
+impl Forgotten {
+    /// Those of each SELECT of the statement.
+    fn all(ast: &SQLiteSelect) -> Vec<Self> {
+        let any_or = |test: &SQLiteExpression| {
+            (conjuncts(test).into_iter())
+                .any(|part| matches!(part, E::SQLiteLogical(n) if n.operator == "OR"))
+        };
+        let mut found: Vec<Self> = Vec::new();
+        // Those of one input whose WHERE brings an `or` into the JOIN that reads them.
+        let mut split: Vec<bool> = Vec::new();
+        for select in ast.selects() {
+            let brings = |alias: usize| {
+                (select.reads.get(&alias))
+                    .is_some_and(|at| !ast.relations[*at].materialized && split[*at])
+            };
+            let outer = |join: &Arc<SQLiteJoin>| matches!(&*join.kind, "RIGHT" | "FULL");
+            let last = (select.joins.iter()).rposition(outer).unwrap_or(0);
+            let own = (1..)
+                .zip(&select.joins[..last])
+                .any(|(alias, join)| join.on.as_ref().is_some_and(any_or) || brings(alias));
+            let takes = |at: &usize| {
+                let relation = &ast.relations[*at];
+                !relation.materialized
+                    && relation.select.limit.is_none()
+                    && (found[*at].before > 0 || !found[*at].read.is_empty())
+            };
+            let read = (select.reads.iter())
+                .filter(|(_, at)| takes(at))
+                .map(|(alias, _)| count(*alias))
+                .collect();
+            let test = select.r#where.as_ref();
+            let alone = select.joins.is_empty() && (test.is_some_and(any_or) || brings(0));
+            split.push(alone);
+            found.push(Self {
+                before: if own { count(last + 1) } else { 0 },
+                read,
+            });
+        }
+        found
+    }
+}
+
+/// A column by the SELECT that reads its table or computes it, its input there and its field.
+type Base = (usize, i64, i64);
+
+/// The column that `column` of the SELECT `at` passes on.
+fn base<'a>(ast: &'a SQLiteSelect, mut at: usize, mut column: &'a SQLiteColumn) -> Base {
+    loop {
+        let select = (ast.relations.get(at)).map_or(ast, |relation| &relation.select);
+        let Some((relation, field)) = select.relation_column(column) else {
+            return (at, column.input, column.field);
+        };
+        match &ast.relations[relation].select.results[field].value {
+            E::SQLiteColumn(below) if !below.converts() => (at, column) = (relation, below),
+            _ => return (relation, -1, column.field),
+        }
+    }
+}
+
+/// The columns for which SQLite can write a constant: those of a relation that read no other column,
+/// and those that a test equates with such a value.
+fn constants(ast: &SQLiteSelect) -> BTreeSet<Base> {
+    let mut found = BTreeSet::new();
+    loop {
+        let before = found.len();
+        for (at, select) in ast.selects().enumerate() {
+            let fixed = |value: &SQLiteExpression| {
+                !aggregated(value)
+                    && !waits(value, &|column| found.contains(&base(ast, at, column)))
+            };
+            let mut more: Vec<_> = (0..)
+                .zip(&select.results)
+                .filter(|(_, result)| fixed(&result.value))
+                .map(|(field, _)| (at, -1, field))
+                .collect();
+            let mut tests = merged(select).1;
+            while let Some(test) = tests.pop() {
+                for part in conjuncts(&test) {
+                    if let E::SQLiteExists(n) = part {
+                        tests.extend(n.predicate.clone());
+                    }
+                }
+                let equal = equated(&test).into_iter();
+                let equal = equal.filter(|(_, value)| fixed(value));
+                more.extend(equal.map(|(column, _)| base(ast, at, column)));
+            }
+            found.extend(more);
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+/// Whether SQLite can run `test` only once it has read a column that is not `own`, as those are for which
+/// it writes a constant. Each branch of an `or` has to say so, for SQLite leaves out one that it can
+/// decide by itself. It knows that a field which the file declares NOT NULL is no NULL, and drops what
+/// stands beside a 0 in an `and`.
+fn waits(test: &SQLiteExpression, own: &dyn Fn(&SQLiteColumn) -> bool) -> bool {
+    let more = |test: &SQLiteExpression| waits(test, own);
+    match test {
+        E::SQLiteIsNull(_) => false,
+        _ if folded(test).is_some() => false,
+        E::SQLiteLogical(n) if n.operator == "OR" => more(&n.left) && more(&n.right),
+        E::SQLiteColumn(n) => !own(n),
+        _ => _children(test).iter().any(more),
+    }
 }
 
 /// The SQL that fails a statement for an `Int` or a `Decimal` past signed 64 bits.
@@ -2647,6 +2864,15 @@ pub(super) fn count_on(function: &str, arguments: &mut [SQLiteExpression]) {
             (moved.function, moved.text) = (name.to_owned(), false);
         }
     }
+}
+
+/// Whether `column` of `select` holds no NULL, also where the other JOINs than that of `own` give
+/// their rows without a partner.
+fn known(select: &SQLiteSelect, column: &SQLiteColumn, own: Option<i64>) -> bool {
+    select.known.contains(&(column.input, column.field))
+        && (1..)
+            .zip(&select.joins)
+            .all(|(at, join)| Some(at) == own || join.kind == "INNER")
 }
 
 /// The unit of a `date_trunc`.
@@ -2759,7 +2985,7 @@ impl Holds {
             _ => _children(node),
         };
         let again = |column: &SQLiteColumn| recomputed(ast, select, column);
-        let stage = staged(node, &again).is_some()
+        let stage = staged(node, &again, &|column| never_null(select, column)).is_some()
             || matches!(node, E::SQLiteDecimal(n) if n.recipe.text(Gives::Value).contains("(SELECT "));
         let or = matches!(node, E::SQLiteLogical(n) if n.operator == "OR");
         let own = Self {
@@ -3018,12 +3244,29 @@ fn branches(node: &SQLiteExpression) -> Vec<&SQLiteExpression> {
 
 /// The parts of `test` that SQLite reads by themselves ([`Renderer::condition`]).
 fn conjuncts(test: &SQLiteExpression) -> Vec<&SQLiteExpression> {
-    match test {
-        E::SQLiteLogical(n) if n.operator == "AND" && staged(test, &|_| false).is_none() => {
-            [conjuncts(&n.left), conjuncts(&n.right)].concat()
+    (joined_by(test).into_iter())
+        .map(|(_, part)| part)
+        .collect()
+}
+
+/// The same, each with the subject of the `and` before it, and the first with that of `test`.
+fn joined_by(test: &SQLiteExpression) -> Vec<(Subject, &SQLiteExpression)> {
+    fn add<'a>(
+        test: &'a SQLiteExpression,
+        before: Subject,
+        found: &mut Vec<(Subject, &'a SQLiteExpression)>,
+    ) {
+        match test {
+            E::SQLiteLogical(n) if n.operator == "AND" => {
+                add(&n.left, before, found);
+                add(&n.right, n.subject, found);
+            }
+            _ => found.push((before, test)),
         }
-        _ => vec![test],
     }
+    let mut found = Vec::new();
+    add(test, test.subject(), &mut found);
+    found
 }
 
 /// The tests of a WHERE over `groups` that have none of them ([`test_groups`]), in the order of
@@ -3055,6 +3298,15 @@ fn listed(test: &SQLiteExpression) -> bool {
         E::SQLiteMembership(n) => !n.negated,
         E::SQLiteRelationMembership(n) => !n.negated,
         E::SQLiteLogical(n) => n.operator == "OR",
+        _ => false,
+    }
+}
+
+/// Whether `test` passes a row for one value of a column: an `==` or an `in`.
+fn equates(test: &SQLiteExpression) -> bool {
+    match test {
+        E::SQLiteComparison(n) => n.operator == "=",
+        E::SQLiteMembership(n) => !n.negated,
         _ => false,
     }
 }
@@ -3091,9 +3343,16 @@ fn equated(test: &SQLiteExpression) -> Vec<(&SQLiteColumn, &SQLiteExpression)> {
 }
 
 /// The column that `test` compares with a value that reads no row, that value, and whether the
-/// column needs a COLLATE. SQLite reads a list of one as `=`, and a left side with its COLLATE is no
-/// column to it.
+/// comparison has a COLLATE. SQLite reads a list of one as `=`.
 fn constant(test: &SQLiteExpression) -> Option<(&SQLiteExpression, &SQLiteExpression, bool)> {
+    compared_with(test, &|value| !reads(value, &|_| true))
+}
+
+/// The same with a value that `given` finds.
+fn compared_with<'e>(
+    test: &'e SQLiteExpression,
+    given: &impl Fn(&SQLiteExpression) -> bool,
+) -> Option<(&'e SQLiteExpression, &'e SQLiteExpression, bool)> {
     let (left, right, collate) = match test {
         E::SQLiteComparison(n) if n.operator == "=" => (&n.left, &n.right, n.collate),
         E::SQLiteMembership(n) if !n.negated && !n.collate => match &n.options[..] {
@@ -3105,8 +3364,7 @@ fn constant(test: &SQLiteExpression) -> Option<(&SQLiteExpression, &SQLiteExpres
     let column = |node: &SQLiteExpression| matches!(node, E::SQLiteColumn(n) if !n.converts());
     [(left, right), (right, left)]
         .into_iter()
-        .skip(usize::from(collate))
-        .find(|(own, value)| column(own) && !reads(value, &|_| true))
+        .find(|(own, value)| column(own) && given(value))
         .map(|(own, value)| (own, value, collate))
 }
 
@@ -3267,15 +3525,75 @@ fn bare(node: &SQLiteExpression) -> bool {
     }
 }
 
+/// Whether `column` of `select` holds no NULL, also in the rows that an outer JOIN gives without a
+/// partner and in those that total a key.
+fn never_null(select: &SQLiteSelect, column: &SQLiteColumn) -> bool {
+    select.grouping_sets.is_empty() && known(select, column, None)
+}
+
+/// Whether SQLite can leave out `operand`, one of two that the SQL joins, beside a NULL in the `other`:
+/// it does so with one that holds a subquery.
+fn can_skip(
+    operand: &SQLiteExpression,
+    other: &SQLiteExpression,
+    recomputed: &impl Fn(&SQLiteColumn) -> bool,
+    never_null: &impl Fn(&SQLiteColumn) -> bool,
+) -> bool {
+    let column = |column: &SQLiteColumn| match never_null(column) {
+        true => Proof::Declared,
+        false => Proof::Unknown,
+    };
+    subquery(operand, recomputed) && non_null(other, &column) == Proof::Unknown
+}
+
+/// Whether SQLite can leave out a check of the time call `node`: beside a NULL it skips an operand that
+/// holds a subquery. The other operand can be that NULL. So can a later read of the operand `time`,
+/// which has no check and is NULL past 9999. A subquery in `time` itself does not say that its first
+/// read runs before that one: SQLite does not see it behind a COLLATE. An operand of [`joins`] that
+/// holds both a check and a subquery runs first ([`Renderer::skipped`]).
+fn skips(
+    node: &SQLiteExpression,
+    recomputed: &impl Fn(&SQLiteColumn) -> bool,
+    never_null: &impl Fn(&SQLiteColumn) -> bool,
+) -> bool {
+    let E::SQLiteScalar(n) = node else {
+        return false;
+    };
+    let asks = |operand: &SQLiteExpression| subquery(operand, recomputed);
+    let beside = |operand: &SQLiteExpression, other: &SQLiteExpression| {
+        checked(operand) && can_skip(operand, other, recomputed, never_null)
+    };
+    match (n.function.as_str(), n.arguments.as_slice()) {
+        (_, operands) if operands.iter().any(bare) => false,
+        ("months_between", [time, other]) => {
+            beside(time, other) || beside(other, time) || checked(time) && asks(other)
+        }
+        ("add_months", [time, months]) => beside(months, time),
+        ("add_months_timestamp", [time, months]) => {
+            beside(months, time) || checked(time) && asks(months)
+        }
+        // A `counted` time is a number, which no range makes a NULL.
+        (name, [other, time])
+            if counts_on(name) && (name == "timestamps_apart" || name.starts_with("plus_")) =>
+        {
+            let runs_first = repeats(other) || asks(time);
+            checked(time) && asks(other) && !counted(time) && !runs_first
+        }
+        _ => false,
+    }
+}
+
 /// `node`, an operation that repeats its operands or that SQLite can decide by one of them alone,
 /// over `operands` in place of its own; None for any other node, and one whose operands hold no
 /// recipe. So each recipe runs once for each row, and fails beside a NULL too. A range and a list
 /// keep what stands after their value, since what comes first can decide them. A time call that
 /// [writes](writes_again) a [`recomputed`] column several times stands so as well: a chain of
 /// relations that each move the time of the one before would else take six times as long with each.
+/// So does one that would [skip](skips) a check.
 fn staged(
     node: &SQLiteExpression,
     recomputed: &impl Fn(&SQLiteColumn) -> bool,
+    never_null: &impl Fn(&SQLiteColumn) -> bool,
 ) -> Option<(SQLiteExpression, Vec<SQLiteExpression>)> {
     let children = _children(node);
     let alone = |value: &SQLiteExpression| children.iter().any(|c| c != value && !bare(c));
@@ -3288,7 +3606,10 @@ fn staged(
         E::SQLiteArithmetic(_) => true,
         _ => false,
     };
-    if !(stages && children.iter().any(computes) || writes_again(node, recomputed)) {
+    if !(stages && children.iter().any(computes)
+        || writes_again(node, recomputed)
+        || skips(node, recomputed, never_null))
+    {
         return None;
     }
     let mut operands = Vec::new();
@@ -3571,8 +3892,11 @@ impl Renderer<'_> {
                 node => open.extend(outer_children(&node)),
             }
         }
+        let brought = self.collated.get(self.place).and_then(|own| own.input(0));
         SQLiteColumn {
-            field: 0,
+            field: brought
+                .and_then(|fields| fields.keys().next().copied())
+                .unwrap_or(0),
             subject: self.ast.source,
             input: 0,
             units: None,
@@ -3600,16 +3924,31 @@ impl Renderer<'_> {
             "alias",
             node.subject,
         );
-        let columns = self.inputs[index(node.input, self.inputs.len())];
-        let name = &columns[index(node.field, columns.len())];
-        self.emit(&quoted(name), "identifier", "column", node.subject);
+        let columns = &self.inputs[index(node.input, self.inputs.len())];
+        let name = quoted(&columns[index(node.field, columns.len())]);
+        self.emit(&name, "identifier", "column", node.subject);
     }
 
     fn compared(&mut self, value: &SQLiteExpression, collate: bool, subject: Subject) {
         self.value(value, true);
-        if collate {
+        if collate && !self.by_bytes(value, subject) {
             self.emit(" COLLATE BINARY", "syntax", "collate", subject);
         }
+    }
+
+    /// Whether the sides of the comparison of the `subject` change ([`Collated::turns`]).
+    fn turned(&self, subject: Subject) -> bool {
+        (self.collated.get(self.place)).is_some_and(|own| own.turns(subject))
+    }
+
+    /// Whether the comparison of the `subject` stands in an `or` that shows SQLite no COLLATE.
+    fn within(&self, subject: Subject) -> bool {
+        (self.collated.get(self.place)).is_some_and(|own| own.within(subject))
+    }
+
+    /// Whether `value` needs no COLLATE in the comparison of the `subject` ([`Collated::by_bytes`]).
+    fn by_bytes(&self, value: &SQLiteExpression, subject: Subject) -> bool {
+        (self.collated.get(self.place)).is_some_and(|own| own.by_bytes(value, subject))
     }
 
     /// A value that a SELECT returns, which is NULL alone only in an operand of a set operation.
@@ -3676,7 +4015,7 @@ impl Renderer<'_> {
             return self.binary(left, operator, right, subject);
         }
         self.emit("CASE WHEN ", "syntax", "guard", subject);
-        if args.iter().any(repeats) {
+        if args.iter().any(repeats) || self.skips_beside_null(left, right) {
             self.operands(left, right, subject);
             self.emit(" WHEN ", "syntax", "guard", subject);
         }
@@ -3739,20 +4078,33 @@ impl Renderer<'_> {
     }
 
     fn staged(&self, node: &SQLiteExpression) -> Option<(SQLiteExpression, Vec<SQLiteExpression>)> {
-        staged(node, &|column| self.recomputed(column))
+        staged(node, &|column| self.recomputed(column), &|column| {
+            never_null(self.ast, column)
+        })
     }
 
     fn writes_again(&self, node: &SQLiteExpression) -> bool {
         writes_again(node, &|column| self.recomputed(column))
     }
 
+    /// Whether SQLite [can leave out](can_skip) a check in one of two operands, also one that comes in
+    /// with a column.
+    fn skips_beside_null(&self, left: &SQLiteExpression, right: &SQLiteExpression) -> bool {
+        let again = |column: &SQLiteColumn| self.recomputed(column);
+        let skips = |operand: &SQLiteExpression, other: &SQLiteExpression| {
+            // SQLite has computed any other column before.
+            let brings = || reads(operand, &again) && self.brings(operand);
+            let null = |column: &SQLiteColumn| never_null(self.ast, column);
+            repeats(operand) && subquery(operand, &again)
+                || brings() && can_skip(operand, other, &again, &null)
+        };
+        skips(left, right) || skips(right, left)
+    }
+
     /// Begins a CASE that runs the checks of both operands of an `Int` operation, where SQLite
     /// could skip one of them. The operation then repeats plain values and ends the CASE.
     fn skipped(&mut self, left: &SQLiteExpression, right: &SQLiteExpression, subject: Subject) {
-        let skipped = |arg: &SQLiteExpression| {
-            repeats(arg) && subquery(arg, &|column| self.recomputed(column))
-        };
-        if !self.plain && (skipped(left) || skipped(right)) {
+        if !self.plain && self.skips_beside_null(left, right) {
             self.emit("CASE WHEN ", "syntax", "guard", subject);
             self.operands(left, right, subject);
             self.emit(" ELSE ", "syntax", "guard", subject);
@@ -4017,8 +4369,13 @@ impl Renderer<'_> {
                 let (whole, half) = text
                     .split_once('.')
                     .map_or((&**text, ""), |(w, _)| (w, ".5"));
-                // No total reaches 2^127.
-                let units: i128 = whole.parse().unwrap_or(i128::MAX);
+                // No total reaches 2^127 on either side of 0.
+                let beyond = if whole.starts_with('-') {
+                    i128::MIN
+                } else {
+                    i128::MAX
+                };
+                let units: i128 = whole.parse().unwrap_or(beyond);
                 let (high, low) = (units >> 32, units & 0xffff_ffff);
                 format!("({high}, {low}{half})")
             }
@@ -4061,6 +4418,11 @@ impl Renderer<'_> {
                 n.subject,
             );
             self.jumps = jumps.inside();
+            if self.listed_by_text(n) {
+                self.emit("(", "syntax", "guard", n.subject);
+                self.value(&n.right, false);
+                return self.emit(" AND 1)", "syntax", "guard", n.subject);
+            }
             return self.value(&n.right, true);
         }
         if !test && self.brings(&n.left) {
@@ -4109,11 +4471,34 @@ impl Renderer<'_> {
         self.emit(" END", "syntax", "guard", n.subject);
     }
 
+    /// Whether SQLite could make a list of `n`, an `or` of texts in the `on` of a LEFT JOIN that shows it
+    /// no COLLATE. It makes one of an `or` of `==` alone over one column of a table, which two columns
+    /// of a relation or a view can be, and compares it by the collation of that column. An `AND` in
+    /// one side keeps it from that, and indexes still find the rows of each side.
+    fn listed_by_text(&self, n: &SQLiteLogical) -> bool {
+        n.operator == "OR"
+            && self.on == Some(true)
+            && [&n.left, &n.right]
+                .iter()
+                .all(|side| equates(side) && self.within(side.subject()))
+    }
+
     /// A range. SQLite runs both bounds where it needs the value, so a `CASE` keeps a check in
     /// the upper bound of a `guarded` one from a row for which the lower bound decides. Its test
     /// is a range to NULL, which is 0 below the lower bound and NULL elsewhere: beside a NULL,
     /// 3.53.1 skips an operand of `<` that holds a subquery.
     fn between(&mut self, n: &SQLiteBetween, guarded: bool) {
+        if self.turned(n.subject) {
+            // Each bound brings the collation, so it stands on the left.
+            self.value(&n.lower, true);
+            self.emit(" <= ", "syntax", "operator", n.subject);
+            self.value(&n.value, true);
+            self.emit(" AND ", "syntax", "operator", n.subject);
+            self.value(&n.upper, true);
+            self.emit(" >= ", "syntax", "operator", n.subject);
+            self.value(&n.value, true);
+            return;
+        }
         let plain = self.plain;
         let jumps = std::mem::take(&mut self.jumps);
         let brings = jumps == Jumps::No && self.brings(&n.upper);
@@ -4204,6 +4589,50 @@ impl Renderer<'_> {
         }
     }
 
+    /// Whether SQLite can lose the partners of a RIGHT or FULL JOIN by `test`, a part of a condition
+    /// ([`Forgotten`]). It copies none with a subquery.
+    fn loses(&self, test: &SQLiteExpression) -> bool {
+        let forgotten = &self.forgotten[self.at()];
+        let read = inputs(test);
+        // SQLite copies no test that waits for another input.
+        let enough = |own: &dyn Fn(i64) -> bool| {
+            let given = |column: &SQLiteColumn| {
+                own(column.input) || (self.constants).contains(&base(self.tree, self.at(), column))
+            };
+            read.iter().any(|input| own(*input)) && !waits(test, &given)
+        };
+        let early = || forgotten.before > 0 && enough(&|input| input < forgotten.before);
+        // It writes a test of one relation into that.
+        let below = || (forgotten.read.iter()).any(|own| enough(&|input| input == *own));
+        let copied = match (self.exists, self.on) {
+            // It makes a JOIN of an EXISTS, so the parts of its test can stand in the WHERE.
+            (Some(input), _) => {
+                early() || below() || read.contains(&input) && forgotten.read.contains(&input)
+            }
+            (None, Some(_)) => below(),
+            (None, None) => early() || below(),
+        };
+        copied
+            && !matches!(test, E::SQLiteIsNull(n) if n.negated)
+            && self.answers(test)
+            && !asks(test)
+    }
+
+    /// Whether `node` can make a value of a NULL, also by a column that a relation computes. A literal does
+    /// not count: it is one value for all rows, so by it a test leaves out all of them or none.
+    fn answers(&self, node: &SQLiteExpression) -> bool {
+        match node {
+            E::SQLiteIsNull(_) | E::SQLiteScalar(_) => true,
+            E::SQLiteColumn(column) => match Origin::of(&self.origins, self.ast, column) {
+                Origin::Computed(at, field) => {
+                    !bare(&self.tree.relations[at].select.results[field].value)
+                }
+                _ => false,
+            },
+            _ => _children(node).iter().any(|child| self.answers(child)),
+        }
+    }
+
     /// One part of a condition.
     fn conjunct(
         &mut self,
@@ -4212,24 +4641,58 @@ impl Renderer<'_> {
         holds: Holds,
         sibling: Option<&SQLiteExpression>,
     ) {
+        // An `or` in the `on` of a LEFT JOIN can stand as a list.
+        let list = (self.collated.get(self.place)).and_then(|own| own.list(node.subject()));
+        let list = list.cloned();
+        let node = list.as_ref().unwrap_or(node);
+        if !std::mem::take(&mut self.plus) && self.loses(node) {
+            // SQLite uses no index for a value behind a `+`, and so copies no such test.
+            self.emit("+(", "syntax", "guard", node.subject());
+            self.plus = true;
+            self.conjunct(node, false, holds, sibling);
+            self.emit(")", "syntax", "guard", node.subject());
+            return;
+        }
         // Within a `not` or an `or` a comparison gives its NULL on.
         let equal = matches!(node, E::SQLiteComparison(n) if n.operator == "=");
-        self.filled = self.looped.filter(|_| equal);
-        self.list = self.lists && listed(node);
+        self.filled = self.looped.filter(|_| equal).map(|own| (own, false));
+        // Within an `or` a list gives its NULL on too. SQLite needs a fill only in one of `==`
+        // ([`Self::values`]).
+        self.list = self.lists && listed(node) && !matches!(node, E::SQLiteLogical(_));
         let failing = self.failing && !holds.check && !holds.stage;
         self.failing |= holds.check;
-        if let Some((column, value, collate)) = constant(node).filter(|_| failing)
-            && self.guards(column)
+        // SQLite 3.53.2 finds the rows of the other inputs by a constant only where the COLLATE of
+        // its `=` stands behind it. The text of such a test with the constant on the left has it
+        // there, and changes only behind a check.
+        let first =
+            matches!(node, E::SQLiteComparison(n) if n.collate && !reads(&n.right, &|_| true));
+        // With the COLLATE at the column it carries the constant nowhere, that of a number neither.
+        let called = self.called(node);
+        let guarded = |(column, _, collate): (&SQLiteExpression, _, bool)| {
+            (failing || self.risky && collate) && self.guards(column)
+        };
+        let guards = constant(node).is_some_and(guarded);
+        // A value with a check or a subquery is no constant for SQLite where it stands in a SELECT.
+        let stage = called.is_some_and(|(_, value, _)| self.holds(value).stage);
+        let bare_value = !stage && !(self.behind && holds.check);
+        if let Some((column, value, text)) = constant(node).or(called).filter(|_| !first)
+            && (guards || called.is_some() && bare_value)
         {
             let (literal, subject) = (bare(value), node.subject());
+            let collate = text || !guards;
             let open = if nested { "(" } else { "" };
             let sign = if literal || collate { "" } else { "+" };
             self.emit(&format!("{open}{sign}"), "syntax", "guard", subject);
             self.compared(column, collate, subject);
             let operator = if literal && !collate { " IS " } else { " = " };
             self.emit(operator, "syntax", "operator", subject);
-            self.value(value, true);
+            match self.fills(value, column, self.filled) {
+                true => self.fill(text, subject, |r| r.value(value, false)),
+                false => self.value(value, true),
+            }
             self.emit(if nested { ")" } else { "" }, "syntax", "guard", subject);
+            self.behind |= holds.waits();
+            (self.filled, self.list) = (None, false);
             return;
         }
         let check = self.behind && holds.check && !holds.stage;
@@ -4270,8 +4733,68 @@ impl Renderer<'_> {
                     Some(_) => Jumps::Kept,
                     None => Jumps::Yes,
                 };
-                self.value(node, nested);
+                self.behind_constant = first
+                    && self.joined
+                    && called.is_none()
+                    && !failing
+                    && !self.risky
+                    && !(self.collated.get(self.place)).is_some_and(Collated::waits)
+                    && self.on != Some(true)
+                    && constant(node).is_some_and(|(column, ..)| self.guards(column));
+                let or = self.lists && kept.is_none() && branches.len() > 1;
+                if or && branches.iter().all(|part| self.finds_values(part)) {
+                    self.values(node, nested);
+                } else {
+                    self.value(node, nested);
+                }
+                self.behind_constant = false;
             }
+        }
+        // They speak of this part alone.
+        (self.filled, self.list) = (None, false);
+    }
+
+    /// The column that `node` compares with a constant that SQLite must carry nowhere ([`calls::called`]),
+    /// that, and whether the comparison has a COLLATE. A relation can give the constant.
+    fn called<'e>(
+        &self,
+        node: &'e SQLiteExpression,
+    ) -> Option<(&'e SQLiteExpression, &'e SQLiteExpression, bool)> {
+        let called = |n: &SQLiteColumn| self.called[0].contains(&(self.place, n.input, n.field));
+        compared_with(node, &|value| calls::gives(self, value)).filter(|(column, value, _)| {
+            matches!(column, E::SQLiteColumn(n) if called(n))
+                && !self.fills(column, value, self.filled)
+        })
+    }
+
+    /// Whether `part` of an `or` finds a value. Of an `or` in parentheses each side has to: SQLite reads
+    /// them as sides of the `or` around it. No part of an `or` that shows no COLLATE counts, for SQLite
+    /// makes no list of that ([`Self::listed_by_text`]).
+    fn finds_values(&self, part: &SQLiteExpression) -> bool {
+        match branches(part).as_slice() {
+            [_] => equates(part) && !self.within(part.subject()),
+            sides => sides.iter().all(|side| self.finds_values(side)),
+        }
+    }
+
+    /// An `or` of parts that each find a value. SQLite makes a list of an `or` of `==` over one column, and
+    /// reads a list of one constant as `=`. So a NULL in it is written as in a list.
+    fn values(&mut self, node: &SQLiteExpression, nested: bool) {
+        let E::SQLiteLogical(n) = node else {
+            match node {
+                E::SQLiteComparison(_) => self.filled = self.looped.map(|own| (own, true)),
+                _ => self.list = true,
+            }
+            return self.value(node, nested);
+        };
+        if nested {
+            self.emit("(", "syntax", "open", n.subject);
+        }
+        self.values(&n.left, true);
+        self.emit(" OR ", "syntax", "operator", n.subject);
+        self.values(&n.right, true);
+        if nested {
+            self.emit(")", "syntax", "close", n.subject);
         }
     }
 
@@ -4306,16 +4829,22 @@ impl Renderer<'_> {
                 subject,
             }))
         };
-        let join = |operator: &str, parts: Vec<SQLiteExpression>| {
-            parts.into_iter().reduce(|left, right| {
-                E::SQLiteLogical(Arc::new(SQLiteLogical {
-                    operator: operator.to_owned(),
-                    left,
-                    right,
-                    subject,
-                }))
-            })
-        };
+        // Undo the leftward walk of `branches` so each OR keeps its own subject.
+        fn rejoin(node: &E, written: &mut Vec<E>) -> Option<E> {
+            let right = written.pop()?;
+            if written.is_empty() {
+                return Some(right);
+            }
+            let E::SQLiteLogical(n) = node else {
+                return None;
+            };
+            Some(E::SQLiteLogical(Arc::new(SQLiteLogical {
+                operator: n.operator.clone(),
+                left: rejoin(&n.left, written)?,
+                right,
+                subject: n.subject,
+            })))
+        }
         // Tests that `and` joins, each run only where the ones before it hold.
         let all = |tests: Vec<SQLiteExpression>| {
             (tests.into_iter())
@@ -4338,12 +4867,13 @@ impl Renderer<'_> {
         };
         // The tests of a part that stay plain, and those that a check of it needs before itself.
         let split = |part: &SQLiteExpression| -> (Vec<_>, Vec<_>) {
-            let tests = || conjuncts(part).into_iter().cloned();
+            let tests =
+                || (joined_by(part).into_iter()).map(|(before, test)| (before, test.clone()));
             let plain = |test: &SQLiteExpression| !check(test) && !exists(test);
             let inner = |test: &SQLiteExpression| check(test) || asks(test);
             (
-                tests().filter(plain).collect(),
-                tests().filter(inner).collect(),
+                tests().filter(|(_, test)| plain(test)).collect(),
+                tests().filter(|(_, test)| inner(test)).collect(),
             )
         };
         let mut written = Vec::new();
@@ -4358,13 +4888,25 @@ impl Renderer<'_> {
                 written.clear();
                 break;
             }
-            plain.push(behind(before, all(inner)?)?);
-            written.push(join("AND", plain)?);
+            let own = inner.first().map_or(part.subject(), |(own, _)| *own);
+            let inner = inner.into_iter().map(|(_, test)| test).collect();
+            plain.push((own, behind(before, all(inner)?)?));
+            let and = |(first, left), (subject, right)| {
+                let and = E::SQLiteLogical(Arc::new(SQLiteLogical {
+                    operator: "AND".to_owned(),
+                    left,
+                    right,
+                    subject,
+                }));
+                (first, and)
+            };
+            written.push(plain.into_iter().reduce(and)?.1);
         }
         if whole && parts.iter().any(|part| check(part)) || written.is_empty() {
             return behind(before, apart(last)?);
         }
-        (written.iter().zip(parts).any(|(own, part)| own != *part)).then(|| join("OR", written))?
+        (written.iter().zip(parts).any(|(own, part)| own != *part))
+            .then(|| rejoin(node, &mut written))?
     }
 
     /// The relations that SQLite writes into the JOIN `step` of `select`, and how many lists it can find
@@ -4391,13 +4933,9 @@ impl Renderer<'_> {
         (written, found)
     }
 
-    /// Whether `value` is a column that holds no NULL, also where the other JOINs than that of `own`
-    /// give their rows without a partner.
+    /// Whether `value` is a column that holds no NULL ([`known`]).
     fn known(&self, value: &SQLiteExpression, own: Option<i64>) -> bool {
-        matches!(value, E::SQLiteColumn(n) if self.ast.known.contains(&(n.input, n.field)))
-            && (1..)
-                .zip(&self.ast.joins)
-                .all(|(at, join)| Some(at) == own || join.kind == "INNER")
+        matches!(value, E::SQLiteColumn(n) if known(self.ast, n, own))
     }
 
     /// The value that `value` writes, or for a NULL an [`empty`] one.
@@ -4407,16 +4945,36 @@ impl Renderer<'_> {
         self.emit(&format!(", {})", empty(text)), "syntax", "guard", subject);
     }
 
-    /// The two sides of a comparison.
+    /// The two sides of a comparison. SQLite compares by the collation of the left one if it has any,
+    /// and by that of the right one beside a constant.
     fn sides(&mut self, n: &SQLiteComparison) {
         let filled = self.filled.take();
-        self.side(n, &n.left, &n.right, filled);
-        if n.collate {
+        let behind = std::mem::take(&mut self.behind_constant);
+        // A SELECT that SQLite has to see stands on the right already ([`Self::alone`]).
+        let turned = self.turned(n.subject) && !seen(&n.left) && !seen(&n.right);
+        let operator = n.operator.as_str();
+        let (left, right, operator) = match operator {
+            _ if !turned => (&n.left, &n.right, operator),
+            "<" => (&n.right, &n.left, ">"),
+            "<=" => (&n.right, &n.left, ">="),
+            ">" => (&n.right, &n.left, "<"),
+            ">=" => (&n.right, &n.left, "<="),
+            _ => (&n.right, &n.left, operator),
+        };
+        // A COALESCE does not give the collation of a column on.
+        let brought = !self.fills(left, right, filled)
+            && (self.by_bytes(left, n.subject)
+                || self.by_bytes(right, n.subject) && !reads(left, &|_| true));
+        let collate = n.collate && !brought;
+        self.side(n, left, right, filled);
+        if collate && !behind {
             self.emit(" COLLATE BINARY", "syntax", "collate", n.subject);
         }
-        let operator = format!(" {} ", n.operator);
-        self.emit(&operator, "syntax", "operator", n.subject);
-        self.side(n, &n.right, &n.left, filled);
+        self.emit(&format!(" {operator} "), "syntax", "operator", n.subject);
+        self.side(n, right, left, filled);
+        if collate && behind {
+            self.emit(" COLLATE BINARY", "syntax", "collate", n.subject);
+        }
     }
 
     /// The side `value` of a comparison. Where an outer JOIN finds rows by an index over the `other`
@@ -4429,19 +4987,27 @@ impl Renderer<'_> {
         n: &SQLiteComparison,
         value: &SQLiteExpression,
         other: &SQLiteExpression,
-        filled: Option<i64>,
+        filled: Option<(i64, bool)>,
     ) {
-        let fills = filled.is_some_and(|own| {
-            !self.known(value, filled)
-                && reads(other, &|column| column.input == own)
-                && reads(value, &|_| true)
-                && !reads(value, &|column| column.input == own)
-        });
-        if fills {
+        if self.fills(value, other, filled) {
             self.fill(n.collate, n.subject, |r| r.value(value, false));
         } else {
             self.value(value, true);
         }
+    }
+
+    fn fills(
+        &self,
+        value: &SQLiteExpression,
+        other: &SQLiteExpression,
+        filled: Option<(i64, bool)>,
+    ) -> bool {
+        filled.is_some_and(|(own, or)| {
+            !self.known(value, Some(own))
+                && reads(other, &|column| column.input == own)
+                && (reads(value, &|_| true) || or && !bare(value))
+                && !reads(value, &|column| column.input == own)
+        })
     }
 
     /// Whether another test reads the column that this one compares with a constant.
@@ -4498,8 +5064,6 @@ impl Renderer<'_> {
         if !first.time || !second.time || first.input == second.input {
             return None;
         }
-        let [cast, other] =
-            [first, second].map(|n| Origin::of(&self.origins, self.ast, n).computed());
         let bare = |value: &SQLiteExpression| {
             E::SQLiteScalar(Arc::new(SQLiteScalar {
                 function: "positive".to_owned(),
@@ -4525,16 +5089,10 @@ impl Renderer<'_> {
                 })),
             }
         };
-        let (before, after) = if self.follows(second.input, first.input) {
-            (!cast, false)
-        } else if self.follows(first.input, second.input) {
-            (false, !other)
-        } else if self.on.is_some() && cast != other {
-            (!cast, !other)
-        } else {
-            return None;
-        };
-        if !before && !after {
+        let later = [(first, second), (second, first)]
+            .map(|(later, earlier)| self.follows(later.input, earlier.input));
+        let [before, after] = self.signs(self.ast, [first, second], later);
+        if !before && !after || self.on.is_none() && later == [false; 2] {
             return None;
         }
         // With both tests on the same two time columns, only = can skip every
@@ -4542,8 +5100,9 @@ impl Renderer<'_> {
         if self.on == Some(true)
             && self.exists.is_none()
             && self.looped.is_none()
-            && !cast
-            && !other
+            && ![first, second]
+                .map(|n| self.computed(self.ast, n))
+                .contains(&true)
             && matches!(node, E::SQLiteScalar(_))
             && let Some(strict @ E::SQLiteComparison(eq)) = sibling
             && eq.operator == "="
@@ -4567,13 +5126,35 @@ impl Renderer<'_> {
         })))
     }
 
-    /// Whether SQLite reads the rows of the input `later` for each row of `earlier`: it is that of
-    /// the `EXISTS` being written, or a JOIN keeps one of the two behind the inputs before it.
-    fn follows(&self, later: i64, earlier: i64) -> bool {
-        if self.exists == Some(later) {
-            return true;
+    /// Whether a relation computes the `column` of `select`.
+    fn computed(&self, select: &SQLiteSelect, column: &SQLiteColumn) -> bool {
+        Origin::of(&self.origins, select, column).computed()
+    }
+
+    /// Before which of two times of `select` a `+` stands ([`Self::found`]), by which of them is `later`.
+    fn signs(
+        &self,
+        select: &SQLiteSelect,
+        times: [&SQLiteColumn; 2],
+        later: [bool; 2],
+    ) -> [bool; 2] {
+        let [first, second] = times.map(|column| self.computed(select, column));
+        match later {
+            _ if times.iter().any(|column| !column.time) => [false; 2],
+            [_, true] => [!first, false],
+            [true, _] => [false, !second],
+            _ => [!first && second, first && !second],
         }
-        let at = self.at();
+    }
+
+    /// Whether SQLite reads the rows of the input `later` for each row of `earlier`: it is that of
+    /// the `EXISTS` being written, or a JOIN [keeps](Self::keeps) one of the two behind the other.
+    fn follows(&self, later: i64, earlier: i64) -> bool {
+        self.exists == Some(later) || self.keeps(self.at(), later, earlier)
+    }
+
+    /// Whether a JOIN of the SELECT `at` keeps `later` or `earlier` behind the inputs before it.
+    fn keeps(&self, at: usize, later: i64, earlier: i64) -> bool {
         let Some(steps) = self.written.steps.get(at) else {
             return false;
         };
@@ -4622,8 +5203,6 @@ impl Renderer<'_> {
                 false => value.clone(),
             }
         };
-        let sees =
-            |value: &SQLiteExpression| matches!(value, E::SQLiteScalar(n) if n.function == SEEN);
         // Whether a check in `value` could run before a part that stands before it. SQLite computes
         // the value by which it finds the rows of an input before it reads one of them, so a part
         // that compares the inputs of `value` with others does not hold the check back, nor does any
@@ -4667,7 +5246,7 @@ impl Renderer<'_> {
                 moved(left, finds(right), stays(left, right)),
                 moved(right, finds(left), stays(right, left)),
             );
-            match sees(&left) && !sees(&right) {
+            match seen(&left) && !seen(&right) {
                 true => (right, left, true),
                 false => (left, right, false),
             }
@@ -4729,6 +5308,12 @@ impl Renderer<'_> {
         let later = tests.iter().skip(1).any(|test| checked(test));
         match tests.split_last().filter(|_| later) {
             Some((last, before)) => self.one_by_one(before, last, having.subject()),
+            // SQLite moves a test of the keys into the WHERE.
+            None if tests.iter().any(|test| self.loses(test)) => {
+                self.emit("+(", "syntax", "guard", having.subject());
+                self.value(having, false);
+                self.emit(")", "syntax", "guard", having.subject());
+            }
             None => self.value(having, nested),
         }
     }
@@ -4810,9 +5395,10 @@ impl Renderer<'_> {
     ) {
         self.emit("CASE", "syntax", "guard", subject);
         for test in before {
-            self.emit(" WHEN ", "syntax", "guard", subject);
-            self.value(test, true);
-            self.emit(" IS NOT TRUE THEN 0", "syntax", "guard", subject);
+            // `IS NOT TRUE` would compare with a column or a result of the name TRUE.
+            self.emit(" WHEN NOT COALESCE(", "syntax", "guard", subject);
+            self.value(test, false);
+            self.emit(", 0) THEN 0", "syntax", "guard", subject);
         }
         self.emit(" ELSE ", "syntax", "guard", subject);
         self.value(last, false);
@@ -4925,9 +5511,13 @@ impl Renderer<'_> {
                 self.emit(" END", "syntax", "operator", subject);
             }
             "same_value" => {
-                self.compared(&args[0], scalar.text, subject);
+                let (left, right) = match self.turned(subject) {
+                    true => (&args[1], &args[0]),
+                    false => (&args[0], &args[1]),
+                };
+                self.compared(left, scalar.text, subject);
                 self.emit(" IS NOT DISTINCT FROM ", "syntax", "operator", subject);
-                self.value(&args[1], true);
+                self.value(right, true);
             }
             "concat" => self.concat(args, subject),
             "ends_with" => {
@@ -4991,7 +5581,8 @@ impl Renderer<'_> {
                         self.emit(", ", "syntax", "separator", subject);
                     }
                     self.option(argument);
-                    if i == 0 && name == "nullif" && scalar.text {
+                    let first = i == 0 && name == "nullif" && scalar.text;
+                    if first && !self.by_bytes(argument, subject) {
                         self.emit(" COLLATE BINARY", "syntax", "collate", subject);
                     }
                 }
@@ -5109,6 +5700,11 @@ impl Renderer<'_> {
                     } else if list && is_null(option) {
                         self.emit(empty(n.collate), "literal", "literal", option.subject());
                     } else {
+                        // SQLite reads the rows of a subquery that stands alone in a list. It can have
+                        // none, where its value is NULL.
+                        if n.options.len() == 1 && matches!(option, E::SQLiteRelationScalar(_)) {
+                            self.emit("+", "syntax", "operator", option.subject());
+                        }
                         self.option(option);
                     }
                 }
@@ -5176,16 +5772,20 @@ impl Renderer<'_> {
                 if let Some(predicate) = &n.predicate {
                     self.emit(" WHERE ", "syntax", "clause", n.subject);
                     // SQLite can join the parts of this one to those around the EXISTS.
-                    let state = (self.behind, self.joined, self.failing);
+                    let state = (self.behind, self.joined, self.failing, self.risky);
+                    self.risky |= self.shown.contains(&n.subject);
                     let around = (self.exists.replace(n.input), std::mem::take(&mut self.on));
+                    // It gives no row without a partner, and a COALESCE would leave its field no index.
+                    let lists = (self.looped.take(), std::mem::take(&mut self.lists));
                     let before = self.before.clone();
                     self.joined = true;
                     let below = usize::try_from(n.input).ok();
                     let below = below.and_then(|input| self.ast.reads.get(&input));
                     self.failing |= below.is_some_and(|below| self.held[*below].fails);
                     self.condition(predicate, false);
-                    (self.behind, self.joined, self.failing) = state;
+                    (self.behind, self.joined, self.failing, self.risky) = state;
                     (self.exists, self.on) = around;
+                    (self.looped, self.lists) = lists;
                     self.before = before;
                 }
                 self.emit(")", "syntax", "close", n.subject);
@@ -5201,10 +5801,21 @@ impl Renderer<'_> {
                 );
                 let known = self.known(&E::SQLiteColumn(n.column.clone()), None);
                 let fill = (list && !known).then_some(n.collate);
-                self.subquery(&n.column, n.power, n.lift, n.real, fill, n.subject);
+                // A computed value has no collation, and SQLite then compares by that of the list.
+                let collate = n.collate
+                    && collations::column(&n.value).is_none()
+                    && self.by_bytes(&n.value, n.subject);
+                self.read(n.column.input, n.subject, |r| {
+                    r.selected(&n.column, n.power, n.lift, n.real, fill, n.subject);
+                    if collate {
+                        r.emit(" COLLATE BINARY", "syntax", "collate", n.subject);
+                    }
+                });
             }
             E::SQLiteRelationScalar(n) => {
-                self.subquery(&n.column, 0, None, false, None, n.subject);
+                self.read(n.column.input, n.subject, |r| {
+                    r.selected(&n.column, 0, None, false, None, n.subject);
+                });
             }
         }
         self.output = output;
@@ -5213,7 +5824,8 @@ impl Renderer<'_> {
         }
     }
 
-    fn subquery(
+    /// The value that a subquery over a relation selects.
+    fn selected(
         &mut self,
         column: &Arc<SQLiteColumn>,
         places: u32,
@@ -5222,34 +5834,32 @@ impl Renderer<'_> {
         fill: Option<bool>,
         subject: Subject,
     ) {
-        self.read(column.input, subject, |r| {
-            if fill.is_some() {
-                r.emit("COALESCE(", "syntax", "guard", subject);
+        if fill.is_some() {
+            self.emit("COALESCE(", "syntax", "guard", subject);
+        }
+        if real {
+            self.emit("+", "syntax", "open", subject);
+        }
+        let value = E::SQLiteColumn(column.clone());
+        match lift {
+            None => self.value(&value, false),
+            Some((from, to)) => {
+                let lifted = SQLiteDecimal {
+                    recipe: Recipe::Lift(from, to),
+                    operands: vec![value],
+                    counted: false,
+                    subject,
+                };
+                self.recipe(&lifted, Gives::Value);
             }
-            if real {
-                r.emit("+", "syntax", "open", subject);
-            }
-            let value = E::SQLiteColumn(column.clone());
-            match lift {
-                None => r.value(&value, false),
-                Some((from, to)) => {
-                    let lifted = SQLiteDecimal {
-                        recipe: Recipe::Lift(from, to),
-                        operands: vec![value],
-                        counted: false,
-                        subject,
-                    };
-                    r.recipe(&lifted, Gives::Value);
-                }
-            }
-            if places > 0 {
-                let factor = format!(" * {}", power(places));
-                r.emit(&factor, "syntax", "operator", subject);
-            }
-            if let Some(text) = fill {
-                r.emit(&format!(", {})", empty(text)), "syntax", "guard", subject);
-            }
-        });
+        }
+        if places > 0 {
+            let factor = format!(" * {}", power(places));
+            self.emit(&factor, "syntax", "operator", subject);
+        }
+        if let Some(text) = fill {
+            self.emit(&format!(", {})", empty(text)), "syntax", "guard", subject);
+        }
     }
 
     /// The subquery of the nested `input` whose result `value` writes.
@@ -5569,7 +6179,10 @@ impl Renderer<'_> {
             }
             // The text of a `Decimal` output does not order as its value: write its units again.
             let mut output = self.returned(&key.value).map(|(_, value)| value);
-            if self.apart.remove(&position) {
+            // SQLite reads `+x AND 0` as the number of a column. Such a constant keeps its position.
+            let constant = matches!(self.key(key), E::SQLiteLogical(n)
+                if ordinal(self.key(key)) && folded(&n.right) == Some(false));
+            if self.apart.remove(&position) && !constant {
                 output = Some(self.key(key).clone());
                 self.emit("+", "syntax", "operator", key.subject);
             }
@@ -5915,6 +6528,29 @@ impl Renderer<'_> {
     }
 
     fn table(&mut self, name: &str, alias: usize, source: Subject) {
+        // Literal rows have no collation but BINARY.
+        let brought = (self.collated.get(self.place))
+            .and_then(|own| own.input(count(alias)))
+            .filter(|_| !self.ast.values.contains_key(&alias))
+            .cloned();
+        let scope = format!("s{alias}");
+        if let Some(brought) = &brought {
+            let names = self.inputs[alias].clone();
+            self.emit("(SELECT ", "syntax", "clause", source);
+            for (n, (field, text)) in brought.iter().enumerate() {
+                if n > 0 {
+                    self.emit(", ", "syntax", "separator", source);
+                }
+                let name = names[index(*field, names.len())].clone();
+                // A bare name that the table lacks would read an input around an EXISTS.
+                self.derived(&scope, &name, source);
+                if *text {
+                    self.emit(" COLLATE BINARY", "syntax", "collate", source);
+                    self.named(&name, source);
+                }
+            }
+            self.emit(" FROM ", "syntax", "clause", source);
+        }
         if let Some(set) = self.ast.set.as_ref().filter(|_| alias == 0) {
             self.emit("(", "syntax", "open", source);
             self.compound(set);
@@ -5945,8 +6581,11 @@ impl Renderer<'_> {
         } else {
             self.physical(name, source);
         }
-        self.emit(" AS ", "syntax", "alias", source);
-        self.emit(&quoted(&format!("s{alias}")), "identifier", "alias", source);
+        self.named(&scope, source);
+        if brought.is_some() {
+            self.emit(")", "syntax", "close", source);
+            self.named(&scope, source);
+        }
     }
 
     /// The first `inputs` of the FROM clause.
@@ -5962,12 +6601,17 @@ impl Renderer<'_> {
                 self.latest(step.input, join, time, keys);
                 continue;
             }
-            let lists = if step.outer() {
-                self.lists(ast, step).1
-            } else {
-                0
+            let (written, lists) = match step.outer() {
+                true => self.lists(ast, step),
+                false => (Vec::new(), 0),
             };
-            let inner = lists > 0 && step.inner(&self.narrow[at]);
+            // SQLite narrows less than [`needed`] proves, and finds no row of the right input of a
+            // LEFT JOIN through a subquery, also through one in a relation that it writes in.
+            let has = |at: usize, input| {
+                (self.collated.get(at)).is_some_and(|own| own.input(input).is_some())
+            };
+            let brought = has(at, count(step.input)) || written.iter().any(|below| has(*below, 0));
+            let inner = (lists > 0 || brought) && step.inner(&self.narrow[at]);
             let lists = if inner { 0 } else { lists };
             if place > 0 {
                 let behind = self.written.behind[at].contains(&step.input);
@@ -6054,7 +6698,8 @@ impl Renderer<'_> {
         self.emit(&format!(" {EIGHT_ROWS}"), "syntax", "join", id);
         self.emit(" CROSS JOIN ", "syntax", "join", id);
         self.emit("(SELECT ", "syntax", "clause", id);
-        self.listed(&fields, id);
+        let read = self.inputs[alias].clone();
+        self.listed(&fields, &read, id);
         for (name, own) in keyed().chain(["t"]).zip(&own) {
             self.emit(", ", "syntax", "separator", id);
             self.derived("w", name, id);
@@ -6103,6 +6748,8 @@ impl Renderer<'_> {
         self.named("side", id);
         self.prefix(alias, join, join.kind == "INNER");
         self.emit(" UNION ALL SELECT ", "syntax", "clause", id);
+        // The table itself has its own names.
+        self.inputs[alias] = Cow::Borrowed(&ast.joins[alias - 1].columns);
         for test in join.latest.iter().chain([time]) {
             self.column(&test.joined);
             self.emit(", ", "syntax", "separator", id);
@@ -6116,9 +6763,10 @@ impl Renderer<'_> {
         self.named("w", id);
         self.emit(&format!(" {kind} JOIN "), "syntax", "join", id);
         self.emit("(SELECT ", "syntax", "clause", id);
-        self.listed(&fields, id);
+        self.listed(&fields, &read, id);
         self.emit(" FROM ", "syntax", "clause", id);
         self.reached(alias, join, time, keys);
+        self.inputs[alias] = read;
         self.emit(" LIMIT -1)", "syntax", "clause", id);
         self.named(&scope, id);
         for (n, (name, test)) in keyed().chain(["best"]).zip(&join.latest).enumerate() {
@@ -6164,15 +6812,14 @@ impl Renderer<'_> {
         self.emit(" END", "syntax", "guard", join.subject);
     }
 
-    /// Each of `fields` under its own name.
-    fn listed(&mut self, fields: &[SQLiteColumn], subject: Subject) {
+    /// Each of `fields` under its name in `read`.
+    fn listed(&mut self, fields: &[SQLiteColumn], read: &[String], subject: Subject) {
         for (n, field) in fields.iter().enumerate() {
             if n != 0 {
                 self.emit(", ", "syntax", "separator", subject);
             }
             self.column(field);
-            let columns = self.inputs[index(field.input, self.inputs.len())];
-            self.named(&columns[index(field.field, columns.len())], subject);
+            self.named(&read[index(field.field, read.len())], subject);
         }
     }
 
@@ -6263,7 +6910,7 @@ impl Renderer<'_> {
         }
     }
 
-    /// A column of an asof JOIN's derived table.
+    /// The column `name` of `scope`.
     fn derived(&mut self, scope: &str, name: &str, subject: Subject) {
         self.emit(&(quoted(scope) + "."), "identifier", "alias", subject);
         self.emit(&quoted(name), "identifier", "column", subject);
@@ -6294,16 +6941,16 @@ pub(super) fn condition_text(
     test: &SQLiteExpression,
 ) -> Vec<u8> {
     let mut r = Renderer::new(ast);
-    (r.ast, r.inputs) = (select, select.inputs());
+    (r.ast, r.inputs) = (select, select.names());
     r.condition(test, true);
     r.chunks
 }
 
-/// py: `_project/project_sqlite_sql.py:340`: `early`: with the tests that SQLite runs earlier than
-/// the query (`project_sqlite_first`), some of which stand there again.
+/// `optimize` allows the texts that only keep an index in use. Emission retries without them where
+/// they take the statement or the document past a limit.
 #[must_use]
-pub fn render(ast: &SQLiteSelect, early: bool) -> (Vec<u8>, Vec<Token>) {
-    let early = early && settled(ast);
+pub fn render(ast: &SQLiteSelect, optimize: bool) -> (Vec<u8>, Vec<Token>) {
+    let early = optimize && settled(ast);
     let first = early.then(|| tests_first(ast)).flatten();
     let ast = first.as_ref().unwrap_or(ast);
     let mut r = Renderer::new(ast);
@@ -6320,7 +6967,16 @@ pub fn render(ast: &SQLiteSelect, early: bool) -> (Vec<u8>, Vec<Token>) {
     r.held = Holds::relations(ast);
     r.ors = ors(ast, &r.held);
     r.jumped = jumped(ast, &r.materialized, &r.held, &r.ors);
+    r.called = calls::called(&r);
+    (r.risky, r.shown) = risky(ast, &r.held);
+    if optimize {
+        let risky = (r.risky, &r.shown);
+        r.collated = collated(ast, &r.held, &r.materialized, &r.narrow, risky);
+    }
     r.sought = looked_for(ast);
+    if r.forgotten.iter().any(|inputs| inputs.before > 0) {
+        r.constants = constants(ast);
+    }
     for (n, relation) in ast.relations.iter().enumerate() {
         let owner = relation.definition;
         r.emit(
@@ -6381,6 +7037,15 @@ impl<'a> Renderer<'a> {
             met: 0,
             apart: BTreeSet::new(),
             early: false,
+            collated: Vec::new(),
+            place: 0,
+            behind_constant: false,
+            called: Default::default(),
+            risky: false,
+            shown: BTreeSet::new(),
+            forgotten: Forgotten::all(ast),
+            plus: false,
+            constants: BTreeSet::new(),
             casts: BTreeMap::new(),
             chunks: Vec::new(),
             tokens: Vec::new(),
@@ -6402,9 +7067,10 @@ impl<'a> Renderer<'a> {
 
     fn select(&mut self, ast: &'a SQLiteSelect) {
         self.ast = ast;
-        self.inputs = ast.inputs();
+        self.inputs = ast.names();
         self.joined = ast.joined(self.tree);
-        self.met = self.ors.get(self.at()).copied().unwrap_or_default();
+        self.place = self.at();
+        self.met = self.ors.get(self.place).copied().unwrap_or_default();
         if ast.grouping_sets.is_empty() {
             return self.arm(ast, None);
         }
@@ -6464,14 +7130,7 @@ impl<'a> Renderer<'a> {
         }
         // SQLite has no COUNT(DISTINCT x, y). Compare the fields separately
         // and exclude every tuple with a NULL before counting the distinct rows.
-        let tuple = ast.results.first().and_then(|result| match &result.value {
-            E::SQLiteAggregate(n)
-                if n.function == "count_distinct" && n.second_argument.is_some() =>
-            {
-                Some(n)
-            }
-            _ => None,
-        });
+        let tuple = ast.tuple();
         let picks = ast.picks();
         if let Some(subject) = ast.distinct.filter(|_| !wrapped) {
             r.emit("DISTINCT ", "syntax", "distinct", subject);
@@ -6514,14 +7173,24 @@ impl<'a> Renderer<'a> {
                 }
             } else {
                 r.output = true;
-                if r.jumped.contains(&(r.at(), position)) {
+                let mut kept = None;
+                if r.jumped.contains(&(r.place, position)) {
                     r.jumps = Jumps::Yes;
+                    // SQLite can find the rows of a later branch by its index where the first one
+                    // holds too.
+                    let parts = branches(&result.value);
+                    if parts.len() <= GUARDED_PARTS && r.holds(&result.value).check {
+                        kept = r.kept(&result.value, &parts, false);
+                    }
+                    if kept.is_some() {
+                        r.jumps = Jumps::Kept;
+                    }
                 }
                 match result.decimal {
                     Some(text) if !wrapped || inside(ast, position) => {
                         r.decimal(&result.value, text);
                     }
-                    _ => r.returned_value(&result.value),
+                    _ => r.returned_value(kept.as_ref().unwrap_or(&result.value)),
                 }
                 r.output = false;
                 r.jumps = Jumps::No;
@@ -6578,15 +7247,22 @@ impl<'a> Renderer<'a> {
                 r.emit(" COLLATE BINARY", "syntax", "collate", v.subject());
             }
         }
-        if !picks.is_empty() {
+        // The table below the ranks has its own names.
+        let ranked = (!picks.is_empty())
+            .then(|| std::mem::replace(&mut r.inputs[0], Cow::Borrowed(&ast.columns)));
+        if let Some(read) = &ranked {
             r.emit(" FROM (SELECT ", "syntax", "clause", ast.subject);
             let named = ast.outer_fields();
-            let columns = (0..).zip(&ast.columns).filter(|(at, _)| named.contains(at));
-            for (i, (_, column)) in columns.enumerate() {
+            let columns = (ast.columns.iter().zip(read.iter())).zip(0..);
+            let columns = columns.filter(|(_, at)| named.contains(at));
+            for (i, ((column, own), _)) in columns.enumerate() {
                 if i > 0 {
                     r.emit(", ", "syntax", "separator", ast.subject);
                 }
                 r.emit(&quoted(column), "identifier", "column", ast.source);
+                if own != column {
+                    r.named(own, ast.source);
+                }
             }
             for (n, name) in picks.values() {
                 r.emit(", ROW_NUMBER() OVER (", "syntax", "function", n.subject);
@@ -6622,18 +7298,23 @@ impl<'a> Renderer<'a> {
             .collect();
         r.failing = fails || (ast.r#where.as_ref()).is_some_and(|test| r.holds(test).check);
         r.earlier(ast.joins.len() + 1);
+        if (r.tree.relations.get(r.at())).is_some_and(|relation| relation.joins_one) {
+            r.emit(ONE_ROW, "syntax", "join", ast.subject);
+        }
         r.behind = below;
         r.failing = fails;
         r.before.clear();
         if let Some(r#where) = &ast.r#where {
             r.emit(" WHERE ", "syntax", "clause", ast.subject);
+            // SQLite writes these into the JOIN that reads it, and finds the rows of its one input so.
             r.lists = r.listed.contains(&r.at());
+            r.looped = r.lists.then_some(0);
             if ast.alone {
                 r.in_order(r#where, tuple.is_some());
             } else {
                 r.condition(r#where, tuple.is_some());
             }
-            r.lists = false;
+            (r.lists, r.looped) = (false, None);
         }
         if let Some(n) = tuple {
             for (i, v) in n.arguments().enumerate() {
@@ -6654,9 +7335,10 @@ impl<'a> Renderer<'a> {
         }
         r.behind = false;
         r.failing = false;
-        if !picks.is_empty() {
+        if let Some(read) = ranked {
             r.emit(") AS ", "syntax", "alias", ast.subject);
             r.emit(&quoted("s0"), "identifier", "alias", ast.source);
+            r.inputs[0] = read;
         }
         r.apart = r.apart(&group_by.iter().collect::<Vec<_>>(), false);
         r.keys("GROUP BY", &group_by, ast.subject, " ", &[]);
@@ -6725,6 +7407,9 @@ impl<'a> Renderer<'a> {
     }
 }
 
+mod calls;
+mod collations;
+use collations::{Collated, collated, risky};
 mod validation;
 pub use validation::{_on_holds, _window_holds, ast_rules_hold};
 
@@ -6779,6 +7464,7 @@ mod tests {
             grouping_sets: Vec::new(),
             float_keys: BTreeSet::new(),
             known: BTreeSet::new(),
+            texts: BTreeSet::new(),
             unique: BTreeSet::new(),
             float_picks: BTreeSet::new(),
             having: None,
@@ -6915,6 +7601,7 @@ mod tests {
         Arc::make_mut(&mut ast.results[0]).decimal = Some(CENTS);
         ast.relations = vec![SQLiteRelation {
             materialized: false,
+            joins_one: false,
             types: vec!["INTEGER"],
             cast: BTreeSet::new(),
             select: select("t", &["a"], vec![sum]),
@@ -7090,6 +7777,7 @@ mod tests {
             let mut ast = select("r0", &["c0"], vec![square; 40]);
             ast.relations = vec![SQLiteRelation {
                 materialized: false,
+                joins_one: false,
                 types: vec!["INTEGER"],
                 cast: BTreeSet::new(),
                 select: below,
@@ -7102,6 +7790,84 @@ mod tests {
         assert!(!fenced(20, SetOperationKind::Union, true));
         assert!(fenced(400, SetOperationKind::Union, true));
         assert!(!fenced(400, SetOperationKind::Union, false));
+    }
+
+    /// SQLite 3.53 loses the filter of a relation that it writes into a JOIN before a FULL one, where a
+    /// test needs a row of the input between. So the statement holds only if that relation joins one row
+    /// more, or is computed once in a statement of so many tables that SQLite could join no more.
+    #[test]
+    fn a_filter_joined_before_a_full_join_joins_one_row_more() {
+        let read = |input: i64| match column(0) {
+            E::SQLiteColumn(own) => E::SQLiteColumn(Arc::new(SQLiteColumn {
+                input,
+                ..(*own).clone()
+            })),
+            other => other,
+        };
+        let compared = |operator: &str, left: E, right: E| {
+            E::SQLiteComparison(Arc::new(SQLiteComparison {
+                operator: operator.to_owned(),
+                left,
+                right,
+                collate: false,
+                subject: 0,
+            }))
+        };
+        let join = |kind: &str, alias: i64| {
+            Arc::new(SQLiteJoin {
+                kind: kind.to_owned(),
+                table: "u".to_owned(),
+                columns: vec!["a".to_owned()],
+                on: Some(compared("=", read(alias), read(alias - 1))),
+                latest: Vec::new(),
+                subject: 0,
+                source: 0,
+            })
+        };
+        let five = || literal(LiteralValue::Int(5.into()));
+        let statement = |tested: i64, more: i64| {
+            let mut every = select("t", &["a"], vec![read(1)]);
+            every.joins = vec![join("FULL", 1)];
+            let mut dear = select("", &["c0"], vec![column(0)]);
+            dear.reads = BTreeMap::from([(0, 0)]);
+            dear.r#where = Some(compared(">", column(0), five()));
+            let mut ast = select("", &["c0"], vec![column(0)]);
+            ast.reads = BTreeMap::from([(0, 1)]);
+            ast.joins = vec![join("INNER", 1), join("FULL", 2)];
+            (ast.joins).extend((3..3 + more).map(|alias| join("LEFT", alias)));
+            ast.r#where = Some(compared(">", read(tested), five()));
+            ast.relations = [every, dear]
+                .map(|select| SQLiteRelation {
+                    materialized: false,
+                    joins_one: false,
+                    types: vec!["INTEGER"],
+                    cast: BTreeSet::new(),
+                    select,
+                    definition: 0,
+                })
+                .into();
+            fence(&mut ast);
+            ast
+        };
+        for (tested, more, kept) in [
+            (1, 0, [true, false]),
+            (1, 57, [true, false]),
+            (1, 58, [false, true]),
+            (2, 0, [false, false]),
+        ] {
+            let mut ast = statement(tested, more);
+            let own = |ast: &SQLiteSelect| {
+                (ast.relations.iter())
+                    .map(|relation| [relation.joins_one, relation.materialized])
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(own(&ast), [[false; 2], kept], "{tested} {more}");
+            assert!(holds(&ast), "{tested} {more}");
+            for wrong in [[false, false], [true, false], [false, true], [true, true]] {
+                [ast.relations[1].joins_one, ast.relations[1].materialized] = wrong;
+                assert_eq!(holds(&ast), wrong == kept, "{tested} {more}");
+            }
+        }
     }
 
     /// Two keys of `t` under `sets`, as the relation that the statement reads.
@@ -7126,6 +7892,7 @@ mod tests {
         let mut ast = select("", &columns, shown);
         ast.relations = vec![SQLiteRelation {
             materialized: false,
+            joins_one: false,
             types: vec!["INTEGER"; names.len()],
             cast: BTreeSet::new(),
             select: below,
@@ -7326,6 +8093,7 @@ mod tests {
             let below = select("t", &["a", "b", "c"], computed.collect());
             reader.relations = vec![SQLiteRelation {
                 materialized: false,
+                joins_one: false,
                 types: vec!["INTEGER"; 3],
                 cast: BTreeSet::new(),
                 select: below,
@@ -7339,7 +8107,7 @@ mod tests {
                 written: 1000,
                 ..Cost::COLUMN
             };
-            let written = Cost::of(&node, &|_| wide).written;
+            let written = Cost::of(&node, &|_| wide, &|_| false).written;
             assert!(
                 reads * 1000 <= written,
                 "{name} {unit}: {reads} reads, {written}"

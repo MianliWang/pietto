@@ -1200,6 +1200,31 @@ def test_a_key_without_a_uuid_names_the_rows(
         assert {"name": key, "fields": [f"o_{key[:-4]}"]} in keys
 
 
+def test_a_plan_gives_a_key_as_it_is_declared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """In a project as in a file. The SQL of a project is that of a key in the order of the shape."""
+
+    text = MODELS + "query q:\n    from orders\n    group by lines.l_shipmode\n"
+    text += "    select:\n        lines.l_shipmode\n        order_total\n"
+    statements = set()
+    for fields in (["o_custkey", "o_orderkey"], ["o_orderkey", "o_custkey"]):
+        key = f"unique({', '.join(fields)})"
+        shapes = schema("postgres").replace("unique(o_orderkey)", key)
+        root = write_project(
+            tmp_path / fields[0], "postgres", {"main.pietto": shapes + text}
+        )
+        path = str(root / "main.pietto")
+        main(["emit-sql", path, "--dialect", "postgres", "--format", "json"])
+        [*_, file] = json.loads(capsys.readouterr().out)["artifacts"]
+        project = _emitted(root, capsys, "postgres")
+        for found in (file, project):
+            [branch] = found["measures"]["branches"]
+            assert branch["grain_key"] == {"name": "order_key", "fields": fields}
+        statements.add(project["sql"])
+    assert len(statements) == 1
+
+
 @pytest.mark.parametrize("key", ("UUID", "Bytes"))
 @pytest.mark.parametrize("target", (*PLANNED, "duckdb", "sqlite"))
 def test_a_row_is_counted_by_its_uuid_or_bytes_key(
@@ -1685,6 +1710,348 @@ def test_the_groups_of_several_sets_do_not_add_up(
             for item in found["outputs"]:
                 assert item["overlap_keys"] == overlap, clause
                 assert item["additive"] == (overlap == []), clause
+
+
+_OF_ORDERS = "inner join customer on OrderCustomer(orders, customer)"
+_NEWEST = "left join newest on newest.day == orders.o_orderdate"
+
+
+@pytest.mark.parametrize(
+    ("rows", "key", "overlap"),
+    [
+        # A customer is of one nation at most, and has many orders.
+        (
+            ("customer", "left join nation on CustomerNation(customer, nation)"),
+            "nation.n_name",
+            [],
+        ),
+        (
+            ("customer", "right join nation on CustomerNation(customer, nation)"),
+            "nation.n_name",
+            [],
+        ),
+        (
+            ("customer", "full join nation on CustomerNation(customer, nation)"),
+            "nation.n_name",
+            [],
+        ),
+        (("orders", _OF_ORDERS), "orders.o_orderkey", ["o_orderkey"]),
+        # `right join` keeps each nation, whichever one its condition names.
+        (
+            (
+                "orders",
+                "right join nation on nation.n_nationkey == 1 and o_custkey == n_nationkey",
+                "cross join customer",
+            ),
+            "nation.n_name",
+            ["n_name"],
+        ),
+        # The one row of a table stands beside some orders of a customer, and not beside others,
+        # whatever a later condition says of it.
+        (("orders", _NEWEST, _OF_ORDERS), "newest.day", ["day"]),
+        (
+            (
+                "orders",
+                _NEWEST,
+                f"{_OF_ORDERS} and (newest.day is None or c_nationkey > 0)",
+            ),
+            "newest.day",
+            ["day"],
+        ),
+    ],
+)
+def test_a_row_beside_several_rows_of_a_join_does_not_add_up(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    rows: tuple[str, ...],
+    key: str,
+    overlap: list[str],
+) -> None:
+    read = "\n    ".join(rows)
+    text = (
+        "table newest:\n    from orders\n    select day = max(o_orderdate)\n\n"
+        "model customer:\n    customer_count = count()\n\n"
+        f"query q:\n    from {read}\n    group by {key}\n    select:\n        {key}\n"
+        "        customer.customer_count\n"
+    )
+    file = _file(tmp_path, capsys, text, "postgres")
+    assert file["errors"] == []
+    for found in (
+        file["artifacts"][-1]["measures"],
+        _project(tmp_path / "p", capsys, text)["measures"],
+    ):
+        [output] = found["outputs"]
+        assert (output["overlap_keys"], output["additive"]) == (overlap, not overlap)
+
+
+_LINES_OF_ORDERS = "LineOrder(lineitem, orders)"
+_ORDERS_OF_CUSTOMERS = "OrderCustomer(orders, customer)"
+
+
+@pytest.mark.parametrize(
+    ("rows", "overlap"),
+    [
+        # A line has one order, and that one customer, whichever JOINs find them.
+        (
+            (
+                "customer",
+                f"left join orders on {_ORDERS_OF_CUSTOMERS}",
+                f"left join lineitem on {_LINES_OF_ORDERS}",
+            ),
+            [],
+        ),
+        (
+            (
+                "customer",
+                f"right join orders on {_ORDERS_OF_CUSTOMERS}",
+                f"right join lineitem on {_LINES_OF_ORDERS}",
+            ),
+            [],
+        ),
+        (
+            (
+                "customer",
+                f"full join orders on {_ORDERS_OF_CUSTOMERS}",
+                f"full join lineitem on {_LINES_OF_ORDERS}",
+            ),
+            [],
+        ),
+        (
+            (
+                "lineitem",
+                f"left join orders on {_LINES_OF_ORDERS}",
+                f"full join customer on {_ORDERS_OF_CUSTOMERS}",
+            ),
+            [],
+        ),
+        # Many orders have a lower number.
+        (
+            (
+                "customer",
+                f"left join orders on {_ORDERS_OF_CUSTOMERS}",
+                "left join lineitem on lineitem.l_orderkey > orders.o_orderkey",
+            ),
+            ["c_mktsegment"],
+        ),
+        # Of several orders beside a line only the first has its customer.
+        (
+            (
+                "customer",
+                f"right join orders on orders.o_orderkey == 1 and {_ORDERS_OF_CUSTOMERS}",
+                "right join lineitem on lineitem.l_orderkey == orders.o_custkey",
+            ),
+            ["c_mktsegment"],
+        ),
+        # A line without an order stands beside each customer.
+        (
+            (
+                "orders",
+                f"right join lineitem on {_LINES_OF_ORDERS}",
+                f"left join customer on {_ORDERS_OF_CUSTOMERS} or orders.o_custkey is None",
+            ),
+            ["c_mktsegment"],
+        ),
+    ],
+)
+def test_a_row_with_one_partner_at_each_join_adds_up(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    rows: tuple[str, ...],
+    overlap: list[str],
+) -> None:
+    read = "\n    ".join(rows)
+    text = (
+        "model lineitem:\n    line_count = count()\n\n"
+        f"query q:\n    from {read}\n    group by customer.c_mktsegment\n"
+        "    select:\n        customer.c_mktsegment\n        lineitem.line_count\n"
+    )
+    file = _file(tmp_path, capsys, text, "postgres")
+    assert file["errors"] == []
+    for found in (
+        file["artifacts"][-1]["measures"],
+        _project(tmp_path / "p", capsys, text)["measures"],
+    ):
+        [output] = found["outputs"]
+        assert (output["overlap_keys"], output["additive"]) == (overlap, not overlap)
+
+
+@pytest.mark.parametrize(
+    ("join", "key", "overlap"),
+    [
+        # An order has its own lines and the lines of others.
+        ("cross join lineitem", "LineOrder(lineitem, orders)", True),
+        ("cross join lineitem", "1 if LineOrder(lineitem, orders) else 0", True),
+        # It can have lines of both kinds.
+        (f"left join lineitem on {_LINES_OF_ORDERS}", "Bulk(lineitem)", True),
+        (f"left join lineitem on {_LINES_OF_ORDERS}", "lineitem.bulk", True),
+        (f"left join lineitem on {_LINES_OF_ORDERS}", "Costly(orders)", False),
+        (f"left join lineitem on {_LINES_OF_ORDERS}", "costly", False),
+    ],
+)
+def test_a_group_key_that_calls_a_relationship_reads_its_rows(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    join: str,
+    key: str,
+    overlap: bool,
+) -> None:
+    text = (
+        "relationship Bulk(line: Line):\n    line.l_quantity > 100\n\n"
+        "relationship Costly(o: Order):\n    o.o_totalprice > 100\n\n"
+        "model orders:\n    lines = lineitem on LineOrder(lines, orders)\n"
+        "    costly = 1 if Costly(orders) else 0\n    order_count = count()\n\n"
+        "model lineitem:\n    bulk = 1 if Bulk(lineitem) else 0\n\n"
+        f"query q:\n    from orders\n    {join}\n"
+        f"    let kind = {key}\n    group by kind\n"
+        "    select:\n        kind\n        orders.order_count\n"
+    )
+    file = _file(tmp_path, capsys, text, "postgres")
+    assert file["errors"] == []
+    for found in (
+        file["artifacts"][-1]["measures"],
+        _project(tmp_path / "p", capsys, text)["measures"],
+    ):
+        [output] = found["outputs"]
+        assert output["overlap_keys"] == (["kind"] if overlap else [])
+        assert output["additive"] is not overlap
+
+
+_MEANS = """model orders:
+    lines = lineitem on LineOrder(lines, orders)
+    order_count = count()
+    order_total = sum(o_totalprice)
+    top_price = max(o_totalprice)
+
+model lineitem:
+    mean = avg(l_quantity)
+    rate = max(l_discount)
+    exact = round(mean * 0.06, 2)
+
+"""
+
+
+@pytest.mark.parametrize(
+    ("target", "value", "detail", "accepted"),
+    [
+        # The exact product of an average and a sum has the digits of two sums.
+        (
+            "mysql",
+            "round(lines.mean * order_total, 2)",
+            "decimal_digits_limit_exceeded",
+            "round(round(lines.mean, 6) * order_total, 2)",
+        ),
+        # Of two fractions each rounds first, at 12 places. The product has 24, and SQLite holds 18.
+        (
+            "sqlite",
+            "round(lines.mean * (order_total / 12), 2)",
+            "decimal_scale_limit_exceeded",
+            "round(lines.mean * round(order_total / 12, 4), 2)",
+        ),
+    ],
+)
+def test_a_target_refuses_a_rounded_average_with_more_digits_than_it_holds(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    value: str,
+    detail: str,
+    accepted: str,
+) -> None:
+    for text, refused in ((value, [detail]), (accepted, [])):
+        for more in ("", ", order_count"):
+            query = "query q:\n    from orders\n    group by o_orderkey\n    select "
+            query += f"x = {text}{more}\n"
+            found = _project(tmp_path / "p", capsys, _MEANS + query, target)
+            blockers = found.get("blockers", [])
+            assert [item["subject"]["detail"] for item in blockers] == refused
+            assert found["status"] == ("BLOCKED" if refused else "VERIFIED")
+
+
+_OWN_MEAN = """model orders:
+    lines = lineitem on LineOrder(lines, orders)
+    price = sum(o_totalprice)
+    mean_price = avg(o_totalprice)
+
+model lineitem:
+    line_count = count()
+
+"""
+
+
+@pytest.mark.parametrize("target", (*PLANNED, "sqlite"))
+@pytest.mark.parametrize(
+    "value",
+    [
+        "round(mean_price, 2) * max(price) window()",
+        "round(mean_price, 2) - lag(price) window(order by o_orderkey)",
+        "round(mean_price, 2) if rank() window(order by price) < 3 else None",
+    ],
+)
+def test_a_rounded_average_in_an_output_with_a_window_reads_its_rows_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], target: str, value: str
+) -> None:
+    """Its sum and its count stand in the part of the average, which the JOIN of a path repeats no
+    more than the average itself."""
+
+    query = "query q:\n    from orders\n    group by o_orderkey\n    select:\n"
+    query += f"        o_orderkey\n        r = {value}\n"
+    for more in ("", "        lines.line_count\n"):
+        text = _OWN_MEAN + query + more
+        if target != "sqlite":  # a single SQLite file adds up no Decimal
+            assert _file(tmp_path, capsys, text, target)["errors"] == []
+        found = _project(tmp_path / "p", capsys, text, target)
+        assert found["status"] == "VERIFIED", found["diagnostics"]
+    # An average that the author writes over a JOIN counts an order once for each line.
+    joined = query.replace("mean_price", "avg(orders.o_totalprice)").replace(
+        "    from orders\n",
+        "    from orders\n    let l = lineitem\n    left join l on LineOrder(l, orders)\n",
+    )
+    found = _project(tmp_path / "j", capsys, _OWN_MEAN + joined, target)
+    codes = {item["code"] for item in found["diagnostics"]}
+    assert (found["status"], "PIE-S2333" in codes) == ("BLOCKED", True), codes
+
+
+@pytest.mark.parametrize("target", PLANNED)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "lines.exact",
+        "round(lines.mean * lines.rate, 2)",
+        "round(lines.mean * top_price, 2)",
+    ],
+)
+@pytest.mark.parametrize("window", ["", "lines.mean * max(lines.rate) window()"])
+def test_a_file_rounds_an_average_over_subtotals_as_it_does_alone(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+    value: str,
+    window: str,
+) -> None:
+    """Over several grouping sets one query of a file rounds the average first and warns of it, unless
+    an output computes with a window and an average. Another measure changes neither."""
+
+    query = (
+        "query q:\n    from orders\n    group by rollup(o_custkey, o_orderpriority)\n"
+        f"    select:\n        o_custkey\n        o_orderpriority\n        r = {value}\n"
+        + (f"        w = {window}\n" if window else "")
+    )
+    read = []
+    for more in ("", "        order_count\n"):
+        found = _file(tmp_path, capsys, _MEANS + query + more, target)
+        assert found["errors"] == []
+        sql = found["artifacts"][-1]["sql"].replace("`", '"')
+        shown = next(line for line in sql.splitlines() if ' AS "r"' in line)
+        codes = {item["code"] for item in found["diagnostics"]}
+        # The binding of a part has a `$`, and no column has one.
+        read.append((set(re.findall(r'"(\w+)"', shown)), "PIE-S2115" in codes))
+    assert read[0] == read[1]
+    columns, warned = read[0]
+    exact = {"sum_l_quantity", "count_l_quantity"}
+    assert columns & {"avg_l_quantity", *exact} == (
+        exact if window else {"avg_l_quantity"}
+    )
+    assert warned is not bool(window)
 
 
 def test_the_private_relations_of_a_long_name(

@@ -17,7 +17,8 @@ use pietto_ast::ast_nodes::{
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
 use crate::py::{SourceDefOrTableDefOrQueryDef, TableDefOrQueryDef};
-use crate::semantic::expressions::as_written;
+use crate::semantic::constructor_calls::written_extremum;
+use crate::semantic::expressions::{as_read, as_written};
 use crate::semantic::joins::{_conjuncts, _expression_nodes, _location};
 use crate::semantic::member_reads::is_path_join;
 use crate::semantic::model::{
@@ -67,7 +68,7 @@ fn text(ast: &Ast, leaf: Expr) -> String {
     if let Some(name) = crate::semantic::data_rules::grouped_column(ast, leaf) {
         return name.to_owned();
     }
-    match as_written(ast, leaf) {
+    match as_read(ast, leaf) {
         Expr::NameExpr(id) => ast.get(id).name.clone(),
         Expr::DottedNameExpr(id) => (ast.get(id).parts.iter())
             .map(|part| match part.split_once('$') {
@@ -601,7 +602,15 @@ pub fn nullable_not_in(
             .flat_map(|root| _expression_nodes(ast, root))
             .collect();
         let mut tested = guarded.clone();
-        for node in &nodes {
+        // No author wrote the test in the conditional that a `max` or `min` of two values means.
+        let unwritten: HashSet<Expr> = (nodes.iter())
+            .filter_map(|node| match node {
+                Expr::ConditionalExpr(id) => written_extremum(ast, *id),
+                _ => None,
+            })
+            .flat_map(|(.., parts)| parts)
+            .collect();
+        for node in nodes.iter().filter(|node| !unwritten.contains(node)) {
             if let Expr::IsNullExpr(id) = node {
                 reader.reads_in(0, ast.get(*id).value, &mut tested);
             }

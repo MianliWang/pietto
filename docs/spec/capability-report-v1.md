@@ -5,7 +5,7 @@ can emit SQL for **one query** under a particular emission contract. A project
 can pass checking while a MySQL FULL JOIN on an inequality prevents emission. The
 report keeps these answers separate.
 
-To try a supported query from a checkout, run
+To try a supported query from a [checkout](../../examples/README.md#get-the-files), run
 
 ```bash
 pietto capabilities --project examples/projects/mysql --module main.pietto \

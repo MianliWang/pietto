@@ -30,12 +30,14 @@ use pietto_semantic::semantic::decimal_types::{self, DecimalType};
 use pyvalue::json::Value;
 
 use crate::_project::project_sql_emission_ast::{
-    OrCompiled, Producer, SQLSymbol, Unit, canonical_is, hinted_problem, problem, terminal_ref,
-    unit_column,
+    OrCompiled, Producer, SQLSymbol, Scan, Unit, ValueRoot, canonical_is, hinted_problem, problem,
+    row_value_roots, terminal_ref, unit_column,
 };
 use crate::_project::project_sql_emission_contract::{Blocker, BoundSource};
 use crate::_project::project_sql_emission_enums as enums;
-use crate::_project::project_sql_emission_rows::{self as rows, Realization, StageColumn};
+use crate::_project::project_sql_emission_rows::{
+    self as rows, Realization, RowValue, StageColumn, value_nodes,
+};
 use crate::_project::project_sql_emission_scopes::PortOrCompiled;
 use crate::_project::project_sql_emission_scopes::{
     ScopeDefinition, ScopeUse, Terminal, same_terminal,
@@ -181,8 +183,11 @@ pub struct SetBody {
     pub aggregation: (),
     pub window: (),
 }
-/// A recursive step must see one snapshot of its edges, even if the
-/// source is a view which could choose different rows on another scan.
+/// The edges of each recursive walk. MySQL stores them with a key by which it finds those of each
+/// step, unless their table has one (`lookups::served_edges`). PostgreSQL reads the table again in
+/// each step, by an index of the table: a statement reads one snapshot, so each step finds the same
+/// rows. A view that gives other rows in another scan, such as one that calls `random()`, breaks the
+/// premise of every source that is read twice.
 pub(super) fn recursive_edges(units: &[Unit]) -> HashSet<Unit> {
     units
         .iter()
@@ -197,6 +202,47 @@ pub(super) fn recursive_edges(units: &[Unit]) -> HashSet<Unit> {
             Some(edge.clone())
         })
         .collect()
+}
+
+/// The steps of each walk with a limit that another step reads, where the statement tests no rows.
+/// MySQL stores them. It would merge them into one join of the table with itself, which it can begin at
+/// edges that no seed reaches. But a test can keep few rows, and MySQL then begins that join at them.
+pub(super) fn walk_steps(units: &[Unit]) -> HashSet<Unit> {
+    // What a step joins with the edges: the seeds or the step before.
+    fn before(unit: &Unit) -> Option<&Unit> {
+        let Unit::Row(body) = unit else { return None };
+        let Scan::Join(join) = &body.scan else {
+            return None;
+        };
+        let own = match &body.definition.original {
+            OrCompiled::Project(own) => own.entry.owner().is_walk_layer(),
+            OrCompiled::Compiled(own) => own.entry.owner.is_walk_layer(),
+        };
+        match &join.body.inputs.0.producer {
+            Producer::Unit(before) if own => Some(before),
+            _ => None,
+        }
+    }
+    // Whether a relation tests its own rows, those of a JOIN by a constant, or those of an `any(...)`.
+    fn tests(unit: &Unit) -> bool {
+        let values = row_value_roots(std::slice::from_ref(unit)).into_iter();
+        let mut nodes = values.flat_map(|root| match root {
+            ValueRoot::Value(value) => value_nodes(&value),
+            _ => Vec::new(),
+        });
+        matches!(unit, Unit::Row(body) if body.predicate.is_some())
+            || nodes.any(|node| match node {
+                RowValue::SQLStageReference(_) | RowValue::SQLOperation(_) => false,
+                RowValue::SQLBlockRead(_) => true,
+                _ => matches!(unit, Unit::Join(_)),
+            })
+    }
+    let steps = (units.iter().filter_map(before)).filter(|unit| before(unit).is_some());
+    let mut steps: HashSet<Unit> = steps.cloned().collect();
+    if !steps.is_empty() && units.iter().any(tests) {
+        steps.clear();
+    }
+    steps
 }
 
 pyvalue::identity_eq!(SetBody);
@@ -643,7 +689,7 @@ pub fn resolved_column_realization(
             // The operands' one collation, or the one that the SQL of each writes.
             let compares =
                 kind != SetOperationKind::Union || quantifier == SetOperationQuantifier::Distinct;
-            if compares
+            if compares && inputs.iter().any(|item| rows::own_collation(item))
                 || (inputs.iter())
                     .any(|item| rows::text_collation(item) != rows::text_collation(first))
             {
@@ -652,6 +698,12 @@ pub fn resolved_column_realization(
                         domain.insert((*key).to_owned(), value.clone());
                     }
                 }
+            }
+            // Its SQL names this one, which gives way to that of the edge key. Every collation that a
+            // contract can declare compares equal texts by their bytes.
+            if kind == SetOperationKind::RecursiveUnion && rows::declared_text("postgres", &domain)
+            {
+                domain.insert("collation".to_owned(), rows::str_value("default"));
             }
             // MySQL compares such texts in INTERSECT and EXCEPT after 0.2.8.
             if rows::recovers("mysql")

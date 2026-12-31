@@ -401,12 +401,6 @@ fn r2_source_input(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Option<In
 /// through the Arrow C data interface.
 struct PyTable(Py<PyAny>);
 
-impl PyTable {
-    fn column<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyAny>> {
-        self.0.bind(py).call_method1("column", (index,))
-    }
-}
-
 /// What an interpreter call on the caller's table raised, where the trait has no error: the
 /// tables are exact `pyarrow.Table`s of the pinned PyArrow (check 12 ran), so these reads do not
 /// fail on a table execute() admits.
@@ -454,26 +448,27 @@ impl CallerTable for PyTable {
         })
     }
 
-    fn nbytes(&self, index: usize) -> i64 {
+    fn column(&self, index: usize) -> Option<(Vec<arrow_array::ArrayRef>, i64)> {
         Python::attach(|py| {
-            expect(
-                self.column(py, index)
-                    .and_then(|column| column.getattr("nbytes")?.extract()),
-                "nbytes",
-            )
-        })
-    }
-
-    fn chunks(&self, index: usize) -> Vec<arrow_array::ArrayRef> {
-        Python::attach(|py| {
-            let chunks = expect(
-                self.column(py, index)
-                    .and_then(|column| column.getattr("chunks")),
-                "chunks",
-            );
-            expect(chunks.try_iter(), "chunks")
-                .map(|chunk| expect(arrow_ffi::import_array(&expect(chunk, "chunk")), "chunk"))
-                .collect()
+            let column = self.0.bind(py).call_method1("column", (index,));
+            let chunks = expect(column.and_then(|column| column.getattr("chunks")), "chunks");
+            let (mut imported, mut bytes) = (Vec::new(), 0);
+            for chunk in expect(chunks.try_iter(), "chunks") {
+                let chunk = expect(chunk, "chunk");
+                // PyArrow's validate() admits a chunk without rows whose buffers are missing or
+                // end before its offset, and both the import and `nbytes` would read them. A
+                // damaged chunk can state -1 rows, which `len()` takes for an error.
+                let rows = chunk.call_method0("__len__");
+                if expect(rows.and_then(|rows| rows.extract::<i64>()), "chunk") == 0 {
+                    continue;
+                }
+                imported.push(arrow_ffi::import_array(&chunk).ok()?);
+                let nbytes = chunk.getattr("nbytes").and_then(|n| n.extract::<i64>());
+                bytes += expect(nbytes, "nbytes");
+            }
+            // `pa.table()` of the first rows of a struct array gives a column all rows of the array.
+            let rows: usize = imported.iter().map(|chunk| chunk.len()).sum();
+            (i64::try_from(rows) == Ok(self.num_rows())).then_some((imported, bytes))
         })
     }
 }
@@ -562,7 +557,9 @@ pub(crate) fn adbc_driver_library() -> Result<std::path::PathBuf, PlanRaised> {
         })
     })?;
     let (distribution, version, _) = DRIVERS[0];
-    // Checked before every load; the loader opens the file again by path afterwards.
+    // Checked before every load; the loader opens the file again by path afterwards, or gives
+    // the library that the process has loaded from that path: `adbc_drivers()` refused one whose
+    // file is gone.
     if pietto_execution::execution::_identity::recorded_library(&library, distribution, version) {
         Ok(library)
     } else {
@@ -1178,26 +1175,11 @@ impl ResultBatch {
         self.0.closed()
     }
 
-    /// A stored batch's binding schema. A DuckDB batch asks its PyArrow RecordBatch, as
-    /// `DuckDBBatch.__arrow_c_schema__` does (PyArrow 26's has no such method: AttributeError).
-    fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    /// The schema that `__arrow_c_array__` exports without a request.
+    fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         self.export(py, |managed| {
-            let schema = match managed {
-                core::Managed::DuckDB(_) => None,
-                core::Managed::Stored(..) => Some(managed.__arrow_c_schema__()?),
-            };
-            let exported = || match schema {
-                None => py
-                    .import("pyarrow")?
-                    .getattr("RecordBatch")?
-                    .call_method1(
-                        "_import_from_c_capsule",
-                        arrow_ffi::array_capsules(py, managed)?,
-                    )?
-                    .call_method0("__arrow_c_schema__"),
-                Some(schema) => Ok(arrow_ffi::schema_capsule(py, &schema)?.into_any()),
-            };
-            exported().map_err(|error| Box::new(raised(py, &error)))
+            let schema = managed.__arrow_c_schema__()?;
+            arrow_ffi::schema_capsule(py, &schema).map_err(|error| Box::new(raised(py, &error)))
         })
     }
 

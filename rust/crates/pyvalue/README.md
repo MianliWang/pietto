@@ -2,7 +2,7 @@
 
 - Status: a Stage 2 layer-0 crate (moved from `workspace/parity-kit`, lane `pyvalue`). The oracle is the behaviour of Pietto `main` `191f0eed` on CPython 3.13.13 (the sandbox's `oracle/venv-191f0eed` and `oracle/ORACLE.md`). When the oracle moves to another patch release, rerun `tools/gen_unicode_tables.py` and the differential tests.
 - Scope: the Python value-layer primitives that Pietto's output bytes depend on, reproduced byte for byte in Rust and tested differentially against the oracle interpreter. **No Pietto product module is ported** (R2); `tomllib` and `argparse` are not emulated (r19 8.3). The one exception is the crate-dag inversion "pyvalue": `json::dumps_canonical` is `project_sql_emission_contract.canonical`.
-- Build constraints: std only, apart from `sha2` (`=0.11.3`, MIT OR Apache-2.0, already in the workspace `Cargo.lock`, for `hashlib`) and `getrandom` (`=0.3.4`, MIT OR Apache-2.0, already in the lock, for `os.urandom`, lane winfix); the workspace lints (`rust/Cargo.toml`): `unsafe_code = "forbid"`, `clippy::all = "deny"`, and `lib.rs` adds `#![forbid(unsafe_code)]` and `#![warn(missing_docs)]` (blueprint: `missing_docs` is on in this crate only); `panic = "unwind"`; `cargo clippy -p pyvalue --all-targets -- -D warnings` has no warnings; `cargo fmt --check -p pyvalue` is clean (this directory's `rustfmt.toml`: width 120).
+- Build constraints: std only, apart from `sha2` (`=0.11.3`, MIT OR Apache-2.0, already in the workspace `Cargo.lock`, for `hashlib`) and `getrandom` (`=0.4.4`, MIT OR Apache-2.0, already in the lock, for `os.urandom`, lane winfix), and on Unix `rustix` (`=1.1.6`, Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT, already in the lock, for the `getrlimit` of `threading`); the workspace lints (`rust/Cargo.toml`): `unsafe_code = "forbid"`, `clippy::all = "deny"`, and `lib.rs` adds `#![forbid(unsafe_code)]` and `#![warn(missing_docs)]` (blueprint: `missing_docs` is on in this crate only); `panic = "unwind"`; `cargo clippy -p pyvalue --all-targets -- -D warnings` has no warnings; `cargo fmt --check -p pyvalue` is clean (this directory's `rustfmt.toml`: width 120).
 
 ## 1. Layout
 
@@ -23,6 +23,7 @@ Paths are relative to `rust/crates/pyvalue`.
 | `src/datetime.rs` | `date`/`datetime` (naive or with a fixed offset): `isoformat` (`auto`, `microseconds`), the C `fromisoformat` of 3.13 (week dates, any single-character separator, `Z` and `±HH[:MM[:SS[.ffffff]]]`) and its error texts |
 | `src/uuid.rs` | `str(UUID)`, `UUID(text)` (the `urn:`/`uuid:`/`{}`/`-` rules, then `int(hex, 16)`); `uuid4().hex` |
 | `src/os.rs` | `os.urandom`: the operating system's CSPRNG (Linux `getrandom(2)`, Windows `ProcessPrng`) |
+| `src/threading.rs` | `threading.Thread` under `threading.stack_size(n)`: a call on a stack of a chosen size, or on the caller's own where a limit of the address space leaves no room for it |
 | `src/path.rs` | `PurePosixPath`: `str(p)`, `p.parts`, `p.is_absolute()`, the component-wise path order (unlike the code point order of `PyStr`) |
 | `src/unicode.rs` | `unicodedata.category`, `str.is*`, `lower` (with Final_Sigma)/`upper`/`casefold`, `split()`/`strip()`/`splitlines()`, the `\w`/`\d`/`\s` of `re` |
 | `src/unicode_tables.rs` | Generated: tables read code point by code point from the oracle interpreter (CPython 3.13.13, unicodedata 15.1.0) |

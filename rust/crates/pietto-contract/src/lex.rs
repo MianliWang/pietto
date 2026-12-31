@@ -163,7 +163,11 @@ impl<'a> Lexer<'a> {
             match (self.byte(0), self.byte(1)) {
                 (b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c, _) => self.at += 1,
                 // MySQL's `--` needs white space or a control character behind it.
-                (b'-', b'-') if !self.mysql || self.byte(2) <= b' ' => self.skip_line(),
+                (b'-', b'-') if !self.mysql || self.byte(2) <= b' ' => {
+                    // PostgreSQL and DuckDB end this comment at a carriage return too.
+                    let ends = |c| c == '\n' || c == '\r' && !self.mysql && !self.sqlite;
+                    self.at += self.rest().find(ends).unwrap_or(self.rest().len());
+                }
                 (b'#', _) if self.mysql => self.skip_line(),
                 (b'*', b'/') if self.versioned => {
                     self.versioned = false;
@@ -518,6 +522,19 @@ mod tests {
                 "2: CREATE TABLE <a b> ( 'c' TEXT , <d> INT )",
             ]
         );
+    }
+
+    #[test]
+    fn a_line_comment_ends_where_the_client_ends_it() {
+        let text = "CREATE TABLE t (a INT, -- one\r b INT, -- two\r\n c INT)";
+        for dialect in ["postgres", "duckdb"] {
+            let found = all(text, dialect).unwrap();
+            assert_eq!(found, ["1: CREATE TABLE t ( a INT , b INT , c INT )"]);
+        }
+        for dialect in ["mysql", "sqlite"] {
+            let found = all(text, dialect).unwrap();
+            assert_eq!(found, ["1: CREATE TABLE t ( a INT , c INT )"]);
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::py::span;
 use crate::semantic::analyzer::_decimal_precision_scale_fact;
 use crate::semantic::constant_numbers::LITERAL_DIGITS;
 use crate::semantic::constants::_number;
-use crate::semantic::expressions::{as_written, stands_there, with_suggestion};
+use crate::semantic::expressions::{stands_there, with_suggestion};
 
 /// py: `semantic/constructor_calls.py:27` — `max(a, b)` and `min(a, b)` and their comparison operators.
 pub const _EXTREMA: &[(&str, &str)] = &[("max", "<"), ("min", ">")];
@@ -406,13 +406,10 @@ pub fn written_extremum(
     let node = ast.get(expression);
     let mut chosen = expression;
     let mut parts: Vec<Expr> = vec![];
-    if let Expr::IsNullExpr(test) = node.condition {
+    if let Expr::IsNullExpr(_) = node.condition {
         let Expr::ConditionalExpr(inner) = node.when_true else {
             return None;
         };
-        if _within(span(ast, ast.get(test).value.raw()), &ast.get(test).span) {
-            return None;
-        }
         chosen = inner;
         parts = vec![node.condition, node.when_true];
     }
@@ -421,13 +418,19 @@ pub fn written_extremum(
         return None;
     };
     let compared = ast.get(comparison);
-    // The value of a `let` stands there for its name.
-    let left = span(ast, as_written(ast, compared.left).raw());
+    parts.push(chosen_node.condition);
+    // These nodes stand at the called name, with which the call begins; the text of a conditional
+    // begins with a value. An argument can stand elsewhere, as the value that a pass puts in the
+    // place of the name of a `let`, or of an output that the condition of a check reads.
+    let called = &compared.span;
     if !_EXTREMA
         .iter()
         .any(|(_, operator)| *operator == compared.operator)
-        || _within(left, &compared.span)
-        || !_within(left, &node.span)
+        || (&called.path, called.line, called.column)
+            != (&node.span.path, node.span.line, node.span.column)
+        || _within(&node.span, called)
+        || !(parts.iter().map(|part| span(ast, part.raw())))
+            .all(|part| _within(part, called) && _within(called, part))
     {
         return None;
     }
@@ -436,7 +439,6 @@ pub fn written_extremum(
     } else {
         "min"
     };
-    parts.push(chosen_node.condition);
     Some((name.to_owned(), compared.left, chosen_node.when_true, parts))
 }
 

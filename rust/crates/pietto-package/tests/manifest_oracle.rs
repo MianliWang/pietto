@@ -47,6 +47,11 @@ const ACTIVATIONS: [[&str; 5]; 4] = [
 ];
 const AT_PATH: &str = "lib/pietto-package.toml";
 const TOO_DEEP: &str = "Package manifest TOML is nested too deeply.";
+/// The dump has these at the manifest. Since then they lie at pietto.toml, which holds the value.
+const AT_CONFIG: [&str; 2] = [
+    "Project package activation version must be strict SemVer 2.0.0.",
+    "Project package activation sha256 must be exactly 64 lowercase hexadecimal characters.",
+];
 
 fn get<'a>(line: &'a Json, key: &str) -> &'a Json {
     let Json::Object(pairs) = line else {
@@ -252,6 +257,28 @@ fn roots(data: &[u8], frames: u32) -> Json {
         }))
 }
 
+/// The dump's `roots` with each error of `AT_CONFIG` at its present place.
+fn present(roots: &Json) -> Json {
+    arr(items(roots).iter().map(|root| {
+        let error = |error: &Json| {
+            let [kind, message, path] = items(error) else {
+                panic!("error")
+            };
+            let path = if AT_CONFIG.contains(&s(message).as_str()) {
+                text(Some("pietto.toml"))
+            } else {
+                path.clone()
+            };
+            arr([kind.clone(), message.clone(), path])
+        };
+        obj(vec![
+            ("errors", arr(items(get(root, "errors")).iter().map(error))),
+            ("package", get(root, "package").clone()),
+            ("typed", get(root, "typed").clone()),
+        ])
+    }))
+}
+
 #[test]
 fn manifest_matches_the_oracle() {
     // An unoptimized build needs about 4 MiB for the deepest parse the frames allow.
@@ -373,7 +400,7 @@ fn run() {
         ]);
         let want = obj(vec![
             ("at_path", get(&line, "at_path").clone()),
-            ("roots", get(&line, "roots").clone()),
+            ("roots", present(get(&line, "roots"))),
         ]);
         cells += 1;
         let mut wrong = got != want;

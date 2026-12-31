@@ -8,6 +8,14 @@ license-files = [
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "LICENSES/PostgreSQL-18.6.txt",
+    "LICENSES/ANTLR-4.13.2.txt",
+    "LICENSES/Arrow-26.0.1-NOTICE.txt",
+    "LICENSES/Arrow-ADBC-1.13.0-NOTICE.txt",
+    "LICENSES/CPython-3.13.13.txt",
+    "LICENSES/CPython-3.13.13-pysqlite-notice.txt",
+    "LICENSES/MySQL-Connector-Python-26.10.0.txt",
+    "LICENSES/psycopg-3.3.9.txt",
+    "LICENSES/tomli-2.3.0.txt",
     "LICENSES/SOURCES.md",
     # The native wheels' third-party texts (THIRD_PARTY_NOTICES.md, "Native wheels").
     "LICENSES/Apache-2.0.txt",
@@ -128,7 +136,7 @@ Releases = "https://github.com/MianliWang/pietto/releases"
 
 [build-system]
 # The native wheel is the default artifact; maturin comes from ci/maturin-requirements.txt, by hash.
-requires = ["maturin==1.17.0"]
+requires = ["maturin==1.17.1"]
 build-backend = "maturin"
 
 [tool.uv]
@@ -146,7 +154,7 @@ engine-oracle = [
     "duckdb==2.0.1",
 ]
 target-conformance = [
-    "psycopg[binary]==3.3.10",
+    "psycopg[binary]==3.3.11",
     "mysql-connector-python==26.10.0",
 ]
 dev = [

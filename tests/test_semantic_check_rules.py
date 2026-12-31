@@ -70,6 +70,10 @@ INVALID = {
         "\ncheck c:\n    from orders\n    ensure o_orderkey + 1\n",
         [("PIE-S2808", 20, 12)],
     ),
+    "output_not_bool": (
+        "\ncheck c:\n    from orders\n    select key = o_orderkey + 1\n    ensure key\n",
+        [("PIE-S2808", 21, 12)],
+    ),
     "grouped_not_bool": (
         "\ncheck c:\n    from orders\n    group by o_orderkey\n    ensure count()\n",
         [("PIE-S2808", 21, 12)],
@@ -77,6 +81,22 @@ INVALID = {
     "unknown_name": (
         "\ncheck c:\n    from orders\n    ensure o_missing > 0\n",
         [("PIE-S2102", 20, 12)],
+    ),
+    "unknown_key": (
+        "\ncheck c:\n    from orders\n    group by zone\n"
+        "    ensure zone > 1 and count() > 1\n",
+        [("PIE-S2102", 20, 14)],
+    ),
+    "unknown_keys": (
+        "\ncheck c:\n    from orders\n    group by zone, o_orderkey, area\n"
+        "    select zone, copies = count()\n    ensure zone > 1 and area > 1\n",
+        [("PIE-S2102", 20, 14), ("PIE-S2102", 20, 32)],
+    ),
+    # The body's `where` adds a query to the analysis, which hides no error.
+    "literal": (
+        "\ncheck c:\n    from orders\n    where o_orderkey < 9223372036854775808\n"
+        "    ensure o_orderkey > 0\n",
+        [("PIE-S2364", 20, 24)],
     ),
     "misspelled_output": (
         "\ncheck c:\n    from orders\n    select key = o_orderky\n    ensure key > 0\n",
@@ -91,6 +111,11 @@ INVALID = {
         "\ncheck c:\n    from lineitem\n    select l_discount = l_discount * 100.0\n"
         "    ensure l_discount < 1.0\n",
         [("PIE-S2102", 21, 12)],
+    ),
+    "larger_of_two_types": (
+        "\ncheck c:\n    from lineitem\n    select n = l_orderkey, flag = l_returnflag\n"
+        "    ensure max(n, flag) is not None\n",
+        [("PIE-S2104", 21, 12)],
     ),
     "duplicate": (
         "\ncheck c:\n    from orders\n    ensure o_orderkey > 0\n"
@@ -206,11 +231,15 @@ def test_a_check_is_refused_where_it_stands_in_a_file(
     "case",
     [
         "not_bool",
+        "output_not_bool",
         "grouped_not_bool",
         "duplicate",
         "group_scope",
         "ambiguous_output",
+        "larger_of_two_types",
         "read_by_a_query",
+        "unknown_key",
+        "unknown_keys",
     ],
 )
 def test_a_check_is_refused_where_it_stands_in_a_project(
@@ -268,12 +297,177 @@ check guarded:
     assert _file(tmp_path, MODEL + text, capsys)["diagnostics"] == []
 
 
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The relation of the test has the field that the output reads, or one of the output's name.
+        "select b = o_orderkey\n    ensure any(o.o_orderkey == b for o in orders)",
+        "select b = o_total > 1.0\n    ensure any(o.o_total > 1.0 and b for o in orders)",
+        "select o_total\n    ensure any(o.o_total == o_total for o in orders)",
+        "group by o_orderkey\n    select o_total = count()\n"
+        "    ensure any(o.o_orderkey == o_total for o in orders)",
+        "inner join lineitem on LineOrder(lineitem, orders)\n"
+        "    select b = LineOrder(lineitem, orders)\n"
+        "    ensure any(b and l.l_orderkey == 1 for l in lineitem)",
+        # What a `let` cannot hold.
+        "select b = now()\n    ensure any(orders.o_orderkey == 1 and b is not None for orders in orders)",
+        # The row has the relation's name, or the output's.
+        "select b = any(LineOrder(l, orders) for l in lineitem)\n"
+        "    ensure any(b and lineitem.l_orderkey == 1 for lineitem in lineitem)",
+        "select b = o_orderkey + 1\n    ensure b > 1 and any(b.o_orderkey == 1 for b in orders)",
+        "group by o_orderkey\n    ensure o_orderkey > 1 and "
+        "any(o_orderkey.o_total is None for o_orderkey in orders)",
+        # The name of an input is no value, so this is the field of the row.
+        "let l_discount = orders\n"
+        "    inner join l_discount on l_discount.o_orderkey == orders.o_orderkey\n"
+        "    group by orders.o_orderkey\n    ensure any(l_discount > 0.5 for l in lineitem)",
+    ],
+)
+def test_a_condition_reads_an_output_beside_any_row(
+    project: bool, body: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = f"\ncheck c:\n    from orders\n    {body}\n"
+    assert _found_in(project, tmp_path, text, capsys) == []
+
+
+KEY_ROWS = "\nquery keys:\n    from lineitem\n    select l_orderkey\n"
+
+
+def test_a_condition_reads_the_relation_behind_an_output_beside_a_row(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A `let` holds no `in` over a relation, so only its operand is read through one."""
+    text = (
+        KEY_ROWS + "\ncheck c:\n    from orders\n"
+        "    select b = o_orderkey in keys\n"
+        "    ensure any(b and orders.o_total is None for orders in orders)\n"
+    )
+    assert _found_in(True, tmp_path, text, capsys) == []
+
+
 def test_a_collect_output_in_a_project_check_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     text = "\ncheck c:\n    from orders\n    select lines = collect lineitem\n    ensure o_orderkey > 0\n"
     document = _project(tmp_path, text, capsys)
     assert ("PIE-S2808", 5, 12) in _found(document)
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    "window", ["", ", rn = row_number() window(order by o_orderkey)"]
+)
+def test_a_condition_that_reads_a_collect_output_has_no_further_error(
+    project: bool, window: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = (
+        f"\ncheck c:\n    from orders\n    select lines = collect lineitem{window}\n"
+        f"    ensure lines is None{' and rn == 1' if window else ''}\n"
+    )
+    found = _found_in(project, tmp_path, text + NOT_BOOL, capsys)
+    assert found == [("PIE-S2808", 20, 12), ("PIE-S2808", 25, 12)]
+
+
+TWO_KEYS = """
+check c:
+    from orders
+    let o = orders
+    inner join o on o.o_orderkey == orders.o_orderkey
+    group by {}
+"""
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_a_key_of_several_grouping_sets_is_one_key(
+    project: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """However many sets list it, with or without the name of the input before it."""
+
+    def found(text: str) -> list[tuple[str, int, int]]:
+        return _found_in(project, tmp_path, text, capsys)
+
+    ensure = (
+        "ensure grouping(l_discount) or l_discount > 0.0 and lineitem.l_discount < 9.0"
+    )
+    sets = "grouping sets((l_returnflag), (l_discount), (l_returnflag, lineitem.l_discount))"
+    text = f"\ncheck c:\n    from lineitem\n    group by {sets}\n"
+    assert found(f"{text}    {ensure}\n") == []
+    assert found(f"{text}    select lines = count()\n    {ensure}\n") == []
+    joined = TWO_KEYS.format("grouping sets((o.o_total), (o.o_orderkey, o.o_total))")
+    assert found(f"{joined}    ensure o_total > 0.0\n") == []
+    lines = "    from lineitem\n    inner join orders on LineOrder(lineitem, orders)\n"
+    for first, second in (("orders.o_total", "o_total"), ("o_total", "orders.o_total")):
+        text = f"\ncheck c:\n{lines}    group by grouping sets(({first}), (l_discount, {second}))\n"
+        text += "    select orders.o_total, lines = count()\n    ensure o_total > 0.0\n"
+        assert found(text) == []
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    "keys", ["orders.o_total, o.o_total", "o.o_total, orders.o_total"]
+)
+def test_the_last_name_of_two_group_keys_is_ambiguous(
+    project: bool, keys: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Whatever the order of the keys. An output of that name can say which one is meant."""
+
+    def found(rest: str) -> list[tuple[str, int, int]]:
+        return _found_in(project, tmp_path, TWO_KEYS.format(keys) + rest, capsys)
+
+    assert found("    ensure o_total > 0.0\n") == [("PIE-S2335", 23, 12)]
+    assert found("    ensure max(o_total, 1.0) > 0.0\n") == [("PIE-S2335", 23, 16)]
+    assert found("    ensure o.o_total > 0.0 and orders.o_total > 0.0\n") == []
+    select = "    select {}, copies = count()\n    ensure o_total > 0.0\n"
+    assert found(select.format("o.o_total")) == []
+    assert found(select.format("o_total = o.o_total + 1.0")) == [("PIE-S2102", 24, 12)]
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    ("body", "of_an_input", "of_the_row"),
+    [
+        (
+            "let o = orders\n    inner join o on o.o_orderkey == orders.o_orderkey\n"
+            "    group by orders.o_total, o.o_total",
+            "write orders.o_total or o.o_total",
+            "write orders.o_total or o.o_total, and give the row orders another name",
+        ),
+        (
+            "group by o_total\n    select o_total = count()",
+            "write orders.o_total, or give the output another name",
+            "SELECT output; give the output another name",
+        ),
+        (
+            "select o_total = o_orderkey + 1",
+            "write orders.o_total, or give the output another name",
+            "SELECT output; give the output another name",
+        ),
+    ],
+)
+def test_the_way_out_of_an_ambiguous_name_reads_no_row(
+    project: bool,
+    body: str,
+    of_an_input: str,
+    of_the_row: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """In the test of a row `orders` the name `orders.o_total` is a field of the row."""
+    for row, way in (("l", of_an_input), ("orders", of_the_row)):
+        text = f"""
+check c:
+    from orders
+    {body}
+    ensure any(o_total > 1 for {row} in lineitem)
+"""
+        if project:
+            document = _project(tmp_path, text, capsys)
+        else:
+            document = _file(tmp_path, MODEL + text, capsys)
+        (found,) = document["diagnostics"]
+        assert found["location"]["column"] == 16
+        assert found["message"].endswith(way)
 
 
 def test_a_condition_reads_window_outputs_group_tests_and_none(
@@ -316,19 +510,174 @@ check never:
     assert _project(tmp_path, text, capsys)["diagnostics"] == []
 
 
-def test_a_grouped_condition_names_what_its_groups_read(
+PAIRS = """
+check beside_a_field:
+    from lineitem
+    ensure max(l_extendedprice, l_discount) < 10.0 or l_returnflag == "R"
+
+check in_the_select:
+    from lineitem
+    select larger = max(l_extendedprice, l_discount)
+    ensure larger < 10.0 or l_returnflag == "R"
+
+check over_an_output:
+    from lineitem
+    group by l_orderkey
+    select copies = count()
+    ensure max(copies, 2) < 10
+
+check over_a_key:
+    from lineitem
+    group by l_orderkey
+    ensure min(l_orderkey, 2) > 0
+
+check over_a_window:
+    from lineitem
+    select rn = row_number() window(partition by l_orderkey order by l_discount)
+    ensure min(rn, 2) == 1
+
+check over_a_number:
+    from lineitem
+    let least = 2
+    group by l_orderkey
+    ensure max(count(), least) < 10 and min(l_orderkey, least) > 0
+
+check over_a_key_by_another_name:
+    from lineitem
+    inner join orders on orders.o_orderkey == lineitem.l_orderkey
+    group by o_orderkey
+    ensure max(count(), orders.o_orderkey) > 3
+
+check over_a_key_of_a_join_and_a_number:
+    from lineitem
+    inner join orders on orders.o_orderkey == lineitem.l_orderkey
+    let least = 2
+    group by orders.o_orderkey
+    ensure max(o_orderkey, least) > 3
+"""
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_the_larger_of_two_values_makes_no_group(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], project: bool
+) -> None:
+    """`max(a, b)` and `min(a, b)` are the larger and the smaller of two values; with one argument
+    they are aggregates. Over groups they read what an output reads, or the outputs themselves."""
+    assert _found_in(project, tmp_path, PAIRS, capsys) == []
+    both = PAIRS.replace(
+        "group by l_orderkey\n    ensure max(count(), least)",
+        "group by l_orderkey\n    select n = count()\n    ensure max(n, least)",
+    )
+    assert _found_in(project, tmp_path, both, capsys) == [("PIE-S2808", 48, 19)]
+    alone = PAIRS.replace("max(l_extendedprice, l_discount)", "max(l_discount)")
+    assert _found_in(project, tmp_path, alone, capsys) == [
+        ("PIE-S2808", 20, 38),
+        ("PIE-S2808", 25, 29),
+    ]
+
+
+def test_the_larger_of_a_measure_and_a_value_is_one_of_each_group(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    text = "\ncheck c:\n    from lineitem\n    group by l_orderkey\n    ensure l_discount > 0.0\n"
+    """Only an output reads a measure, and such a pair stands for one; a measure alone does not."""
+    model = "\nmodel orders:\n    order_count = count()\n    total = sum(o_total)\n"
+    text = f"""{model}
+check whole:
+    from orders
+    ensure max(order_count, 2) < 10
+
+check by_key:
+    from orders
+    group by o_orderkey
+    ensure min(max(order_count, 2), sum(o_orderkey)) < 10 or o_orderkey == 1
+
+check selected:
+    from orders
+    group by o_orderkey
+    select n = max(order_count, 2), order_count
+    ensure n < 10 and max(order_count, n) < 10
+"""
+    assert _file(tmp_path, MODEL + text, capsys)["diagnostics"] == []
+    alone = text.replace(
+        "max(order_count, 2) < 10\n\ncheck by", "order_count < 10\n\ncheck by"
+    )
+    assert [
+        d["code"] for d in _file(tmp_path, MODEL + alone, capsys)["diagnostics"]
+    ] == ["PIE-S2808"]
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        "orders.o_total, o.o_total",
+        "grouping sets((orders.o_total), (orders.o_total, o.o_total))",
+    ],
+)
+def test_an_ambiguous_group_key_names_each_key(
+    keys: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = TWO_KEYS.format(keys) + "    ensure o_total > 0.0\n"
+    (diagnostic,) = _file(tmp_path, MODEL + text, capsys)["diagnostics"]
+    assert (
+        diagnostic["message"]
+        == "Ambiguous field: o_total; write orders.o_total or o.o_total"
+    )
+
+
+@pytest.mark.parametrize(
+    ("keys", "listed"),
+    [
+        ("l_orderkey", "l_orderkey"),
+        (
+            "grouping sets((l_orderkey), (l_returnflag, lineitem.l_orderkey))",
+            "lineitem.l_orderkey, l_returnflag",
+        ),
+    ],
+)
+def test_a_grouped_condition_names_what_its_groups_read(
+    keys: str, listed: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = f"\ncheck c:\n    from lineitem\n    group by {keys}\n    ensure l_discount > 0.0\n"
     document = _file(tmp_path, MODEL + text, capsys)
     assert [(d["code"], d["message"]) for d in document["diagnostics"]] == [
         (
             "PIE-S2808",
             "The ensure condition of check c reads l_discount outside its groups: with group by"
-            " or an aggregate it reads only the group keys (l_orderkey), the select's outputs"
+            f" or an aggregate it reads only the group keys ({listed}), the select's outputs"
             " (none) and aggregates",
         )
     ]
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_beside_subtotals_over_a_path_a_condition_names_the_let_that_is_no_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], project: bool
+) -> None:
+    text = """
+model lineitem:
+    parent = orders on parent.o_orderkey == lineitem.l_orderkey
+
+check c:
+    from lineitem
+    let u = coalesce(l_orderkey, 0)
+    group by {}
+    ensure max(u, 1) > 1
+"""
+    for keys in ("parent.o_total", "rollup(parent.o_total)", "rollup(l_orderkey)"):
+        document = (_project if project else _file)(
+            tmp_path,
+            text.format(keys) if project else MODEL + text.format(keys),
+            capsys,
+        )
+        assert [
+            (d["code"], d["message"], d["suggestion"]) for d in document["diagnostics"]
+        ] == [
+            (
+                "PIE-S2318",
+                "Grouped projection is not a GROUP BY key: u; add u to `group by`",
+                "add u to `group by`",
+            )
+        ], keys
 
 
 def test_a_table_function_check_reports_an_unknown_field_where_it_stands(
@@ -829,6 +1178,55 @@ def test_a_check_reads_an_output_beside_an_asof_join(
     assert _found_in(project, tmp_path, AS_OF + tail, capsys) == expected
 
 
+PRICES = AS_OF[: AS_OF.index("check c:")] + "check c:\n    from prices\n"
+BEFORE = "    select item, before = lag(cents) window(order by at)\n"
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # Prices of two items have one time: the rows of the check do not tell which is before.
+        (BEFORE + "    ensure item == 1\n", [("PIE-S2389", 28, 27)]),
+        (
+            "    where cents > 0\n" + BEFORE + "    ensure item == 1\n",
+            [("PIE-S2389", 29, 27)],
+        ),
+        ("    where item == 1\n" + BEFORE + "    ensure cents > 0\n", []),
+        # The condition and the `where` are refused where they stand.
+        (
+            "    where item == 1\n" + BEFORE + "    ensure cents + 1\n",
+            [("PIE-S2808", 30, 12)],
+        ),
+        (
+            "    where item + 1\n"
+            + BEFORE.replace("order by at", "order by item, at")
+            + "    ensure cent > 0\n",
+            [("PIE-S2202", 28, 11), ("PIE-S2102", 30, 12)],
+        ),
+        (
+            "    where cents\n"
+            + BEFORE.replace("order by at", "order by item, at")
+            + "    ensure cents > 0\n",
+            [("PIE-S2202", 28, 11)],
+        ),
+        (
+            BEFORE.replace("order by at", "order by item, at") + "    ensure cents\n",
+            [("PIE-S2808", 29, 12)],
+        ),
+    ],
+)
+def test_a_window_has_the_rows_that_violate_the_condition_too(
+    project: bool,
+    body: str,
+    expected: list[tuple[str, int, int]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A condition that does not read the window says nothing of the rows of the window."""
+    assert _found_in(project, tmp_path, PRICES + body, capsys) == expected
+
+
 @pytest.mark.parametrize("project", [False, True])
 def test_a_condition_after_a_window_refuses_what_a_qualify_refuses(
     project: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -919,6 +1317,12 @@ query line_lists:
     ]
     plain = f"\ncheck c:\n    from line_lists\n    ensure {test}\n"
     assert _project(tmp_path, lists + plain, capsys)["diagnostics"] == []
+    # Beside a window that the condition does not read, no query of the violating rows has it.
+    beside = windowed.replace(f"rn == 1 and {test}", test)
+    assert [
+        (d["code"], d["location"]["line"], d["location"]["column"])
+        for d in _project(tmp_path, lists + beside, capsys)["diagnostics"]
+    ] == [("PIE-S2805", 16, 44)]
 
 
 def test_a_schema_one_any_after_a_window_keeps_its_refusal(

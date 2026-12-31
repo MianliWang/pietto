@@ -77,9 +77,17 @@ pub fn migrate_source(source: &str, path: Path<'_>) -> MigrationResult {
                     (read, tree)
                 }
                 _ => {
+                    // Each reading refuses words of the other: the one that gets further before
+                    // each of its errors reads the source as it was written.
+                    let places = |reading: &ParseResult| -> Vec<(i64, i64)> {
+                        let places = reading.diagnostics.iter().map(|found| &found.location);
+                        let places = places.map(|at| (at.line, at.column));
+                        places.chain([(i64::MAX, 0)]).collect()
+                    };
+                    let old = places(&legacy) > places(&read);
                     return MigrationResult {
                         source: None,
-                        diagnostics: legacy.diagnostics,
+                        diagnostics: if old { legacy } else { read }.diagnostics,
                     };
                 }
             }

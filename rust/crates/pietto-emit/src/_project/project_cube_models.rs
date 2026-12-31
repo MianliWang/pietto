@@ -53,7 +53,8 @@ pub(super) struct CubeModel {
 impl CubeModel {
     pub(super) fn display(&self, sql: String, storage: Option<&str>) -> String {
         if storage == Some("pg_float8") && (self.omitted.is_some() || !self.keys.is_empty()) {
-            format!("({sql}){}", pietto_sql::sql::render::ONE_ZERO)
+            // Cube can put it into a user's expression as it stands.
+            format!("(({sql}){})", pietto_sql::sql::render::ONE_ZERO)
         } else {
             sql
         }
@@ -860,7 +861,8 @@ impl Exporter<'_> {
                 ));
             }
         };
-        // On a many-side grouping Cube can turn COUNT(x) into COUNT(DISTINCT x).
+        // On a many-side grouping Cube can turn COUNT(x) into COUNT(DISTINCT x), and without
+        // an x it does so in the SELECT list and not in the HAVING.
         // Count the whole key of each qualifying row. A composite key needs a
         // row value: concatenating (1, 12) and (11, 2) gives the same text.
         if member.kind == "count"
@@ -873,7 +875,7 @@ impl Exporter<'_> {
                 format!("ROW({})", fields.join(", "))
             };
             member.sql = if argument.is_empty() {
-                (keys.len() > 1).then_some(row)
+                Some(row)
             } else {
                 let value = member.sql.ok_or(NOT_READ)?;
                 Some(format!("CASE WHEN ({value}) IS NOT NULL THEN {row} END"))

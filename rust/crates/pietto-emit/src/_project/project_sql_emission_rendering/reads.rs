@@ -78,12 +78,13 @@ impl<'a> _Writer<'a> {
             }
             (None, Producer::Unit(unit)) => {
                 let producer = unit_subject(unit)?;
-                if distinct {
-                    self.syntax("(SELECT DISTINCT * FROM ", "member_set_open", &producer)?;
+                let set = distinct.then(|| member_set(self.ast, unit));
+                if let Some([open, _]) = set {
+                    self.syntax(open, "member_set_open", &producer)?;
                 }
                 self.unit_read(unit, &format!("{kind}_reference"), &producer)?;
-                if distinct {
-                    self.syntax(")", "member_set_close", &producer)?;
+                if let Some([_, close]) = set {
+                    self.syntax(close, "member_set_close", &producer)?;
                 }
             }
             _ => return Err(unrenderable("block producer")),

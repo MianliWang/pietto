@@ -18,7 +18,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
-use std::cell::LazyCell;
+use std::cell::{LazyCell, OnceCell};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -300,6 +300,7 @@ struct ConditionRoot<'a> {
     set: &'a Weak<ProjectJoinConditionSet>,
     uses: &'a Arc<ProjectRelationshipUseSet>,
     predicate_expressions: &'a [Arc<ProjectRelationshipPredicateExpression>],
+    names: OnceCell<semantic_joins::DeclaredNames>,
 }
 
 /// py: `_project/project_join_conditions.py:220`
@@ -660,6 +661,20 @@ pub fn _reference_diagnostic(
     _diagnostic(span, &message, PIE_S2335)
 }
 
+/// The error of a name that the JOIN `use` or an input that it reads shares with another input.
+fn repeated_name(
+    ast: &Ast,
+    r#use: &ProjectNonConcreteJoinUse,
+    names: &OnceCell<semantic_joins::DeclaredNames>,
+) -> Option<Arc<Diagnostic>> {
+    let OccDef::Definition(definition) = r#use.owner.definition else {
+        return None;
+    };
+    let owner = semantic_joins::DerivedRelation::of(definition)?;
+    let ordinal = usize::try_from(r#use.identity.join_position + 1).ok()?;
+    semantic_joins::repeated_binding(ast, owner, ordinal, names)
+}
+
 /// py: `_project/project_join_conditions.py:484`
 pub struct ProjectJoinCondition {
     pub root: Weak<ProjectJoinConditionSet>,
@@ -815,11 +830,17 @@ impl ProjectJoinCondition {
                     PIE_S2335,
                 ));
             } else {
-                let diagnostic = _diagnostic(
+                let mut diagnostic = _diagnostic(
                     &clause.span,
                     "JOIN pre-match input or relationship authority is unavailable.",
                     PIE_S2335,
                 );
+                if let Some(repeated) = repeated_name(ast, &r#use, &root.names) {
+                    diagnostic = Arc::new(Diagnostic {
+                        location: Arc::clone(&diagnostic.location),
+                        ..(*repeated).clone()
+                    });
+                }
                 unavailable_diagnostics.push(diagnostic.clone());
                 diagnostics.push(diagnostic);
             }
@@ -1048,6 +1069,7 @@ impl ProjectJoinCondition {
             set: &self.root,
             uses: &set.uses,
             predicate_expressions: &set.predicate_expressions,
+            names: OnceCell::new(),
         };
         Self::new(ast, &root, ledger, r#use, inputs)
     }
@@ -1649,6 +1671,7 @@ impl ProjectJoinConditionSet {
                     set,
                     uses: &uses,
                     predicate_expressions: &predicate_expressions,
+                    names: OnceCell::new(),
                 };
                 uses.ledgers
                     .iter()
@@ -1730,6 +1753,7 @@ pub fn rebuild_project_join_condition(
         set: &historical.root,
         uses: &set.uses,
         predicate_expressions: &set.predicate_expressions,
+        names: OnceCell::new(),
     };
     ProjectJoinCondition::new(
         ast,
@@ -1771,6 +1795,7 @@ impl ProjectJoinCondition {
             set: &self.root,
             uses: &set.uses,
             predicate_expressions: &set.predicate_expressions,
+            names: OnceCell::new(),
         };
         Self::new(ast, &root, self.ledger.clone(), r#use, self.inputs.clone())
     }

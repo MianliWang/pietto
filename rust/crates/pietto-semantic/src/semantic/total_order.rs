@@ -44,6 +44,7 @@ use pietto_ast::ast_nodes::{
     SourceDef, TypeDef, TypeExpr, WindowExpr, WindowFrameBound, WindowFrameBoundKind,
     WindowFrameUnit,
 };
+use pietto_ast::syntax_admission::EDGE_KEY;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
 use self::computed::{ComputedKeys, MergedKey};
@@ -541,24 +542,73 @@ pub fn path_keys(
     })
 }
 
-/// The inputs whose row, or its absence, each row of the input `from` decides, itself among them.
+/// The inputs whose row, or its absence, each row of the input `from` decides in the JOIN rows, itself
+/// among them.
 #[must_use]
 pub fn determined(
     inputs: &[(String, Arc<RowFacts>)],
     joins: &[RowJoin],
     from: &str,
 ) -> BTreeSet<String> {
-    let mut known = BTreeSet::from([from.to_owned()]);
-    let mut pending = vec![from.to_owned()];
-    while let Some(from) = pending.pop() {
-        for (to, _) in inputs {
-            if !known.contains(to) && path_keys(inputs, joins, &from, to).is_some() {
-                known.insert(to.clone());
-                pending.push(to.clone());
+    use AuthoredJoinKind as Kind;
+    let Some(place) = inputs.iter().position(|(name, _)| name == from) else {
+        return BTreeSet::from([from.to_owned()]);
+    };
+    let mut decided: BTreeSet<String> = inputs.iter().map(|(name, _)| name.clone()).collect();
+    // Of the rows that have one of `from`: `there` are the inputs of which each such row has one.
+    let mut there = BTreeSet::from([place]);
+    let mut joins = joins.to_vec();
+    loop {
+        for join in &mut joins {
+            let before = there.range(..join.target).next().is_some();
+            let target = there.contains(&join.target);
+            join.kind = match join.kind {
+                Kind::Left if target => Kind::Inner,
+                Kind::Right if before => Kind::Inner,
+                Kind::Full if before && target => Kind::Inner,
+                Kind::Full if target => Kind::Right,
+                Kind::Full if before => Kind::Left,
+                // `any(...)` keeps the rows that have a match.
+                Kind::Semi => Kind::Inner,
+                kind => kind,
+            };
+        }
+        let known = there.len();
+        let kept = |place: &usize| !joins.iter().any(|join| join.extends(*place));
+        there.extend((0..inputs.len()).filter(kept));
+        for join in without_none(inputs, &joins, &IndexMap::new()) {
+            if join.kind == Kind::Inner && there.contains(&join.target) {
+                there.extend(join.filled().filter_map(|name| {
+                    let (binding, _) = name.split_once('.')?;
+                    inputs.iter().position(|(name, _)| name == binding)
+                }));
             }
         }
+        if there.len() > known {
+            continue;
+        }
+        let rows = joined_rows(inputs, &joins);
+        let known = |absent: &[(String, Arc<RowFacts>)]| {
+            let given = [&inputs[place]].into_iter().chain(absent);
+            let given = given.flat_map(|(name, rows)| whole_input(name, rows).to_vec());
+            let closure = close(rows.rules.iter(), |name| rows.is_present(name), given);
+            let names = inputs.iter().map(|(name, _)| name);
+            (names.filter(|name| closure.knows(&row_of(name))).cloned()).collect::<BTreeSet<_>>()
+        };
+        // A row of the input of a RIGHT JOIN has a match, or no input before it.
+        let found = known(&[]);
+        let open = joins.iter().position(|join| {
+            let is_there = join.kind == Kind::Right && there.contains(&join.target);
+            is_there && found.contains(&inputs[join.target].0)
+        });
+        let Some(open) = open else {
+            decided.retain(|name| found.contains(name));
+            return decided;
+        };
+        let without = known(&inputs[..joins[open].target]);
+        decided.retain(|name| without.contains(name));
+        joins[open].kind = Kind::Inner;
     }
-    known
 }
 
 /// Whether the condition `on` of a JOIN of `from` and `to`, each a binding and its rows, holds a
@@ -717,6 +767,14 @@ impl RowJoin {
     /// and none is None, in each row that the JOIN matched.
     fn required(&self) -> impl Iterator<Item = &(String, String)> {
         self.equal.iter().chain(&self.computed.shifted)
+    }
+
+    /// The fields that are None in no row that the JOIN matched.
+    fn filled(&self) -> impl Iterator<Item = &String> {
+        let fixed = self.fixed.iter().filter(|(_, may_be_none)| !may_be_none);
+        (self.required().flat_map(|(left, right)| [left, right]))
+            .chain(self.computed.filled.iter().map(|(field, _)| field))
+            .chain(fixed.map(|(field, _)| field))
     }
 
     /// The same, or both are None.
@@ -1360,6 +1418,9 @@ pub enum OrderSite {
 pub struct OrderProof {
     pub site: OrderSite,
     pub keys: Result<Vec<SourceKey>, Arc<Diagnostic>>,
+    /// Whether rows tie in the order of a window and agree on every value that the result reads.
+    /// Two such windows are right where the database takes these rows in one order for both.
+    pub tied: bool,
 }
 
 /// The one value of a column in all the rows that a reader takes.
@@ -2915,6 +2976,7 @@ impl<'a> OrderedRelation<'a> {
                         Some(needed) => Ok(closure.relied(needed)),
                         None => Err(self.limit_refusal(clause, count, &rules, &closure, &fields)),
                     },
+                    tied: false,
                 });
             }
             if let Some(count) = count {
@@ -3192,7 +3254,9 @@ impl<'a> OrderedRelation<'a> {
         orders.dedup();
         let others = tied.count() > 1 && orders.len() > 1;
         for (window, closure) in &closures {
-            let needed = own(*window, closure).or_else(|| {
+            let needed = own(*window, closure);
+            let tied = needed.is_none();
+            let needed = needed.or_else(|| {
                 if others {
                     return None;
                 }
@@ -3209,6 +3273,7 @@ impl<'a> OrderedRelation<'a> {
                     Some(needed) => Ok(closure.relied(needed)),
                     None => Err(self.window_refusal(*window, &rules, closure, others)),
                 },
+                tied,
             });
         }
     }
@@ -3269,6 +3334,7 @@ impl<'a> OrderedRelation<'a> {
                             )))
                         }
                     },
+                    tied: false,
                 });
                 // One refusal says enough.
                 if refused {
@@ -4223,6 +4289,24 @@ impl<'a> FileRows<'a> {
         self.found
     }
 
+    /// The windows of a checked file that take rows that tie ([`OrderProof::tied`]).
+    #[must_use]
+    pub fn tied(ast: &Ast, model: &SemanticModel) -> Vec<Id<WindowExpr>> {
+        let definitions: Vec<Definition> = (model.relation_row_schemas.keys())
+            .map(|definition| match definition {
+                TableDefOrQueryDef::TableDef(id) => Definition::TableDef(*id),
+                TableDefOrQueryDef::QueryDef(id) => Definition::QueryDef(*id),
+            })
+            .collect();
+        let proofs = FileRows::new(ast, model.into(), &[]).proofs(&definitions);
+        (proofs.into_iter())
+            .filter_map(|(_, proof)| match proof.site {
+                OrderSite::Window(window) if proof.tied => Some(window),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// What the one JOIN of `query` joins: its input, that input's rows, and the equalities and the
     /// fields held to a constant that its condition requires; `None` where an error leaves them
     /// unknown.
@@ -4480,10 +4564,17 @@ impl once::Relations for FileRows<'_> {
 
     fn body(&mut self, relation: &Relation) -> Arc<once::Body<Relation>> {
         let Some(definition) = derived(relation) else {
+            // Each visit of a walk is a row of its own, whatever rows its steps join.
             let set = match relation {
                 Relation::SourceDef(source) => self.branches(*source),
                 _ => None,
             };
+            let set = set.filter(|(_, branches, _)| {
+                let mut branches = branches
+                    .iter()
+                    .map(|(branch, _)| <Self as repeated::Described>::node(branch));
+                !branches.all(|branch| crate::py::span(self.ast, branch).occurrence != 0)
+            });
             return Arc::new(
                 set.map_or(once::Body::Own, |(columns, branches, distinct)| {
                     once::Body::Branches {
@@ -4659,8 +4750,10 @@ pub fn branch_rows<R>(
         }
     }
     if distinct {
+        // Each row of a walk has None for the source of its edge.
+        let key = columns.iter().filter(|name| !name.starts_with(EDGE_KEY));
         own.rules
-            .push(RowRule::key(columns.to_vec(), false, Vec::new()));
+            .push(RowRule::key(key.cloned().collect(), false, Vec::new()));
     }
     if !projected.is_empty() && projected.len() <= KEY_NAMES {
         projected.retain(|key| !own.rules.contains(key));

@@ -373,6 +373,21 @@ fn each_statement_rule_refuses_with_its_kind_exit_and_text() {
 #[test]
 fn the_prefix_and_contract_rules_refuse_as_input_errors() {
     let query = "query q:\n    from rows\n    select id\n";
+    let root = project(&module(query), &[rows("m.pietto", ITEMS)]);
+    for prefix in ["env_var", "dbt", "dbt_postgres"] {
+        refused(
+            &export(&root, prefix, None, MAX_BATCH_BYTES),
+            2,
+            &[&format!("dbt_input: prefix {prefix} is reserved by dbt.")],
+        );
+    }
+    if writable() {
+        for prefix in ["source_report", "dbt_postgres_2"] {
+            let run = export(&root, prefix, None, MAX_BATCH_BYTES);
+            assert_eq!(run.exit, 0, "{}", run.stderr);
+            assert!(run.out.join(format!("models/{prefix}_q.sql")).is_file());
+        }
+    }
     let r7b = case(
         &module(query),
         &[rows("m.pietto", ("App", "items"))],
@@ -1559,6 +1574,73 @@ fn a_collation_that_a_model_relies_on_becomes_one_file() {
     assert_eq!(of("found"), paths(&["memo"]));
 }
 
+/// dbt runs the Jinja of a test's file, a string constant included.
+#[test]
+fn a_jinja_opener_in_a_collation_refuses_its_data_test() {
+    let run = |collation: &str, options: &[&str]| {
+        let text = TEXT.replace("\"C\"", &format!("\"{collation}\""));
+        let fields = [("id", "id", INT8), ("name", "name", &*text)];
+        let root = project(
+            &module("query q:\n    from rows\n    select id, name\n    order by name, id\n"),
+            &[source("m.pietto", "rows", ITEMS, &fields)],
+        );
+        export_with(&root, "shop", None, MAX_BATCH_BYTES, options)
+    };
+    for opener in ["{{ env_var('HOME') }}", "{% raw %}", "{# note"] {
+        refused(
+            &run(opener, &["--data-tests"]),
+            1,
+            &[
+                "dbt_statement: collation rows.name.collation in m.pietto has a Jinja opener in its SQL.",
+            ],
+        );
+    }
+    if !writable() {
+        return;
+    }
+    // Without its test no file holds the name, and a brace alone opens nothing.
+    assert_eq!(run("{{ x }}", &[]).exit, 0);
+    let written = texts(&run("a{b}", &["--data-tests"]));
+    let path = "tests/shop__rows.name.collation.sql";
+    let (_, file) = (written.iter().find(|(found, _)| found == path)).expect("a file");
+    assert!(file.contains("'a{b}' AS \"collation\""), "{file}");
+}
+
+/// The type of an enum is a name of the contract too, which each comparison of the field writes.
+#[test]
+fn a_jinja_opener_in_an_enum_type_refuses_its_data_test() {
+    let body = "enum Mood: sad, ok, happy\n\nshape Row:\n    id: Int\n    mood: Mood\nsource rows: Row = postgres.table(\"app.items\")\n\nquery q:\n    from rows\n    select id\n\ncheck cheerful:\n    from rows\n    ensure mood > \"sad\"\n";
+    let run = |schema: &str, name: &str, options: &[&str]| {
+        let mood = format!(
+            r#"{{"storage":{{"kind":"pg_enum","schema":"{schema}","name":"{name}"}},"nullable":false,"domain":{{"kind":"enum","labels":["sad","ok","happy"]}}}}"#
+        );
+        let fields = [("id", "id", INT8), ("mood", "mood", &*mood)];
+        let modules = [("m.pietto", body.to_owned())];
+        let root = project(&modules, &[source("m.pietto", "rows", ITEMS, &fields)]);
+        export_with(&root, "shop", None, MAX_BATCH_BYTES, options)
+    };
+    for (schema, name) in [
+        ("app", "{{ x }}"),
+        ("app", "{% raw %}"),
+        ("{# note", "mood"),
+    ] {
+        refused(
+            &run(schema, name, &["--data-tests"]),
+            1,
+            &["dbt_statement: check cheerful in m.pietto has a Jinja opener in its SQL."],
+        );
+    }
+    if !writable() {
+        return;
+    }
+    // Without its test no file holds the name, and a brace alone opens nothing.
+    assert_eq!(run("app", "{{ x }}", &[]).exit, 0);
+    let written = texts(&run("app", "mo{od}", &["--data-tests"]));
+    let path = "tests/shop__cheerful.sql";
+    let (_, file) = (written.iter().find(|(found, _)| found == path)).expect("a file");
+    assert!(file.contains("\"mo{od}\""), "{file}");
+}
+
 #[test]
 fn the_selectors_choose_the_checks_and_the_checks_their_sources() {
     let query = "\nquery names:\n    from rows\n    select name\n";
@@ -1627,6 +1709,8 @@ fn the_selectors_choose_the_checks_and_the_checks_their_sources() {
         &[
             "dbt_input: column app.far.c {{ is not an ASCII identifier.",
             "dbt_input: column app.far.c {{ contains {{, which export-dbt does not write.",
+            "dbt_statement: not_null far.code.not_null in b.pietto has a Jinja opener in its SQL.",
+            "dbt_statement: check distant in b.pietto has a Jinja opener in its SQL.",
         ],
     );
     // A rule without a statement stops the package and is named.

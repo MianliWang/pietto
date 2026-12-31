@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use pietto_diag::errors::{Severity, SourceLocation};
 use pietto_project::_project::check::{
     ProjectDiagnosticsReport, ProjectEditorDiagnostics, check_project_editor_diagnostics,
-    check_project_parse_only,
+    check_project_parse_only, selected_project_paths,
 };
 use pietto_project::_project::json_v2::{_cli_error_to_json_dict, _diagnostic_to_json_dict};
 use pietto_project::forge_counters::{PASSES, PROJECTED};
@@ -28,6 +28,17 @@ const MODELS: &str = "shape User:\n    id: UUID\n    email: Text | None\n\n\
                       export (\n    shape User,\n    source users,\n    def pos,\n)\n";
 const USES: &str = "from \"models.pietto\" import (\n    source users,\n)\n\n";
 const SYNTAX: &str = "table broken:\n    from users\n    select\n        id\n";
+
+const IMPORTS_ORDERS: &str = "from \"b.pietto\" import source orders\n\n\
+                              table c_rows:\n    from orders\n    select:\n        id\n";
+
+/// A source with the model `orders`, and what the module exports.
+fn beside_model(source: &str, exports: &str) -> String {
+    format!(
+        "shape Order:\n    id: Int\n\nsource {source}: Order = postgres.table(\"orders\")\n\n\
+         model orders:\n    n = count()\n\nexport {exports}\n"
+    )
+}
 
 fn semantic() -> String {
     format!(
@@ -372,6 +383,38 @@ fn cases() -> Vec<(&'static str, Case)> {
                 codes: vec![("a.pietto", "PIE-S2102"), ("b.pietto", "PIE-S2701")],
             },
         ),
+        // The module exports the model of a relation without the relation, or by its old name.
+        (
+            "relation beside its model",
+            Case {
+                files: with_a(vec![
+                    ("b.pietto", beside_model("orders", "model orders")),
+                    ("c.pietto", IMPORTS_ORDERS.to_owned()),
+                    ("g.pietto", bad_import("shape Nope", "g_rows")),
+                ]),
+                passes: vec![vec![], vec!["c"]],
+                left_out: vec!["c"],
+                not_checked: vec![],
+                codes: vec![
+                    ("a.pietto", "PIE-S2102"),
+                    ("c.pietto", "PIE-S2705"),
+                    ("g.pietto", "PIE-S2705"),
+                ],
+            },
+        ),
+        (
+            "renamed relation beside its model",
+            Case {
+                files: with_a(vec![
+                    ("b.pietto", beside_model("sales", "source orders, model orders")),
+                    ("c.pietto", IMPORTS_ORDERS.to_owned()),
+                ]),
+                passes: vec![vec![], vec!["b", "c"]],
+                left_out: vec!["b", "c"],
+                not_checked: vec![not_checked("c.pietto", 1, "b.pietto", &["b.pietto"])],
+                codes: vec![("a.pietto", "PIE-S2102"), ("b.pietto", "PIE-S2704")],
+            },
+        ),
         (
             "nothing left",
             Case {
@@ -622,6 +665,167 @@ fn test_partial_analysis_checks_past_each_stop_by_the_three_laws() {
         );
         assert_laws(&root, &report, &modules(&case.left_out));
     }
+}
+
+/// A name that the selection cannot use is left out like a module with an error: a pass without it
+/// checks the others, and one that imports it says why it is not checked.
+#[test]
+fn a_name_that_the_selection_refuses_is_left_out() {
+    type Make = fn(&Path);
+    let second: Make = |root| {
+        std::fs::hard_link(root.join("models.pietto"), root.join("x.pietto")).expect("a link");
+    };
+    let directory: Make = |root| std::fs::create_dir(root.join("x.pietto")).expect("a directory");
+    let importer = || ("y.pietto", imports(&["x.pietto"]) + &plain("y_rows"));
+    let broken = || ("c.pietto", SYNTAX.to_owned());
+    // A def that calls one of `x.pietto`, and a reader of that def.
+    let caller = "from \"x.pietto\" import (\n    def half,\n)\n\n\
+                  def quarter(n: Int) -> Int: return half(half(n))\n\nexport (\n    def quarter,\n)\n";
+    let reader = format!(
+        "from \"y.pietto\" import (\n    def quarter,\n)\n{USES}table z_rows:\n    from users\n    \
+         where quarter(4) > 0\n    select:\n        id\n"
+    );
+    // Errors that a check finds together, in a module that imports nothing of `x.pietto`.
+    let wrong = bad_import("def pos,\n    table nothing", "w_rows")
+        .replace("from users\n", "from users\n    where pos(1, 2)\n");
+    let blocked = |path, target| not_checked(path, 1, target, &["x.pietto"]);
+    let cases = [
+        (vec![], vec![vec![], vec!["x"]], vec![]),
+        (
+            vec![importer()],
+            vec![vec![], vec!["x", "y"]],
+            vec![blocked("y.pietto", "x.pietto")],
+        ),
+        (
+            vec![broken(), importer()],
+            vec![vec![], vec!["c", "x", "y"]],
+            vec![blocked("y.pietto", "x.pietto")],
+        ),
+        (
+            vec![("y.pietto", caller.to_owned()), ("z.pietto", reader)],
+            vec![vec![], vec!["x", "y", "z"]],
+            vec![
+                blocked("y.pietto", "x.pietto"),
+                blocked("z.pietto", "y.pietto"),
+            ],
+        ),
+        (
+            vec![("w.pietto", wrong)],
+            vec![vec![], vec!["x"], vec!["x", "w"]],
+            vec![],
+        ),
+    ];
+    for make in [second, directory] {
+        for (added, passes, wanted) in &cases {
+            let root = project(&with_a(added.clone()));
+            make(&root);
+            let refused = cli_json(&root)["cli_errors"].clone();
+
+            let (report, excluded) = partial(&root);
+
+            let passes: Vec<BTreeSet<String>> = passes.iter().map(|item| modules(item)).collect();
+            assert_eq!(excluded, passes);
+            assert_eq!(Value::Array(errors_json(&report, None)), refused);
+            assert_eq!(report.errors.len(), 1);
+            let hinted: Vec<(SourceLocation, String)> = (report.not_checked.iter())
+                .map(|(location, message)| ((**location).clone(), text(message).to_owned()))
+                .collect();
+            assert_eq!(hinted, *wanted);
+            let left_out = passes.last().expect("a pass");
+            let codes = |path: &str| -> Vec<&str> {
+                (report.diagnostics.iter())
+                    .filter(|item| item.location.path.as_ref().map(text) == Some(path))
+                    .map(|item| item.code.as_str())
+                    .collect()
+            };
+            assert_eq!(codes("a.pietto"), ["PIE-S2102"]);
+            if left_out.contains("w.pietto") {
+                assert_eq!(codes("w.pietto"), ["PIE-S2705", "PIE-S2395"]);
+            }
+            assert!(!report.paths.contains(&PyStr::from("x.pietto")));
+            assert_laws(&root, &report, left_out);
+        }
+    }
+}
+
+/// A flat project has one namespace, so nothing is left out: as for `check --project`, it has no
+/// input while its selection refuses a name.
+#[test]
+fn a_flat_project_with_a_refused_name_selects_no_module() {
+    let root = project(&[
+        (
+            "pietto.toml",
+            b"schema_version = 1\n\n[sources]\ninclude = [\"*.pietto\"]\n".to_vec(),
+        ),
+        ("a.pietto", b"shape Row:\n    id: Int\n".to_vec()),
+    ]);
+    let select = || {
+        let root = pietto_package::py::StrOrPath::Path(root.clone());
+        selected_project_paths(&root, 900)
+    };
+    assert_eq!((select().len(), partial(&root).0.paths.len()), (1, 1));
+    std::fs::create_dir(root.join("x.pietto")).expect("a directory");
+
+    let (report, excluded) = partial(&root);
+
+    assert_eq!(excluded, [BTreeSet::new()]);
+    assert!(report.paths.is_empty() && select().is_empty());
+    let doc = cli_json(&root);
+    assert_eq!(doc["inputs"], Value::Array(Vec::new()));
+    assert_eq!(Value::Array(errors_json(&report, None)), doc["cli_errors"]);
+}
+
+/// A module that another program writes and removes while the project is checked is one more
+/// module of it: no analysis fails, and each reports the errors of the others.
+#[test]
+fn a_module_that_comes_and_goes_hides_no_error_of_another() {
+    let root = project(&with_a(vec![("c.pietto", SYNTAX.to_owned())]));
+    let new = root.join("new.pietto");
+    let last = Arc::new(std::sync::Mutex::new(std::time::Duration::from_millis(1)));
+    let took = Arc::clone(&last);
+    let reader = std::thread::spawn(move || {
+        let check = |_| {
+            let began = std::time::Instant::now();
+            let report = Arc::clone(&editor(&root).report);
+            *took.lock().expect("the time") = began.elapsed();
+            report
+        };
+        (0..400).map(check).collect::<Vec<_>>()
+    });
+    let mut pause = 0;
+    while !reader.is_finished() {
+        // On Windows the reader can hold the file for a moment: the next turn writes it.
+        let _ = std::fs::write(&new, "from \"gone.pietto\" import (\n    def f,\n)\n");
+        pause = (pause + 137) % 1000;
+        // It stands, and is away, for up to as long as the last check took.
+        let part = *last.lock().expect("the time") * pause / 1000;
+        std::thread::sleep(part);
+        let _ = std::fs::remove_file(&new);
+        std::thread::sleep(part);
+    }
+    let reports = reader.join().expect("no analysis fails");
+    let mut added = 0;
+    for report in &reports {
+        // A directory that changes at each of its listings is refused whole. Windows opens a file by
+        // its path, and refuses one whose directory changes meanwhile.
+        let other = |path: &PyStr| cfg!(windows) && text(path) != "new.pietto";
+        if (report.errors.iter()).any(|error| error.path.as_ref().is_none_or(other)) {
+            continue;
+        }
+        let codes: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .map(|item| item.code.as_str())
+            .collect();
+        assert!(
+            codes.contains(&"PIE-S2102") && codes.contains(&"PIE-P1000"),
+            "{codes:?}"
+        );
+        added += usize::from(codes.contains(&"PIE-S2701"));
+    }
+    // On Windows each of them can have been refused.
+    let seen = added > 0 || cfg!(windows);
+    assert!(seen && added < reports.len(), "{added}");
 }
 
 /// tests/test_project_check_partial.py::test_a_check_that_completes_reports_what_the_cli_reports

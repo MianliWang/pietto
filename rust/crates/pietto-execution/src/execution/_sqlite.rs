@@ -126,9 +126,8 @@ pub static CALLS: std::sync::LazyLock<std::collections::BTreeSet<String>> =
             .collect()
     });
 
-/// The functions that the fixed statement of a `domain` rule calls beside [`CALLS`]; each reads
-/// its arguments and no clock, for `now` is a time only as a value of the column.
-const CHECK_CALLS: [&str; 3] = ["char", "date", "datetime"];
+/// The function that the fixed statement of a `domain` rule calls beside [`CALLS`].
+const CHECK_CALL: &str = "char";
 
 /// The date and time functions, each of which takes `now`, or an argument left out, as the time of
 /// the call. `PRAGMA function_list` calls them deterministic.
@@ -422,6 +421,8 @@ pub struct SQLiteExecutionFacts {
     /// Each parameter that is a window count, a frame offset or a LIMIT, with the least value
     /// that its place admits: SQLite reads a negative LIMIT as none.
     pub counts: Vec<CountBounds>,
+    /// Whether it can return more rows than its sources hold: it joins them, or adds the rows of
+    /// several SELECTs.
     pub joined: bool,
     /// How many relations the statement's `WITH` holds.
     pub relations: usize,
@@ -639,7 +640,9 @@ pub fn execution_facts(template: &Template) -> Result<Arc<SQLiteExecutionFacts>,
         counts: (counts(&artifact.ast).into_iter())
             .map(|(node, least)| (node.parameter, (least, i64::MAX)))
             .collect(),
-        joined: !plan.joins.is_empty(),
+        joined: !plan.joins.is_empty()
+            || (artifact.ast.selects())
+                .any(|select| select.set.is_some() || !select.grouping_sets.is_empty()),
         relations: artifact.ast.relations.len(),
         recursive_relation: artifact.ast.recursive_relation(),
     }))
@@ -849,9 +852,9 @@ pub(crate) fn prepare_checks(
 }
 
 /// py: `execution/_sqlite.py:330`
-/// Defences 1, 6 and the file limit of 8: the resolved path of a non-empty regular file whose
-/// -wal, -journal and -shm files, where they exist, are regular files too, and that holds at most
-/// `MAX_FILE_BYTES` with its -wal file.
+/// Defences 1, 6 and the file limit of 8: the resolved path of a regular file of more than one
+/// byte whose -wal, -journal and -shm files, where they exist, are regular files too, and that
+/// holds at most `MAX_FILE_BYTES` with its -wal file.
 #[cfg(unix)]
 pub fn _file(name: &PyStr) -> Result<std::path::PathBuf, ExecutionError> {
     use std::os::unix::fs::MetadataExt;
@@ -862,10 +865,10 @@ pub fn _file(name: &PyStr) -> Result<std::path::PathBuf, ExecutionError> {
     let given = std::fs::metadata(&name).map_err(|_| kind())?;
     let path = std::fs::canonicalize(&name).map_err(|_| kind())?;
     let status = std::fs::metadata(&path).map_err(|_| kind())?;
-    // SQLite deletes the -wal file beside a 0-byte database.
+    // SQLite deletes the -wal file beside an empty database, and takes one byte for none too.
     if (given.dev(), given.ino()) != (status.dev(), status.ino())
         || !status.file_type().is_file()
-        || status.len() == 0
+        || status.len() <= 1
     {
         return Err(kind());
     }
@@ -1083,7 +1086,7 @@ fn as_uri(path: &std::path::Path) -> String {
 /// py: `execution/_sqlite.py:371`
 /// One attempt: one read-only connection to the caller's file and one read transaction, opened
 /// when the handle is first entered, which check each source, run the compiled statement, read
-/// its whole result, or a joined statement's up to the batch that crosses the limits, commit and
+/// its whole result, or a `joined` one's up to the batch that crosses the limits, commit and
 /// close before the first batch. Nothing is pooled, cached or reused.
 pub struct SQLiteAttempt {
     pub facts: Arc<SQLiteExecutionFacts>,
@@ -1249,18 +1252,27 @@ impl SQLiteAttempt {
             names.insert(name);
             return true;
         }
-        // SQLite reports the compound's SELECTs and recursion under its local name.
-        // The anchor and edge reads still go through the ordinary source checks.
+        // SQLite reports the compound's SELECTs and recursion under its local name, and a source
+        // that its anchor or step reads by the rowid alone, an INTEGER PRIMARY KEY, as one of
+        // which only the rows are read. The column went through the ordinary source checks.
         if call.inner.is_some() && call.inner == s.recursive_relation {
             return !s.checking
-                && matches!(call.action, ffi::SQLITE_SELECT | ffi::SQLITE_RECURSIVE)
-                && first.is_none()
-                && second.is_none()
-                && database.is_none();
+                && match call.action {
+                    ffi::SQLITE_SELECT | ffi::SQLITE_RECURSIVE => {
+                        first.is_none() && second.is_none() && database.is_none()
+                    }
+                    ffi::SQLITE_READ => {
+                        second == Some("")
+                            && database == Some("main")
+                            && sources.iter().any(|t| first == Some(t.name.as_str()))
+                    }
+                    _ => false,
+                };
         }
+        let recursion = s.recursive_relation.filter(|_| !s.checking);
         drop(guard); // the rest locks the state again
         // SQLite names a relation of the statement where it compiles one and where it reads only
-        // the rows of one. In the statement such a name hides a view's.
+        // the rows of one, the recursion included. In the statement such a name hides a view's.
         let relation = |name: &str| (0..facts.relations).any(|n| name == format!("q{n}"));
         if call.inner.is_some_and(|name| !relation(name)) {
             return false;
@@ -1271,7 +1283,9 @@ impl SQLiteAttempt {
         };
         match call.action {
             ffi::SQLITE_READ
-                if second == Some("") && database.is_none() && first.is_some_and(relation) =>
+                if second == Some("")
+                    && database.is_none()
+                    && first.is_some_and(|name| relation(name) || recursion == Some(name)) =>
             {
                 true
             }
@@ -1294,9 +1308,8 @@ impl SQLiteAttempt {
             ffi::SQLITE_FUNCTION => {
                 let checks = lock(state).checks;
                 first.is_none()
-                    && second.is_some_and(|name| {
-                        CALLS.contains(name) || (checks && CHECK_CALLS.contains(&name))
-                    })
+                    && second
+                        .is_some_and(|name| CALLS.contains(name) || (checks && name == CHECK_CALL))
             }
             ffi::SQLITE_PRAGMA => {
                 let s = lock(state);
@@ -1371,9 +1384,12 @@ impl SQLiteAttempt {
         }
         let session = connection.session().map_err(sqlite_raised)?;
         let mut pragmas = vec![("cell_size_check", 1), ("query_only", 1)];
-        if !copy {
-            pragmas.push(("mmap_size", 0)); // memory has no such setting
-        }
+        pragmas.push(match copy {
+            false => ("mmap_size", 0), // memory has no such setting
+            // Without it the integrity check runs a CHECK of the file, which SQLite leaves out on a
+            // connection that cannot write.
+            true => ("ignore_check_constraints", 1),
+        });
         for &(pragma, value) in &pragmas {
             session
                 .execute(&format!("PRAGMA {pragma} = {value}"), &[], |_| ())
@@ -1452,7 +1468,10 @@ impl SQLiteAttempt {
                 if self._listed(&session, &source.name)? != Some((source.name.clone(), "view")) {
                     continue;
                 }
-                let columns = source.fields.iter().map(|field| field.column.clone());
+                // The rules of a check() can name one column in several ways.
+                let mut named = BTreeSet::new();
+                let columns = (source.fields.iter().map(|field| field.column.clone()))
+                    .filter(|column| named.insert(column.clone()));
                 // Two sources over one view are one read, of the columns of both.
                 if let Some(view) = views.iter_mut().find(|view| view.name == source.name) {
                     let read = &mut view.columns;
@@ -2531,9 +2550,9 @@ impl SQLiteAttempt {
             Err(self._fail("SQLITE_SOURCE_VALUES", name, field, Some(count)))
         })
     }
-    /// py: line 648: the compiled statement once, read to its end as checked rows; a joined
-    /// statement's in batches as delivery cuts and measures them, up to the first that crosses
-    /// the limits, which delivery refuses.
+    /// py: line 648: the compiled statement once, read to its end as checked rows; a `joined`
+    /// one's in batches as delivery cuts and measures them, up to the first that crosses the
+    /// limits, which delivery refuses.
     fn _query(&self, session: &pietto_drivers::sqlite::Session<'_>) -> Result<Read, Box<Raised>> {
         lock(&self.state).checking = false;
         let (result, limits) = (&self.facts.result, &self.limits);
@@ -2559,7 +2578,11 @@ impl SQLiteAttempt {
                         rows.extend(chunk);
                     }
                 }
-                let (mut batches, mut count, mut size) = (vec![], 0_i64, 0_i64);
+                let mut table = Table {
+                    schema: result_schema(result)?,
+                    batches: vec![],
+                };
+                let (mut merged, mut count, mut size) = (0, 0_i64, 0_i64);
                 // `verify_execution_limits` admits only a positive `batch_rows`.
                 let fetch = usize::try_from(limits.batch_rows).unwrap_or(usize::MAX);
                 loop {
@@ -2572,18 +2595,21 @@ impl SQLiteAttempt {
                     let nbytes = duckdb_result::nbytes(&batch) as i64;
                     count += batch.num_rows() as i64;
                     size += nbytes;
-                    batches.push(batch);
+                    table.batches.push(batch);
                     if nbytes > limits.batch_bytes
                         || count > limits.max_rows
                         || size > limits.max_bytes
                     {
                         break;
                     }
+                    // Beside its values a chunk takes about half a kilobyte a column, most of its
+                    // memory where `batch_rows` is small: 32 of them become one.
+                    if table.batches.len() == merged + 32 {
+                        table.merge(merged)?;
+                        merged += 1;
+                    }
                 }
-                Ok(Read::Table(Table {
-                    schema: result_schema(result)?,
-                    batches,
-                }))
+                Ok(Read::Table(table))
             })
             .map_err(sqlite_raised)??;
         session
@@ -2863,7 +2889,7 @@ impl SQLiteAttempt {
     }
 }
 
-/// What `_query` read: a plain statement's rows, or a joined statement's checked batches.
+/// What `_query` read: the rows of a statement, or the checked batches of a `joined` one.
 enum Read {
     Rows(Vec<Vec<pietto_drivers::Value>>),
     Table(Table),

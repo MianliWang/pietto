@@ -726,6 +726,15 @@ class _Stages(_State):
                 )
                 if self.peek() != "group_separator":
                     break
+            if self.peek() == "group_having":
+                _need(
+                    self.family == "mysql"
+                    and all(item["node"]["kind"] != "aggregate" for item in parsed),
+                    "MySQL counts the rows of groups without a value",
+                )
+                self.take(
+                    "syntax", "group_having", " HAVING COUNT(*) > 0", token["subject"]
+                )
         if scan["kind"] == "scan":
             index = scan["index"]
             self.row_generated.append(

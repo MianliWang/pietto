@@ -70,7 +70,7 @@ source rhs: Row = {target}.table("rhs")
             IDS + "query result:\n    from lhs\n    select:\n        a = lhs.id\n"
             "        n = count()\n    having:\n        n in ids\n",
             [
-                ("PIE-S2350", POSITION.format("SATISFYING"), 16, 9),
+                ("PIE-S2350", POSITION.format("HAVING"), 16, 9),
                 (
                     "PIE-S2323",
                     "`having` requires GROUP BY",

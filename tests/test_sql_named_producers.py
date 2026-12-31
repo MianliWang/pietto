@@ -960,6 +960,29 @@ def test_postgres_stores_a_chain_whose_rows_no_index_picks_for_each_row(
     assert (stored(sql), sql.count(APART)) == (0 if picked else 1, 1)
 
 
+@pytest.mark.parametrize("other,stores", (("rhs", 0), ("lhs", 1)))
+def test_postgres_asks_for_the_collations_of_the_tables_that_a_statement_reads(
+    tmp_path, other, stores
+):
+    """The contract also binds `rhs`, which the statement does not read."""
+    test = 'r.k == coalesce(lhs.label, "x") and r.v > lhs.label'
+    body = chained("", 10, KEYED, "label, k = label").replace("from rows", "from lhs")
+    body = body.replace("table result:", "table t10:")
+    body += (
+        f"table result:\n    from lhs\n    select id, z = any({test} for r in t10)\n"
+    )
+    item = probe.labelled_join_witness("postgres", body)
+    contract = json.loads(item["contract"])
+    for source in contract["sources"]:
+        if source["selector"]["name"] == other:
+            domain = source["fields"][2]["representation"]["domain"]
+            domain["collation"] = "en_US.utf8"
+    _, data = probe.compile_case(tmp_path, item["source"], json.dumps(contract))
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert stored(document["sql"]) == stores
+
+
 @pytest.mark.parametrize("mode", ("file", "project"))
 @pytest.mark.parametrize(
     "test,picks",

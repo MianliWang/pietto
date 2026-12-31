@@ -34,6 +34,7 @@ use crate::semantic::aggregates::{
 };
 use crate::semantic::analyzer::{_diagnostic_order, _within};
 use crate::semantic::any_values::unread_field_message;
+use crate::semantic::constructor_calls::_within as _within_span;
 use crate::semantic::emission_warnings::{_holds_span, _inside};
 use crate::semantic::existence_generators::{AnyUseInfo, rebound_use};
 use crate::semantic::generators::{
@@ -224,6 +225,8 @@ pub struct MeasureRead {
     /// The aggregate that it is, where it is one alone.
     pub aggregate: Option<String>,
     pub calls: Vec<MeasureCall>,
+    /// The place of its one aggregate in the measure, where a total reads the measure divided.
+    part: Option<usize>,
     /// The whole SELECT item is this member, possibly under an alias.
     selected: bool,
 }
@@ -321,6 +324,33 @@ impl QueryReads {
                 fields.map(move |field| (way.clone(), field.clone()))
             })
             .collect()
+    }
+
+    /// The places of the reads that together are the one at `place`, in the order of its aggregates:
+    /// where a total divides a measure, each of them has a read, and an average one for its sum and
+    /// one for its count.
+    #[must_use]
+    pub fn parts_of(&self, place: usize) -> Vec<usize> {
+        let Some(own) = (self.measures.get(place)).filter(|read| read.part.is_some()) else {
+            return vec![place];
+        };
+        let of_own = |read: &MeasureRead| {
+            (&read.from, &read.path, &read.name) == (&own.from, &own.path, &own.name)
+        };
+        let parts: BTreeMap<usize, usize> = (self.measures.iter().enumerate().rev())
+            .filter(|(_, read)| of_own(read))
+            .filter_map(|(place, read)| Some((read.part?, place)))
+            .collect();
+        parts.into_values().collect()
+    }
+
+    /// The branch that computes the measure at `place`; `None` where several do.
+    #[must_use]
+    pub fn branch_of(&self, place: usize) -> Option<usize> {
+        let branch = |place: usize| self.placed.get(place).copied().unwrap_or(Some(0));
+        let mut found = self.parts_of(place).into_iter().map(branch);
+        let first = found.next().flatten()?;
+        found.all(|other| other == Some(first)).then_some(first)
     }
 
     /// The first measure that a branch of its own computes.
@@ -850,6 +880,7 @@ fn keys_read(ast: &Ast, items: &[Id<GroupByItem>], next: &SelectBody) -> Vec<Gro
         .map(|binding| ast.get(*binding))
         .map(|binding| (&binding.name, binding.expression.raw()))
         .collect();
+    let (inputs, _) = inputs_of(ast, next);
     let written: Vec<_> = measure_key_names(ast, items)
         .into_iter()
         .zip(&clause.items)
@@ -863,7 +894,12 @@ fn keys_read(ast: &Ast, items: &[Id<GroupByItem>], next: &SelectBody) -> Vec<Gro
                             read.insert(node.parts[0].clone());
                         }
                         Node::NameExpr(node) if seen.insert(&node.name) => {
-                            pending.extend(lets.get(&node.name));
+                            if let Some(value) = lets.get(&node.name) {
+                                pending.push(*value);
+                            } else if inputs.contains_key(&node.name) {
+                                // The row that a relationship takes, as in `Active(orders)`.
+                                read.insert(node.name.clone());
+                            }
                         }
                         _ => {}
                     }
@@ -2690,6 +2726,7 @@ impl<'a> Reader<'a> {
                         output: self.output.clone(),
                         aggregate,
                         calls,
+                        part: None,
                         selected: false,
                     });
                 }
@@ -3489,7 +3526,7 @@ fn group_call(ast: &Ast, node: NodeId) -> Option<(Id<CallExpr>, Id<GeneratorExpr
 }
 
 /// Whether `node` reads the rows of a relation by its name, which no member does.
-fn reads_a_relation(ast: &Ast, node: NodeId) -> bool {
+pub(crate) fn reads_a_relation(ast: &Ast, node: NodeId) -> bool {
     match ast.node(node) {
         Node::AnyExpr(node) => node.relation_name != GROUP_SOURCE,
         Node::RelationMembershipExpr(_)
@@ -3683,18 +3720,24 @@ pub fn show_let_names(diagnostics: &mut [Arc<Diagnostic>]) {
     }
 }
 
-/// The measures `names` of one input, for an aggregate that reads its rows more than once.
-fn measure_remedy(names: &[String]) -> String {
+/// The measures `names` of one input, for an aggregate that reads its rows more than once. The
+/// condition of a data rule (`tested`) reads a measure only as an output of the rule's body.
+fn measure_remedy(names: &[String], tested: bool) -> String {
     let row = names
         .first()
         .and_then(|name| name.split('.').next())
         .unwrap_or_default();
-    match names {
-        [name] => format!("read {name}, a measure that counts each {row} row once"),
+    let measures = match names {
+        [name] => format!("{name}, a measure that counts each {row} row once"),
         _ => format!(
-            "read one of {}, measures that count each {row} row once",
+            "one of {}, measures that count each {row} row once",
             names.join(", ")
         ),
+    };
+    if tested {
+        format!("select {measures}, and test that output")
+    } else {
+        format!("read {measures}")
     }
 }
 
@@ -3702,9 +3745,10 @@ fn measure_remedy(names: &[String]) -> String {
 const OF_AN_AGGREGATE: [&str; 4] = ["PIE-S2308", "PIE-S2311", "PIE-S2314", "PIE-S2315"];
 
 /// `item`, which refuses an aggregate at its place, with the quick fix that reads the one measure of
-/// `names` instead: no text says which of several the author means.
-fn with_measure(item: Arc<Diagnostic>, names: &[String]) -> Arc<Diagnostic> {
-    let [name] = names else {
+/// `names` instead: no text says which of several the author means, and none is right where the
+/// aggregate is `tested` ([`measure_remedy`]).
+fn with_measure(item: Arc<Diagnostic>, names: &[String], tested: bool) -> Arc<Diagnostic> {
+    let ([name], false) = (names, tested) else {
         return item;
     };
     let at = Arc::clone(&item.location);
@@ -3742,6 +3786,10 @@ pub fn settle(
         }
         return Vec::new();
     }
+    let rules = ast.ids().filter_map(|node| ast.cast::<CheckRuleDef>(node));
+    let conditions: Vec<&Span> = rules
+        .map(|rule| crate::py::span(ast, ast.get(rule).ensure.raw()))
+        .collect();
     for item in (own.iter_mut().flat_map(|own| own.iter_mut())).filter(|item| item.code == code) {
         let at = |key: &CallKey| {
             (item.location.line, item.location.column) == (i64::from(key.0), i64::from(key.1))
@@ -3752,14 +3800,15 @@ pub fn settle(
         };
         let message = item.message.as_str().unwrap_or_default();
         let (head, tail) = message.split_once("; ").unwrap_or((message, ""));
-        let remedy = measure_remedy(names);
+        let tested = conditions.iter().any(|at| _holds_span(at, &item.location));
+        let remedy = measure_remedy(names, tested);
         let rest = if tail.is_empty() { "" } else { "; " };
         let message = format!("{head}; {remedy}{rest}{tail}");
         let named = Diagnostic {
             message: message.into(),
             ..(**item).clone()
         };
-        *item = with_measure(Arc::new(named), names);
+        *item = with_measure(Arc::new(named), names, tested);
     }
     let measures = || {
         (reads.iter())
@@ -3845,20 +3894,26 @@ pub fn settle(
                 (None, Some(name)) if every => std::slice::from_ref(name),
                 _ => &[],
             };
+            let tested = conditions.iter().any(|at| _within_span(&count.span, at));
             // The last path to many rows that it reads: it counts these, not the query's.
             let counted = (query.paths.iter())
                 .filter(|path| {
                     repeats.contains(&*path.binding) && count.own.contains(&path.binding)
                 })
                 .max_by_key(|path| path.path.len());
+            let (read, end) = if tested {
+                (", select it", " and test that output")
+            } else {
+                (" and read it", "")
+            };
             let remedy = match (measures, counted) {
                 ([], Some(own)) => format!(
-                    "define a measure with this aggregate in a model of {} and read it as {}.NAME",
+                    "define a measure with this aggregate in a model of {}{read} as {}.NAME{end}",
                     own.target.name,
                     own.path.join(".")
                 ),
                 ([], None) => format!(
-                    "define a measure {} in a model of {} and read it",
+                    "define a measure {} in a model of {}{read}{end}",
                     if every {
                         "count()"
                     } else {
@@ -3866,7 +3921,7 @@ pub fn settle(
                     },
                     query.from
                 ),
-                (names, _) => measure_remedy(names),
+                (names, _) => measure_remedy(names, tested),
             };
             let (way, relation) = (path.path.join("."), &path.target.name);
             let counted = counted.map_or_else(
@@ -3882,7 +3937,8 @@ pub fn settle(
                     count.text
                 ),
             );
-            found.extend(refusal.into_iter().map(|item| with_measure(item, measures)));
+            let refusal = refusal.into_iter();
+            found.extend(refusal.map(|item| with_measure(item, measures, tested)));
         }
     }
     // One read has several where the query writes it again, and a check has several queries.
@@ -4049,11 +4105,14 @@ fn totals_document(
         .iter()
         .filter_map(|read| {
             let query = queries.get(read.relation)?.as_ref()?;
-            let place = query.measures.iter().position(|measure| {
+            let of_read = |measure: &MeasureRead| {
                 let mut way = vec![measure.from.clone()];
                 way.extend(measure.path.iter().chain([&measure.name]).cloned());
                 way.join(".") == read.way
-            })?;
+            };
+            let whole = |measure: &MeasureRead| measure.part.is_none() && of_read(measure);
+            let place = (query.measures.iter().position(whole))
+                .or_else(|| query.measures.iter().position(of_read))?;
             Some((read, outputs.get(read.relation)?.get(place)?))
         })
         .enumerate()
@@ -4180,7 +4239,7 @@ fn measure_members(
         .map(|(place, read)| {
             let overlap = proofs.overlap_keys(query, place);
             let empty = read.aggregate.as_deref().and_then(value_over_no_rows);
-            let branch = query.placed.get(place).copied().unwrap_or(Some(0));
+            let branch = query.branch_of(place);
             // Keep the aggregate's private key while matching reads to branches.
             // The catalog only has the member that declared the aggregate.
             let member = totals::declared_member(&read.name);
@@ -4208,7 +4267,7 @@ fn measure_members(
                 ("overlap_keys", texts(overlap.into_iter())),
             ];
             let components = if request {
-                rollups::components(proofs, query, read)
+                rollups::components(proofs, query, place)
             } else {
                 None
             };

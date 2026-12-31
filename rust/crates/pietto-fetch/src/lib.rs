@@ -73,9 +73,10 @@ pub fn system_resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>
 }
 
 /// Runs `pietto fetch` for `request`: the exit code and the writes, in order, for the shell to
-/// replay. `interrupted` is polled between packages, between location reads, at least once a
-/// second while a GET waits on the network, and once more before the lines print; once it
-/// answers true the run removes what it created and exits 2, printing nothing of its own.
+/// replay. `interrupted` is polled between packages, among the modules of a large one, between
+/// location reads, at least once a second while a GET waits on the network, and before and after
+/// the run-end load; once it answers true the run removes what it created and exits 2, printing
+/// nothing of its own.
 /// `resolve` resolves the host names of https locations.
 #[must_use]
 pub fn run(

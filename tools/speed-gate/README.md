@@ -22,6 +22,10 @@ uv sync --locked --no-install-project --group engine-oracle --extra execute-duck
 
 - The servers' images are those of `tests/phase66_target_pins.json`. They must
   be here already; the gate never pulls one.
+- DuckDB and SQLite are the libraries of this Python, in the releases that
+  `model.py` names, since another one chooses other plans. The CPython that uv
+  installs can hold an older SQLite. [The development guide](../../docs/development.md#sqlite-target-validation)
+  says how to build and load the right one. Without it, leave SQLite out.
 - On one computer the four engines run one after another. `--servers
   duckdb=0,sqlite=0` leaves engines out, `--tasks A15,XPAGE` takes only these
   programs, and `--minutes 5` bounds the time on each server (10 without it).
@@ -35,7 +39,8 @@ elsewhere, all engines at the same time, and `--servers postgres=2` splits the
 pairs of an engine over two servers. The gate calls `COMMAND ENGINE DIR` for
 each server. The command runs `python server.py` in a copy of `DIR` on a machine
 that has `duckdb`, `pyarrow`, `psycopg`, `mysql-connector-python`, and a
-`docker` with the image that `job.json` names. It brings `results.jsonl`,
+`docker` with the image that `job.json` names; for DuckDB and SQLite it names
+the release of the library. The command brings `results.jsonl`,
 `node.txt` and `plans/` back into `DIR`.
 
 ## Read the answer
@@ -132,5 +137,6 @@ alone, and so on.
   loses parallelism passes.
 - Everything is in memory. The rows are compared on this data only; the gate is
   no differential test.
-- Both wheels must accept the PostgreSQL and MySQL releases that the pins name;
-  if one does not, its projects have nothing to compare and the exit is 2.
+- Both wheels must accept the releases that the pins and `model.py` name. If one
+  does not, as 0.2.9 does not accept SQLite 3.53.2, its projects have nothing to
+  compare and the exit is 2.

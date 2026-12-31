@@ -274,6 +274,7 @@ fn body(
                 parent: self::source(sources, &coverage.parent)?,
                 fields: coverage.fields.clone(),
                 guarded: coverage.guarded.clone(),
+                keyed: coverage.keyed,
             })
         }
         RuleKind::ShapeCheck | RuleKind::TypeEnsure | RuleKind::Domain => None,

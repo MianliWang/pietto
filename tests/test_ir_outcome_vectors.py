@@ -4,8 +4,9 @@ The vectors start from Pietto 0.2.3. They include accepted numeric min/max
 row expressions, an Int literal beside a Decimal in a sum, PostgreSQL's
 widening of narrow integer operands, the optimizer hint of every MySQL
 statement, the form of a Float sum, avg, min and max, a conditional around an
-aggregate, what a refused `count` takes, the project warning of a window that
-no target emits, and a set operation of a single file.
+aggregate, what a refused `count` takes, the operand that the test in a hint
+stands for, the project warning of a window that no target emits, and a set
+operation of a single file.
 Each run specifies the arguments, exit code, stdout and stderr. Project runs
 use the manifest below. The original test names record source provenance.
 """

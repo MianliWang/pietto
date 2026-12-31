@@ -24,7 +24,7 @@ use pietto_ast::ast_nodes::{
 use pietto_diag::errors::{Diagnostic, Severity};
 use pyvalue::PyInt;
 
-use crate::_builtin_shadows::ShadowScope;
+use crate::_builtin_shadows::{ShadowScope, shadowed_builtin_names};
 use crate::_generated_names::{casefold, generated_name};
 use crate::py::TableDefOrQueryDefOrSelectBody as Body;
 use crate::semantic::aggregates::{
@@ -34,7 +34,9 @@ use crate::semantic::aggregates::{
     invalid_context_diagnostic, invalid_context_message, nested_aggregate_diagnostic,
     nested_semantic_aggregate, semantic_aggregate_call_name,
 };
-use crate::semantic::inline_functions::{_last_occurrence, _rebuild, _tree_nodes, _walk};
+use crate::semantic::inline_functions::{
+    _last_occurrence, _rebuild, _tree_nodes, _two_value_extremum, _walk,
+};
 use crate::semantic::model_members::is_hidden_query;
 
 /// py: `semantic/generators.py:50`
@@ -354,6 +356,7 @@ pub fn generator_diagnostics(
             .iter()
             .map(|&item| ast.get(item).name.clone()),
     );
+    let shadowed = shadowed_builtin_names(ast, script);
     let relations = _relations(ast, script);
     let positions: HashMap<NodeId, Arc<_Position>> = _positions(ast, script).into_iter().collect();
     let mut found = Vec::new();
@@ -377,6 +380,7 @@ pub fn generator_diagnostics(
             generator,
             positions.get(&node),
             &known,
+            &shadowed,
             &relations,
             !single_file && !explicit_modules,
             explicit_modules,
@@ -419,6 +423,14 @@ pub fn normalize_group_generators(ast: &mut Ast, script: Id<Script>) -> Id<Scrip
         sources: &HashSet<Id<DottedNameExpr>>,
     ) -> impl FnMut(&mut Ast, NodeId, NodeId) -> NodeId + '_ {
         move |ast: &mut Ast, _before: NodeId, after: NodeId| -> NodeId {
+            // The walk visits no callee, so `o.f.lower` keeps its member for the message about it.
+            if let Some(call) = ast.cast::<CallExpr>(after)
+                && let NameOrDotted::DottedNameExpr(callee) = ast.get(call).callee
+                && ast.get(callee).parts.len() > 2
+                && ast.get(callee).parts[0] == binder
+            {
+                ast.note_member(callee.raw(), callee.raw());
+            }
             let Some(read) = ast.cast::<DottedNameExpr>(after) else {
                 return after;
             };
@@ -433,7 +445,9 @@ pub fn normalize_group_generators(ast: &mut Ast, script: Id<Script>) -> Id<Scrip
                 span: read.span.clone(),
                 name: read.parts[1].clone(),
             };
-            push(ast, name).raw()
+            let name = push(ast, name).raw();
+            ast.note_member(name, after);
+            name
         }
     }
 
@@ -829,6 +843,7 @@ pub fn _check(
     generator: Id<GeneratorExpr>,
     position: Option<&Arc<_Position>>,
     known: &BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
     relations: &BTreeSet<String>,
     legacy_flat: bool,
     lists: bool,
@@ -841,7 +856,7 @@ pub fn _check(
     let node = ast.get(generator);
     let binder = node.binding_name.as_str();
     if lists && node.source_read.is_some() {
-        return _list_diagnostic(ast, call, generator, known);
+        return _list_diagnostic(ast, call, generator, known, shadowed);
     }
     if matches!(name, "first" | "last") {
         return Some(_error(
@@ -1065,7 +1080,8 @@ pub fn _check(
     } else {
         _body_diagnostic(ast, call, generator)
     };
-    body.or_else(|| _read_diagnostic(ast, generator, &_keys(ast, &position.body), &position.lets))
+    let keys = _keys(ast, &position.body);
+    body.or_else(|| _read_diagnostic(ast, generator, &keys, &position.lets, shadowed))
 }
 
 /// The refusal of `call`, a test of the rows of a group by `generator`, over JOIN rows, with the `way`
@@ -1102,6 +1118,7 @@ pub fn _list_diagnostic(
     call: Id<CallExpr>,
     generator: Id<GeneratorExpr>,
     known: &BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
 ) -> Option<Arc<Diagnostic>> {
     use crate::semantic::expressions::{_unknown_function_diagnostic, is_unknown_function_call};
 
@@ -1184,7 +1201,7 @@ pub fn _list_diagnostic(
             ));
         }
     }
-    _read_diagnostic(ast, generator, &BTreeSet::new(), &BTreeSet::new())
+    _read_diagnostic(ast, generator, &BTreeSet::new(), &BTreeSet::new(), shadowed)
 }
 
 /// py: `semantic/generators.py:654`
@@ -1269,12 +1286,14 @@ pub fn _keys(ast: &Ast, body: &Body) -> BTreeSet<String> {
 }
 
 /// py: `semantic/generators.py:708` — the first read of the test that is not
-/// a member field, a GROUP BY key field or a parameter.
+/// a member field, a GROUP BY key field or a parameter. `shadowed`: the names
+/// of built-in functions that the file declares itself.
 pub fn _read_diagnostic(
     ast: &Ast,
     generator: Id<GeneratorExpr>,
     keys: &BTreeSet<String>,
     lets: &BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
 ) -> Option<Arc<Diagnostic>> {
     let generator = ast.get(generator);
     let binder = generator.binding_name.as_str();
@@ -1295,8 +1314,11 @@ pub fn _read_diagnostic(
                 None,
             ));
         }
+        // The built-in `max(a, b)` and `min(a, b)` compare two values of the row.
         if let Some(call) = ast.cast::<CallExpr>(node)
-            && SEMANTIC_AGGREGATE_NAMES.contains(&callee_name(ast, call).as_str())
+            && let name = callee_name(ast, call)
+            && SEMANTIC_AGGREGATE_NAMES.contains(&name.as_str())
+            && (shadowed.contains(&name) || !_two_value_extremum(ast, node))
         {
             return Some(nested_aggregate_diagnostic(ast, call));
         }

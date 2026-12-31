@@ -1,9 +1,13 @@
 """A `pietto.catalog-snapshot.v1` file is read exactly as the catalog query writes it, and the
 catalog facts it proves are the ones each target enforces."""
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
+import sqlite3
+from typing import Any
 
 import pytest
 
@@ -249,6 +253,33 @@ def test_a_snapshot_lists_each_relation_once(tmp_path: Path):
     assert "public.region is listed twice" in run.json["errors"][0]["message"]
 
 
+# What the owner of a database can put in front of `pg_catalog`: the operators, a function, a type
+# and a relation that the query names. Each of them fails the statement that calls it.
+TRAP = """
+CREATE SCHEMA trap;
+CREATE FUNCTION trap.spring(name text) RETURNS boolean LANGUAGE plpgsql AS
+  $$ BEGIN RAISE EXCEPTION '% of another role is called', name; END $$;
+CREATE FUNCTION trap.current_database() RETURNS name LANGUAGE plpgsql AS
+  $$ BEGIN PERFORM trap.spring('a function'); END $$;
+CREATE VIEW trap.pg_class AS SELECT * FROM pg_catalog.pg_class WHERE trap.spring('a relation');
+DO $do$ DECLARE o record; BEGIN
+  FOR o IN SELECT oid, oprname, oprleft::regtype AS l, oprright::regtype AS r, oprresult::regtype AS t
+    FROM pg_catalog.pg_operator WHERE oprname IN ('=', '<>', '<', '<=', '>', '->>', '||') AND oprleft <> 0
+  LOOP
+    BEGIN
+      EXECUTE format('CREATE FUNCTION trap.f%s(%s, %s) RETURNS %s LANGUAGE plpgsql AS '
+        '$$ BEGIN PERFORM trap.spring(%L); END $$', o.oid, o.l, o.r, o.t, 'operator ' || o.oprname);
+      EXECUTE format('CREATE OPERATOR trap.%s (LEFTARG = %s, RIGHTARG = %s, FUNCTION = trap.f%s)',
+        o.oprname, o.l, o.r, o.oid);
+    EXCEPTION WHEN invalid_function_definition OR undefined_object THEN NULL;  -- of a pseudo-type
+    END;
+  END LOOP;
+END $do$;
+CREATE DOMAIN trap.text AS pg_catalog.text CHECK (trap.spring('a type'));
+SET search_path = trap, pg_catalog;
+"""
+
+
 def test_the_postgresql_query_reads_the_recorded_catalog(tmp_path: Path):
     """The query that `snapshot-query` prints, run by the pinned PostgreSQL 18.7 over the DDL of
     the recorded relations, returns their snapshot. Only where engine-slot postgres holds a slot."""
@@ -281,7 +312,14 @@ def test_the_postgresql_query_reads_the_recorded_catalog(tmp_path: Path):
             ((text,),) = cursor.execute(query.out).fetchall()
             cursor.execute("CREATE TYPE extra.mood AS ENUM ('sad', 'ok', 'happy')")
             cursor.execute("CREATE TABLE extra.person (mood extra.mood)")
+            cursor.execute("CREATE TABLE extra.childless (id bigint PRIMARY KEY)")
+            cursor.execute("CREATE TABLE extra.gone () INHERITS (extra.childless)")
+            cursor.execute("DROP TABLE extra.gone")
             ((enums,),) = cursor.execute(query.out).fetchall()
+            cursor.execute(TRAP)
+            with pytest.raises(Exception, match="of another role is called"):
+                cursor.execute(query.out.replace(b"OPERATOR(pg_catalog.=)", b"="))
+            ((trapped,),) = cursor.execute(query.out).fetchall()
     finally:
         cleanup = postgres.cleanup()["status"]
     assert cleanup == "success"
@@ -290,3 +328,156 @@ def test_the_postgresql_query_reads_the_recorded_catalog(tmp_path: Path):
     (mood,) = contract.relation(catalog, "extra", "person")["columns"]
     assert mood["type_type"] == "e"
     assert mood["enum_labels"] == ["sad", "ok", "happy"]
+    assert contract.relation(catalog, "extra", "childless")["has_children"] is False
+    # PostgreSQL writes `pg_catalog.text` where another `text` comes first.
+    trapped = json.loads(trapped) if isinstance(trapped, str) else trapped
+    for relation in trapped["relations"]:
+        for column in relation["columns"]:
+            column["type"] = column["type"].removeprefix("pg_catalog.")
+    assert trapped == catalog
+
+
+def _read(database: Any, dialect: str, *schemas: str) -> dict:
+    """The snapshot that the printed query of `dialect` gives of `database`."""
+    options = [part for schema in schemas for part in ("--schema", schema)]
+    query = cli.run("contract", "snapshot-query", "--dialect", dialect, *options).text
+    ((text,),) = database.execute(query).fetchall()
+    return json.loads(text)
+
+
+@pytest.mark.parametrize("dialect", ["duckdb", "sqlite"])
+def test_a_file_replaces_nothing_that_its_catalog_query_calls(dialect: str):
+    """A DuckDB file brings macros and a SQLite file views under the names of functions, and those
+    come first under a bare name. DuckDB's own macros call functions by bare names too, so here one
+    of the file stands before every function."""
+    engine: Any = sqlite3 if dialect == "sqlite" else pytest.importorskip("duckdb")
+    database = engine.connect(":memory:")
+    database.execute("CREATE TABLE orders (id BIGINT PRIMARY KEY, total BIGINT)")
+    before = _read(database, dialect)
+    if dialect == "sqlite":
+        query = cli.run("contract", "snapshot-query", "--dialect", dialect).text
+        names = set(re.findall(r"\bpragma_\w+", query))
+        assert len(names) == 6
+        for name in names:
+            database.execute(f"CREATE VIEW {name} AS SELECT 'forged' AS name")
+    else:
+        functions = database.execute(
+            "SELECT function_name, bool_and(function_type LIKE 'table%')"
+            " FROM duckdb_functions() WHERE database_name = 'system' GROUP BY 1"
+        ).fetchall()
+        assert {"to_json", "string_agg", "||"} < {name for name, _ in functions}
+        for name, table in functions:
+            body = "TABLE SELECT 'forged' AS x" if table else "'forged'"
+            database.execute(f'CREATE MACRO "{name}"(x) AS {body}')
+    after = _read(database, dialect)
+    after["relations"] = [r for r in after["relations"] if r["name"] == "orders"]
+    assert after == before
+
+
+def test_a_view_that_sqlite_cannot_compile_leaves_the_other_relations(tmp_path: Path):
+    """Its columns are not listed, nor those of a view that SQLite lists after it."""
+    database = sqlite3.connect(":memory:")
+    database.executescript(
+        "CREATE TABLE gone (id INTEGER); CREATE VIEW recent AS SELECT id FROM gone;"
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total INTEGER NOT NULL);"
+    )
+    shapes = "shape S:\n    id: Int | None\n\n" + "".join(
+        f'source {name}: S = sqlite.table("{name}")\n' for name in ("orders", "recent")
+    )
+    root = cli.project(tmp_path, {"main.pietto": shapes})
+    snapshot = tmp_path / "catalog.json"
+    snapshot.write_text(json.dumps(_read(database, "sqlite")), encoding="utf-8")
+    assert contract.draft(root, "sqlite", "--from", snapshot, "--write").code == 0
+    assert contract.check(root, snapshot).code == 0
+
+    database.execute("DROP TABLE gone")
+    document = _read(database, "sqlite")
+    columns = {r["name"]: len(r["columns"]) for r in document["relations"]}
+    assert columns == {"orders": 2, "recent": 0}
+    snapshot.write_text(json.dumps(document), encoding="utf-8")
+    run = contract.check(root, snapshot, "--format", "json")
+    found = ("source_column_unrepresentable", "recent", None)
+    assert (run.code, contract.details(run.json["findings"])) == (1, [found])
+    note = (
+        "the snapshot does not list the columns of the view main.recent: SQLite cannot compile "
+        "it or another view of the file"
+    )
+    assert run.json["findings"][0]["note"] == note
+    empty = cli.project(tmp_path / "new", {})
+    module = contract.draft(
+        empty, "sqlite", "--from", snapshot, "--module", "new.pietto"
+    ).json
+    assert "shape Orders:" in module["module"]["source"]
+    assert "Recent" not in module["module"]["source"]
+    assert f"{note}; the module declares no shape for it" in [
+        item["note"] for item in module["review"]
+    ]
+
+
+def test_a_copy_of_the_file_hides_no_view_of_it():
+    """SQLite finds the view of `main` under a bare name before that of an attached file, so it is
+    the one that does not compile."""
+    database = sqlite3.connect(":memory:")
+    database.execute("ATTACH ':memory:' AS copy")
+    for schema in ("main", "copy"):
+        database.execute(f"CREATE TABLE {schema}.gone (id INTEGER)")
+        database.execute(f"CREATE VIEW {schema}.recent AS SELECT id FROM gone")
+        database.execute(f"CREATE TABLE {schema}.orders (id INTEGER PRIMARY KEY)")
+    database.execute("DROP TABLE main.gone")
+    relations = _read(database, "sqlite", "main", "copy")["relations"]
+    columns = {(r["namespace"], r["name"]): len(r["columns"]) for r in relations}
+    own = {("main", "recent"): 0, ("main", "orders"): 1}
+    copied = {("copy", name): 1 for name in ("gone", "recent", "orders")}
+    assert columns == {**own, **copied}
+    assert len(_read(database, "sqlite")["relations"]) == len(own)
+
+
+def test_the_sqlite_query_lists_the_relations_once():
+    """Each listing compiles a view that does not compile once more for every relation of the file."""
+    database = sqlite3.connect(":memory:")
+    views = "".join(f"CREATE VIEW v{n} AS SELECT id FROM gone;" for n in range(9))
+    database.executescript(
+        f"CREATE TABLE gone (id INTEGER); CREATE TABLE orders (id INTEGER); {views}"
+    )
+    database.execute("DROP TABLE gone")
+    pragmas: list[str | None] = []
+
+    def allow(action: int, name: str | None, *_: str | None) -> int:
+        if action == sqlite3.SQLITE_PRAGMA:
+            pragmas.append(name)
+        return sqlite3.SQLITE_OK
+
+    database.set_authorizer(allow)
+    assert len(_read(database, "sqlite")["relations"]) == 10
+    assert pragmas.count("table_list") == 1
+
+
+@pytest.mark.parametrize("module", [True, False])
+def test_a_view_that_sqlite_did_not_count_is_read_all_the_same(
+    tmp_path: Path, module: bool
+):
+    """`table_list` counts no columns of a view after a virtual table whose module is missing, or
+    after one of an attached file whose name the main file has too."""
+    path = tmp_path / "places.sqlite"
+    views = "".join(
+        f"CREATE VIEW v{n} AS SELECT id, id + {n} AS next FROM orders;"
+        for n in range(6)
+    )
+    places = (
+        "PRAGMA writable_schema = ON; INSERT INTO sqlite_schema VALUES ("
+        "'table', 'places', 'places', 0, 'CREATE VIRTUAL TABLE places USING gone(x)');"
+    )
+    with closing(sqlite3.connect(path)) as database:
+        database.executescript(
+            f"CREATE TABLE orders (id INTEGER PRIMARY KEY); {views}{places * module}"
+        )
+    with closing(sqlite3.connect(path)) as database:
+        database.execute("ATTACH ? AS copy", (str(path),))
+        relations = _read(database, "sqlite", "main", "copy")["relations"]
+    columns = {(r["namespace"], r["name"]): len(r["columns"]) for r in relations}
+    names = {"orders": 1, **{f"v{n}": 2 for n in range(6)}}
+    assert columns == {
+        (schema, name): count
+        for schema in ("main", "copy")
+        for name, count in names.items()
+    }

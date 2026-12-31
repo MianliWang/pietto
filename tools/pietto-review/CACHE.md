@@ -22,8 +22,9 @@ or CRLF). Each request returns the JSON document of
 `pietto emit-sql --project … --all --format json` on stdout and, by default,
 a one-word reuse status on stderr. Read both streams as you go. Check the
 document's batch and item statuses on every response. EOF ends a session
-successfully even if a query failed. An invalid request ends it with
-exit 2. Without `--session`, the process returns the batch exit code.
+successfully even if a query failed. An invalid request, or a stream that
+cannot be written, ends it with exit 2. Without `--session`, the process
+returns the batch exit code.
 
 Select `postgres`, `mysql`, `duckdb` or `sqlite`. Add any exact filters
 `--module main.pietto`, `--kind query` (or `table`, `check`) and `--name order_totals`.

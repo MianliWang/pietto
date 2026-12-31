@@ -177,7 +177,9 @@ on each call. The extent of reuse depends on what changed.
   locations, even when a change in JSON spacing leaves that module unchanged.
 * For named schema-2 tables and queries, `compile_sql` can share upstream
   analysis between different selections and keep each verified plan after
-  some edits in the selected module or its transitive imports.
+  some edits in the selected module or its transitive imports. An edit in a
+  module that imports a model or a constant, or that declares a constant, a
+  `model`, a `relationship` or a `check`, always takes the full analysis.
 
   A private projection with no readers can change `select raw_id = id`
   to `select new_id = id` or `select id`. It can switch between direct

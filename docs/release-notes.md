@@ -21,6 +21,15 @@ since `0.2.2` in one place, each with the release that made it.
 [upgrade guide](upgrading.md#moving-from-029-to-0210). Recompile reports from source and
 check the parameter slots if you supply values for recursive queries.
 
+**Replace 0.2.4 to 0.2.9.** 0.2.10 closes
+[two security faults](#damaged-arrow-tables-and-servers-that-skip-the-login)
+of the `duckdb_arrow` and `postgres_rows` routes, and
+[a third](#a-catalog-query-that-ran-the-code-of-another-role) in the queries
+that `pietto contract snapshot-query` prints: print yours again before you
+run it. It also repairs queries that gave wrong rows on PostgreSQL, MySQL,
+SQLite or DuckDB, or over models. The first lists of
+[Upgrading from 0.2.9](#upgrading-from-029) say how to find yours.
+
 - **Recompile after an edit.** Python's [`ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing)
   and the CLI's [`--session`](spec/project-cli-json-v2.md#project-emission-sessions)
   can reuse analysis and verified plans. In a schema 2 project, changing
@@ -39,6 +48,11 @@ check the parameter slots if you supply values for recursive queries.
   which side of a join can gain nulls. Ask for [index advice](spec/index-advice-v1.md)
   on a PostgreSQL or MySQL project query. For MySQL, `--statistics`
   can help Pietto choose SQL for text lookups and ASOF joins.
+- **Review a SQL Server migration.** [Scan a T-SQL script](import.md#convert-a-sql-server-report)
+  by batch, then convert a supported read-only report to a new project
+  for PostgreSQL, MySQL, DuckDB or SQLite. Compare the original, the
+  intermediate SQL and the emitted query. Pietto verifies the new SQL for its
+  target. It runs neither query, so compare the rows yourself.
 - **Generate warehouse SQL offline.** Compile read-only queries for
   [BigQuery, Snowflake, Trino and Redshift](spec/warehouse-sql-v1.md).
   Try a window with `qualify` to keep the first row of each group.
@@ -51,489 +65,1483 @@ check the parameter slots if you supply values for recursive queries.
 
 ### Upgrading from 0.2.9
 
-- Keep the previous environment for saved jobs and bundles. Compare
+The first five lists name the queries and checks that could give wrong
+results on 0.2.9 without an error, and those that could end the MySQL server.
+Look for yours, recompile it and check the results that you saved with 0.2.9.
+The lists after them say what to change, what is refused now and what looks
+different. Bold text asks you to do something.
+
+#### Wrong results on PostgreSQL
+
+- **Run the `references` checks of your PostgreSQL projects again where one of
+  the compared columns is a `char(n)` and the other a `varchar`.** In 0.2.9 such
+  a [check](execution.md#data-checks) could be `PASSED` although a row had no
+  parent. PostgreSQL compares the two types without the spaces at their
+  ends, so a padded text in the `varchar` counted as a match of `ab` in the
+  `char(n)`. 0.2.10 compares the values. The SQL of `emit-sql --kind check`
+  and the tests of `export-dbt --data-tests` had the same fault: emit them
+  again. The `references` checks of single files, other pairs of text columns and
+  the other databases did not have it.
+- **Recompile PostgreSQL project queries that use `lower` or `upper` after a
+  `union all` with a column that is only `None`.** Where the column's collation
+  is not `C`, 0.2.9 converted the letters by `C`. So `lower(name)` left `Émile`
+  as it was, and `group by lower(name)` could split one group in two. 0.2.10
+  uses the column's own collation, and the SQL of each such `union all`
+  changes. Single files and the other targets did not have this fault.
+- **Recompile PostgreSQL project queries with a text range whose middle is a
+  parameter or a literal.** Examples are `low <= p <= "m"`, `"a" <= p <= high`
+  and `low <= p <= q`, where the contract declares the `Text` fields `low` and
+  `high` with the collation `C`, `POSIX`, `ucs_basic` or `pg_c_utf8`. 0.2.9
+  compared the two values that are not fields by the default collation of the
+  database. Under `en_US.utf8`, the default of the official PostgreSQL image,
+  `"B" <= "b"` is then false, so the query could lose rows or return wrong ones.
+  0.2.10 compares them by code point. In saved SQL, look for a `BETWEEN` whose
+  first value and one of whose bounds are each the
+  `CAST(... AS pg_catalog.text)` of a parameter or a literal, where that bound
+  has no `COLLATE "C"`. Ranges written with `<` or `and`, ranges with a field in
+  the middle and the other targets did not have this fault. Single files compare
+  two literals by the collation of the database, as before.
+- **Recompile single PostgreSQL files with `rollup`, `cube` or `grouping sets`
+  over a computed `Float` or `Decimal` key, or over two `Float` keys.** A total
+  could show the value of such a key in place of `None`, and a `having` or a
+  later query could then keep or drop the wrong totals. This happened where the
+  key is a constant, such as `let level = Float(2.5)`, and where both keys are
+  one column. On PostgreSQL 18 they are one after a JOIN of a table with itself
+  by its unique key, as in `rollup(marks.score, other.score)`. The SQL of every
+  file with such keys changes: the groups show each key alone, and a `SELECT`
+  around them adds `+ 0` or the `CAST`. In saved SQL, look for `ROLLUP`, `CUBE`
+  or `GROUPING SETS` below a `SELECT` that writes `+ 0` behind two keys or
+  behind a computed one, or a key as `CAST(... AS pg_catalog.numeric(...))`.
+  Projects and the other targets did not have this fault. One pair of keys
+  [still has it](#known-limitations-of-0210).
+- **Recompile single PostgreSQL files that join a query with a `group by`, a
+  `select distinct` or a partitioned window by a `Text` or a `Timestamp`, also
+  in an `any(...)`.** Where the two compared columns have different types in the
+  database, the default SQL of 0.2.9 could lose rows, count them twice or count
+  a part of a group. It applied a test of one column
+  [to the other one too](language.md#a-test-stays-with-its-column). For
+  `per_code.code like "%-EU"` a `varchar` passes, and an equal `char(10)` in the
+  joined table does not, since it ends in spaces. Two collations and a
+  `timestamptz` beside a `timestamp` had the same fault. A grouped `citext`
+  beside a `text`, a join by way of a third text column, and one of times in the
+  hour that a clock skips had it without such a test too. To find such queries,
+  emit the SQL with both releases: a query whose text stays the same did not
+  have the fault. Projects and `--rewrite-rules off` gave the right rows. 0.2.10
+  picks no groups by the `Text` or `Timestamp` of another table, so such a query
+  can take as long as with `--rewrite-rules off`. Where both columns have one
+  type, write the condition into the grouped query yourself, or use a project.
+
+#### Wrong results on MySQL
+
+The items on projects and single files come first, then those on projects alone
+and those on single files. Those on the `mysql_rows` route come last.
+
+- **Recompile MySQL queries that take a `min`, a `max`, groups, distinct rows or
+  a `count_distinct` of the rows in which a `Text` equals a written text or, in a
+  project, a header parameter**, in projects and in single files. An example is
+  `where status == "open"` with `max(id)`, or with `group by customer_id` and
+  `max(amount)`. The test can also stand under an `or`, as in
+  `status is None or status == "open"`, in a table that a JOIN reads, or in the
+  `on` of a `left join` of which a later condition drops the rows without a
+  match. In a project it can also be a list, such as
+  `status in ("open", "paid")`. Where the column has another collation than
+  `utf8mb4_0900_bin`, such as MySQL's default one, and an index serves the query,
+  0.2.9 could count a row with `Open` or leave a customer out. The SQL of 0.2.10
+  makes MySQL
+  [read the rows](language.md#mysqls-groups-over-an-index).
+  That takes longer where the index alone gave the answer: 26 to 69 ms in place
+  of 1 to 3 ms with 400,000 rows. To keep the fast plan, declare the column
+  `COLLATE utf8mb4_0900_bin` and compile a project whose contract says so.
+- **Recompile MySQL queries with an asof JOIN and a condition on its first
+  table**, in projects and in single files. Examples are
+  `orders.status == "open"`, and a list beside a test of the time, as in
+  `orders.channel in (1, 2) and orders.day > "2024-06-01"`. Where an index serves
+  the query, 0.2.9 could miss the partner of a row. An `asof left join` then gave
+  `None`, and an `asof inner join` left the row out. In a single file a JOIN
+  without a key could miss every partner behind a range such as
+  `"2024-06-01 00:00:00" <= orders.at <= "2024-06-30 23:59:59.999999"`, if the
+  column holds whole seconds. A query whose SQL is the same in both releases did
+  not have the fault.
+- **Recompile MySQL queries that compare one `Text` with two written texts which
+  differ only in case, in accents or in spaces at the end**, in projects and in
+  single files. An example is
+  `(amount < 5 and status == "Open" or vip) and status == "OPEN"`. In a single
+  file one of the two tests can also stand in the `on` of a JOIN. Where the
+  column has another collation than `utf8mb4_0900_bin`, such as MySQL's default
+  one, MySQL compared the two texts with each other, and 0.2.9 gave `OPEN`
+  orders that the condition leaves out. A check (`--kind check`) with such a
+  condition could count rows that keep the rule. 0.2.10
+  [writes the test below the `or` in another form](language.md#mysql-two-constants-of-a-column),
+  which an index still serves.
+- **Recompile MySQL queries with a `rollup`, a `cube` or `grouping sets` by a
+  key that tests `x is None`**, in projects and in single files. Two things
+  could go wrong with the SQL of 0.2.9 where the database declares `x`
+  `NOT NULL` and the query has a JOIN or an `any(...)`, or reads a view with one.
+  If no output shows the key, the MySQL server could end with signal 11, and
+  every session with it. A `grouping(...)` of the key did so, and so did sets
+  such as `((state, missing), ())` without one. In a single file so did a
+  computed `Decimal` key with such a test, as `1.5 if x is None else 0.0`, also
+  where an output shows it. And beside a `grouping(...)` of a key that a `table`
+  computes, MySQL could leave out a comparison of the key with another table, so
+  that the totals counted other rows. An example is
+  `where any(r.order_id == priced.id and r.rate == priced.rate for r in refunds)`
+  where the table `priced` has `rate = 1 if due is None else 2`. The SQL of
+  0.2.10 [tests `(x <=> NULL)`](language.md#subtotals-and-totals) in such keys, and
+  `(LENGTH(x) <=> NULL)` for a `Text` or an `enum`.
+- **Recompile MySQL queries whose `min` or `max` window has a frame such as
+  `rows between 0 preceding and 2 preceding`**, in projects and in single files.
+  Such a frame names the current row and holds no row. Where the first
+  `order by` key was the value itself, 0.2.9 could give that value in place of
+  `None`.
+- **Check a `count_distinct` of a value that is the same in each row, such as
+  `any_big = any(o.amount > 5 for o in orders)`, that ran with `big_tables`
+  on**, in projects and in single files. `mysql_rows` turns it on for a
+  [second run](execution.md#mysql-second-run) and then notes
+  `second_run_with_big_tables`. The answer was the number of the rows. The SQL
+  of 0.2.10 [gives 1](language.md#mysql-count-of-one-value), or 0 where the
+  value is `None`. The guide names two rarer values whose count is still wrong
+  then, and what to write.
+- **Recompile MySQL projects that take a `min` or a `max` of a table beside a
+  joined `let` with `capture` lines and a `limit`.** With `last` as the latest
+  order of a customer, `max(customers.joined)` over `inner join last on True`
+  could be the date of a customer without an order. A `cross join` did so too,
+  and a `left join` of which a later condition drops the rows without a match.
+  The SQL of 0.2.10
+  [reads the rows](language.md#mysqls-min-and-max-without-group-by).
+- **Recompile MySQL projects with a query that reads only the keys of a table
+  with groups, or only counts its rows, and those with a `select distinct` that
+  shows an `enum`.** An example is a table with `where status == "open"`,
+  `group by customer_id` and `select customer_id, orders = count()`, and a query
+  that selects `customers = count()` from it. Nobody reads `orders`, so the SQL
+  of a project [leaves it out](language.md#columns-that-nothing-reads) and has
+  the groups alone. Where an index begins with the keys and the column has
+  another collation than `utf8mb4_0900_bin`, such as MySQL's default one, 0.2.9
+  could miss groups: it counted 1 customer in place of 3 in our test. A JOIN, an
+  `any(...)`, an `in`, a window or a `union` over such a table missed rows too.
+  More rarely groups were missing where a list stands beside another test of its
+  field, such as `amount in (1, 2) and amount == customer_id`. The SQL of 0.2.10
+  [reads the rows](language.md#mysqls-groups-over-an-index). Single files did
+  not have the fault.
+- **Recompile MySQL projects that `left join` a `let` with `capture` lines and
+  compare one of its fields with a value of the captured row**, as in
+  `theirs.amount == theirs.cap` with `cap = customers.cap`. Where the two have
+  different types in the database, such as `BIGINT` and `INT` or `CHAR` and
+  `VARCHAR`, or the value is computed, no row after the first one without a
+  match found a partner. The SQL of 0.2.10
+  [compares the value itself](language.md#mysql-captured-values). A query whose
+  SQL is the same in both releases did not have the fault.
+- **Recompile single MySQL files that join a query with a `group by`, a
+  `select distinct` or a partitioned window by an `Int`, also in an
+  `any(...)`**, where one of the two columns is a `YEAR` and the other is not.
+  The default SQL of 0.2.9 could lose rows. It applied a test of one column
+  [to the other one too](language.md#a-test-stays-with-its-column), and MySQL
+  reads the 1 in `yr >= 1` as 2001. Emit the SQL with both releases: a query
+  whose text stays the same did not have the fault. Projects and
+  `--rewrite-rules off` gave the right rows.
+- **Recompile single MySQL files with a `rollup`, a `cube` or `grouping sets` by
+  one column that the query reads from its table and again through a `table` or
+  a view.** The groups of such a `Float` could be wrong without an error, and
+  other such queries failed with error 1055 or 3602. Subtotals could also be
+  wrong where a query joins a table `m` by a `left join` and groups by a value
+  that `m` computes, such as `m.twice` with `twice = n * 2`, and by the same
+  value written again, `m.n * 2`: a total over the second key showed its value
+  in place of `None`. The total beside the key of an `enum` could be `None`
+  after a range such as `0 <= n <= 4.5`.
+- **Recompile single MySQL files with a `rollup`, a `cube` or `grouping sets` by
+  a key that a `table` fills with a number, such as `level = 0`, `level = 1` or
+  `tax = 0.0`.** MySQL took equal numbers in the SQL for that key, which is
+  `None` in a total over it. With `level = 0` and `rollup(region, level)`, each
+  total over `level` showed `any(...)` as `False`, `all(...)` as `True` and the
+  `min` or `max` of a `Float` as `None`. With `tax = 0.0`, each total over `tax`
+  showed the `avg` of a `Decimal` or a `Duration` as `None`. With 1, 2, 4 and so
+  on, `grouping(...)` of another key and `grouping_id(...)` could be `None` in a
+  `cube` of three keys or in `grouping sets`, so that
+  `"total" if grouping(region) else "row"` said `row` in a total. The same
+  happened in groups where a `left join` leaves out the row with the constant.
+  The SQL of 0.2.10 has
+  [`COALESCE(level, level)`](language.md#subtotals-and-totals) for such a key.
+- **Recompile single MySQL files with a `cube` or `grouping sets`, or with a key
+  beside a `rollup`, that group by a `Text` which a `table` behind a `left join`
+  computes.** The SQL of 0.2.9 could end the MySQL server with signal 11, and
+  every session with it. It did so for a text made of written ones, such as
+  `concat("a", "b")`, and where the query reads one row of that `table`, as with
+  `where customers.id == 42` and the key `customers.label`. The SQL of 0.2.10
+  [reads such a column through `COALESCE`](language.md#subtotals-and-totals).
+- **Recompile single MySQL files with a `rollup`, a `cube` or `grouping sets` by
+  two keys that are one test in two forms**, such as `low` and `rest` with
+  `let low = qty < 2` and `let rest = not (qty >= 2)`. Other pairs are a test
+  and the same test behind two `not`, `qty == 2` and `qty in (2)`, and
+  `x is None` and `not (x is not None)`. A total over the second key showed its
+  value in place of `None`, and `grouping(rest)` was `False` there. Two keys
+  that a `table` behind a `left join` fills with the same time, as
+  `made = now()` and `seen = now()`, were wrong too: the second showed that time
+  in the groups for which the JOIN has no row. A query whose SQL is the same in
+  both releases did not have the fault.
+- **Recompile single MySQL files that sort by a test which they also show for a
+  joined row, where the two are written in two forms.** An example is
+  `order by not (users.age >= 18)` beside `age = minors.age` and
+  `minor = minors.minor`, where a `table` computes `minor = age < 18` over
+  another `table` of the same source. MySQL sorted by the joined row, so a
+  `limit` could keep other rows.
+- **Recompile single MySQL files that read a table with a test for `None` beside
+  an `any(...)`**, as in
+  `urgent = due is None or any(h.id == 1 for h in holidays)`. Where the database
+  declares `due` `NOT NULL`, `urgent` had a value for a row that a `left join`
+  does not find, so `where states.urgent is None` gave no row. Two other kinds
+  of queries over such a table failed: with error 1690, where it also has a
+  value that can fail for a row which a filter leaves out, such as
+  `100 / amount` behind `where amount != 0`, and with error 3602, for a `rollup`
+  by the same calculation of two tables. The SQL of 0.2.10 [tests
+  `(due <=> NULL)`](language.md#relations-of-a-file-on-mysql) there.
+- **Recompile single MySQL files that `left join` a table with a written text
+  which an `any(...)` compares.** An example is a table `labels` with
+  `kind = "invoice"`, a table `tagged` over it with
+  `where any(t.kind == labels.kind and t.owner == labels.id for t in tags)`, and
+  a query that joins `tagged`. `kind` kept its value for a row without a match,
+  so `where tagged.kind is None` gave no row.
+- **Recompile single MySQL files with an asof JOIN, an `any(...)` in the `where`
+  and a window in the `qualify` alone**, as in
+  `qualify rank() window(partition by orders.prod order by orders.id desc) == 1`.
+  0.2.9 computed the window before the JOIN, so it also ranked rows that an
+  `asof inner join` or a test of the joined table leaves out, and a row could be
+  missing. Where the `qualify` reads a field of the joined table, the SQL failed
+  with error 1054. A query whose `select` has a window did not have the fault.
+- **Check single MySQL files with a `min` or a `max` window that has an
+  `exclude`.** Where the frame begins or ends at the current row and has no
+  bound on its other side, 0.2.9 could leave the `exclude` out, and the value
+  counted the rows that it names. An example is
+  `max(points) window(order by points range between unbounded preceding and current row exclude group)`.
+  MySQL has no `exclude` but `no others`, so 0.2.10 refuses each such window
+  with `PIE-B1000`, as 0.2.9 did for the other functions and frames. Where the
+  `order by` ends in a unique field, write
+  `rows between unbounded preceding and 1 preceding` for `exclude current row`.
+- **Recompile single MySQL files that put `lower` or `upper` around a
+  `nullif` of a text that the same function has changed**, as in
+  `lower(nullif(lower(name), other))`. Where the column has an older
+  collation, such as `utf8mb4_general_ci`, `utf8mb4_unicode_ci` or
+  `utf8mb4_bin`, the SQL of 0.2.9 could cut the text after a letter such as
+  `Ⱥ` or `ɐ`: `AȺBC` gave `aⱥ`. 0.2.10 keeps the whole text. Columns with a
+  collation that has `0900` in its name, MySQL's default among them, did not
+  have this fault, and MySQL projects did not.
+- **Check `mysql_rows` results of an account that has `SELECT` on some columns
+  of a table only.** Where an index has a generated column that rounds its
+  expression, MySQL reads that column in place of the expression and can miss
+  rows, so the route [refuses the query](execution.md#mysql-generated-columns).
+  0.2.9 did not refuse it for an account from which MySQL hides the generated
+  column: one whose right on the whole table shows no columns, such as
+  `SHOW VIEW` or `DELETE`. With
+  `balance FLOAT GENERATED ALWAYS AS (credit - debit)` and an index on
+  `balance`, `credit - debit == 0.4` then gave no row. 0.2.10 refuses it with
+  `source_generated_column_not_admitted`. The SQL is unchanged. For every
+  account 0.2.9 also overlooked such a column in three rare cases: its name or
+  the name of its index holds a line break and two spaces, it is an `ENUM` with
+  a label such as `x GENERATED ALWAYS AS y`, or its expression holds a text such
+  as `) STORED`.
+- **Check `mysql_rows` results of queries over a table with an index on a `CAST`
+  or a `COLLATE` of a computed value**, or on a generated column with such an
+  expression. To MySQL `DATE(x)` is a `CAST`, and it read the index of
+  `KEY ((DATE(COALESCE(shipped, ordered))))` for the moment
+  `coalesce(shipped, ordered)` too. In 0.2.9 a `where` by this moment could lose
+  rows or keep too many, a `group by` could put a whole day into one group, and an
+  `order by` could leave the rows of a day unsorted. The same happened to a value
+  that a view computes, such as `CONVERT_TZ(ordered, '+00:00', '-05:00')`. 0.2.10
+  [refuses the query](execution.md#mysql-generated-columns) with
+  `source_generated_column_not_admitted`. It refuses each query that names both
+  columns, also one that only reads them or groups by the day itself, which 0.2.9
+  answered rightly, and each that reads a view which names them. A view in which
+  one of them stands only within `DATE(COALESCE(shipped, ordered))` is admitted if
+  neither is a `TIMESTAMP`, so you can compute the day there. Or index the moment
+  itself, `KEY ((COALESCE(shipped, ordered)))`, which serves a range of one day
+  too. An index on one column alone, such as `DATE(created)`, did not have the
+  fault. The SQL is unchanged. If you run it with your own driver, look for such
+  indexes yourself.
+
+#### Wrong results on SQLite
+
+- **Recompile SQLite project queries with a LEFT or FULL JOIN that has an `or`
+  or a list in its `on` or in the `where` of a table that it reads.** 0.2.9 could
+  then take a `None` in a list, or in a table behind `in` or `not in`, for a value
+  that equals nothing. `orders.id not in (orders.low, orders.high)` was `True` in
+  place of `None`, in the output, an `order by`, a later query or the `on` itself.
+  A comparison of two columns, such as `==` or `<`, could be `True` or `False` in
+  the same way. 0.2.10 keeps the `None`.
+- **Recompile SQLite queries with a LEFT or FULL JOIN on an `or` of `==` tests of
+  one column beside a list**, in projects and in single files. An example is the `on`
+  `(stock.amount == orders.wanted or stock.amount == orders.amount) and stock.shop in (1, 2)`.
+  The list, or a second such `or` in its place, can also stand in the `where` of a
+  table that the JOIN reads.
+  0.2.9 could match an order whose `wanted` or `amount` is `None` with a stock row
+  whose `amount` is `None`. It could too where one of these tests is a list of one
+  value, as `stock.amount in (4,)`, or compares with a constant that is `None`, as
+  `nullif(9, 9)` is, or, in a project, with a parameter that is `None`. So it was with
+  such an `or` in the `where` of a table that the JOIN reads, in a project also beside
+  a `scalar` that is `None`. SQLite makes a list of such an `or`, and 0.2.10 writes
+  its values as in a list.
+- **Recompile SQLite project queries with a list of one `scalar`**, as in
+  `where id not in (scalar last.id,)`. Where the query `last` has no row, the value is
+  `None`, and no row passes this test. 0.2.9 took the list for an empty one and kept
+  every row. An output such as `id in (scalar last.id,)` was `False` in place of
+  `None`. A list of two values was right.
+- **Recompile SQLite project queries with an `or` of `==` tests of one
+  `Text` field**, as in `"ada" == name or "bob" == name`, or a join on
+  `orders.email == people.email or orders.other == people.email`. Where the
+  file declares the column `COLLATE NOCASE` or `COLLATE RTRIM` and an index
+  on it has that collation, 0.2.9 could compare by it and not by the bytes,
+  if the field stood on the right of an `==`. `Ada` then matched `ada`. A
+  filter, a join or an `any(...)` found too many rows, a `not any(...)` too
+  few, and counts were wrong with them. 0.2.10 compares the bytes,
+  also where a table or a view shows one column under two names and the `or`
+  tests both.
+- **Recompile SQLite queries that compare a field with a constant and also have
+  the field in a call or a calculation, if your file has an index on this call
+  or calculation**, in single files and in projects. An example is a query with
+  `let late = orders`, `inner join late on lower(late.note) == lower(orders.note)`
+  and `where late.note == "Late"`, beside `CREATE INDEX low ON orders (LOWER(note))`.
+  In a query over three or more tables, or with a RIGHT or FULL JOIN, a test such
+  as `year(day) == 2000` beside `day == "2000-03-05"` is enough. An `any(...)`
+  counts as a table, and the call or the constant can stand in a table that the
+  query reads. Such a query could lose rows or give too many, without an error.
+  In a project the SQL of 0.2.9 did so for numbers and `Bool` fields, and for a
+  text constant on the left of `==`. That is a fault of SQLite 3.40 to 3.54.1,
+  which reads the value from the index before it has found a row. Pietto does not
+  know your indexes. So wherever a condition computes with a field, or with one
+  that an `==` ties to it, 0.2.10 writes each constant of that field so that
+  SQLite uses it in no other test: `` `late`.`note` = CAST('Late' AS TEXT) `` in a
+  file, and [`COLLATE BINARY` at the field](spec/sqlite-project-v1.md#a-constant-beside-a-call-over-its-column)
+  in a project and for numbers. That changes no value, and an index on the field
+  still finds the rows. A partial index with this test as its `WHERE` does not.
+  Constants beside plain tests alone keep their form.
+  Such a query can take longer. With
+  `customers.tier == 3 and orders.tier == customers.tier + 1`, a join by
+  `orders.customer_id == customers.id` over 20,000 rows in each table took a
+  second in place of two milliseconds in a file without the statistics of
+  `ANALYZE`. Run `ANALYZE`, or write the value yourself, here `orders.tier == 4`.
+  A join by the call itself, as in the first example, took 0.5 seconds in place of
+  0.01 over 100,000 rows. There add the value for the other table,
+  `lower(orders.note) == "late"`.
+  SQLite can also compute a joined table with groups, a window or a set
+  operation for all values then. The totals of one day, joined to orders with
+  `orders.due <= orders.day + days(30)`, took 42 milliseconds in place of 0.1
+  in a file with 200,000 items. Test both joined fields with the constant. A
+  calculation that can fail can now also run for a row that another test left
+  out before. Then write `price / qty > 1 if day == "2000-03-05" else False`. A
+  view of your file that computes such a call, or keeps the rows with such a
+  constant, can still meet the fault. Write it as a table or query in Pietto.
+- **Recompile SQLite project queries and data rules that compare a `Float`
+  with a `Decimal` constant that has decimal places.** With a
+  [top-level constant](language.md#top-level-constants) such as
+  `least: Decimal = 7.30`, or with `Decimal("7.30", 3, 2)`, the SQL of 0.2.9
+  compared with another number, here 0.073, so `ratio < least` gave wrong
+  rows. 0.2.10 compares with 7.3. The plain number, as in `ratio < 7.30`, and
+  `Decimal("7.30")` were right. A constant whose digits signed 64 bits do not
+  hold can now be refused there with `PIE-B1003` and `expression_not_admitted`:
+  write the plain number.
+- **Recompile SQLite queries with a RIGHT or FULL JOIN behind a JOIN with
+  an `or`**, in projects and in single files. Where the `where`, the `having`,
+  the `qualify` or an `any(...)` has a test that holds for a field of an earlier
+  input that is `None`, such as `is None` or `same_value` with a parameter, also
+  in an `or` beside other tests, 0.2.9 could give rows as having no partner
+  although they have one. A report of the customers without a payment then
+  listed every customer, once indexes served both sides of the `or`. That is a
+  fault of SQLite 3.39 to 3.53.4, and 0.2.10 writes the test so that it does
+  not arise. An SQL report that you converted had it too: convert it again.
+- **Recompile SQLite queries that join a `union all` and have an INNER or asof
+  JOIN before a RIGHT or FULL JOIN**, in projects and in single files. These
+  JOINs can stand in the query itself or in a table or query that it joins. An
+  example is `from sales inner join cust on cust.id == sales.cust full join
+  prod on prod.id == sales.prod inner join both on both.id == prod.id`, where
+  `both` is a `union all` of two tables. On SQLite 3.51.3 to 3.53.4 the SQL of
+  0.2.9 loses rows that the RIGHT or FULL JOIN keeps without a match. Here a
+  product without a sale came once in place of twice. Where a query reads a
+  table with such a FULL JOIN behind the `union all`, or twice, no such product
+  came at all. That is a fault of SQLite, and 3.39 to 3.50 fail with
+  `ON clause references tables to its right`. The SQL of 0.2.10 computes the
+  `union all` first,
+  [`AS MATERIALIZED`](spec/sqlite-project-v1.md#queries-over-tables-and-queries).
+  To find such a query, look for SQL of 0.2.9 that has `UNION ALL`, and an
+  `INNER JOIN` or a `CROSS JOIN ... ON` before a `RIGHT JOIN` or `FULL JOIN`.
+  A calculation in the `union all` that can fail now runs for each of its rows,
+  so a query can fail on a row that it leaves out. Leave such rows out in the
+  operands. A view of your file that is a `UNION ALL`, or has such JOINs, can
+  still lose rows. Write it as a table or query in Pietto.
+- **Recompile SQLite queries that join a filtered table before a RIGHT or
+  FULL JOIN, where that table reads one with an outer JOIN**, in projects and
+  in single files. An example is `from big inner join paid on paid.sale ==
+  big.id full join banks on banks.id == paid.bank` with `where paid.id is not
+  None`, where `big` takes the sales over 100 from a table with a `full join`.
+  The SQL of 0.2.9 could give the smaller sales too. A value that such a table
+  computes, such as `coalesce(amount, 0)`, could be `None`, also where the
+  table filters nothing. This needs another table or query between the two,
+  here `paid`, and a test that needs a row of it. The test can also stand in a
+  later query. A `qualify` in `big` counts as a filter too, where the statement
+  needs no window of `big`. That is a fault of SQLite 3.44 to 3.54.1. In place
+  of losing the filter, 3.48 to 3.50 fail with `ON clause references tables to
+  its right`. The SQL of 0.2.10 joins one row more to `big`,
+  [`INNER JOIN (SELECT 1)`](spec/sqlite-project-v1.md#queries-over-tables-and-queries).
+  That changes no result, and SQLite still finds the rows of `big` by an
+  index. Where `big` computes a value that can fail, the SQL computes the
+  table with the `full join` first instead, `AS MATERIALIZED`, and a query for
+  one row can take longer. Where `big` also reads such a value from that
+  table, its own calculations can now fail for a row that the query leaves
+  out. To find such a query, look for SQL of 0.2.9 in which a `RIGHT JOIN` or
+  a `FULL JOIN` is not the first JOIN of its `SELECT`, and compare it with the
+  new SQL. A view of your file that is such a table, or has such a JOIN, can
+  still lose the filter in SQL that you run yourself. Write it as a table or
+  query in Pietto.
+- **Recompile SQLite queries with several tests in `having` beside a column
+  or an output named `true`**, in any letter case, in projects and in
+  single files. Where a test behind the first can fail, as
+  `sum(amount) * 2 > 1` can overflow, the SQL of 0.2.9 compared the tests
+  before it by `IS NOT TRUE`. SQLite reads that word as the output, and in
+  a project also as a column of the table, even one that your contract does
+  not name. With an output `TRUE = 0`,
+  `having count() > 1 and sum(amount) * 2 > 1` gave the groups of one row
+  in place of the others. 0.2.10 writes `NOT COALESCE(..., 0)`, so the SQL
+  of each such `having` changes.
+- **Recompile SQLite queries that calculate beside an `any(...)`.** SQLite can
+  leave out a part of a calculation that holds an `any(...)`, an `in` over a
+  relation or a `scalar`, where the other part is `None`. If the part that it
+  leaves out fails, as for a time past 9999-12-31 or a division by 0, 0.2.9
+  could give `None` in place of the failure, and a filter could drop the row.
+  Look for two kinds of queries:
+  - Project queries that call `months_between` or `add_months`, or subtract or
+    move times, as in
+    `months_between(add_months(ends, 1), starts if any(...) else None)`. In
+    `months_between` a quotient has the same effect as the `any(...)`: one of
+    durations, as in `starts + (ends - starts) / 2`, or one with decimal places,
+    as in `starts if n / 3.0 > 0.2 else ends`.
+  - Queries with `+`, `-`, `*`, `/` or `%` that read a column which an earlier
+    table or query computes, as in `paid - (late if any(...) else due)` over a
+    table with `late = add_months(due, months)`. In single files these are a
+    difference of two dates, `Int` arithmetic that cannot leave its range, such
+    as `month(paid) + month(late if any(...) else due)`, and each such
+    calculation in the `on` of a join.
+
+  0.2.10 fails with the detail of the calculation, such as
+  `timestamp_out_of_range` or `int_division_by_zero`. Its SQL
+  [names the values](spec/sqlite-project-v1.md#calendar-calls) of such a call or
+  [tests them first](spec/sqlite-project-v1.md#checked-int-results). A
+  comparison or a `concat` beside a `None` still
+  [leaves such a value out](spec/sqlite-project-v1.md#calendar-calls).
+- **Recompile single SQLite files whose query ends in a page by a unique
+  column behind joins.** For `order by sales.id, totals.last` with a `limit` of up
+  to 1,000 rows, 0.2.9 could write ``ORDER BY `sales`.`id` `` alone, as the shape
+  of the sales declares `unique(id)`. If two sales share an `id` all the same, or
+  two rows of a table that a join looks up by such a key, the page could show
+  other rows or another order. 0.2.10
+  [writes every sort column](language.md#sqlite-tables-queries-and-relation-lets),
+  so the SQL of each such page changes. The SQL of
+  `pietto emit-sql FILE --dialect sqlite --kind check` counts the keys that more
+  than one row has. The page can take longer than in 0.2.9 where few rows belong
+  to it or pass a test of a looked-up table. Give each key that a shape declares a
+  unique index.
+- **Recompile SQLite project queries that compare a `sum` of a `Decimal` with a
+  negative number of more than 20 digits**, in an output, a conditional or an
+  `order by`. 0.2.9 could compare with the largest positive number that the SQL
+  holds. With two decimal places in the `Decimal` this takes some 37 digits.
+
+#### Wrong results on DuckDB
+
+- **Recompile DuckDB project queries with an `instant` of a moved constant or
+  parameter.** Look for `instant(ts, zone)` in a zone other than `"UTC"` where
+  `ts` reads no column, such as `until + days(1)` of a header parameter, of a
+  constant of the file or of `now()`. Where that time cannot be computed, 0.2.9
+  could give another time in place of the failure: for one past 9999-12-31 a
+  time such as one of 1970, and for a `Duration` divided by 0, as in
+  `start + hours(5) / parts`, the time for a divisor of 1. It did so where the
+  query moves the `instant`, as in
+  `seen < instant(until + days(1), "Europe/Paris") + hours(6)`, converts it by
+  `local` in a named zone or compares it with a constant. Such a filter could
+  drop or keep every row. 0.2.10 fails with the detail of the calculation, such
+  as `timestamp_out_of_range` or `duration_division_by_zero`, by
+  [one more test in the SQL](spec/duckdb-arrow-route-v1.md#instants).
+- **Recompile DuckDB project queries that read typed `values` and no table, with a
+  header parameter and a window over whole partitions**, such as `where a >= p` and
+  `count() window(partition by a)`. 0.2.9 could give no rows, or a wrong count. DuckDB
+  2.0.1 copies the rows for such a window, and the parameter has no value in the copy.
+  0.2.10 [stores the `values` first](spec/duckdb-arrow-route-v1.md#multiple-stages).
+  Queries that read an Arrow table were right.
+- **Recompile DuckDB project queries with a calculation that can fail before a
+  filter that can fail**, such as `v = 20 / q` in one table and
+  `where 100 / n > 5` in the query that reads it. Where the filter fails for a
+  row, here with `n` 0, 0.2.9 could take `v` for `None`. A join or another
+  filter on `v` then left the row out, and the query gave the other rows where
+  it has to fail. With `where id in (1, 100 / n)` the row stayed, and `sum(v)`
+  was too small. 0.2.10
+  [keeps the value](language.md#filtered-values-on-duckdb). Where another test
+  reads `v`, the query can now also fail although 0.2.9 gave its rows: the
+  calculation and the filter both fail for a row that only a JOIN leaves out.
+  Write a conditional in the calculation there, such as
+  `v = 20 / q if q != 0 else None`.
+- **Recompile DuckDB project queries that sort by a `substr` with a header
+  parameter**, such as `order by substr(note, start, 1)`. 0.2.9 could take a
+  `start` of 0 or -1, or a length below 0, there and sort by other characters.
+  0.2.10 refuses such a value with `PIE-R1006`, as it does for a `substr` in the
+  `select`.
+
+#### Wrong results on every database
+
+- **Recompile queries and requests over models that `round` an average** and
+  read a measure of another relation, in the `round` or beside it. 0.2.9 rounded
+  the average to its own type first, at 12 decimal places or more, and then once
+  more, without a warning. Where the exact value is half a cent,
+  `round(lines.mean * 0.06, 2)` was `0.01` alone and `0.00` beside
+  `order_count`. In `select` and in windows 0.2.10
+  [rounds the exact value once](language.md#measures-of-several-relations-in-one-query),
+  whatever else the query reads. The type of such a column can have other
+  digits: `round(avg(price), 2)` of a `Decimal(12, 2)` is a `Decimal(12, 2)`
+  beside other measures too, where 0.2.9 gave a `Decimal(13, 2)`.
+  - A `having` or `qualify` that tests the output of the `round` by its name can
+    keep other groups for the same reason. One that computes the `round` itself
+    rounds twice, as before, and `PIE-S2115` warns of it. Beside a share of
+    another relation it now rounds once, so it can keep other groups there too.
+  - With a second quotient in the `round`, as in
+    `round(lines.mean * (order_total / 12), 2)`, the average and the quotient
+    each round first, as `PIE-S2115` says. 0.2.9 took the exact quotient, so the
+    last digit can change. SQLite now refuses this one with `PIE-B1002`: round
+    one of the two first.
+  - A single file with [subtotals](language.md#subtotals-and-totals) still
+    rounds the average first, and `PIE-S2115` warns of it.
+  - A group without rows of the average's relation gives `None` beside other
+    measures, also for `round(lines.mean * (10 / lines.line_count), 2)`. There
+    0.2.9 could fail with a division by zero.
+  - MySQL now refuses a `round` whose exact value needs more digits than it has
+    (`PIE-B1004`, in a single file `PIE-B1000`), as
+    `round(lines.mean * order_total, 2)` of `Decimal(15, 2)` fields does. Write
+    `round(round(lines.mean, 6) * order_total, 2)`.
+- **Recompile queries with a `rollup`, a `cube` or `grouping sets` that compute
+  from one key what another key is too.** An example is
+  `group by rollup(start, next)` with `let start = date_trunc("month", day)`,
+  `let next = add_months(date_trunc("month", day), 1)` and the output
+  `year(add_months(start, 1))`. 0.2.9 read `next` in place of
+  `add_months(start, 1)`, in projects and in single files. The value was then
+  `None` in each subtotal over `next`, although `start` has a value there, and a
+  `having` on it dropped these rows. 0.2.10
+  [computes from the key that you name](language.md#subtotals-and-totals). On
+  MySQL a single file can now refuse such a value with `PIE-B1000`, as it did
+  without the second key: name `next` itself if you want its value. Where `next`
+  is written as `add_months(start, 1)`, the rows were right.
+- **Run again each check that groups by two keys with one last name**, such as
+  `group by chief.pay, pay` or, after a JOIN, `group by o.total, orders.total`.
+  In `ensure`, 0.2.9 read `pay` as the key that stood first. So the check could
+  count the violations of the wrong column, or pass. 0.2.10
+  [reads the field `pay`](language.md#data-rules). Where both keys stand behind
+  a dot, as after the JOIN, the name is now refused with `PIE-S2335`: write the
+  whole key, as in `ensure o.total > 0`.
+- **Run again each check whose `any(...)` names its row as a path or an input of
+  the check.** After `select zone = customer.zone`, the condition
+  `any(customer.zone == zone and customer.open for customer in customers)`
+  compared each customer with itself in 0.2.9, because the row `customer` hid
+  the path behind `zone`. So the check could pass for rows that violate it, or
+  count rows that do not. The same happened with an input of a JOIN, as
+  `zone = customers.zone` and `for customers in customers`, and with a field that
+  the `select` lists by its own name, as `zone` in `select id, zone` after
+  `from customers`. After `group by customer.zone`, 0.2.9 read `customer.zone` in
+  such a test as the key of the group. 0.2.10
+  [compares with the row of the check](language.md#data-rules).
+  With another name, as in `for c in customers`, the rows were right, or 0.2.9
+  [refused the check](#data-checks).
+- **Look at each check with a `group by` whose `ensure` names a `let` that is no
+  key.** After `group by customer.zone`, 0.2.9 read `zone` as the key and not
+  as the `let`. So with `let zone = customer.zone + 1` the condition
+  `zone > 2` tested another value. 0.2.10 refuses the name with `PIE-S2808`: write
+  `customer.zone` for the key. Where the `select` outputs the key as `zone`, the
+  name is that output, also in `min(sum(qty), zone)`, where 0.2.9 took the `let`.
+  Where no key ends in `zone`, an `any(...)` whose relation has a field `zone`
+  read that field in place of the `let`: `any(d.zone == zone for d in depots)`
+  compared each depot with itself. 0.2.10 refuses this name too.
+- **Do not add up groups by a measure plan that 0.2.9 wrote.** It could say
+  `additive: true` and name no `overlap_keys` where one row stands in several
+  groups. That happened where a GROUP BY key reads a table of one row, such as
+  one that selects `day = max(o_orderdate)`, or a path or JOIN whose condition
+  gives the whole key of its table a constant, or calls a relationship with the
+  row of a JOIN, as `let bulk = Bulk(lineitem)` does. It also happened beside a share
+  with such a condition in a `not any(...)`. The rows were right. 0.2.10 names
+  the key, in `emit-sql`, `explain --lineage`, the editor's hover and the
+  metadata of Cube reports. Beside a [total](language.md#totals-and-shares), a
+  quotient that stands in a conditional or a `round` now has the overlaps of all
+  its aggregates too.
+- **Export your PostgreSQL models to Cube again.** A `Float` dimension now stands in
+  parentheses. In 0.2.9 Cube put it into a measure of your own as it stood. With
+  `{price} * {quantity}`, Cube 1.6.79, and Cube 1.8.40 with
+  `CUBEJS_TESSERACT_SQL_PLANNER=false`, returned wrong totals. A plain `count()`
+  now names the key that it counts. Without one, a Cube filter on it, such as
+  `order_count > 1` by a field of the order lines, let groups through that did not
+  pass. That is a fault of the default planner of Cube 1.8.40.
+- **Convert imported reports again if they use one of these forms.** 0.2.9
+  converted them to a query that could return other rows or values, or another
+  order, and `review.json` did not say so. 0.2.10 converts the first form to the
+  right query, or refuses it with `PIE-S2333`, as it does with most of these
+  counts beside a `ROLLUP` of two keys. It refuses the others at their place and
+  says what to write:
+  - A count of a `NOT NULL` key in a window beside the subtotals of a JOIN,
+    such as `COUNT(s.region) OVER (...)` with `GROUP BY ROLLUP (s.region)`, on
+    PostgreSQL, MySQL and DuckDB. It also counted the rows of the totals.
+  - On MySQL, `FROM t FULL JOIN u`, where the server names `t` `FULL` and joins
+    inner. Also a key whose name an output has within a column list, as in
+    `WITH m (id, worker) AS (SELECT boss, id FROM app.staff) SELECT worker, RANK() OVER (ORDER BY id) AS place FROM m`,
+    an `ORDER BY region` beside an output `'region'` without a label, and beside
+    that output a `HAVING region > 'F'` where a derived table or a CTE computes
+    `region`, or a `HAVING UPPER(region) > 'F'` where `region` itself is no key.
+    Also an `ENUM` key of `WITH ROLLUP` in an order, and `NULLIF` of a day, a time
+    or a `YEAR(x)`. For the year write `EXTRACT(YEAR FROM x)`.
+  - On MySQL, a query that reads `region` around a derived table or a CTE with an
+    output `'region'` that has no label. MySQL reads the constant, and 0.2.9 could
+    read a column `region` of another table. 0.2.10 reads the constant too. Where
+    a joined table has such a column beside it, it refuses the bare name: write
+    `sales.region`. MySQL refuses it too, but takes it in a `GROUP BY`, a `HAVING`
+    or a window that names a selected column.
+  - On MySQL, a `GROUP BY status` over a JOIN where an output of that name is not
+    the column itself, as in
+    `SELECT UPPER(o.status) AS status, COUNT(*) AS n FROM app.orders AS o JOIN app.customers AS c ON c.id = o.customer_id GROUP BY status`.
+    If the second table has a column `status` too, MySQL groups by the output, and
+    0.2.9 grouped by the column. Write `GROUP BY 1` for the output or
+    `GROUP BY o.status` for the column, or give the
+    [columns of the tables](import.md#a-column-that-the-contract-leaves-out) with `--from`.
+  - On DuckDB, a decimal total, or another number whose type has 38 digits, such
+    as `ROUND(x, 2)` of a `DECIMAL(38, 9)`, in a `CASE`, a `COALESCE` or an
+    `IN (SELECT ...)` beside a number with more decimal places, as in
+    `COALESCE(SUM(amount), 0.125)`. Also `GROUP BY x` where `x` is an output and
+    a table of the `FROM`, and `o.status` in an `EXISTS` over a table in which a
+    file of `--from` lists a `JSON` column `o` that the contract leaves out.
+  - On SQLite, an output of a time that the file keeps as an integer, an
+    `ORDER BY name` behind a `UNION` where SQLite finds the name in another
+    output, and `true` or `false` where a table of the query has a column of
+    that name or, outside the `SELECT` list, an output has it as its label.
+  - On DuckDB and SQLite, a name in an `EXISTS` that is a label there and a
+    column of the query around it.
+  - On SQLite, a table with the name of a CTE, read in the query of that CTE or
+    of one before it, as `orders` for `a` in
+    `WITH a AS (SELECT id FROM orders), orders AS (SELECT id FROM archive) SELECT a.id FROM a JOIN orders AS o ON o.id = a.id`.
+    SQLite reads the CTE there. Write `main.orders` for the table.
+  - On DuckDB, a key that two sets of a `GROUPING SETS` write in two ways, as in
+    `GROUPING SETS ((region), (s.region, nation))`, or by its label or position.
+    On PostgreSQL too, where two outputs show the key, as in
+    `SELECT region AS a, region AS b, COUNT(*) AS n FROM app.sales GROUP BY GROUPING SETS ((a), (b, nation))`.
+    The engine takes the two for two keys. Write the key alike in each set.
+- **Draft again, and convert reports with `--from` again, if the schema dump of
+  PostgreSQL or DuckDB has a carriage return behind a `--` comment.** Both
+  databases end the comment there, and so does Pietto now. 0.2.9 read on to the
+  end of the line. A column behind the carriage return was then missing from the
+  shape, and a key of two columns could become a key of the first one alone. With
+  such a key a `sum` after a JOIN could count a row several times. A `--queries`
+  file for DuckDB with such a comment is refused with `draft_input_not_admitted`:
+  save it with LF or CRLF line ends.
+- `lag(f, 1, -0.0)` and `lead` over a `Float` now give `-0.0` where there is no
+  such row. 0.2.9 gave `0.0`.
+
+#### What to change
+
+- **Name the reader of each source over a PostgreSQL table with row
+  security.** Where two sources of a query read one such table, or views of
+  one owner over it, 0.2.9 could ask only the first for the premise
+  [`row_security`](execution.md#row-security). 0.2.10 asks each. An attempt
+  whose contract names no role for one of them ends with `PIE-R2007` and
+  `source_row_security_not_admitted`. Add the premise to that source. The
+  rows that 0.2.9 gave were right.
+- **Set `target.release` to `"3.53.2"` in each SQLite emission contract and
+  recompile.** SQLite moves from 3.53.1 to 3.53.2. A contract for 3.53.1 now
+  gives `PIE-B1003` with `target_release_mismatch`. `pietto contract check` and
+  `pietto contract draft` end with exit 2 and `emission_contract_schema`, and
+  the editor drafts no contract entry until you change the release. Update the
+  SQLite library that runs emitted SQL too. The SQL of a single file now
+  [assumes 3.53.1 or later](language.md#sqlite-single-files), since earlier
+  releases can lose rows without an error. The wheel bundles 3.53.2 for
+  `sqlite_file` and job storage.
+- **If you saved or reviewed the SQL of SQLite project queries, emit it again
+  and compare.** The rows are the same but for the repairs above, which change
+  the text too. Other changes of the text are these:
+  - An `or` that compares a `Text`, `Date`, `Timestamp` or `Instant` reads its
+    table through
+    [a subquery that names its columns](spec/sqlite-project-v1.md#indexes-of-an-or-over-texts-and-times),
+    as in ``FROM (SELECT `s0`.`id`, `s0`.`note` COLLATE BINARY AS `note` FROM `main`.`orders` AS `s0`) AS `s0` ``.
+    SQLite 3.53.2 uses no index for an `or` in which it sees a `COLLATE`. With
+    the subquery the indexes stay in use.
+    In the `on` of a LEFT JOIN an `or` that only compares one field of the right
+    table by `==` with fields of earlier tables is
+    [written as a list](spec/sqlite-project-v1.md#indexes-of-an-or-over-texts-and-times)
+    instead, as in ``ON `s1`.`note` COLLATE BINARY IN (`s0`.`note`, `s0`.`code`)``.
+    Any other `or` there can now need the collation that the file declares for the
+    compared column of the right table. Where the connection lacks it, the query
+    fails, on `sqlite_file` with `PIE-R3003`. Where such an `or`, or one in
+    parentheses in it, begins with two `==` of texts or times, the second ends in
+    `AND 1`, so that SQLite makes no list of them.
+  - A filter such as `visits.day == "2000-03-05"` beside a join by `day` writes
+    `COLLATE BINARY` [behind the constant](spec/sqlite-project-v1.md#a-constant-beside-a-joined-text-or-time),
+    so that SQLite can look up the other table by it too, and the `==` of the
+    join has `visits.day` on its right.
+  - On a page with a `limit` a sort key that is never `None` can lose its
+    `NULLS FIRST` or `NULLS LAST`, and keys after a unique one
+    [can go](spec/sqlite-project-v1.md#sql). Such a page shows the same rows
+    while the table keeps this key and holds no NULL in these fields.
+    `sqlite_file` checks both before the query runs. The full order stays where
+    another scan could skip a check that fails.
+- **Time your SQLite project queries that have one of these forms.** They can be
+  slower than on 3.53.1, because SQLite 3.53.2 reads whole tables for them. A join
+  can then read every pair of rows and pass the default limit of 20 seconds on
+  `sqlite_file` (`PIE-R3001`):
+  - An `or` over texts or times in the `on` of a LEFT JOIN that compares the
+    right table with a constant, a computed value or a list.
+    Also one that reads a text or time of the right table of an earlier LEFT
+    JOIN whose `on` compares one too,
+    one in a table that a LEFT JOIN reads by another test than `==`, one beside
+    a RIGHT, FULL or asof JOIN, and some in an `any(...)`. The SQLite page has
+    [another form for each](spec/sqlite-project-v1.md#an-or-that-still-reads-the-whole-table).
+  - A list, a range, a `like` or a `same_value` of a text or time beside a
+    `cross join`, or a constant of one in a table that the query reads. Write
+    an `inner join`.
+
+  These are the common ones. The SQLite page lists more forms of
+  [such an `or`](spec/sqlite-project-v1.md#an-or-that-still-reads-the-whole-table)
+  and of [such a constant](spec/sqlite-project-v1.md#a-constant-beside-a-joined-text-or-time).
+  An `or` over other types keeps its indexes, and so do single files.
+
+  In such a query a calculation that can fail, written before the filter, now
+  runs for rows that an index kept from it on 3.53.1. For example, after
+  `from orders` and `cross join visits`,
+  `visits.day == orders.day and orders.amount * 7 > 5 and visits.day == "2000-03-05"`
+  can fail with an integer overflow for an order of another day. Guard the
+  calculation: `(orders.amount * 7 > 5 if orders.day == "2000-03-05" else False)`.
+- **Time these PostgreSQL and MySQL queries on large tables.** Their new SQL can
+  read a whole table where that of 0.2.9 read a few of its rows. The result is the
+  same.
+  - In single PostgreSQL files, a window partitioned by a `Text` of which a later
+    query keeps few rows, as
+    `rank() window(partition by region order by total desc, id)` and
+    `where id == 77`. One row of 1,000,000 took 500 ms in place of 20. With
+    `where any(o.id == 77 and o.region == t.region for o in t)` in the query that
+    has the window it took 0.3, which suits a `region` that is never `None`. A file
+    [does not say](language.md#a-test-stays-with-its-column) whether a `Text`
+    column is an enum, for which the SQL of 0.2.9 failed.
+  - In single PostgreSQL files, groups or a window that a later query joins by a
+    `Text` or a `Timestamp` to a few rows of another table. The counts of 5 groups
+    in 1,000,000 rows took 30 ms in place of 0.3, and the first rows of 5
+    partitions 380 in place of 0.8. The [list above](#wrong-results-on-postgresql)
+    says why and what to write. A project is as fast as before in both cases.
+  - On MySQL, in projects and in single files, groups with the `sum` of an `Int`, a
+    product or a quotient, where a later query joins them to another table and has
+    a test that reads both, such as `per_shop.total > shops.goal`. The SQL of 0.2.9
+    [could fail](#queries-that-failed-and-run-now) there. With 400,000 rows in
+    20,000 groups such queries took 24 to 218 ms in place of 0.3. They are as fast
+    as before if the grouped query also has the tests of the other table, as in
+    `where any(s.shop == takings.shop and s.kind == 7 for s in shops)`.
+  - In single MySQL files, a filter by an `enum` above a `union all`. It can read
+    whole tables where 0.2.9 used an index of the column: 200 of 400,000 rows took
+    25 ms in place of 0.5. Written
+    [in each operand](language.md#types-of-set-columns) the filter keeps the index.
+  - In single MySQL files, a JOIN, groups, a `count_distinct` or a calculation that
+    can fail, such as `id + 1`, over a table with a test for `None` beside an
+    `any(...)`, such as `urgent = due is None or any(h.id == 1 for h in holidays)`,
+    where the database declares `due` `NOT NULL`. MySQL now
+    [stores that table](language.md#relations-of-a-file-on-mysql). The orders of
+    one customer, found by name, took 320 ms in place of 1 with 300,000 orders.
+    Leave `due is None` out: it is always `False` there.
+  - In MySQL projects, groups of which nobody reads a value, and a
+    `select distinct` of an `enum`, where the `where` tests the grouped fields
+    alone but [not by plain comparisons](language.md#mysqls-groups-over-an-index),
+    such as `month(day) == 5` with `group by day`. With 1,000,000 rows they took
+    50 to 70 ms in place of 1 to 2.
+- **With `bind-safe` on PostgreSQL or MySQL, match your values to the new
+  [`query.slots`](execution.md#values) of each statement.** Compiler-generated
+  walk depths and filters now stay in SQL, so a change of `values` cannot alter
+  them. You can still bind eligible literals in the surrounding query.
+- **Restart a process after you install or upgrade an extra in it**, such as a
+  notebook's kernel. Every execution route now refuses a PyArrow that the
+  process loaded before the pinned one was installed, and `postgres_adbc` also
+  such an ADBC driver. The error is `PIE-R2002` with `pyarrow_version_mismatch`,
+  or with `driver_profile_mismatch` on `postgres_adbc`. A saved or relayed run
+  gives the same word with `PIE-R1009`, and `pyarrow.schema(result)` raises
+  `PIE-R4004`. 0.2.9 looked only at the installed files and ran on what the
+  process had loaded.
+- **If you took over a package version after reading the list of
+  `pietto package update`, run the update again on the project as it was
+  before.** The [list](project-package.md#what-a-new-version-changes) of 0.2.9
+  could leave out a table that a member of a model leads to, and what reads that
+  table, if only a `def`, a constant or another declaration behind it had
+  changed. This happened where the reader of the member comes first: in a module
+  whose path sorts before the table's, or above the table in one module. In the
+  editor the names in such a table had no hover and no definition. Both work
+  now. 0.2.9 could also say `not compared` of a project that `check` accepts, by
+  the fault that ended [`explain --lineage`](#queries-that-failed-and-run-now).
+- **If a program handles the errors of saved, recovered or relayed runs, read
+  [what changed there](#saved-recovered-and-relayed-runs).** Some have another
+  code, detail word or text.
+- **Keep the previous environment for saved jobs and bundles.** Compare
   the new SQL and query plans on representative PostgreSQL, MySQL or
   SQLite data. Source ranges and proof records can change.
-- With `bind-safe` on PostgreSQL or MySQL, compiler-generated walk
-  depths and filters now stay in SQL. Match values to the new
-  [`query.slots`](execution.md#values) for each statement.
-- When [importing SQL or dbt reports](import.md), choose which rows
-  should survive a tie at a limit. Check exact results for averages
-  and division if the review flags `quotient_places`.
-- If you maintain an MCP client, check [protocol errors](../tools/pietto-review/MCP.md#try-the-protocol).
-  Missing metadata on a 2026-07-28 request now returns `-32602`. A legacy
-  tool call before the initialized notification returns `-32600`.
-
-### Offline index advice and MySQL lookup estimates
-
-For one project query or table, `emit-sql --index-advice` and
-`compile_sql(index_advice=True)` can add a verified statement's candidate
-index keys, conditions and counterexamples to the PostgreSQL or MySQL JSON
-result. The compiler neither connects to a database nor creates indexes.
-
-An explicit `--statistics` JSON string or `statistics=` argument can add
-a native equality alongside an exact MySQL text comparison, including its
-source ranges and any existing statement safeguards. This requires `v2`
-and preserved literals. A mismatched or unhelpful snapshot keeps the SQL.
-Invalid snapshots and incompatible options are rejected. Both options
-are alpha. Omitting them preserves ordinary documents and SQL.
-
-### Independent Windows and Linux ARM comparisons
-
-On each push, the Windows and Linux ARM comparisons can start as soon as
-their own wheel and the Linux x86-64 comparison results are ready. The
-Windows SQL test shard also spreads adjacent cases across its four workers.
-The same tests, release checks and wheel targets apply. Pietto's commands,
-SQL, diagnostics and accepted inputs are unchanged.
-
-### Three requests for the same order amount
-
-The [model quick start](models.md#try-models-in-15-minutes) compares the
-additivity of orders and lines by nation, by shipping method and overall.
-Use the example requests with the existing CLI or Python API offline.
-
-### Smaller native builds
-
-Release builds use one code generation unit for six packages. SQL import,
-contract handling and their shared SQL parser also use size optimization.
-This changes the native binary and build identity. The package contents,
-platforms, dependencies and Python ABI are unchanged by these settings.
-
-### Recompile a project in one process
-
-Python's `pietto.compiler.ProjectSession` can reuse unchanged modules,
-whole-project semantic analysis, IR and a bounded set of verified plans.
-When a batch selects more than eight tables and queries, later items can
-still use cached plans without displacing the first eight on every pass.
-Each call reopens inputs and verifies package manifests and dependency
-pins.
-
-With `pietto emit-sql --project ROOT --format json --session`, keep the
-arguments fixed and write one `compile` line per request. Each response
-is a complete JSON document, including a blocked or rejected compilation.
-Ordinary invocations and plain Python paths retain no session state.
-
-### Project compilation and verification
-
-The compiler now shares the declarations behind project report values and
-checks query-block issues in declaration order without building a separate
-list of positions. It extends one list of completed outputs in dependency
-order. Each JOIN retains the producers visible at its own position.
-Expression checks borrow diagnostics and follow `let` aliases without
-copying their names. SQL plan verification borrows the references it
-checks for each demand. Report order, diagnostics and emitted SQL stay
-the same.
-
-### Smaller source and test inputs
-
-Large Rust test vectors use the existing compressed fixture format.
-The test readers restore the original bytes before comparing outputs.
-Identity-based Rust values share the same pointer equality and hashing
-implementation. Neither the test data nor the decoder adds a wheel dependency.
-
-### Smaller SQL emission code
-
-The SQLite emitter shares one stable sort across its plan lists. It uses
-the existing traversal that visits each definition once and keeps the
-original order of entries within a definition. SQLite parameter validation
-checks first uses in rendering order without storing a second list.
-The renderer reuses the join order and column origins computed for each
-SELECT. MySQL replay now shares one check for single-use operations.
-It counts repeated references in the same record as separate uses.
-The compiler checks fixed storage and domain fields directly, including
-their types and the absence of extra fields.
-These changes preserve the SQL, diagnostics and accepted inputs.
-
-On Linux x86-64 with Rust 1.100.0, the combined `.text*` sections of the
-unlinked `pietto-emit` and `pietto-semantic` release libraries went from
-19,398,212 to 18,735,641 bytes in an isolated comparison. Linking and
-compression determine the final wheel size.
-
-### When a retained column is evaluated
-
-The [language guide](language.md#columns-that-nothing-reads) corrects
-the example of an unread integer division under `--literal-policy bind-safe`.
-The SQL keeps the parameter slot. PostgreSQL and MySQL can skip the division
-when only another column is selected. The generated SQL is unchanged.
-
-### How the compiler justifies removing work
-
-The [lowering guide](architecture/zero-cost-lowering-v1.md) explains
-which facts can justify a simpler query and how to test what happens
-when a premise no longer holds. Language and target support are unchanged.
-
-### Consistent null ordering in SQL and index advice
-
-SQL generation and index advice now read the same structured decision
-about null placement. Generated SQL, index keys and diagnostics are
-unchanged.
-
-### Signatures, type hints, semantic highlighting and rename
-
-Editors can negotiate four more alpha features with `pietto lsp`.
-[Signature help and inlay hints](editor-lsp.md#optional-editor-features)
-show call parameters, inferred types and when a measure read is
-non-additive. Semantic tokens distinguish model members and constants.
-Rename proposes checked edits for local names, fields, outputs and tables.
-Ambiguous, incomplete or package-dependent scopes get no rename.
-Clients that do not request these features keep their existing providers.
-
-### Model requests over local MCP
-
-The separate Linux `pietto-mcp` review tool can serve one model with
-launcher-specified measure and dimension paths. Clients can list the
-granted labels and compile a subset, retaining per-request additivity and
-overlap keys for each contributing branch. Unknown labels, role changes,
-duplicate selections and client-supplied options are rejected. SQL is
-available only for successful requests with `--details`. The existing
-fixed-query mode and the installed wheel keep their separate interfaces.
-
-### Project diagnostics in MCP summaries
-
-The standalone Linux `pietto-mcp` tool now preserves the project
-diagnostic codes for tied rows, grouping sets, double rounding, tests
-of a sum for `None` and invalid checks. For example, a project error
-that blocks a model request can now show `PIE-S2389` where its code was
-`null`. The summary still withholds file names and message text.
-
-### Filter, sort and page authorized model requests
-
-The standalone Linux `pietto-mcp` tool accepts structured `where`, `having`,
-`order_by`, `limit` and `after` options on `compile_request`. Row filters
-use granted dimensions and group filters use selected measures. To
-continue from a row, include every group dimension in the sort order
-and supply all sort values. The page boundary applies after totals.
-Raw expressions and offsets are refused. SQL stays hidden by default.
-The `describe` tool can check a subset of the granted labels without
-returning SQL, even if the full combination is blocked.
-The CLI and Python continue to accept ordinary `pietto.request.v1`
-documents.
-
-### Reachable vertices from tables
-
-In single-file PostgreSQL, MySQL and SQLite queries and in
-explicit-module PostgreSQL, MySQL, DuckDB and SQLite projects,
-`recursive union distinct` now accepts a seed column and a pair of edge
-columns from sources declared in the same file. For a single `Int` or
-`Int | None` key, a recursive CTE returns each reachable `vertex`
-once, even across cycles or parallel edges. NULL appears at most once
-and never matches an edge. MySQL can fail a long walk at its session
-recursion limit. The compiler leaves that setting unchanged.
-
-Compile a single file with `pietto emit-sql`. The project CLI and Python
-API use the same source checks and SQL.
-
-### Small pages of a backward inner asof JOIN
-
-For a single-file PostgreSQL or MySQL query over two source tables, Pietto
-can now select the first orders with a matching price before computing the
-latest price per order. It uses the earliest time per key to count matches.
-Orders with no price use no place on the page. The final JOIN and limit
-retain the treatment of ties and NULLs. The optimization covers pages of
-up to 1,000 rows ordered by integer fields of the earlier table, with
-integer equality keys, field projections and at most a nonfailing filter
-on that table. [Backward asof JOIN](language.md#backward-asof-join) gives
-the conditions and timings. No new syntax or refusal applies.
-
-### MySQL membership tests under `materialization=off`
-
-For a project query over plain source fields, MySQL SQL can read a
-one-column `Int` relation through `SELECT DISTINCT` when a nullable
-`not in` or a membership test in a result or under `or` would otherwise
-scan it repeatedly. This retains NULLs, empty inputs and the original
-rows for other readers. For a nested `any` over such a filtered relation,
-Pietto can also compare the inner `EXISTS` with zero to let MySQL hash
-the outer equality. Both forms keep the statement's correctness settings.
-The [conditions and timings](language.md#mysql-tests-stored-together)
-include a case where the indexed plan took longer. No new syntax or
-refusal applies.
-
-### MySQL window compilation
-
-File queries reuse the rendered window clause and release single-use
-window text before writing the select list. Both window strategies keep
-their checks against the statement budget. SQL, diagnostics and the
-64 MiB statement limit are unchanged.
-
-### MySQL text lookup costs from offline counts
-
-For a named project query or table, an explicit `--statistics` snapshot
-or `compile_sql(statistics=...)` can select the native lookup for a small
-left table, repeated probes or a selective integer range. The decision
-now accounts for the cost of filtered probes and a tighter bound on
-the number of matching pairs under the native collation. It keeps the
-baseline if the selected left rows outnumber distinct non-null right
-keys or if the whole left table has more than twice as many rows as
-those keys. These checks reduce the risk of MySQL scanning the right
-index first when the left filter has no index. Both the binary
-equality and the original filter remain.
-
-The v1 snapshot fields and the formula for the reported pair bound
-are unchanged. The new cutoffs can change the selected SQL, source
-ranges and advice reason. Without a snapshot, ordinary SQL and advice
-stay unchanged. The existing statement and document limits still apply.
-A newly eligible candidate can increase the size of a requested report.
-If even the baseline with that report exceeds `artifact_bytes`, emission
-returns `PIE-B1007`.
-
-### SQLite lookups in a single file
-
-A query that reads a join and a group by two different integer fields
-can bound the second lookup by the group's keys. A non-null unique
-key can also avoid a one-row minimum or maximum, or narrow a count
-to the group for one requested row. Some pages and counts keep both
-keys in a different order. See [SQLite tables and queries](language.md#sqlite-tables-queries-and-relation-lets)
-for the conditions, including the effect of a false uniqueness declaration.
-The SQL text can change. The syntax and refusal rules stay the same.
-
-### Reachable vertices on the SQLite file route
-
-In an explicit-module project, `sqlite_file` now runs verified queries
-that use [`recursive union distinct` over source columns](language.md#recursive-relation-lets).
-Previously, `execute()` could fail with `PIE-R3003` (`engine_call_failed:23`).
-[`check()`](execution.md#data-checks) can also count and sample violations
-over such a query. Each statement is authorized separately. The SQL and
-the checks on source tables, columns and views are unchanged.
-
-### Four offline SQL targets
-
-Use `--dialect snowflake`, `bigquery`, `trino` or `redshift` for a
-read-only table or query, in a single file or an explicit-module project.
-Project compilation in the CLI and Python requires a matching `offline`
-contract. A verified result uses `pietto.warehouse-sql.v1`. The
-[example and limits](spec/warehouse-sql-v1.md) cover joins, grouping,
-ordering, checked integer totals, date and decimal comparisons, membership,
-conditionals, literal graph walks and direct model measures. The read-only
-MCP server accepts these targets for query and authorized model compilation.
-Execution, result reading, data-rule SQL and changes remain unavailable on
-these targets.
-
-File and project usage messages list the new targets. File errors after
-argument parsing now also show the existing `--rewrite-rules` option.
-
-### Bounded walks and graph explanations in a single file
-
-PostgreSQL, MySQL and SQLite files can now read table columns in
-[`recursive union all limit N`](language.md#recursive-relation-lets)
-for N from 0 through 12. The result keeps every visit and its `depth`.
-At zero, the query returns only the seeds and still requires access to
-the edge fields.
-
-In an otherwise supported single file whose relation lets are all
-recursive, `pietto explain` now describes the written walks. The
-[metadata document](spec/semantic-metadata-artifact-v1.md#recursive-walks) adds
-`metadata.walks` for these files. Use `explain --lineage` to trace the
-source fields.
-
-### Model output types and contribution scope in MCP
-
-The standalone Linux `pietto-mcp` tool adds `columns` to a successful
-`describe` of the selected model fields. Each entry gives the public
-label, logical type, decimal parameters where applicable and nullability.
-`compile_request` adds `scope` to each entry of `measures.outputs`.
-Keep repeated entries for the same output. A contribution can belong
-to the current group or a global total. Several branches can share
-that scope. SQL stays hidden by default.
-The [model example](../tools/pietto-review/MCP.md#read-the-selected-types-and-contributions)
-shows why quantities can add across groups even when order amounts overlap.
-
-### Integer expressions and ranking in offline warehouse SQL
-
-Single files and projects targeting Snowflake, BigQuery, Trino and
-Redshift now compile conditional integer totals, an integer column
-with a constant `coalesce` fallback, integer addition, subtraction and
-multiplication with proved ranges, and ordered `row_number`, `rank`
-and `dense_rank` projections. The compiler still refuses ambiguous
-row numbering. Redshift `rank` requires a proved input size within
-signed 32-bit range. See the [examples and limits](spec/warehouse-sql-v1.md).
-Run `python -I scripts/verify_warehouse_sql.py` with the checkout's wheel
-to compare the file and project outputs on local synthetic data. These
-targets remain offline and compile-only.
-
-### Recompile a selected query after a private edit
-
-Python's `compile_sql` with a `ProjectSession` and the equivalent
-`emit-sql --session` command can reuse semantic analysis, IR and a verified
-plan across edits outside the selected module and its imports. In a
-schema-2 project, this can include renaming a field in a private query
-that only projects input fields. The compiler still checks the changed
-module, reads every selected file and reports each current source digest
-and size. It also avoids binding the same imports twice when checking a
-project with models. SQL, diagnostics and document formats are unchanged.
-
-### SQLite paging and integer bounds
-
-On a [SQLite project page](spec/sqlite-project-v1.md#sql), a sort key
-that cannot be null can omit `NULLS FIRST` or `NULLS LAST`. A short page
-of one table can use a key the statement already requires when every omitted
-sort column is still selected. The full order stays when a different scan
-could skip a failing check.
-
-Grouping by bounded integer or Boolean columns can now prove that a reader's
-integer sum fits. In both single files and projects, when the dividend is
-always smaller in magnitude than the divisor, its remainder preserves the
-dividend's range. This can eliminate a redundant division check. SQL text
-and byte ranges can change. The syntax, results, source checks and refusal
-rules stay the same.
-
-### MySQL project queries with a short asof page or nested `any`
-
-For an [inner asof JOIN](language.md#backward-asof-join) of two sources,
-Pietto can now count the first orders with a matching price before computing
-the latest price for each. This covers unfiltered field projections ordered
-by integer fields that include a key of the earlier table, with integer
-equality keys and a limit of 1 to 1,000. The final limit still counts rows,
-including tied latest prices. Grouping prices can cost more on small inputs.
-The [project SQL document](spec/project-cli-json-v2.md#emit-sql-result)
-adds ranges for the early order and limit.
-
-The [nested `any` lookup](language.md#mysql-tests-stored-together) now
-recognizes both orders of the two `and` terms and both directions of each
-integer equality. It keeps the authored order, membership set and statement
-settings. This can avoid scanning a source for every outer row. An indexed
-lookup can still be faster on some distributions.
-
-### Export one model member by key
-
-`export-dbt` and `export-cube` accept
-`--module MODULE --name MODEL --fixed-member MEMBER`. This produces a
-verified PostgreSQL report of a measure at its model key, the fields
-of a named strict key, or a path's matched and unmatched endpoints.
-The metadata includes the generated request and its original measure
-plan. The [examples](models.md#export-one-report-at-its-original-grain)
-cover composite keys, measures without time dimensions and shares of
-a total. Ordinary exports keep their reusable members and omissions.
-
-### Native builds and test data
-
-The Linux DuckDB job builds the driver and execution tests together
-so the two packages share a single set of dependencies. It retains
-both unit suites, the pending and oracle tests and the existing Arrow
-integration selection. The job starts a new build cache. CI now omits
-duplicate hard links to Pietto binaries from the third-party cache. It
-can also omit loose DuckDB C++ objects already packed in static libraries.
-Release and Gate 2 builds do not use these caches.
-
-Twenty Rust test recordings now use the existing zstd vector reader.
-They occupy 867,563 bytes in a checkout, down from 15,530,606, with
-identical decompressed contents. Four MySQL compilation cases share
-their project, bundle and SQL and keep their own arguments and assertions.
-
-### Text and composite vertices, paths and distances
-
-[Graph walks](language.md#recursive-relation-lets) accept one to four
-components, each consistently `Int` or `Text`. A tuple exposes
-`vertex_1`, `vertex_2` and so on. Text equality is exact. A NULL in any
-component prevents an edge match. Table walks require access to every
-seed and edge field in the walk, even at limit 0 or when selecting only
-`depth`.
-
-Use `all limit N as paths` through depth 12 to retain each visit's
-sequence of vertices, with NULLs after the last step. Use `all limit N
-as distances` to return the minimum depth per reached vertex within the
-bound. For shortest distances across a complete literal graph use
-`distinct as distances`. Offline warehouse dialects accept only integer
-literal graphs.
-
-In PostgreSQL projects, `union all` now preserves a text column's
-collation beside `None`. This lets `lower` and `upper` use that collation
-even when a path has missing steps.
-
-### Test a join on two synthetic SQLite snapshots
-
-The standalone Linux `pietto-import run-federation` command can evaluate
-one inner or left integer equijoin on two local synthetic images. It
-requires a rechecked plan, consistent snapshot and permission evidence,
-and separate approval of the plan and both images by SHA-256. The
-[example](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join)
-shows duplicate matches, null keys and the output column origins.
-The tool reads copies in memory and runs no submitted SQL. It makes
-no network connection or distributed isolation claim.
-
-### Sort grouped reports by an aggregate and review ties
-
-`pietto import convert` and `pietto import dbt` can sort ordinary groups by an aggregate
-outside the displayed columns, such as `ORDER BY sum(amount) DESC`, when the query has no
-`DISTINCT`. For a grouped report where ties can change the rows kept by `LIMIT`,
-`PIE-S2389` can suggest SQL column positions to review. The author still chooses how to
-break ties. See [the worked examples](import.md#choose-which-rows-survive-a-tie).
-
-The text summary also flags the `quotient_places` premise in `review.json` when
-rounding can affect an average or division. [Compare exact results](import.md#compare-the-numbers)
-before deciding whether any difference in precision is acceptable.
-
-### Export one model request to dbt or Cube
-
-`pietto export-dbt` and `pietto export-cube` accept `--request FILE` or
-`--request -` for a fixed-grain PostgreSQL report. The exports preserve
-the verified SQL, output types and request-level measure branches,
-including overlap keys and global totals. dbt gets one SQL model with
-its source dependencies. Cube gets one cube of dimensions, with exact
-decimals and big integers presented as text. The default semantic
-exports keep their existing mappings and omissions. Try the
-[orders and line reports](models.md#export-one-report-at-its-original-grain).
-
-### Costing a short MySQL asof page
-
-A MySQL project can supply [counts for both inputs](spec/index-advice-v1.md#choosing-the-asof-window)
-through `--statistics` or Python's `statistics`. With few orders and many
-prices without a suitable index, the compiler can skip grouping prices
-before the window. The advice then reports `asof_full_window` with reason
-`small_asof_input`. Other matching estimates keep the page with reason
-`asof_page`. Mixing text lookup fields with asof counts gives
-`statistics_input`. Without a snapshot the SQL stays the same.
-
-### Explain project batch cache decisions
-
-The standalone Linux [`pietto-cache` tool](../tools/pietto-review/CACHE.md#explain-a-hit-or-miss)
-accepts `--explain-cache` to show the selected source count, the first
-input change since the session's last eligible success and the reason
-for reuse or recompilation. The option only adds detail to stderr.
-Batch JSON, disk records and the default one-word status stay unchanged.
-
-### Incremental SQL compilation within a module
-
-Named queries and tables in a schema-2 project can share upstream analysis
-and keep their verified plans after edits to private projections in the
-same module or its imports. For example, changing an integer filter can
-leave a sibling query's plan intact even when a chain of private
-projections reads the filtered rows. Selecting one of those readers
-compiles it with the new filter. Python and CLI sessions report the
-current source digests, byte counts and diagnostics.
-
-### Reuse alternating model requests
-
-With a Python `ProjectSession`, switching from one model request to another
-and back can reuse the first analysis and verified plan. This also works
-when a CLI session rereads an edited `--request` file. The two analyses
-share the existing plan budget. Each compilation checks the current project,
-package pins and contract and reports the current request's source locations.
-
-### SQLite lookups by group
-
-A single-file SQLite query that joins on a partition key and keeps the
-first row of each partition can use one `MIN` or `MAX` per group. For
-example, SQLite can read the quantity of the sale with the highest ID
-per customer without numbering all sales. The
-[lookup rules](language.md#sqlite-tables-queries-and-relation-lets)
-require a unique, non-null integer sort key. Both inputs must start
-from the same declared table. The window stays when other ranks are
-needed or a check might fail. The SQL still reads the sort key even
-when the query returns only the customer and quantity.
-
-For a left join that always returns each left row once, SQLite can
-skip building groups that only the join condition reads. The emitted
-SQL keeps the column references for access checks.
-
-### Faster conformance and DuckDB checker tests
-
-The conformance harness indexes cell IDs by input path and reuses
-selector matches across comparisons. Every comparison still checks
-the registered and quarantined rows against their pinned cells.
-
-The DuckDB checker's self-test now gives each fabricated case a fresh
-copy of its unit's honest JSON report. The qualification cases, matcher
-and expected outcomes are unchanged.
+- **Use maturin 1.17.1 for source builds.** The compiler and the standalone
+  review tools use getrandom 0.4.4 for the value layer. PostgreSQL
+  conformance tests use Psycopg 3.3.11 with libpq 18.7. Installing the
+  wheel requires neither maturin nor Psycopg.
+
+#### What is refused now, and errors with another code
+
+The repairs above refuse some queries too: a
+[`round` of an average](#wrong-results-on-every-database) on MySQL and SQLite, a
+window with an [`exclude`](#wrong-results-on-mysql) and some subtotals in single
+MySQL files, some queries on `mysql_rows` of an account that can read only some
+columns or over an index on a `CAST` of a computed value, a long `Decimal`
+constant beside a `Float` in a [SQLite](#wrong-results-on-sqlite) project, a
+parameter out of range for a `substr` in the `order by` of a
+[DuckDB](#wrong-results-on-duckdb) project, in an `ensure` the last name that two
+keys such as `o.total` and `orders.total` share or that a `let` has too, and some
+SQL reports that you import.
+
+- An `import` of a source, table or query that its module does not export
+  is always `PIE-S2705`. 0.2.9 accepted it once another query of the
+  project read a [model path](language.md#reading-members-in-queries) to
+  that relation, also across a package. `emit-sql` then stopped with
+  `PIE-B1008`. Export the relation from its module, or read it over the
+  path.
+- [dbt exports](spec/dbt-export-v1.md#refusals) reject reserved project
+  names. With `--data-tests`, `pietto export-dbt` also refuses an emission
+  contract that names a collation, or the type of an enum, with `{{`, `{%` or
+  `{#`. The name stands in a file of `tests/`, and dbt runs Jinja in every SQL
+  file. 0.2.9 wrote that file. The command now ends with exit 1 and
+  `dbt_statement`, and writes nothing.
+- `pietto import convert --from` now compares the schema with the emission
+  contract. The file of a table that supplies a complete key must list each
+  column that the contract maps, state each `NOT NULL` of the contract and
+  match the type and the enum labels of the key columns. Otherwise the
+  command writes nothing and exits with 2 and `emission_contract_read`.
+  0.2.9 converted such a report. Take [schema and contract](import.md#give-the-keys-of-the-tables)
+  from one state of the database. On DuckDB a signed integer key of at most
+  64 bits fits `arrow_int64`, and a `UUID` key fits `arrow_string`.
+- `pietto contract draft --write`, and `pietto import convert` where it adds a
+  source, refuse
+  [a contract that another program has locked](#catalog-snapshots-contract-drafts-and-checks),
+  with exit 2 and `output_write`. 0.2.9 replaced it.
+- **If a script runs `pietto fetch`, check it on projects of
+  `schema_version = 3`.** The command now exits with 2 and `config_schema`
+  there, as `check --project` does. 0.2.9 exited with 0 and placed nothing.
+  [Convert the project](project-package.md#laying-out-a-package-root-project)
+  to 4. `fetch` and `pietto package update` also refuse a package with
+  [very deep paths](#fetch-update-and-re-pin-packages).
+- A stored date or time that no result can hold, such as `infinity`, a BC date
+  or the year 10000, now fails on `postgres_rows` and `postgres_adbc` with
+  `PIE-R3005` and `result_value_out_of_range`, and `failure.field` names the
+  result column. 0.2.9 gave `PIE-R3003` without a detail or a column, or
+  `internal_carrier` where the result has a list. Check programs that try again
+  after `PIE-R3003`. [`check()`](execution.md#data-checks) counts such rows under
+  the rule `SOURCE.FIELD.domain`.
+- A PostgreSQL policy that reads its own table again has one code. PostgreSQL
+  ends such a query with `infinite recursion detected in policy`. 0.2.10
+  refuses it before it is sent, with `PIE-R2007` and
+  [`view_cycle_found`](execution.md#row-security). Where a view or a second
+  source had read one of the relations before, or where the subquery stands
+  in `WITH CHECK`, 0.2.9 could send the query, which then ended with
+  `PIE-R3003` and SQLSTATE `42P17`.
+- On `postgres_adbc`, `execute()` and `check()` refuse a premise whose `schemas`
+  leave out `pg_catalog` with `PIE-R1002`, before they connect, as on
+  `postgres_rows`. 0.2.9 connected first and failed with `PIE-R2007`. `save`,
+  `save_recoverable`, `recover` and `relay_live` refuse it in the same way, where
+  0.2.9 gave a `FAILED` reply.
+- When a server has another version than the route needs, the text of the error
+  on `postgres_adbc` and `mysql_rows` now says so. The code stays `PIE-R3999`
+  with `server_version_mismatch`.
+- When `postgres_rows` or `postgres_adbc` refuses a healthy session after `BEGIN`,
+  for example because of a setting of the role, it now rolls back: the outcome has
+  `ROLLBACK_ACK` and no cleanup failure. `postgres_adbc` does so for a server of
+  another version too. 0.2.9 gave `UNKNOWN`, a failed cleanup and `PIE-R5001`.
+- `check` and `check --project` now report errors of `check` blocks that 0.2.9
+  left to `emit-sql`:
+  - An unknown field in a `group by` that the `ensure` reads, in a project
+    (`PIE-S2102`). `emit-sql --project` ended with a Python traceback.
+  - A measure that needs a unique key (`PIE-S2907`) and, in a single file, a
+    number out of range (`PIE-S2364`), where a check of the file or project has
+    a `where` or a `select`.
+  - A window of the `select` that reads repeated rows (`PIE-S2381`, in a project
+    `PIE-S2333`) or whose order is not total (`PIE-S2389`), where only the
+    `ensure` rules that out. The window has the rows that violate the check too.
+- In `ensure` over groups a name that is a group key and, in the `select`, another
+  key is refused with `PIE-S2102`, as `pay` after `group by chief.pay, pay` and
+  `select chief.pay`. 0.2.9 read one of them. A `max(a, b)` or `min(a, b)` that
+  reads the name of a key is refused in the same way if
+  [another output has this name](#data-checks).
+- A `select distinct` whose `order by` names a field that it does not select,
+  over an earlier query that lists its fields in another order than its source,
+  is refused with `PIE-B1003` and a hint. An example is `select distinct id` with
+  `order by n` over `select id, n, b` of a source with `id`, `b` and `n`. `check`
+  accepts such a project. In 0.2.9 `emit-sql` ended with a Python traceback for
+  DuckDB and SQLite, and with `Invalid current planning roots.` for PostgreSQL
+  and MySQL. On SQLite such a query gave `PIE-B1008` also where the fields have
+  the same order.
+- **If you maintain an MCP client, check
+  [protocol errors](../tools/pietto-review/MCP.md#try-the-protocol).** Missing
+  metadata on a 2026-07-28 request now returns `-32602`. A legacy tool call
+  before the initialized notification returns `-32600`. Both gave `-32002`.
+- **If a script reads the reports or codes of the standalone review tools, check
+  [their corrections](#corrections-to-the-standalone-review-tools).**
+
+#### Documents and exports that change
+
+- **Check `pietto describe` and your Cube and dbt exports where a shape
+  declares several keys**, and declare first the key that they should use.
+  Projects keep every declared key of a source, in the order of the
+  declarations and with its fields as written. 0.2.9 dropped a key that
+  contains a shorter one and put the fields in the order of the shape.
+  With `unique(qty, order_id)` before `unique(order_id)`, the first key
+  whose fields are never `None` is now the composite one:
+  - [`pietto describe`](spec/semantic-catalog-v1.md) gives this key as the
+    grain of a measure. A path shows the first declared key that its
+    condition fills.
+  - An ordinary [Cube export](spec/cube-export-v1.md#models) makes it the
+    primary key and counts rows by all its fields.
+  - An ordinary [dbt export](spec/dbt-export-v1.md#semantic-models) lists
+    each composite key under `omitted`.
+
+  The new [fixed reports](spec/request-v1.md#generate-a-report-for-one-member)
+  of a measure, dimension or path also begin with the fields of this key.
+  The order of the keys does not change the SQL of your queries and of
+  [model requests](spec/request-v1.md).
+- The [measure plan](spec/project-cli-json-v2.md#measures) of a project
+  query names a declared key in `branches[].grain_key` and lists its fields
+  as declared. Where the shape has these fields in another order, `name`
+  was null and the fields followed the shape. `emit-sql`,
+  `explain --lineage` and the editor's hover of a measure show the change.
+  The SQL is the same. The plan gives the key by which the SQL counts: with
+  the two keys above it is still `unique(order_id)`, not the grain in the
+  catalog.
+- `check` and `pietto describe` no longer warn with `PIE-S2115` of a measure that
+  rounds an average once, such as `round(avg(price), 2)`, unless the `round` also
+  holds a quotient of two `Int` values. The catalog gives its
+  type as the column has it: `Decimal(12, 2)`, not `Decimal(13, 2)`.
+- `pietto describe --project` gives a table of `values(...)` the kind `table`, as
+  `pietto describe FILE` does. 0.2.9 wrote `valuesrelation`.
+- **Compare stored `explain --lineage` documents again.**
+  - They have more [`rows`](spec/lineage-v1.md#row-roles). Where
+    `select distinct` or a set operation other than `union all` compares a
+    window or an ordered aggregate, the fields that order or partition it now
+    stand in the `rows` of that relation and of its readers. A JOIN with an
+    `unnest` has a `join` row for each field that made the list. `--uses` and
+    `premises` can list these fields too. A value or a row that one read gave
+    twice stands once.
+  - A `join` row of an output now has `join_kind`, `relationship` and
+    `row_preservation`.
+  - A [hop](spec/lineage-v1.md#output-object) that follows a path of a model
+    into a table or query of another module or package now has the `hop`
+    `import` or `package`, as a hop of a written JOIN has. A field that the
+    query itself reads over the path has its `read`. 0.2.9 gave `upstream`, seen
+    from the module of the model, and `read: null`.
+  - In text, `--uses` and `pietto package update` write a place in the module of
+    an imported model as `PATH:line:column`; 0.2.9 gave only the line and the
+    column.
+- The `review.json` of an imported report names more
+  [ranges and premises](#reports-that-import-with-fewer-edits). Convert a report
+  again to see them.
+- The SQL of a project query no longer depends on tables that the query does not
+  read. On MySQL, 0.2.9 put `COALESCE` around the value of each filtered `min` and
+  `max` without `group by`, and a `CAST` around the `Text` columns of a range, if
+  any source of the contract had a [`my_char`](project-package.md#text-storages)
+  field. Both keep MySQL from an index: the latest date of one customer in a table
+  of 400,000 orders took 21 ms in place of 0.3 ms. On PostgreSQL a `Text` field
+  with another collation than `C` in such a source could make the server store a
+  relation that an index serves. The rows are the same. Emit such SQL again for
+  the faster form.
+- In the JSON of `emit-sql --project`, `binding_obligations` lists each count of a
+  DuckDB or SQLite query once, and on DuckDB in the order of the SQL, as
+  [its page](spec/project-cli-json-v2.md) says. 0.2.9 could list the start of a
+  `substr(note, n, 1)` twice or more, as where a query has several tests, and on
+  DuckDB it left out one in an `order by`.
+- The document of a project query that a
+  [default rule](language.md#computes-only-what-the-result-needs) changes lists
+  the warnings of the query as you wrote it. 0.2.9 could add a `PIE-S2384` about
+  a condition that the rule adds, name a column that the rule made up, as in
+  `x1.l2: t`, and leave out a warning inside a JOIN or a query that a rule takes
+  away on MySQL. The SQL is the same.
+
+#### Queries that failed and run now
+
+- On PostgreSQL:
+  - Single files with an `any(...)` in a `where` before a JOIN, where a later
+    `having` or `where` computes a value and the `any` reads a table or query
+    with a `where` or a `having`, its own or one below it (error `42P01`). On
+    MySQL such a file could fail with error 1054 where a later LEFT or RIGHT
+    JOIN reads the query. On PostgreSQL the `any` still
+    [guards no later division](language.md#filtered-values-on-postgresql): if it
+    alone leaves out a row with a zero divisor, the file fails with `22012`.
+    Write it after the JOIN, in a table that the later condition reads.
+  - Single files without a `group by` that sort by a computed total after a
+    `where`, as `select doubled = sum(amount) * 2` with `order by doubled`
+    (`42803`).
+  - Some single files that sort by the name of a window after a RIGHT JOIN, beside
+    a value that can fail, and some with two outer JOINs after an INNER JOIN
+    (`42703`). On MySQL `emit-sql` could end with a Python traceback for a file
+    that sorts so and has a `qualify`.
+  - Single files that declare an enum column as `Text`, partition a window by it
+    and test another field in a later query, as in `total == 7`. PostgreSQL said
+    `invalid input value for enum`. The SQL now computes the whole window for each
+    `Text` key, which [can take longer](#what-to-change).
+  - Project queries that gave `PIE-B1008`: a `select distinct` of a text and an
+    `enum` in the order of the text, where the collation of the text does not
+    sort by code point, some in which `any`, `exists`, `in` or a `let` with a
+    `capture` reads a table with an outer JOIN, and a `median` or a `quantile` of a
+    `Float(...)` that reads a query parameter, as `median(Float(amount + k))`.
+  - Project queries that compare a text of a set operation other than
+    `union all` with a text of another origin, such as `Text(id)`, where the
+    field has the collation `POSIX`, `ucs_basic` or `pg_c_utf8` (`42P22`,
+    `42P21`).
+- On MySQL a grouped query whose sum, product or quotient can fail no longer
+  ends with error 1690 where the authored statement has no rows. 0.2.9 could do
+  so beside a join by two columns of one table, as in
+  `shops.shop == takings.shop and shops.parent == takings.shop`, beside a test
+  that reads both sides, such as `shops.parent != takings.shop` or
+  `not (shops.since < 100 or takings.n < 1)`, and where the join compares a
+  column with a constant that the grouped query shows. 0.2.10
+  [keeps the authored SQL](language.md#computes-only-what-the-result-needs)
+  there, which [can take longer](#what-to-change). No result was wrong.
+- MySQL queries, in projects and in single files, no longer fail with error 1525
+  for `ends is None` above a set operation whose tables declare that day or time
+  `NOT NULL`.
+- Single MySQL files no longer fail with error 1271 for a `union all` of an
+  `enum` in columns with two collations, nor for a `rollup`, a `cube` or
+  `grouping sets` by an `enum` that a `table` computes from two such columns, as
+  `coalesce(mood, old_mood)`. In a `union all` each operand now gives the `enum`
+  one collation, and a filter on it above the `union all`
+  [can take longer](#what-to-change).
+- Single MySQL files can test a text of two collations for `None`. In 0.2.9
+  a test such as `coalesce(nick, name) is None` in a `table` that a `left join`
+  reads failed with error 1267 where the two columns have different collations.
+  So did `concat(name, Text(id)) is None` where the collation of `name` is not
+  the one of the connection. The SQL of 0.2.10
+  [tests the length of such a text](language.md#relations-of-a-file-on-mysql).
+- MySQL project queries with a `min` or `max` window whose first `order by` key
+  is the value itself no longer end with `PIE-B1008` where the frame starts at
+  the current row or at the start of the partition and a header parameter ends
+  it, as in
+  `min(x) window(order by x, id rows between current row and n following)`.
+- More project queries on MySQL no longer end with `PIE-B1008`:
+  - A filter on a table with a value that can fail, such as
+    `cents = sum(amount) * 100`, where the table also has a window that the query
+    does not read, such as `place = rank() window(order by count())`. On
+    PostgreSQL this happened only in a statement for which the server
+    [stores a relation](language.md#relations-that-pietto-has-the-server-store),
+    there also beside a
+    [collected list](language.md#nested-relations-collect-and-unnest) that the
+    query does not read.
+  - An [asof JOIN](language.md#backward-asof-join) over a table with such a value
+    and a `group by`, where a filter tests a key of the groups.
+  - An `asof inner join` whose key comes from a `left join` of a table that joins a
+    `let` with a `capture` and a `limit`.
+  - A JOIN whose `on` compares a computed `Float` by `==`, in a statement of about
+    the size from which MySQL stores a relation.
+  - An `add_months(day, months)` with a header parameter in a condition behind
+    an outer JOIN, where the table of `day` has a `where`, as in
+    `where add_months(active.started, months) >= payments.started or payments.id is None`.
+  - A query over a table that joins a `let` with `capture` lines and a `limit 1`
+    behind a `left join`, where the query also joins a table with such a `let`
+    of its own. An example is the last sale of each customer beside the first
+    one.
+- `compile_query()`, and with it `execute()` and `save()`, takes more project
+  queries on PostgreSQL and MySQL that `emit-sql` took already:
+  - A `count_distinct` of several values over a JOIN with a table of
+    `values(...)`. 0.2.9 gave `PIE-R1004` and
+    `internal_compiled_aggregate_grain`.
+  - A `having` that names an output which tests an aggregate beside `None`: with a
+    written date or time, as in `due = min(day) in ("2024-02-29", None)` and
+    `having due`, or in a range, as in `fits = 3 <= min(n) <= None`. 0.2.9 gave
+    `internal_compiled_null_context` or `PIE-R1999`.
+- On `mysql_rows` with `verify="data"`, a declared key over a column named `1`
+  no longer ends the attempt with `PIE-R3003` and `statement_warning_found`. If
+  a key column named `one` repeats a value, the failure now has its `count`.
+  Columns of type `Text` or `Float` did not have this fault.
+- On `mysql_rows`, `save_recoverable` of a `select distinct` whose first column is
+  a `Bool`, or an `Int` in an `INT` column or a narrower one. Where the filter
+  compares two columns, as `paid != id`, or has an `or` over two columns, the run
+  ended `FAILED` with `PIE-R3005` (`result_metadata_mismatch`). `execute()` and
+  `save` gave the rows.
+- On SQLite two kinds of project queries. One reads a query whose
+  `having` tests a `first` or `last` that the reader does not use; 0.2.9
+  gave `PIE-B1008`. The other is a `select distinct` that sorts by a flag
+  such as `x and False`, where `x` can be `None`; SQLite refused its SQL
+  with `ORDER BY term out of range`.
+- Data rules of a single file that read a value which can fail, such as
+  `share = 100 / price`. Both statements of `emit-sql FILE --kind check` could end
+  with a division by zero for a row that the rule does not ask about, although
+  the equal query gave its rows. On PostgreSQL this happened where a test such as
+  `not starts_with(lower(kind), "free")`, in the table or in the `where` of the
+  rule, leaves out the price of 0. On SQLite it happened for
+  `ensure True if price == 0 else share > 1` over a table with a `where`, and on
+  MySQL for `ensure known if price == 0 else share > 1` over a table that also
+  computes `known = any(...)`. The SQL of such rules changes: the value now stands
+  behind the [tests that ask for it](language.md#conditional-reads). The page says
+  [which filters still do not protect a rule](language.md#the-sql-of-data-rules).
+  On PostgreSQL some of these rules take longer, because the tests of their tables
+  and of their `where` now run before the value, also a costly one such as
+  `starts_with(lower(trim(kind)), "free")`. Of 29,000 random rules whose SQL
+  changed, over tables of 200,000 rows, 2 in 100 took more than twice as long as
+  with 0.2.9, such as 0.04 seconds in place of 0.007 or 0.4 in place of 0.02.
+  On SQLite and MySQL such a rule still fails if it shows `share`, as it does
+  without a `select`. Leave `share` out, as `select id` does, or guard it in the
+  table: `share = 100 / price if price != 0 else None`. In a SQLite project the
+  statement that counts now needs neither, but over a table with an `order by` or
+  a `union all` it can still fail. In 0.2.9 it failed for each such rule,
+  and `check()` reported the rule as `UNPROVEN` with `int_division_by_zero`.
+- Data rules of a single file over a table with an asof JOIN. On PostgreSQL a
+  rule could end with a division by zero for a row that its `where` leaves out,
+  and on PostgreSQL and MySQL for a row that the `limit` of a table with an
+  `asof left join` leaves out. On MySQL and SQLite the `where` had this fault
+  over two such tables, one on the other. The tests and the `limit` now stand
+  before the JOIN, as in the equal query, so these rules are also faster. With
+  200,000 orders a rule for one order took 0.6 to 1.8 seconds and takes a
+  millisecond or less. A rule over the last ten orders took 0.6 seconds on
+  PostgreSQL and 1.1 on MySQL, and takes 3 milliseconds. On MySQL a rule whose
+  `where` has a costly `any(...)` can take longer, since each row is now tested
+  before the JOIN: two of 2,000 random rules over 50,000 orders took 0.4 seconds in
+  place of 0.12, and more than 4 in place of 0.2. A `where` still stands
+  behind the JOIN if the `ensure` reads the value that can fail, as `share > 1`.
+  Such a rule can fail and takes as long as before. On PostgreSQL a rule can also
+  have an asof JOIN itself and a `where` on the joined table, such as
+  `where quotes.quote > 0`. If its `ensure` divides, as `100 / price > 1` does, a
+  row that this `where` leaves out no longer ends the rule, unless the `ensure`
+  also has an `any(...)` over a table or a query. A column
+  `share = 100 / price` of a table before the JOIN
+  [is still computed for each row](language.md#filtered-values-on-postgresql).
+  Both rules take as long as before.
+- On SQLite the statement that counts the violations of a rule in a single file,
+  where the other statement gave rows. SQLite could compute a whole `union all`,
+  a table with an `order by` or a JOIN before it tested a row. The count now ends
+  its rows in [`LIMIT -1`](language.md#the-sql-of-data-rules) where a value can
+  fail.
+- On DuckDB more project queries give their rows, where 0.2.9 failed for a row
+  that a filter or a JOIN leaves out: a `100 / x in (33, 20)` over a table that
+  keeps `id % 2 == 0`, and a `Decimal` sum, a `round` or a conditional that
+  passes 38 digits. An `==` of a field with a conditional value of itself, such
+  as `qty == min(max(qty, 1), 9)`, no longer lets DuckDB plan until the memory
+  is used up. Nor does a `!=` of this kind inside a `not`. Three or more JOINs
+  that each compare their key twice, as in
+  `products.id == customers.product_id and coalesce(customers.product_id, 0) == products.id`,
+  can still take seconds to plan beside a constant for that key, and each further
+  JOIN takes several times as long. 0.2.9 planned such queries at once. Leave out
+  the second test, or see
+  [what else helps](execution.md#when-a-deadline-or-a-cancel-ends-an-attempt).
+  A clamp keeps the test of a [guarded value](language.md#conditional-reads): with
+  `let rate = amount / quantity`,
+  `max(0, min(rate if quantity != 0 else 0, 100))` gives 0 for a row with
+  `quantity` 0. More such conditions stand in a
+  [section of their own](#conditions-with-a-computed-test-in-duckdb-projects).
+- On DuckDB a project query for the rows that an outer JOIN leaves without a
+  partner no longer ends with `PIE-R3003` and an internal error of DuckDB where
+  another test reads that partner beside a third table. An example is
+  `where refunds.order_id is None` after
+  `left join refunds on refunds.order_id == orders.id` and
+  `inner join lines on lines.order_id == orders.id and (refunds.amount > 5 or lines.amount > 1)`.
+  A query that reads such rows twice, or has an `any(...)` or a
+  [collected list](spec/duckdb-arrow-route-v1.md#collected-lists), could end so
+  too, and `check()` then reported a rule as `UNPROVEN`. Below an `any(...)` or a
+  list the SQL now asks for `None` in a stage of its own. Where another test reads
+  the partner too, or a later test calculates, as `lines.quantity * 2 > 5` does,
+  it writes the test for `None`
+  [in another way](spec/duckdb-arrow-route-v1.md#sql). That is slow where the key
+  of the JOIN repeats on both sides: 1,000,000 rows beside 250,000 with 50
+  different keys take 3 seconds. Write
+  `where not any(r.order_id == orders.id for r in refunds)` in place of the
+  `left join` there, and `lines.amount > 1` in place of the `or`, as
+  `refunds.amount` is `None`: that takes 0.1 seconds.
+- Projects whose tables read one another through members of models. Where these
+  members add up to 100 or more, as in ten tables that each read the next one
+  through ten members, `emit-sql --project` ended with `PIE-B1008` and
+  `internal_lineage_mismatch`, and `explain --lineage` could end with
+  `internal_lineage_incomplete`.
+- Project queries that read two relations of one name, from two modules, over the
+  paths of a model that a module in between only hands on. 0.2.9 refused them
+  with `PIE-S2705` and `PIE-S2706` about a name that starts with `$`.
+- More queries and requests with a [share or another total](language.md#totals-and-shares).
+  0.2.9 stopped with `PIE-B1008` and `internal_lineage_mismatch` where an
+  output writes out a key that goes over a path once more, as
+  `again = customer.size` beside `k = customer.size`, and where an output adds a
+  measure of another relation to a share that a later output reads too. It gave
+  `PIE-S2906` for a key with the name of a path, as `lines = lines.l_shipmode`.
+- Model queries and requests whose output holds a `round` of the model's own `avg(...)` and a window,
+  such as `round(mean_price, 2) - lag(price) window(order by order_month)`, beside a measure of a path.
+  0.2.9 refused them with `PIE-S2333`, in a file with `PIE-S2381`.
+- Projects with a `let` that captures a key of `rollup`, `cube` or
+  `grouping sets` over a JOIN. `emit-sql` refused each of their queries with
+  `Project planning roots are unavailable.`
+- Single files with a `rollup`, a `cube` or `grouping sets` and an output that
+  computes from one key exactly what another key is, as
+  `following = add_months(start, 1)` beside the keys `start` and `next` of
+  [this example](#wrong-results-on-every-database). `check` accepted the file,
+  and `emit-sql` ended with a Python traceback.
+- `explain --lineage` of a file or project where a named window reads a member
+  of a model, as in `let w = window(order by total desc, customer_id)`, or where
+  the type of a header parameter or of a `values` column has a constant, as in
+  `Decimal(9, scale)`. 0.2.9 could end with `internal_lineage_incomplete` for
+  the whole file or project, and `export-dbt --lineage` and
+  `export-cube --lineage` failed too. So did
+  `emit-sql FILE --kind check --name QUERY` for such a window. In the editor the
+  references of a field left these queries out.
+- Queries with a `let` that has the name of a column which only the SQL has, such
+  as `let rank = units * 2` beside `x = rank() window(order by id) + 1`, or
+  `let count` beside `count() / total(count())`. 0.2.9 gave `PIE-S2329` for an
+  output of that name, which the query does not have.
+- Queries with subtotals that take the larger or the smaller of a value and a
+  totalled key, as `max(count(), nation)`. 0.2.9 gave `PIE-S2390` for a test of
+  `None` that nobody wrote, and no error for `max(nation, count())`.
+
+#### Commands and the editor
+
+- `pietto describe` and the editor take much less time where a shape has many
+  `unique(...)` keys, and where members of a model read one another more than
+  once, as in `b = a + a` and `c = b + b`. There the time doubled with each such
+  member, also where `check` refuses the chain with `PIE-S2399`: 20 members took
+  seven seconds or more, and with 60 the editor showed no diagnostics.
+- `pietto lsp` could show an open file with an error as clean. A path that a
+  project cannot use, such as a link without a target or a directory that it
+  cannot list, hid the diagnostics of every other module of its root. So did an
+  import of a relation from a module that exports only the model of that name. A
+  module that its root stopped selecting kept its empty list until its own next
+  edit. A file that another program saved during a check could clear the whole
+  root. The server now
+  [checks the other modules](spec/lsp-diagnostics-v1.md#initialization-and-roots).
+  An edit also takes less time with several project roots, or where many modules
+  show a warning.
+- In the editor the path of an import that only introduces a function,
+  relationship or constant is a link too. An unsaved contract over the editor's
+  size limit no longer supplies suggestions. An open contract now stands in for
+  its file even if the saved file is over this limit or is not UTF-8.
+- In the editor, the references of a source field that a model reads lead
+  to the module of the model. 0.2.9 gave the line and column of the model's
+  text in the file of the query.
+- The hint of an unknown relation (`PIE-S2301`) names an import that works where
+  another module exports the relation only with its model:
+  `import (model lines)`. 0.2.9 named `import (source lines)`, which is
+  `PIE-S2705`. `pietto import convert --project` now says of such a source that
+  its module does not export it (`PIE-M1003`, exit 1). 0.2.9 blamed the emission
+  contract and exited with 2.
+- `check` and the editor name the cause better in four places. The test of a
+  group, as `any(missing(o.amount) for o in group)`, reports the error in its
+  body, here `Unknown function: missing`. 0.2.9 said only
+  `ANY predicate requires a known Bool expression.` A `let` with `capture`,
+  `order by` and `limit` that a JOIN reads by an alias no longer gets
+  `PIE-S2370` beside another error of the project. `PIE-S2348`, `PIE-S2349` and
+  `PIE-S2350` say `HAVING` in place of `SATISFYING`. The warning `PIE-S2385` of a
+  SQLite file no longer gives a rule of PostgreSQL as its reason.
+
+### Damaged Arrow tables and servers that skip the login
+
+These two faults are in 0.2.4 to 0.2.9. They matter if you query Arrow data that
+somebody else wrote, or connect to PostgreSQL without `ca_file`.
+
+- **Arrow tables on `duckdb_arrow`.** PyArrow reads an IPC stream without
+  checking that its buffers hold the rows and offsets that it states, and Pietto
+  did not check it either. A damaged or forged stream could show other memory of
+  the process as rows, or end the process. `execute()` and `check()` now ask
+  PyArrow's `validate()` about each chunk that they read. They refuse a column
+  that fails it with `PIE-R1002` `source_value_out_of_range`, and
+  `table.validate(full=True)` tells what is wrong. They also refuse a column that
+  states another number of NULLs than its bitmap has: where it stated none, the
+  values below its NULLs came back as rows. The check takes no measurable time on
+  a table of few chunks. A table with an empty chunk that has no buffers ended the
+  process too and is now read. A table that states another number of rows than its
+  columns have, as `pa.table()` makes of the first rows of a struct array, gave the
+  unclassified `PIE-R1999` and now gives this detail.
+- **PostgreSQL servers on `postgres_rows`.** Pietto requires SCRAM-SHA-256, but
+  it accepted a server that opened the session without any login. So somebody who
+  answered in the place of your server could give you any rows. With `ca_file`
+  this also took a certificate for the host. Such a server is now refused with
+  `PIE-R2004`. So is one that sends a message of more than 30,000 bytes before the
+  login, which Pietto used to keep in memory.
+
+### A catalog query that ran the code of another role
+
+This fault is in 0.2.8 and 0.2.9. It matters if you run the query that
+`pietto contract snapshot-query` prints in a database that somebody else
+owns or where another role can create objects, or over a DuckDB or SQLite
+file that somebody else wrote.
+
+- **PostgreSQL.** The operators of the query had no schema. The owner of
+  the database, or a role that can create objects in a schema of the
+  `search_path`, could make an operator of the same name. Its function then
+  ran with the rights of whoever ran the query, and a superuser's run could
+  make that role a superuser. The query now names the schema `pg_catalog`
+  at each function, operator, type and relation. So do the checks of a
+  column's collation that `emit-sql --kind check --name QUERY` and
+  `export-dbt --data-tests` write.
+- **DuckDB and SQLite.** A macro or a view of the file could take the place
+  of a function of the query. A DuckDB macro could so put one of your own
+  files into the snapshot.
+- **Print the queries and the checks again**, delete the old text, and run them
+  with an
+  [ordinary account](spec/contract-snapshot-v1.md#the-catalog-query). The
+  query for MySQL and the execution routes did not have this fault.
+
+### Catalog snapshots, contract drafts and checks
+
+- With SQLite 3.54.1 and 3.55.0 the catalog query gave a snapshot that
+  `draft` and `check` refused with `snapshot_format_mismatch`. The query
+  now works on each release from 3.37.2 to 3.55.0. Print it again.
+- A PostgreSQL table whose last inheritance child was dropped or detached
+  proves its keys again. Until an `ANALYZE` of the table,
+  `pietto contract check` of 0.2.9 reported `source_key_unproven` for them
+  and a draft left them out. Take a new snapshot with the new query.
+- A SQLite file with a view that SQLite cannot compile, such as one over a
+  dropped table, no longer fails the catalog query. The snapshot has the
+  view [without columns](spec/contract-snapshot-v1.md#the-catalog-query),
+  and `draft` and `check` report it.
+- Of two `pietto contract draft --write` that change one contract at the
+  same moment, the second is refused. Before, both could succeed and the
+  entries of one were lost. On Windows this can still happen: run them one
+  after the other there. A script that runs `pietto contract draft --write` or
+  `pietto import convert` under `flock contract.json` must
+  [lock another file](spec/contract-snapshot-v1.md#draft): neither replaces a
+  contract that another program has locked.
+- PostgreSQL and SQLite take a unique index that names a column twice, such as
+  `(a, a DESC)`. A draft now writes `unique(a)` for it. 0.2.9 wrote
+  `unique(a, a)`, which `check` refuses with `PIE-S2503`, and
+  `pietto import convert --from` refused a report over such a table.
+
+### Arrow batches in other libraries
+
+- `pyarrow.schema(batch)`, `polars.Schema(batch)` and the `duckdb` package
+  now read a `ResultBatch` of `duckdb_arrow` and `sqlite_file`, as they
+  read one of a server route. They failed with `PIE-R4003`.
+- `to_pandas` ended the process if PyArrow had been imported before NumPy
+  was installed, as in a notebook that installs the extra. It and every
+  other [conversion](interop.md#installing) but `to_polars` now raise an
+  `ImportError` that asks for a restart.
+- On `duckdb_arrow`, a `Text`, `Json` or `Bytes` column with more than 2
+  GiB of values ended the process if there was no memory for its copy.
+  `execute()` now refuses it with `PIE-R1999` `capture_copy_failed`, as it
+  does for other columns.
+
+### Graph walks over tables, with paths and distances
+
+[Graph walks](language.md#recursive-relation-lets) can now read their
+vertices from tables in a single file, find shortest distances and list
+paths. In 0.2.9 a walk over tables needed a project, one `Int` key and
+`union all limit N` with N from 0 through 8.
+
+| Form | Result | New in 0.2.10 |
+| --- | --- | --- |
+| `recursive union distinct` | Each reachable vertex once | [Over tables](language.md#vertices-from-tables) |
+| `recursive union distinct as distances` | The distance from the nearest seed to each reachable vertex | The form, over literal graphs and tables |
+| `recursive union all limit N` | Every visit with its `depth` | Over tables also in a single file, and there and in projects with N from 0 through 12 |
+| `recursive union all limit N as paths` | The sequence of vertices of each visit, with NULLs after the last step | The form, with N from 0 through 12 |
+| `recursive union all limit N as distances` | The least depth of each vertex reached within N edges | The form, over literal graphs and tables |
+
+- Walks over tables work in PostgreSQL, MySQL and SQLite files and
+  projects and in DuckDB projects. The seeds and the pairs of edge fields
+  come from sources declared in the same file.
+- A vertex has one to four components, each consistently `Int` or `Text`,
+  with or without `| None`. One component gives the column `vertex`, a tuple
+  `vertex_1`, `vertex_2` and so on. Text must match exactly. A NULL in any
+  component prevents an edge match.
+- A `distinct` walk returns each vertex once, even across cycles or parallel
+  edges, and NULL at most once.
+- For shortest distances the database counts the vertices that the seeds reach,
+  in the same statement, and ends the search after that many steps. So it ends
+  on cyclic graphs too, and edges that no seed reaches add no step. Where a
+  cycle is reachable, the time can still grow with the square of that number:
+  see [what a table walk costs](language.md#walk-costs). MySQL ends a walk with
+  error 3636, by its default `cte_max_recursion_depth`, where the way to a new
+  vertex has 1,000 or more edges, or where a cycle and more than 1,000 vertices
+  are reachable. `mysql_rows` reports it with the detail
+  `recursion_depth_limit_exceeded`. Pietto leaves that setting unchanged.
+- An index on the source fields of the edges serves each step, of `Int` and of
+  `Text` fields. For MySQL [declare it in the shape](language.md#walk-indexes).
+  A MySQL project uses that of a text field only if it is a `VARCHAR` with the
+  collation `utf8mb4_0900_bin`.
+- `count(vertex)`, `sum` and `avg` over the vertices or path columns of a table
+  walk compile and add each visit once. 0.2.9 refused them with PIE-S2333.
+- On MySQL the SQL of a project that reads a table walk with `union all limit N`
+  changes for N above 1 where the query tests no rows: a join that the next step
+  reads is stored. With the SQL of 0.2.9 MySQL could join the edges with each
+  other first. A walk of eight steps from 1,000 seeds, beside 42 edges that none
+  of them reaches, took more than 5 seconds and takes 0.01 now. A `count()` over
+  500,000 visits takes 0.6 seconds in place of 0.3. A query that tests rows, as
+  with `where vertex == 5`, keeps the SQL of 0.2.9.
+- At limit 0 a walk returns only the seeds. A walk over tables requires
+  access to every seed and edge field, even at limit 0 or when the query
+  selects only `depth`.
+- `sqlite_file` runs these queries, and [`check()`](execution.md#data-checks)
+  can count and sample violations over one. Each statement is authorized
+  separately.
+- Offline warehouse dialects accept only literal graphs with integer
+  vertices.
+- `vocabulary.json` lists the parser rule `recursiveVertex`.
+
+PostgreSQL and MySQL [emission documents](spec/project-cli-json-v2.md)
+for table walks with `as distances` identify both reads of the previous
+distance with `walk_distance`. The verifier checks that `walk_increment`
+adds one per edge and that `walk_bound` ends the steps at the limit or at
+the number of vertices that the same seeds and edges reach, even if the
+query selects only the distance.
+
+The internal SQL plan document accepts the `contextual_typed_null` reason
+for a verified `None` whose type comes from its context, such as the hidden
+seed keys of a walk or `None not in tag_ids`, under both literal policies.
+The NULL stays in SQL and takes no binding slot.
+
+### Short pages of a backward inner asof JOIN
+
+For a page of 1 to 1,000 rows, the SQL can now select the first orders with
+a matching price before it computes the latest price of each. It groups the
+prices of the keys that an order has and uses the earliest time of each key
+to find the matches. Orders with no price use no place on the page. The
+final JOIN and limit still count result rows and treat ties and NULLs as
+before.
+
+- In a single file for PostgreSQL or MySQL, this covers two source tables
+  with integer equality keys, field projections, an order by integer fields
+  of the earlier table and at most a nonfailing filter on that table.
+- In a MySQL project it covers a query without a filter that shows only `Int`,
+  `Date` and `Timestamp` fields and orders by integer fields of the earlier
+  table that are never `None`, a declared key among them. The
+  [project SQL document](spec/project-cli-json-v2.md#emit-sql-result) adds ranges
+  for the early order and limit.
+
+Grouping the prices can cost more than it saves where no index of the
+prices begins with the key, and where nearly each order has a key of its
+own. [Backward asof JOIN](language.md#backward-asof-join) gives the conditions
+and timings. No new syntax or refusal applies.
+
+### MySQL membership tests and nested `any`
+
+Under `materialization=off` MySQL can scan a relation again for every row.
+For a project query over plain source fields, the SQL can now read a
+one-column `Int` relation through `SELECT DISTINCT` for a nullable
+`not in` or a membership test in a result or under `or`. This retains
+NULLs, empty inputs and the original rows for other readers.
+
+MySQL builds such a set whole even for one row. So the SQL keeps its earlier
+form for at most ten rows that `==` or `in` picks by a declared `unique` key. It
+also keeps it where the shape declares an index that begins with the field of
+the right side, unless that field can be `None` and MySQL has to tell unknown
+from false. Declare each index that the table has, and write `select distinct`
+in the relation where many rows ask for few values.
+
+For a nested `any` over such a filtered relation, the SQL can also compare
+the inner `EXISTS` with zero to let MySQL hash the outer equality. This
+holds for both orders of the two `and` terms and both directions of each
+integer equality, and keeps the authored order.
+
+Both forms keep the statement's correctness settings. The
+[conditions and timings](language.md#mysql-tests-stored-together) include
+cases where an indexed lookup was faster. No new syntax or refusal applies.
+
+### Subtotals, letters and tests of a group
+
+- Subtotals over a key that holds an `any(...)` now run on MySQL in a single
+  file. An example is `group by rollup(known)` with
+  `let known = any(c.id == orders.customer_id for c in customers)`. The SQL of
+  0.2.9 failed on the server with error 3602 or 1055. Such a query reads its
+  input once more for
+  [each set with that key](language.md#subtotals-and-totals).
+- `max(a, b)` and `min(a, b)` can stand in the test of a group or of a
+  collected list, as in `any(max(o.low, o.high) > 9 for o in group)`. 0.2.9
+  refused them with `PIE-S2311`, as if they were aggregates.
+- In a PostgreSQL project the `max_characters` of `lower(x)` and `upper(x)` is
+  [three times that of `x`](language.md#expressions) where the column has a
+  collation of ICU, such as `en-US-x-icu`, `pg_unicode_fast` or `default`.
+  These can write `SS` for `ß`. With the bound of 0.2.9 a run over such a text
+  ended with `PIE-R3005` and `result_value_out_of_range`.
+- MySQL no longer warns (1052) about a single file that joins a set operation
+  by a text. The `GROUP BY` of the set now names its table. The rows were
+  right.
+- A SQLite file that calls `lpad` with another width than a literal from 0 to
+  256 is refused with that limit. The message said that SQLite files have no
+  `lpad`.
 
 ### PostgreSQL groups selected by a short list of keys
 
@@ -546,166 +1554,1079 @@ original join and filter. Compare with `--rewrite-rules off` when a few
 keys account for most of the rows. The default SQL, source ranges and
 generated proof records can change.
 
-### Verify the distance calculation in project SQL
+`emit-sql --all` and `compile_all_sql` compile each statement that a default
+rule changes a second time, now without the tables, queries and models that it
+does not read, also beside models, with exported tables and in packages. 0.2.9
+compiled the whole project again for each one: a project of 128 such queries
+took 47 seconds in our measurement and now takes 6.
 
-PostgreSQL and MySQL [emission documents](spec/project-cli-json-v2.md)
-for `recursive union distinct as distances` identify both reads of the
-previous distance with `walk_distance`. The verifier checks that
-`walk_increment` adds one per edge and `walk_bound` stops expansion at
-the count of distinct endpoint pairs. These checks apply even if the
-query selects only the distance.
+Where 0.2.9 left the queries as authored and this release changes them, a batch
+usually takes up to about three times as long as before: 6 seconds in place of 3
+for 128 queries. `emit-sql` for one file with hundreds of such queries takes
+longer too: 1.2 seconds in place of 0.5 for 512, and 2.5 beside as many models. The second compile still analyses each source,
+shape, type and def of the project, so beside many of them it takes longer: 15
+seconds in place of 2.4 for 64 queries beside 100 modules with 300 shapes and
+300 defs. The document of a changed statement is about 30 % longer, so a batch
+of about 600 such tables and queries can pass the limit of 64 MiB and end with
+`batch_output_limit`. Then select by `--module` or `--kind`. `--rewrite-rules off`
+avoids both.
 
-Under [`bind-safe`](execution.md#values), PostgreSQL and MySQL
-now keep the compiler's walk depths and filters in SQL. This protects
-both a zero-step walk and an empty graph from changes to `values`.
-Check `query.slots` again if you pass values. You can still bind eligible
-literals in the surrounding query.
+Rule K takes no keys from a table that only the path of an imported model leads
+to, because the module of the groups has no name for that table. 0.2.9 could
+leave the whole query as written there. The other relations of the query now
+still get their conditions, on MySQL too, so the SQL of such a query can change.
 
-The internal SQL plan document now accepts the `contextual_typed_null`
-reason for a verified `None` whose type comes from its context. This
-covers the hidden seed keys of a recursive walk and expressions such
-as `None not in tag_ids` under both literal policies. The NULL stays
-in SQL and takes no binding slot.
+### Data checks
 
-### Shortest distances on table graphs
+- A `references` check over two sources needs no index of the parent on
+  SQLite. 0.2.9 read the parent again for each row if the table had no
+  index. 200,000 rows beside 4,990 took 22 seconds, past the default limit
+  of 20, which ended the report of all rules. They now take 0.04 seconds,
+  because SQLite makes the index for the statement. The SQL text changes, in
+  projects and single files. The violating rows are the same for values of
+  the fields' types.
 
-Use [`recursive union distinct as distances`](language.md#vertices-from-tables)
-to find the nearest seed's distance to every reachable vertex. This works
-in PostgreSQL, MySQL and SQLite files and projects, and in DuckDB projects.
-The database counts distinct edges in the same statement. This bounds
-the search even on cyclic graphs. Database resource limits still apply,
-including MySQL's `cte_max_recursion_depth`.
+  If a check compares several fields, declare the parent's `unique` key
+  among them in its shape. Then an index of one of them, such as the primary
+  key, still serves: 1,000 rows beside 1,000,000 took 2 milliseconds, and
+  2 seconds without the declaration. A check over a table or a query, and the
+  same rule written as `any(o.id == lines.order_id for o in orders)`,
+  [still need the index](language.md#the-sql-of-data-rules).
+- `max(a, b)` and `min(a, b)` in a check are values, not aggregates.
+  `ensure max(a, b) < 10 or note == "x"` was refused with `PIE-S2808`, and
+  one over an output or a window with `PIE-S2102`. Where the pair stood
+  alone, each sample had one column `ensure value 1` in place of the row's
+  fields. It now has each column of the input, as in any check without a
+  `select`. So a single file refuses such a check where it refuses
+  `ensure a < 10` too: over a table that computes a `Decimal` on SQLite, as
+  `top = max(price)`, and over a `full join` of a source with an enum column on
+  MySQL. If a table has a column that can fail, as `share = 100 / price`, the
+  statements of the check can end with that error. In each case add a `select`
+  of the columns that you want to see. Where an output of the `select` has the name of a group key but
+  another value, a pair that reads the name is now refused with `PIE-S2102`,
+  as any other read of it is. 0.2.9 read the key. An `ensure` that reads an
+  output such as `g = max(g, k)` gets this error too. 0.2.9 read the output:
+  give it another name, since `rows.g` is the field.
+- `ensure` over groups reads a key behind several paths by its whole name, as
+  `order.customer.zone`, and each key with or without the name of the `from`
+  input. 0.2.9 refused it with `PIE-S2808`, in a message that lists this key as
+  readable. `max(zone, 1)` reads such a key by its last name too, as
+  `ensure zone > 5` did.
+- An `any(...)` of a check can read each output of the `select`, whatever fields
+  its relation has. After `select boss = manager_id`, 0.2.9 refused
+  `boss is None or any(e.id == boss for e in employees)` with `PIE-S2102` at the
+  `select`, because `employees` has a `manager_id` too. After
+  `select id, manager_id` it refused `manager_id` itself in such a test. After a
+  `group by` it refused an output that has the name of a field of the relation. A
+  row with the name of an output hides that output in its own parentheses alone.
+  In projects on PostgreSQL, MySQL and DuckDB the SQL of some of these checks has
+  one more `WITH` step. The rows are the same. A check whose `any(...)` reads
+  hundreds of outputs takes longer to compile: with 400 outputs of two fields
+  each, `emit-sql` took 0.33 seconds in place of 0.1.
+- In single PostgreSQL and MySQL files a check over groups whose `any(...)` reads a
+  group key or an output now has SQL that runs, such as
+  `ensure any(c.id == item for c in customers)` after `group by item`. The SQL of
+  0.2.9 named a table there that its `FROM` did not have. PostgreSQL refused it
+  with `42P01` and MySQL with error 1054. Projects were right. Emit the SQL of
+  such a check again. A SQLite file still refuses such a check.
+- In a SQLite file a check shows a `Decimal`, `UUID`, `Json` or enum column that it
+  does not compute with, as the column is stored, also one that a table or a
+  `union all` hands on. 0.2.9 refused `ensure paid > 5` over such a table with
+  `PIE-B1000`, and also a check whose `select` has such a column beside a window.
+- Checks over [subtotals](language.md#subtotals-and-totals) in single files have
+  SQL, as in projects. After `group by rollup(region, nation)`, `emit-sql` refused
+  a file with `ensure nation > "A"`, with `PIE-S2390` for a test of `None` that
+  nobody wrote. A check that reads only keys and flags, as
+  `ensure grouping(nation) or nation > "A"`, gave `PIE-S2320` in files and projects.
+- A key that several `grouping sets` list is one key of a check, also where one set
+  writes `region` and another `orders.region`. A check without a `select` over such
+  sets now has SQL, and its sample has one column for the key. 0.2.9 refused it
+  with `PIE-S2305` or `PIE-S2320`, or showed a key with two spellings in two columns.
+- In a project, checks can call each relationship that their module imports. 0.2.9
+  refused many of these calls with `PIE-S2103`, as `Unknown function: Due`, although
+  the module imports `Due`. That happened with `where Due(orders)` if `Due` is more
+  than one `Bool` field, such as `o.amount > 10`, with
+  `where any(Same(orders, o) for o in orders)`, and with a JOIN `on Same(orders, o)`
+  beside a `where`. A query whose `def` uses its argument twice, as in
+  `where twice(Due(orders))`, was refused in the same way.
+- An `ensure` that reads a `collect` output is `PIE-S2808`. With 0.2.9
+  `check --project` ended with a Python traceback, and the editor showed no
+  errors of the project.
+- An error in a check no longer makes `check --project` report `PIE-S2906` at
+  right queries that read a field over a path.
+- A check with a `where` or a `select` no longer hides an error of a query beside
+  it, such as `PIE-S2907`. 0.2.9 skipped a part of the analysis there. So a
+  project with such a check and many queries over the paths of models takes as
+  long to check as without it, up to twice as long as before.
+- Samples show the stored value. A PostgreSQL `char(n)` comes without
+  the spaces that fill the column. In a `unique` key of type `Float`, a
+  text or a blob in a SQLite file comes as it is, not as a number.
+- A relationship may name a field twice. With
+  `p.home == q.id and p.work == q.id` in a `references` check, MySQL
+  queries of both sources failed to compile with `PIE-R1004`
+  `internal_compiled_access`.
+- `check()` on `duckdb_arrow` reads a column of 2 GiB or more. Valid `Text`,
+  `Json` and `Bytes` values of such a column gave the verdict `UNPROVEN` with
+  `PIE-R2007` `source_value_out_of_range`. Only a call with a raised
+  `input_bytes` could meet it.
 
-Bounded table walks and paths now accept depths from 0 through 12.
-Use `all limit N as distances` for distances within that bound.
+### Conditions with a computed test in DuckDB projects
 
-### Inspect joins and local tables in one file
+- A JOIN, an `any(...)` or a `let` with `capture` no longer compares every pair
+  of rows where its condition has an equality and a later test that can fail,
+  that calls a function such as `month` or `substr`, or that reads a query by
+  `in` or `any`. An example is
+  `on lines.order_id == orders.id and lines.quantity * 2 > 5`. 0.2.9 put the
+  equality into a `CASE` there, in which DuckDB does not look rows up. 100,000
+  rows on each side took 15.7 seconds, and 200,000 passed the default limit of
+  20. The equality now stands before the `CASE` too, and 200,000 rows take 0.06
+  seconds. So does an equality that can fail itself, such as
+  `later.day_number == orders.day_number + 1`, where it is the first test of the
+  `on`. [Conditions](spec/duckdb-arrow-route-v1.md#sql) names the equalities
+  that DuckDB still cannot use to look rows up.
+- Fewer statements fail for a row that an earlier test leaves out.
+  `where status == "open" and 100 / quantity > 8` failed for a row whose
+  `status` is `None` and whose `quantity` is 0. A test that can fail now runs
+  for no row whose earlier test is `None`, also among the rows of a list or a
+  group. The same holds for a `matches` or a `like` with a field as its pattern.
+  An `any(...)` in a `where` looks up no row that an earlier test leaves out. A
+  quotient that a relation is looked up by, as in `100 / quantity in ids`, can
+  [still fail](spec/duckdb-arrow-route-v1.md#sql).
+- An `in` behind an `and` or an `or` computes no option after one that equals the
+  value: `where a > 0 and id in (1, 100 / n)` failed for a row with `id` 1 and
+  `n` 0. In other places
+  [write an `or`](spec/duckdb-arrow-route-v1.md#arithmetic).
+- The SQL text of these conditions changes, and the rows do not. A `where` over
+  one table keeps its text if it has no JOIN, group, window or `let` below it and
+  reads no other relation, unless an earlier test can be `None` or divides by a
+  field, a pattern is a field, or an `in` has an option that can fail. In a query
+  with a JOIN, a call that cannot fail now comes before a computed test and runs
+  for each row.
+  `where orders.quantity * 2 > 17 and matches(orders.note, "...")` over
+  3,000,000 rows takes 1.7 seconds, and took 0.5. Written in a query that the
+  JOIN reads, it takes 0.4.
 
-`pietto explain FILE` now describes [written JOINs](spec/semantic-metadata-artifact-v1.md#joined-relations),
-including a WHERE existence test before a later JOIN. In JSON, `inputs`
-lists the row bindings in order. Each field read identifies its input,
-so the two sides of a self-join stay distinct. The `joins` entries show
-the condition's field reads, source locations, which inputs can gain
-NULLs and the time field of an ASOF match. This replaces PIE-I1000 for
-these queries (RG-TOOLS-4).
+### SQLite lookups in a single file
 
-Closed SELECT lets now appear in `metadata.locals`, each with the name
-of its containing table or query. They can share a block with recursive
-lets, which still appear in `metadata.walks`. The new fields appear only
-where needed. Use `explain --lineage` to trace a column through those
-tables to its sources.
+A single SQLite file can look up the groups that a join needs in place of
+building them all.
 
-Plain file `explain` still refuses explicit VALUES and set operations.
-Implicit model JOINs and grouping sets still give PIE-I1000.
+- **The first row of each partition.** A query that joins on a partition key
+  and keeps the first row of each partition can use one `MIN` or `MAX` per
+  group. For example, SQLite can read the quantity of the sale with the
+  highest ID per customer without numbering all sales. This requires a
+  unique, non-null integer sort key, and both inputs must start from the
+  same declared table. The window stays when other ranks are needed or a
+  check might fail. The SQL still reads the sort key even when the query
+  returns only the customer and quantity.
+- **Groups that only a join condition reads.** For a left join that always
+  returns each left row once, SQLite can skip building them. The SQL keeps
+  the column references for access checks.
+- **Two different integer keys.** A query that reads a join and a group by
+  two of them can bound the second lookup by the group's largest key, where
+  the group reads the looked-up table itself. With a non-null unique key a
+  count can read just the group for one requested row. Some pages and counts
+  keep both keys in a different order.
 
-### Check whether groups can be added
+A declared key only chooses between two SQL texts with the same rows. If a
+table breaks the key, a query can take longer, and its rows stay the same.
+The [lookup rules](language.md#sqlite-tables-queries-and-relation-lets) give
+the conditions. The SQL text can change. The syntax and refusal rules stay
+the same.
 
-Model requests and the standalone MCP tool now report
-[`measures.rollups`](spec/project-cli-json-v2.md#adding-groups-in-a-model-request)
-for selected measures. The plan identifies disjoint exact sums and counts.
-It explains when to recompute an output, including `Float` sums, and marks
-the numerator and denominator of a ratio. Components can have different
-overlap keys even when they belong to one read. MCP reports their common
-scope across branches and keeps private paths and SQL hidden by default.
+### SQLite integer bounds and long decimal literals
 
-### Window filters and dated lookups in warehouse SQL
+Grouping by bounded integer or Boolean columns can now prove that a reader's
+integer sum fits. In both single files and projects, when the dividend is
+always smaller in magnitude than the divisor, its remainder preserves the
+dividend's range. This can eliminate a redundant division check. SQL text
+and byte ranges can change. The syntax, results, source checks and refusal
+rules stay the same.
 
-BigQuery, Snowflake, Trino and Redshift now compile
-[named windows, navigation and moving aggregates](spec/warehouse-sql-v1.md#navigation-aggregates-and-window-filters).
-Use `qualify` to select each group's first rows before sorting and paging.
-For [a keyed ASOF join](spec/warehouse-sql-v1.md#backward-asof-joins)
-on dates, an exact start date belongs to the new interval. A left join
-retains orders without a price. Projects can read [typed query parameters](spec/warehouse-sql-v1.md#query-parameters)
-with one placeholder and byte range per SQL occurrence. Both file and project compilation run
-offline. The checks cover SQL generation and local results only.
+SQLite projects accept a comparison of a `Decimal` or an `Int` with a
+`Decimal("...")` whose digits pass signed 64 bits, such as
+`having avg_order > Decimal("1335113484.24432576769")`. 0.2.9 refused it with
+`PIE-B1003` and the detail `expression_not_admitted`. A `Decimal` constant of
+more than 18 decimal places beside a `Float` gives `PIE-B1002` and
+`decimal_scale_limit_exceeded`. In 0.2.9 it could end with the internal error
+`PIE-B1008`.
 
-### Test multi-table reports on synthetic snapshots
+### SQLite files with views and set operations
 
-The standalone Linux [federation experiment](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join)
-now accepts two to four approved SQLite inputs. It evaluates inner and
-left integer joins, filters, grouped counts, sums and extrema, and sorts
-projected results. Repeated reads of one relation require identical
-approved bytes. The tool refuses oversized intermediate results and
-possible integer sum overflow. Snapshot coordination remains caller
-attested. No live providers are contacted.
+These repairs concern the [`sqlite_file` route](execution.md#sqlite-file-route).
+0.2.9 had each fault.
 
-### Export declared dimensions and fixed SQLite reports
-
-`export-dbt` and `export-cube` accept a declared model dimension with
-[`--fixed-member`](spec/request-v1.md#generate-a-report-for-one-member).
-The report keeps the model key beside the value, including nulls.
-
-`export-cube --dialect sqlite` accepts [fixed reports](spec/cube-export-v1.md#sqlite-reports)
-from `--request` or `--fixed-member`. It displays integers, exact decimal
-text, dates and text as string dimensions. Ordered or limited reports,
-other output types, `--time-dimensions` and SQL with reserved template
-characters are refused. PostgreSQL remains the default.
-
-### MCP clients can discover result schemas
-
-The [local review server](../tools/pietto-review/MCP.md#try-the-protocol)
-now negotiates the 2025-06-18 handshake as well as 2025-11-25 and accepts
-2026-07-28 requests independently. Discovery and listing return the
-required private cache metadata for modern clients. Discovery and
-initialization explain the fixed review mode and disclosure level. Each
-tool lists an output schema for successes and failures. SQL and source
-paths stay hidden by default.
-
-Invalid arguments get a fixed correction hint without echoing the input.
-Rate limits report the seconds until a slot opens. A request missing its
-modern metadata returns `-32602`. A legacy tool call before the initialized
-notification returns `-32600`. Both replace the previous `-32002` response.
-The process closes after 4,096 replies, including rejected requests.
-
-### Trace query fields from a local MCP client
-
-With `--query` and `--details`, [pietto-mcp](../tools/pietto-review/MCP.md#trace-query-fields)
-can now trace one output or the whole selected query to logical source
-fields. The `lineage` tool reports value dependencies, row conditions and
-window ordering separately. It checks source without reading an emission
-contract or executing SQL. Model grants and default disclosure stay unchanged.
+- [`check()`](execution.md#data-checks) reports on a project whose source is a
+  view and that also declares a `check` over it. The attempt ended with
+  `PIE-R3003` `engine_call_failed:1`, and no rule had a result.
+- Beside a source that is a view, the `CHECK` constraints of the other tables no
+  longer run. As in a query without a view, it does not matter that a row breaks
+  one or that one calls a function which only your program registers. Such an
+  attempt ended with `PIE-R2007` `source_integrity_failed` or with `PIE-R3003`.
+  It [still fails](spec/sqlite-project-v1.md#views) where a `CHECK` calls your
+  function under the name of a SQLite aggregate or window function, or of a
+  SQLite function that takes another number of arguments.
+- A statement with a set operation or with subtotals stops reading at
+  `max_rows`, `max_bytes` or `batch_bytes`, as a join and a walk over tables do.
+  Turning 12 columns of 100,000 rows into rows took about 610 MiB before the
+  refusal and now takes about 50. An error in a row past the limit may no longer
+  be seen, and a value that fails the result check is reported in the phase
+  `query`.
+- A join with a small `batch_rows` takes a time that grows with its rows, and no
+  longer with the square of their number. With `batch_rows=1`, a join of 200,000
+  rows passed the default limit of 20 seconds (`PIE-R3001`). It now takes a few
+  seconds.
+- A database file of one byte is refused with `PIE-R2004` `file_type_mismatch`,
+  as an empty one is. SQLite takes it for empty and deleted the `-wal` file beside
+  it.
 
 ### String endings and syntax diagnostics
 
 A physical line ending after a backslash now ends the line of a string
 consistently for LF, CRLF and CR. PIE-P1000 marks the opening quote of
 an unterminated string. Use `\n` for a line feed inside a value. An
-unsupported escape reports control characters and invisible marks in
-escaped form.
+unsupported escape reports control characters, line and paragraph
+separators, direction marks and U+FEFF in escaped form.
 
 PIE-P1000 now explains empty query parameter lists, a missing comma
 between typed query parameters, parameters on a table and misplaced
 input aliases. For example, `left join orders as o on ...` points at
 `as` and suggests `let o = orders` followed by `left join o on ...`.
 An indented continuation after an inline list explains how to write a
-block. Valid source keeps its meaning. RG-SYNTAX-1 records the changed
-diagnostic text for malformed declarations in the conformance corpus.
+block. Valid source keeps its meaning.
 
-### Send incremental edits from an editor
+Hints that led to another program or to a second error are corrected. Codes,
+order and exit status stay, and so do the places, but for that of `asof JOIN` and
+a false error behind a broken line, both below.
 
-Editors can opt into [incremental synchronization](editor-lsp.md)
-with `initializationOptions.incrementalSync`. The server applies UTF-16
-range edits in order and checks the resulting buffer. Existing clients
-keep full-document synchronization.
+- A slip in the test of `x if test else y`, such as `AND`, `=`, `IS NULL`
+  or `ELSE`, is named as in a `where`. Before, the message said that the
+  `else` was missing, and its suggestion dropped the rest of the test or
+  the `else` value.
+- `=` between two values inside a call, parentheses, a window, a generator, a
+  shape's `check(...)` or SQL's `NOT (...)` gets the hint to compare with `==`.
+  `=<` and `=>` get `<=` and `>=`. For `check(n => 1)` the message spoke of
+  named arguments and led to `check(n == 1)`.
+- Behind a sum, `is` and `in` name the whole sum, as in `0 <= a + b < 3` for
+  `a + b in range(3)`. Before, the message named the last term, and so another
+  test. The quick fix of `-n // 2` right behind `where` is gone, because it
+  rounded the other way.
+- A slip inside `any(...)`, such as `IN` for `in`, `of` or `where`, is named.
+  Before, the message called a valid `for` or `)` before it unexpected. It
+  still stands at that place. A generator whose test stands in front of its
+  `for`, or behind a `where`, is shown `sum(o.m for o in group if o.b)`.
+- The words of a `change` block are shown as `'insert'` or `'set'`, and in
+  capitals they get the lowercase hint that other keywords get.
+- SQL in capitals gets the hint of its lowercase form at once where that form is
+  refused too: `nr AS n`, `AS` behind a relation, `JOIN` without its kind,
+  `EXTRACT(YEAR FROM ts)`, `SUBSTRING(t FROM 1 FOR 2)` and `COUNT(DISTINCT x)`.
+  Before, some got only the hint to write the keyword in lowercase. The error
+  for `asof JOIN` now stands at the `JOIN`.
+- For `n is True` on a field whose type is an alias of the file, the message
+  names what to write for the type behind the alias. For an enum it says to
+  compare the value. The quick fix that `check` refused there is gone.
+  In the `check(...)` of a shape and in a model the message knows the fields of
+  that shape or relation. Before, it took those of a query above it, or none.
+  A product and a number behind a sign count as numbers too: for `m * n is True`
+  the message proposes `coalesce(x, 0) != 0`. Before, it proposed
+  `coalesce(x, False)`, which `check` refuses there.
+- `sum(distinct x)`, `max(distinct x)` and other calls than `count` are no longer
+  told to write `count_distinct(x)`, which counts the values.
+- For SQL's `'it''s'` the message names `"it's"`, also in a `change` block.
+  The quick fix that wrote `"its"` for `"it""s"` is gone.
+- `cast(x as T)` names `Text(n)` and `date_of(ts)` too, and `CAST(x AS T)`
+  gets the same message.
+- `NOT NULL` behind the type of a field or a column is told that a bare type
+  is never None, and `NULL` there that the type is `T | None`.
+- A Python `import` line is shown an import item with its kind,
+  `from "file.pietto" import (source name)`.
+- A table or query body without indentation gets
+  `Expected an indented block after ':'.` instead of a message about the
+  order of its clauses.
+- After a slip in a `source` or `import` line, such as
+  `source orders: Order == postgres.table("app.orders")` or
+  `from "shop.pietto" import orders`, the next declaration no longer gets a false
+  error. The same holds for a line that ends before its value, such as
+  `source orders: Order =`. Behind a `source` line the false error also hid the
+  errors of that declaration. They now show, but for a `type`, `def`, `import`,
+  `export` or constant. Behind an `import` line or an unfinished one, an
+  error of the next declaration can still show only once the first line is right.
+- For a source that does not parse, `pietto migrate` prints the errors of
+  the syntax that the source is written in. Before, it also reported each
+  valid `None`, `having` and generator of a modern file.
+- The error for a `let` that is no group key, in a `max(a, b)` or `min(a, b)` beside
+  `rollup(owner.id)` over a path of a model, named it `$value$u`. It now names `u`.
+  In an `ensure` this error is `PIE-S2318` beside subtotals too, as without them.
 
-### Recheck cross-database plans offline
+Hints of semantic messages name what you can write at that place. A test beside
+`not`, `and`, `or` or in a conditional names its operand, as in
+``write `n != 0` for `n` ``. In a generator over the group a hint reads the
+field as its member, such as ``write `date_of(o.ts)` ``. A group test of a
+`let`, of JOIN rows or in `having` is `sum(1 if x else 0) > 0`. The warning
+about `count(paid)` of a `Bool` (PIE-S2388) names `sum(1 if paid else 0)` in
+`having`, beside another value and over JOIN rows. Before, it named a form that
+`having` refuses, or two queries where one is enough. `count_if(n > 5)` and
+`sum_if(x, paid)` are shown `sum(1 if n > 5 else 0)` and
+`sum(x if paid else 0)`, which the editor can write.
+In a single file a hint knows a field whose type is an alias of another alias:
+with `type Price = Cents` and `type Cents = Int`, `price.sum()` is shown
+`sum(price)`. Before, the message said that `sum` cannot aggregate it. The warning
+PIE-S2384 about `g not in (3, 5)` now stays beside `max(2, g)`, which is no test of
+`None` that you wrote.
 
-The standalone Linux `pietto-import` tool adds `plan-federation` and
-`verify-federation` for the [review-plan subset](../tools/pietto-review/FEDERATION.md).
-It compares independent provider snapshots with the completed review,
-preserves self-join occurrences and records the proposed reads, transfers
-and evaluation. A held review, inconsistent evidence or altered plan
-fails without a partial proposal. A matching plan still needs human
-review. Neither command connects to a database or authorizes execution.
+A misspelled field that is selected or grouped alone gets its near name, and an
+SQL type name gets its Pietto type in any letter case. SQL's `isnull(x, y)`,
+`ifnull`, `nvl`, `trunc(d, n)`, `strftime(format, ts)`, `x ~ pattern`,
+`n is TRUE` and `NOT (...)` name their counterpart. A relation that is joined
+twice under one name is told to use a `let` with a free name. The SQLite hint
+for a refused asof JOIN no longer offers `Float`, which no asof key may be. The
+hint for a contract that does not describe every field in shape order now says
+that `related` lists each field that is not at its place there.
 
-### Additional ARM checks and Windows test scheduling
+In a single file, errors of local names come in source order. `round(x, 2)` of a
+misspelled name, and an unknown qualified name in a `schema_version = 1`
+project, are one error instead of two.
 
-Linux ARM64 and macOS ARM64 exercise warehouse SQL, recursive queries,
-project sessions, offline statistics and fixed reports on the wheel they
-compare. Linux ARM64 also runs the MCP and import command tests.
-Windows spreads adjacent output-limit cases across existing workers.
-All existing checks, wheel targets and platform qualifications remain
-unchanged.
+In a SQLite file, `check` no longer warns with PIE-S2385 that a CTE would
+hide a table. The SQL gives such a CTE another name, and `emit-sql` never
+refused the relation. Nor does it warn there for an integer beyond 32 bits in
+`substr`, `ntile`, `lag`, `lead` or `nth_value`, or for a call that is always
+`None`, such as `coalesce(None, None)`, beside other values in `coalesce`,
+`nullif`, `in` or a conditional. SQLite takes both.
+
+### A malformed version or pin of the root package
+
+A malformed `version` or `sha256` of `[package]` is reported at
+`pietto.toml`, which holds it, in text, in JSON and in the editor. Before,
+the error named the package's `pietto-package.toml`. The message and the
+exit code are the same.
+
+### Set widths and output names in SQLite single files
+
+`pietto check` and `emit-sql` ended with an internal error for a SQLite file
+whose set operands differ in width when one output is only `None`, and the
+editor showed no diagnostics. They now report PIE-S2342, as for the other
+targets.
+
+SQLite gives a column named `TRUE` or `FALSE`, in any case, another name in
+a CTE or derived table. The SQL of a single file that read such a column
+there failed with `no such column`. `emit-sql` now refuses it with
+PIE-B1000 and asks you to
+[select it under another name](language.md#sqlite-tables-queries-and-relation-lets).
+SQLite projects take the name. There an asof JOIN, a `first` and a `last`
+over a table with such a column failed in the same way, and work now.
+
+### Related places in the errors of a project
+
+In a project, [`emit-change`](spec/cli-json-v1.md#emit-change),
+[`explain`](spec/project-relation-columns-v1.md) and
+[`explain --lineage`](spec/lineage-v1.md) now give each diagnostic the same
+`related_locations` as `check --project --format json`.
+
+- `emit-change` left them empty when the import or export of a `def`, a
+  relationship, a constant or a model failed. For a private `def`, for
+  example, the report now shows where it is declared.
+- `explain` left them empty for a window that may read a stored row more than
+  once (PIE-S2333), and for an aggregate that reads such rows through a table.
+  They now hold each JOIN that repeats the rows, or the output of the window.
+
+`emit-change --project` still refuses a package root (`schema_version = 3`
+or `4`) with `config_schema`. The message now names `emit-change` and says
+what to do: run `pietto emit-change FILE` on the file that declares the
+change.
+
+### Recompile a project in one process
+
+In 0.2.9 a [`pietto.compiler.ProjectSession`](spec/python-compile-api-v1.md#incremental-parsing)
+reused only parsed modules. It can now also reuse the semantic analysis of
+the whole project, IR and a bounded set of verified plans, and the CLI has
+sessions too. Each call reopens the inputs, verifies package manifests and
+dependency pins, and reports the current source digests, byte counts and
+diagnostics. SQL, diagnostics and document formats are those of a call
+without a session.
+
+- **On the command line.** With
+  [`pietto emit-sql --project ROOT --format json --session`](spec/project-cli-json-v2.md#project-emission-sessions),
+  keep the arguments fixed and write one `compile` line per request. Each
+  response is a complete JSON document, including a blocked or rejected
+  compilation. Ordinary invocations and plain Python paths retain no
+  session state.
+- **After an edit elsewhere.** Compiling one query or table can reuse its
+  plan across edits outside its module and its imports. In a schema 2
+  project, this can include renaming a field in a private query that only
+  projects input fields.
+- **After a private edit in the same module or its imports.** In a schema 2
+  project, named queries and tables can share upstream analysis and keep
+  their plans. For example, changing an integer filter can leave a sibling
+  query's plan intact even when a chain of private projections reads the
+  filtered rows. Selecting one of those readers compiles it with the new
+  filter.
+- **Between two model requests.** Switching from one to the other and back can
+  reuse the first analysis and plan, also when a CLI session rereads an
+  edited `--request` file. Both analyses share the plan budget. Each response
+  gives the current request's source locations.
+- **In a large batch.** With more than eight tables and queries, later items
+  can still use cached plans without displacing the first eight on every
+  pass.
+
+Checking a project with models no longer binds the same imports twice.
+
+### Index advice and MySQL statistics
+
+For one named project query or table, `emit-sql --index-advice` and
+`compile_sql(index_advice=True)` can add a verified statement's candidate index
+keys, conditions and counterexamples to the PostgreSQL or MySQL JSON result. The
+keys of a page begin with the fields that its filter compares with one value by
+`==`. The compiler neither connects to a database nor creates indexes.
+
+For MySQL, `--statistics` takes a JSON string of [counts](spec/index-advice-v1.md#snapshot-format),
+in Python `compile_sql(statistics=...)`. They can change the SQL in two ways:
+
+- **Text lookups.** The SQL adds a native equality alongside the exact text
+  comparison, so that MySQL can use an index. The binary equality, the
+  original filter and any statement safeguards remain, and source ranges can
+  change. The counts must show a small left table, repeated probes or a
+  selective integer range. The SQL stays as it is if the selected left rows
+  outnumber the distinct non-null right keys, or if the whole left table has
+  more than twice as many rows as those keys. This reduces the risk of MySQL
+  scanning the right index first when the left filter has no index.
+- **Short asof pages.** With few orders and many prices without a suitable
+  index, the SQL can [skip grouping prices before the window](spec/index-advice-v1.md#choosing-the-asof-window).
+  The advice then reports `asof_full_window` with reason `small_asof_input`.
+  Other matching estimates keep the page with reason `asof_page`.
+
+Statistics require `v2` and preserved literals. A mismatched or unhelpful
+snapshot keeps the SQL. Invalid snapshots and incompatible options are
+rejected, and mixing text lookup fields with asof counts gives
+`statistics_input`. The statement and document limits still apply: if even
+the unchanged statement with a requested report exceeds `artifact_bytes`,
+emission returns `PIE-B1007`. Both options are alpha. Omitting them
+preserves ordinary documents and SQL.
+
+### Inspect joins, local tables and walks in one file
+
+`pietto explain FILE` now describes [written JOINs](spec/semantic-metadata-artifact-v1.md#joined-relations),
+closed SELECT lets and [recursive walks](spec/semantic-metadata-artifact-v1.md#recursive-walks),
+also together in one block. A JOIN gave PIE-I1000 before, and such a let
+PIE-S2345.
+
+- In JSON, `inputs` lists the row bindings in order. Each field read
+  identifies its input, so the two sides of a self-join stay distinct.
+- The `joins` entries show the condition's field reads, source locations,
+  which inputs can gain NULLs and the time field of an ASOF match. They
+  include a WHERE existence test before a later JOIN.
+- Closed SELECT lets appear in `metadata.locals`, each with the name of its
+  containing table or query. Recursive lets appear in `metadata.walks` as
+  written.
+
+The new fields appear only where needed. Use `explain --lineage` to trace a
+column through those tables and walks to its sources. Plain file `explain`
+still refuses explicit VALUES and set operations. Implicit model JOINs,
+`total(...)` and grouping sets still give PIE-I1000.
+
+### Check whether groups can be added
+
+Model requests now report [`measures.rollups`](spec/project-cli-json-v2.md#adding-groups-in-a-model-request)
+for selected measures. The plan identifies disjoint exact sums and counts.
+It explains when to recompute an output, including `Float` sums, and marks
+the numerator and denominator of a ratio. Components can have different
+overlap keys even when they belong to one read.
+
+The [model quick start](models.md#try-models-in-15-minutes) compares the
+additivity of orders and lines by nation, by shipping method and overall.
+Use the example requests with the CLI or Python API offline.
+
+### Fixed reports for dbt and Cube
+
+`pietto export-dbt` and `pietto export-cube` can export one verified report
+at a fixed grain. Select it in one of two ways:
+
+- `--request FILE` or `--request -` for a model request;
+- `--module MODULE --name MODEL --fixed-member MEMBER` for
+  [one member](spec/request-v1.md#generate-a-report-for-one-member): a measure
+  at its model key, a declared dimension, the fields of a named strict key,
+  or a path's matched and unmatched endpoints. A dimension report keeps the
+  model key beside the value, including nulls.
+
+The exports preserve the verified SQL, output types and measure branches,
+including overlap keys and global totals. The metadata includes the
+generated request and its measure plan. dbt gets one SQL model with its
+source dependencies. Cube gets one cube of dimensions, with exact decimals
+and big integers presented as text.
+
+PostgreSQL is the default. `export-cube --dialect sqlite` accepts
+[fixed reports](spec/cube-export-v1.md#sqlite-reports) too, and displays
+integers, exact decimal text, dates and text as string dimensions. Ordered
+or limited reports, other output types, `--time-dimensions` and SQL with
+reserved template characters are refused there.
+
+Ordinary exports keep their reusable members, mappings and omissions. The
+[examples](models.md#export-one-report-at-its-original-grain) cover orders
+and lines, composite keys, measures without time dimensions and shares of a
+total.
+
+An ordinary Cube export of models also
+[changes](#wrong-results-on-every-database), since two faults gave wrong results
+in Cube.
+
+- A dimension or measure named `extends` is refused or left out of the
+  export. Cube rejected the whole file.
+- `export-cube` checks the project once for all members of a model. 800
+  measures took 80 seconds.
+
+### Offline SQL for Snowflake, BigQuery, Trino and Redshift
+
+Use `--dialect snowflake`, `bigquery`, `trino` or `redshift` for a
+read-only table or query, in a single file or an explicit-module project.
+Project compilation in the CLI and Python requires a matching `offline`
+contract. A verified result uses `pietto.warehouse-sql.v1`. The
+[example and limits](spec/warehouse-sql-v1.md) cover:
+
+- joins, grouping, ordering, date and decimal comparisons, membership,
+  conditionals, literal graph walks and direct model measures;
+- [checked integer totals](spec/warehouse-sql-v1.md#integer-totals), also
+  conditional ones, an integer column with a constant `coalesce` fallback, and
+  integer addition, subtraction and multiplication with proved ranges;
+- [`row_number`, `rank` and `dense_rank`](spec/warehouse-sql-v1.md#ranking-windows).
+  Ambiguous row numbering is refused. Redshift `rank` requires a proved input
+  size within signed 32-bit range;
+- [named windows, navigation, moving aggregates and `qualify`](spec/warehouse-sql-v1.md#navigation-aggregates-and-window-filters),
+  which selects each group's first rows before sorting and paging;
+- [a keyed ASOF join](spec/warehouse-sql-v1.md#backward-asof-joins) on dates. An
+  exact start date belongs to the new interval. A left join retains orders
+  without a price;
+- in projects, [typed query parameters](spec/warehouse-sql-v1.md#query-parameters)
+  with one placeholder and byte range per SQL occurrence.
+
+The read-only MCP server accepts these targets for query and authorized
+model compilation. Execution, result reading, data-rule SQL and changes
+are unavailable on them. The checks cover SQL generation and local results
+only. Run `python -I scripts/verify_warehouse_sql.py` with the checkout's
+wheel to compare the file and project outputs on local synthetic data.
+
+File and project usage messages list the new targets. File errors after
+argument parsing now also show the existing `--rewrite-rules` option.
+
+### Sort grouped reports by an aggregate and review ties
+
+`pietto import convert` and `pietto import dbt` can sort ordinary groups by an aggregate
+outside the displayed columns, such as `ORDER BY sum(amount) DESC`, when the query has no
+`DISTINCT`. For a grouped report where ties can change the rows kept by `LIMIT`,
+`PIE-S2389` can suggest SQL column positions to review. The author still chooses how to
+break ties. See [the worked examples](import.md#choose-which-rows-survive-a-tie).
+
+The text summary also flags the `quotient_places` premise in `review.json` when
+rounding can affect an average or division. [Compare exact results](import.md#compare-two-results)
+before deciding whether any difference in precision is acceptable.
+
+### Reports that import with fewer edits
+
+`pietto import convert` now also takes `FULL OUTER JOIN` on PostgreSQL, DuckDB
+and SQLite, an SQL file with a byte order mark, and a contract with a source
+`ImportedRow1`, a column `imported_key` or a table of more than 256 columns. A day that is cast to a day, an order by two tests for NULL with `AND` or
+`OR`, and on DuckDB and SQLite an `ORDER BY "Sales"."amount"` behind a
+`SELECT *` over a JOIN, where the name of a CTE or a derived table has a capital
+letter, no longer end in `PIE-M1009`.
+
+- `review.json` names more [premises](import.md#compare-the-numbers):
+  `text_collation` for `upper` or `lower` of a text of constants on PostgreSQL,
+  and on MySQL `rollup_values` for a count of a key in a window beside
+  `WITH ROLLUP`, `base_table` for a key in a `HAVING` beside a constant of its
+  name that has no label, `number_range` for a product or a quotient of `Float`
+  numbers, and `output_label` for two outputs of one constant.
+- `number_range` now also stands at unary minus and integer division on SQLite,
+  at the negative, the absolute value or the integer quotient of an integer
+  total on the other targets, and at a number that gains decimal places in a
+  `CASE`, `coalesce` or `nullif`. On SQLite it also stands where a number is
+  compared with a decimal total, a quotient or an average, or in an `IN` or a
+  `BETWEEN` with a decimal number and a very long integer. For a `Float` on
+  DuckDB and SQLite, `number_range` and `total_range` ask for a finite result,
+  and `number_range` at a product or a quotient also for one that does not round
+  to 0. The converted SQL is the same.
+- On MySQL `number_range` stands at a set operation of `YEAR(x)` values. The
+  server gives 0 there for a year before 1901 or after 2155, such as that of
+  `9999-12-31`. On SQLite `output_label` stands at a column that a derived table
+  names `TRUE` or `FALSE` and a `*` shows: SQLite calls it `column2`, by its
+  place.
+- For DuckDB `number_range` no longer stands at a sum or a product of decimal
+  numbers, such as `price * (1 - discount) * (1 + tax)`, unless Pietto's type
+  has fewer digits before the point than DuckDB's. Else a number that passes
+  Pietto's type fails in DuckDB too.
+- In the `outline` of `review.json` a CTE that a block reads is a `cte` with its
+  name on MySQL, DuckDB and SQLite too, where it was a `source`. Where a CTE has a
+  `WITH` of its own the `outline` is `null`, since it did not show those CTEs. For
+  DuckDB it now says that NULL comes last in a descending order too, as in the
+  database and in the converted query.
+- On SQLite and MySQL a column that comes through a derived table or a CTE has
+  the letters that the database shows, such as `Region` for
+  `SELECT REGION FROM (SELECT Region FROM sales) AS q`.
+- A refusal of `REGEXP`, `RLIKE` or `MATCH` stands at that test, and no longer
+  at the whole statement. `construct` has its name, or `truth test` for
+  `IS TRUE` and the like, where it was `expression`.
+- A refused aggregate with a `FILTER` has the `construct` `FILTER`, where it was
+  `function call`, and the hint names the form with `CASE`.
+- In a SQL file with several statements, `pietto import` now points at the
+  statement that is no query. For some statements, such as `DROP`, `SET` or
+  `COMMIT`, it pointed at the start of the file.
+- [A draft](import.md#write-a-draft) for an order by several columns of a table
+  proposes a key without those that can be NULL, if another cannot.
+- More than 64 `--parameter-types` are a usage error with exit 2. A query takes
+  no more, and 0.2.9 said 256.
+
+### Convert a SQL Server report offline (alpha)
+
+`pietto import scan --dialect tsql` lists the batches of T-SQL scripts.
+With `--format json` each file has `batches` with the lines, the status and
+the number of queries of each batch. Statements need no semicolon between
+them, and an empty batch counts 0 queries. A feature that the scan reads no
+further, such as `GO 2`, a sqlcmd directive, a variable or a query hint,
+gives the new status `sql_unsupported`.
+
+`pietto import convert report.sql --dialect tsql --target postgres`
+converts [one read-only SELECT](import.md#convert-a-sql-server-report) into
+a new project for PostgreSQL, MySQL, DuckDB or SQLite. The directory also
+holds `normalized.sql`, the text between the original and the project.
+`review.json` has the format `pietto.import.tsql.v1` and lists each
+[change and assumption](import.md#changes-and-assumptions-of-a-t-sql-conversion)
+to check. The JSON result adds `source_dialect`, `target_dialect` and
+`intermediate`. `--target` goes with `tsql` only, and `--project`,
+`--module`, `--draft` and `--parameter-types` do not.
+
+Compare the totals. In SQL Server `COUNT`, and `SUM` of an `int`, `smallint`
+or `tinyint`, fail above 2147483647. The target returns the larger number.
+
+SQL Server is an input only. It has no target, connection or execution route.
+
+### Signatures, type hints, highlighting, rename and incremental edits
+
+`pietto lsp` has five more alpha features. A client asks for each when it
+connects. For one that asks for none, the providers and the full-document
+synchronization stay as they are.
+Two answers change for every client where an output repeats the name of what
+it reads. Go to Definition on the first `name` in `name = customers.name` now
+stays on the output, and the hover of `bag = collect bag` shows the type of
+the list.
+
+- [Signature help and inlay hints](editor-lsp.md#optional-editor-features)
+  show call parameters, inferred types and when a measure read is
+  non-additive.
+- Semantic tokens distinguish model members and constants.
+- Rename proposes checked edits for local names, fields, outputs and tables.
+  Ambiguous, incomplete or package-dependent scopes get no rename.
+- With `initializationOptions.incrementalSync` a client can send
+  [incremental edits](editor-lsp.md). The server applies UTF-16 range edits in
+  order and checks the resulting buffer.
+
+Two quick fixes are gone where their result was wrong. `code.expandtabs()` has
+no edit, since `replace` does not align columns as Python does. In the `ensure`
+of a data rule, which reads a measure only as an output, the server no longer
+offers to read one. The message of PIE-S2381 and PIE-S2333 says there to select
+the measure and to test that output.
+
+Some editor answers of 0.2.9 were wrong or missing. The hover of a `let`
+now says `| None` where it is a key that a
+[total](language.md#subtotals-and-totals) leaves out. Completion offers a
+column of a captured row as `ROW.NAME`, the only form that `check` accepts.
+It also knows the columns after `scalar totals.`, both rows of
+`relationship Same(a, b: Order)` and, after `join`, the rows of an
+`unnest`. The line for `all` says that it tests the rows of a group.
+
+### Model requests and field lineage over local MCP
+
+The separate Linux [`pietto-mcp`](../tools/pietto-review/MCP.md) review tool
+could check, compile and report on one fixed query. It can now also serve
+one model, and trace the fields of the query. SQL and source paths stay hidden
+by default. The installed wheel has no such server.
+
+- **One model.** The launcher specifies the measure and dimension paths that a
+  client may use. `describe` checks the granted labels or a subset of them,
+  even if the full combination is blocked. Its `columns` give the public label,
+  logical type, decimal parameters where applicable and nullability of each
+  selected field. It never returns SQL. `compile_request` compiles a subset.
+  Unknown labels, role changes, duplicate selections and client-supplied
+  options are rejected. Successful requests return SQL only with `--details`.
+- **Contributions.** Each entry of `measures.outputs` gives the additivity,
+  overlap keys and `scope` of one contribution, the current group or a global
+  total. Keep repeated entries for the same output. Several branches can share
+  a scope. `measures.rollups` says whether the groups can be added. The
+  [model example](../tools/pietto-review/MCP.md#read-the-selected-types-and-contributions)
+  shows why quantities can add across groups even when order amounts overlap.
+- **Filters and pages.** `compile_request` accepts structured `where`, `having`,
+  `order_by`, `limit` and `after` options. Row filters use granted dimensions
+  and group filters use selected measures. To continue from a row, include
+  every group dimension in the sort order and supply all sort values. The page
+  boundary applies after totals. Raw expressions and offsets are refused. The
+  CLI and Python continue to accept ordinary `pietto.request.v1` documents.
+- **Field lineage.** With `--query` and `--details`, the `lineage` tool can
+  [trace](../tools/pietto-review/MCP.md#trace-query-fields) one output or the
+  whole selected query to logical source fields. It reports value
+  dependencies, row conditions and window ordering separately. It reads no
+  emission contract and executes no SQL.
+- **Diagnostic codes.** The summary now names the project codes for tied rows,
+  such as `PIE-S2389`, grouping sets, models, double rounding, tests of a sum
+  for `None` and invalid checks. 0.2.9 gave `null` for them. The summary still
+  withholds file names and message text.
+- **Protocol.** The server also negotiates the
+  [2025-06-18 handshake](../tools/pietto-review/MCP.md#try-the-protocol).
+  Discovery and listing return the required private cache metadata for
+  2026-07-28 clients. Discovery and initialization explain the fixed review
+  mode and disclosure level. Each tool lists an output schema for successes
+  and failures. Invalid arguments get a fixed correction hint without echoing
+  the input. Rate limits report the seconds until a slot opens. The process
+  closes after 4,096 replies, now including rejected requests.
+
+### Explain project batch cache decisions
+
+The standalone Linux [`pietto-cache` tool](../tools/pietto-review/CACHE.md#explain-a-hit-or-miss)
+accepts `--explain-cache` to show the selected source count, the first
+input change since the session's last eligible success and the reason
+for reuse or recompilation. The option only adds detail to stderr.
+Batch JSON, disk records and the default one-word status stay unchanged.
+
+### Plan and test cross-database reports offline
+
+The standalone Linux `pietto-import` tool has three new commands for the
+[review-plan subset](../tools/pietto-review/FEDERATION.md).
+
+- `plan-federation` and `verify-federation` compare independent provider
+  snapshots with the completed review, preserve self-join occurrences and
+  record the proposed reads, transfers and evaluation. A held review,
+  inconsistent evidence or altered plan fails without a partial proposal. A
+  matching plan still needs human review. Neither command connects to a
+  database or authorizes execution.
+- `run-federation` [evaluates a report](../tools/pietto-review/FEDERATION.md#run-a-synthetic-join)
+  on two to four approved SQLite files with synthetic data. It takes inner and
+  left integer joins, filters, grouped counts, sums and extrema, and sorts
+  projected results. It requires a rechecked plan, consistent snapshot and
+  permission evidence, and separate approval of the plan and every image by
+  SHA-256. Repeated reads of one relation require identical approved bytes. The
+  tool refuses oversized intermediate results and possible integer sum
+  overflow. The example shows duplicate matches, null keys and the output
+  column origins. The tool reads copies in memory, runs no submitted SQL and
+  makes no network connection. It claims no distributed isolation: the caller
+  attests that the snapshots belong together.
+
+### Corrections to the standalone review tools
+
+The separate Linux [review tools](../tools/pietto-review/README.md) change in these points:
+
+- **Comments on DuckDB.** DuckDB ends a `--` comment at a carriage return, and the
+  tools read on to the end of the line. [`review-effects`](../tools/pietto-review/EFFECTS.md)
+  could leave out a statement such as a `DELETE`, and `review-plan` a column. Both now
+  stop with `sql_conditional_comment`, and `pietto import scan` gives such a file this
+  status. Save the file with LF or CRLF line ends.
+- **Modifiers on MySQL.** The report of `UPDATE IGNORE`, `UPDATE LOW_PRIORITY` and
+  `DELETE QUICK` names the table. It named the modifier.
+- **`INSERT OR` on SQLite and DuckDB.** `INSERT OR IGNORE` has `ignore: true`. `OR ABORT`,
+  `OR FAIL` and `OR ROLLBACK` have `conflict: "unknown"`.
+- **`FLUSH TABLES`.** The review of a MySQL script goes on after this statement.
+- **Error codes.** The `propose-` and `apply-` commands give
+  `sql_conditional_comment` for a comment that they refuse. It was `sql_source`.
+  More than 64 `--parameter-types` give `sql_parameters`, since a query takes no
+  more. The limit was 256, and 65 to 256 ended in `candidate_check`.
+- **Byte order mark.** `review-effects`, `review-plan` and the `propose-` and
+  `apply-` commands read an SQL file that starts with a byte order mark. They
+  gave `sql_syntax`. The mark stays in `original.sql` and in the digests, and
+  has no column.
+- **Paths.** An absolute path can lead through a directory that you can enter but not list.
+- **Output.** A command that cannot write its answer exits with code 2 and
+  `output_unavailable`. After an `apply-` command the project can be published: run
+  the `verify-` command.
+- **Review skill.** It says that an empty sum is 0.
+
+### Saved, recovered and relayed runs
+
+Speed and limits:
+
+- Calls slow down far less with what a workspace holds. Each batch of a
+  `save`, each `next()` and each `ack()` looked at every file of the
+  workspace. On a file system in memory, a save of 256 batches beside
+  10,000 saved ones took 19 seconds, near the default deadline of 20, and a
+  `next()` with its `ack()` 35 ms. They now take 1 second and 1 ms. On a
+  disk each saved batch also waits for
+  [five flushes](execution.md#saved-result-api), as before. The budget
+  still holds.
+- A registration may read a table with row security where the contract
+  names the reader of its source:
+  [the premise holds for both](execution.md#row-security). 0.2.9 refused
+  such a registration with `source_row_security_not_admitted`, unless it
+  read no column of the table beyond those of its source.
+- When the statement or the connection of a `postgres_adbc` attempt had ended
+  while its cancel still waited for an answer, the call waited as long as that.
+  It now returns within 12 seconds with the end `FAILED_REMOTE_UNOBSERVED`, a
+  `save` within 24, and `cancel()` itself after at most 2. Until the connection
+  of the cancel ends, the attempt can keep its session and its locks on the
+  server ([details](execution.md#when-a-deadline-or-a-cancel-ends-an-attempt)).
+- A saved read beside a running save no longer fails now and then with
+  `PIE-R1009`, no detail and the cause `FileNotFoundError`.
+
+Relays:
+
+- A [relay](execution.md#relay-into-a-reference-sink) ends at once, as `FAILED`
+  and with its cause, when the sink's retention has ended or the disk did not
+  confirm the commit of a row. 0.2.9 kept it open until its `seconds` had
+  passed, refused each `close()`, and then named another cause.
+- A relay that waits because a row could not be written, for example on a disk
+  that another program had filled, goes on at the next `close()` once the disk
+  takes the row. In 0.2.9 a row of some megabytes left the relay without a
+  usable sink: it refused each `close()` until its `seconds` had passed, and
+  the later answer named another cause (`internal_sink_retired`).
+- When the clock of the computer passes the `seconds` of a relay that waits for
+  its sink, as it does during a sleep, the next `close()` ends the relay. 0.2.9
+  refused each `close()` until as much time had passed without the sleep.
+- A relay that its `seconds` end while the sink refuses a row always names that
+  refusal. 0.2.9 could name the deadline.
+- A relay whose sink is moved, deleted or loses its permissions during the run
+  names the sink, with the detail `internal_sink_object`. 0.2.9 gave no detail
+  and laid the fault on the workspace. Where only the sink's `sink.sqlite` was
+  deleted, or another file took its name, 0.2.9 replied `COMPLETED` although rows
+  were lost. That relay now fails in the same way.
+- A `Path` for the `sink_root` of `relay_live` now checks the same path and sink
+  identity as its string.
+
+Several calls, and recovery:
+
+- Of several calls with one `operation` at the same moment, one runs and the
+  others answer `REPLY_LOST_OR_PARTIAL`. With a `job` a call can be refused
+  instead, with `PIE-R1009` or `PIE-R1010`:
+  [make it again](execution.md#saved-result-api) for that answer. In 0.2.9 the
+  others left empty generations in the job, could raise `PIE-R1009`, and could
+  make the first one end without a row.
+- `save`, `save_recoverable`, `recover` and `relay_live` keep their reply, with
+  its `cleanup`, when the workspace cannot be read again after the run. Only its
+  `operation` is then `None`. 0.2.9 raised `PIE-R1009`.
+- A run whose workspace loses its `store.sqlite`, because the file is deleted or
+  another file takes its name, ends at its next step with `PIE-R1009`,
+  mostly `internal_workspace_object`: `FAILED`, or `COMPLETED` if it had saved all rows
+  by then. The last moments of a run
+  [do not notice the loss](execution.md#saved-result-api). 0.2.9 read the source
+  to its end. It then raised `PIE-R1009`, or replied `COMPLETED` for a relay whose
+  file was replaced.
+- `recover` refuses an `isolation` other than the generation's before its
+  run begins, with `PIE-R1009` (`internal_acceptance_isolation`), and the
+  right call then works. In 0.2.9 the run began and ended `FAILED`, and no
+  later `save`, `save_recoverable` or `recover` could go on with the job.
+  Its saved rows could still be read. After a save with
+  `isolation="serializable"`, pass it to `recover` too: the default is
+  `"stable"`.
+
+Codes, detail words and texts. Check programs that compare them:
+
+- A result that is too large for one call says so. One call stores at
+  most 64 MiB, or half of what `budget_bytes` leaves beyond 4 MiB where
+  that is less. This limit is not new, but the text said that the workspace
+  is absent or invalid. The detail of `PIE-R1009` is now
+  `saved_size_limit_exceeded`, before `internal_runtime_allowance`, and
+  [the page](execution.md#saved-result-api) says how to save a larger
+  result.
+- A disk without free space has one word. `create_workspace`, `open_workspace`,
+  `create_reference_sink` and the other calls on a workspace or a sink say
+  `local_disk_limit_exceeded` with `PIE-R1009`, as the
+  [list of words](spec/diagnostics.md#detail-words) already said. In 0.2.9 some
+  said `internal_workspace_schema`, `internal_sink_schema` or nothing, and
+  `create_reference_sink` mostly raised `PIE-R1002` with
+  `sink_settings_mismatch`. A create call that fails there, or because the
+  process has too many open files, no longer leaves its directory behind. In
+  0.2.9 the same call then said that the root exists already.
+- A `recover` that its `seconds` end has `PIE-R3001`. In 0.2.9 it often
+  had `PIE-R1009` with a text that called the workspace absent or
+  invalid. For a wrong `purpose` or `seconds` its `PIE-R1002` now names the
+  argument and what it takes.
+- A `busy_seconds` or `sink_busy_seconds` past the range of a float gives
+  `PIE-R1002` (`busy_seconds_out_of_range`), and an `epoch` of a new sink above
+  9,223,372,036,854,775,807 gives `PIE-R1002` (`sink_contract_mismatch`). 0.2.9
+  raised `OverflowError` or gave `PIE-R1009`.
+- `PIE-R1009` now says what to do where another call uses the workspace or the
+  job, where a root is not allowed, exists already or was changed, and where a
+  row or a batch is too large for a sink. More of its texts say what happened.
+  0.2.9 called a sound workspace absent or invalid in these cases: the process
+  may not open a file, has too many files open or cannot start a thread, a
+  generation is published or retired already, a consumer has released its
+  result, the `seconds` have passed, a job changes while `inspect_job()` reads
+  it, an attempt has no recorded end, the disk did not confirm a commit, another
+  program holds the write lock or has the file open, another process opened the
+  reader, another release saved the job, the route's driver is not installed, or
+  an argument or the order of the calls does not fit. The code and the detail
+  words of all these are the same.
+- `SavedRead.next()` says what to do when the rows make more than 8 MiB: ask for
+  fewer rows. The detail stays `batch_limit_exceeded`.
+
+### Origins and license texts in the wheels
+
+The wheels now also carry the license texts of ANTLR, Apache Arrow, Apache
+Arrow ADBC, CPython, MySQL Connector/Python, psycopg, pysqlite and tomli.
+Parts of Pietto's Rust code follow these projects, which 0.2.4 to 0.2.9 did
+not say. [Third-party notices](../THIRD_PARTY_NOTICES.md#wheels-and-dependencies)
+names each part and its license. The PostgreSQL client follows psycopg
+(LGPL-3.0-only) in many places, and much of the MySQL client follows MySQL
+Connector/Python (GPL-2.0-only with the permissions of its license file).
+0.2.10 keeps the code of both, with repairs to the PostgreSQL client, and
+0.2.11 is to replace it.
+
+### Memory limits, worker processes and the end of an editor session
+
+- Compiling a table or query that only selects source fields no longer keeps
+  the analysis of the project in memory. On PostgreSQL and MySQL each such call
+  kept about 1 MB for a project of 15 declarations and 23 MB for one of 423,
+  also after its `ProjectSession` was discarded. Restart long-lived processes
+  after the upgrade.
+- A limit of the address space ends the process less often. Under `ulimit -v` a
+  compile, a command, an editor session or a saved-result job could abort the
+  whole process, your Python program included, with
+  `memory allocation of ... bytes failed`, often where a lower limit was enough.
+  The limit counts a whole stack, and one of Pietto's stacks of 512 MiB could
+  take nearly all the room that was left. Under a limit Pietto now takes a
+  smaller stack and leaves most of the room to its data. For example, in 0.2.9
+  `pietto check` of a project with 1,000 queries worked under 700,000 KiB and
+  aborted under each tried limit from 800,000 to 1,200,000. Now it works under
+  all of them. `save` and `relay_live` need about 1.3 GiB instead of 2 GiB. With
+  less they are refused, as before. Work that needs more memory than the limit
+  leaves still ends the process. So does a very long expression on a small
+  stack: a sum of 8,000 terms where the limit leaves less room than 512 MiB.
+- A refused query comes back from a worker process. `CompileRejected` could
+  not be unpickled. One refused `compile_query` in a `ProcessPoolExecutor` broke
+  the pool for every later call, and `multiprocessing.Pool` waited forever.
+  `UnclosedHandleWarning` can be copied now too, so `pytest -n` with
+  `-W default::ResourceWarning` shows it instead of ending the run.
+- `pietto lsp` ends with status 1 when the client closes its output, as
+  [its protocol](spec/lsp-diagnostics-v1.md#transport-and-lifecycle) says. It
+  could end with 2, depending on the Python version and the size of the last
+  message. Started without a standard input or output, it ends with 1 and names
+  the closed stream, where 0.2.9 printed a traceback.
+
+### Fetch, update and re-pin packages
+
+- `pietto fetch` and `pietto package update` refuse a package with a file
+  or a dependency deeper than
+  [64 names](project-package.md#fetching-dependencies) from the project
+  directory. The error is `fetch_destination`, with the reason `a place
+  deeper than 64 names`. In 0.2.9 a pinned stream of 160 KB with one path
+  of 40,000 names kept `fetch` busy for 25 minutes, and one with a manifest
+  of 1 MiB took all memory. Declare such a package at a shorter path, or place
+  it by hand. One that stands deeper in the project already is checked and
+  re-pinned as before, but `update` refuses it and `fetch` cannot place it in a
+  fresh copy.
+- Both commands take much less memory for a package below a long path. In 0.2.9
+  a stream of 282 KB below 38 names of 255 bytes took 594 MB. They refuse a path
+  of 4096 bytes or more, which no command could read, before they write the
+  package.
+- Ctrl-C now stops both commands while they write a large package. Before,
+  they first wrote and verified all of it. A check of a package or of the
+  project that is running still ends first.
+- A run that fails removes a file only while it is as the run wrote it. In
+  0.2.9 text that another program had saved into such a file meanwhile was
+  deleted with it. Now the file stays, and a message names it: `Fetch left
+  <path>, which another program may have changed; look at it before you
+  remove it.` A directory that is not empty gets this message too. It was
+  `Fetch could not remove <path>, which it created; remove it by hand.`
+- When `pietto package update` asks you to declare packages in the root
+  manifest, it gives the place of each.
+- `pietto package repin`, `pietto package update` and `pietto fmt --write`
+  look at a file once more directly before they replace it, and so do the
+  commands that replace an emission contract. A save by another program just
+  before that could be lost.
+
+### Builds, tests and compiler internals
+
+These changes keep the commands, SQL, diagnostics, accepted inputs, wheel
+targets, release checks and platform qualifications.
+
+- **Smaller native builds.** Release builds use one code generation unit for six
+  packages. SQL import, contract handling and their shared SQL parser also use
+  size optimization. On Linux x86-64 the extension module has 151 MB in place of
+  161. The package contents, dependencies and Python ABI are unchanged by these
+  settings.
+- **Less compiler code.** The compiler shares more of its row emission,
+  verification, sorting and pointer comparison code, and borrows diagnostics
+  and references that it copied. MySQL file queries reuse the rendered window
+  clause and release single-use window text before writing the select list. The
+  64 MiB statement limit is unchanged.
+- **CI.** The Windows and Linux ARM comparisons can start as soon as their own
+  wheel and the Linux x86-64 results are ready. Linux ARM64 and macOS ARM64
+  exercise warehouse SQL, recursive queries, project sessions, offline
+  statistics and fixed reports on the wheel they compare. Linux ARM64 also runs
+  the MCP and import command tests. Release builds do not use the CI caches.
+- **Speed gate.** [`tools/speed-gate`](../tools/speed-gate/README.md) times
+  DuckDB and SQLite only in the releases that its contracts name, DuckDB 2.0.1
+  and SQLite 3.53.2. With another library in the interpreter it gives no results
+  for that engine and says why.
+- **Test data.** Large Rust test recordings are compressed, with identical
+  contents. They add no wheel dependency.
+
+### Clarified guides
+
+- The [language guide](language.md#columns-that-nothing-reads) corrects
+  the example of an unread integer division under `--literal-policy bind-safe`.
+  The SQL keeps the parameter slot. PostgreSQL and MySQL can skip the division
+  when only another column is selected. The generated SQL is unchanged.
+- The [lowering guide](architecture/zero-cost-lowering-v1.md) explains
+  which facts can justify a simpler query and how to test what happens
+  when a premise no longer holds. Language and target support are unchanged.
+- The reference pages now state what Pietto does with a MySQL `TEXT` column in a
+  set operation, a DuckDB `having` with `is None`, `not` or a sign, a product of
+  exactly -2⁶³ in a MySQL project, and which targets single-file `emit-sql`
+  accepts. The generated SQL is unchanged.
+- The language guide names forms that make PostgreSQL read a whole table,
+  each with a faster one:
+  [`Text` keys, ranges and computed texts](language.md#postgresql-text-indexes)
+  of a project,
+  [a query that a statement reads twice](language.md#postgresql-two-reads),
+  `not in` over many rows, `exists` and `not in` over a
+  [`let` with `capture`](language.md#relation-blocks-in-projects), a
+  selected field in the [`qualify`](language.md#qualify) of a single file,
+  `same_value`, `starts_with` and `count_distinct` of several fields. It
+  also says
+  [when a test of a key can stand in `where`](language.md#key-test-in-where).
+- The language guide also says when an
+  [asof JOIN on MySQL](language.md#asof-index-on-mysql) needs an index on the
+  keys and the time of its joined source: also for a few earlier rows in a
+  project, and beside an index on the keys alone. And it says
+  [which letters](language.md#text-collation) `lower` and `upper` give in a
+  single MySQL file after a set operation, after subtotals, for a vertex of a
+  walk, in a `nullif` of two texts and for a text of two collations.
+- The [dbt page](spec/dbt-export-v1.md#metric-labels) said that the prefix of a
+  package prevents name clashes. The labels of its metrics have no prefix, so
+  dbt refuses a project with two packages whose models and measures share their
+  names. The page now gives the way out. It also says how to
+  [sort by an `enum`](spec/dbt-export-v1.md#ordered-statements) as the SQL does,
+  and which output names PostgreSQL takes in a `view` only. None of this is new.
+- The [execution guide](execution.md#mysql-rows) lists what `mysql_rows`
+  needs: a server certificate from a separate CA that names the host, which
+  MySQL's own does not, `SELECT` on what the query reads, a right on each
+  whole table, `SHOW VIEW` on views, and `SELECT` on two tables of
+  `performance_schema`. None of this is new.
+- The same guide says that `postgres_rows` reads only the subject
+  alternative names of a server certificate, as it has since `0.2.4`, and
+  refuses one that is its own CA. `postgres_adbc` accepts such a
+  certificate and also reads the common name.
+- The [editor guide](editor-lsp.md#another-editor) gives the settings of
+  any LSP client. Its former steps for a generic client in VS Code could
+  not work.
+- The [examples](../examples/README.md#get-the-files) say how to get their
+  files, which the wheel does not hold.
+- The
+  [DuckDB route's page](spec/duckdb-arrow-route-v1.md#results-with-long-values)
+  states how much memory a result with long texts takes: on four threads up to
+  10 GiB for one column of 1 MB values and 31 GiB for four such columns. A
+  chunk of 2,048 rows with 2 GiB or more in one column fails.
+- The [execution guide](execution.md#what-an-attempt-does-not-notice) lists
+  what a PostgreSQL attempt does not notice, and names
+  [each bound of its check](execution.md#postgresql-views), with the way
+  out for an owner that belongs to too many roles.
+- The same guide says when a [job](execution.md#saved-result-api) takes no
+  further run, and that a child process that was forked during a run, or beside
+  an open `SavedRead`, keeps the workspace or the job taken until it exits. For
+  [recoverable saves](execution.md#recoverable-saves) it says what each field of
+  an `R2SourceInput` names, with an example, and what `recover` reads and costs.
+- The [language guide](language.md), the [project page](project-package.md) and the
+  [diagnostics page](spec/diagnostics.md) called several forms refused that Pietto
+  takes: `flag == True`, `max` of two `Bool` values in a project, the standard
+  deviation and the variance of a `Float` beside other columns and clauses in a
+  MySQL project, `count_distinct(a, b)` over texts of any collation, and an
+  `order by` that computes with a query parameter. They also named errors that
+  `check` does not give. The list of
+  [places where a parameter cannot stand](language.md#where-a-parameter-cannot-stand)
+  lacked three. None of this is new.
 
 ### Known limitations of 0.2.10
 
@@ -713,18 +2634,133 @@ unchanged.
   interpreter and execution route. Linux arm64 and macOS arm64 remain
   unverified. Windows qualification covers compilation on CPython 3.13.
   DuckDB queries require a project.
-- The four warehouse targets have no qualified service version or
-  execution route. For graph walks, they accept only literal graphs
-  with integer vertices.
 - Review generated SQL against your actual keys and data. Incorrect
   key declarations can change results. Cost estimates can miss skew.
-  Table walks can reach database limits such as MySQL's
-  `cte_max_recursion_depth`.
+- A single file trusts the types of its shapes. Two wrong declarations can lose
+  rows of a JOIN without an error: `Int` for a SQLite column that is declared
+  `TEXT` or `BLOB`, and `Timestamp` for a PostgreSQL `timestamptz` column.
+  Declare the last one as `Instant`.
+- In a single PostgreSQL file `rollup`, `cube` and `grouping sets` give wrong
+  totals without an error if two of their keys are one test in two spellings, such
+  as `amount == 2` and `amount in (2,)`. PostgreSQL takes the two for one key.
+  Write one spelling.
+- A PostgreSQL attempt
+  [does not notice](execution.md#what-an-attempt-does-not-notice) when a
+  role gets or loses a right by which row security decides, when a schema
+  takes the name of a source's schema, when a table gets a partition or a
+  child, or when two labels of an enum change places. Make no such change
+  while one runs.
+- The check of a PostgreSQL attempt takes at most
+  [128 relations, each partition included, and 128 roles](execution.md#postgresql-views).
+  An administrator that is no superuser belongs to each role that it
+  creates, so after 128 of them its tables need another owner. `recover`
+  refuses a saved job once a membership, the name or a right of the reader,
+  of an owner or of one of their roles has
+  [changed](execution.md#postgresql-views).
+- Where PostgreSQL expects one row of a joined table and thousands come, the
+  default SQL of a grouped query can take many times as long as with
+  `--rewrite-rules off`: 35 seconds in place of one in our measurement. The
+  [language guide](language.md#computes-only-what-the-result-needs) says when,
+  and which statistics prevent it.
+- In PostgreSQL, MySQL and DuckDB projects a test with a list of one `scalar`, as
+  `id not in (scalar last.id,)`, keeps every row where the query `last` has none.
+  The database takes such a list for the rows of the query. Write
+  `id != scalar last.id`, which is `None` there. SQLite projects are right.
+- On MySQL a `left join` can find rows that it must not. This happens behind an
+  earlier `left join` whose `on` is false by constants alone, such as
+  `... and 1 == 2`, where the later `on` compares one field with a field of that
+  earlier table and with one of another table. Leave the earlier JOIN out, as
+  none of its rows is used. It can also happen where a `where` finds one row by a
+  unique key, such as `paid.id == 7`, in a table that has a JOIN of its own, and
+  the `on` of a later `left join` is false for that row by its own fields, such as
+  `paid.kind == "gift"`. The query then joins rows that the `on` refuses, and
+  `count()` is too high, as in 0.2.9. Write the test of the key as
+  `coalesce(paid.id, 0) == 7`, by which MySQL looks no row up.
+- On MySQL a view of the database can fill a key of a `rollup`, a `cube` or of
+  `grouping sets` with a number, as `1 AS level` does. In a file and in a
+  project a total over that key can then have `None` for `grouping(...)` of
+  another key or the `avg` of a `Decimal`, `False` or `None` for `any(...)`, and
+  in a project 0 for the `sum` of an `Int`. Group by
+  [`let k = coalesce(level, level)`](language.md#subtotals-and-totals) instead.
+- On MySQL a view of the database can also compute a test for `None` itself, as
+  `shipped IS NULL AS missing` does. Where `shipped` is `NOT NULL`, the server
+  can end with signal 11, in a file and in a project, if a query with a JOIN
+  reads `grouping(missing)` and its result does not show `missing`. [Show the
+  key in the result](language.md#subtotals-and-totals) too. Beside such a
+  `grouping(missing)` MySQL can also leave out a comparison of `missing` with
+  another table, as in `any(r.flag == states.missing for r in refunds)`, and the
+  totals then count other rows. Make that comparison in a `table` with
+  `select distinct` first, and group that table.
+- In a MySQL project under `--literal-policy bind-safe`, `count_distinct` of a
+  value that a table computes by an aggregate without groups can give 1 in place
+  of 0. This happens where the value is `None` and the query joins that table
+  with another one and groups by the value. Examples are `x = min(amount) * 2`
+  of an empty table and `x = max(amount) if count() > 100 else None` of a small
+  one. The default policy gives 0.
+- Run the SQL of a single MySQL file without the `sql_mode`
+  [`NO_BACKSLASH_ESCAPES`](language.md#mysql-no-backslash-escapes). Under it a
+  condition above a set operation or a `full join` can give wrong rows, or fail
+  with error 1064, for a text with a backslash, a `'` or a control character.
+- On MySQL 8.4.13 two outputs that show one constant column of a `let` or of
+  another table, such as `a = x.kind` and `b = x.kind`, can both get the label
+  `b`: with `distinct`, and where an `order by` sorts a join. `mysql_rows` then
+  stops with `PIE-R3005`, and the SQL that you run yourself shows the wrong
+  label. Write the constant itself into one of the two outputs.
+- On `mysql_rows` a view can give wrong rows beside an index on a `CAST` in two
+  cases. It has the same `CAST` with other digits, such as
+  `CAST(price * rate AS DECIMAL(12,0))` for an index on
+  `CAST(price * rate AS DECIMAL(20,6))`. Or it groups or orders by the text of a
+  JSON path that the index has in a `CAST`. See
+  [what to write instead](execution.md#mysql-generated-columns).
+- On MySQL a test of a captured field in the `where` of a `let`, such as
+  `customers.parts != 0`, [does not keep](language.md#filtered-values) a value
+  of that `let`, such as `100 % customers.parts`, from failing the statement
+  where an `on` or a later `where` tests it. Write the test into the value.
+- A single MySQL file fails with error 1271 where an asof JOIN or a FULL JOIN
+  reads a text that a `table` computes from columns of two collations. See
+  [what to write instead](language.md#text-collation).
+- On SQLite 3.53.2 some project queries with an `or` over texts or times read
+  whole tables. See [what to write instead](spec/sqlite-project-v1.md#an-or-that-still-reads-the-whole-table).
+- On `sqlite_file`, the time limit and `cancel()` hardly reach SQLite while it
+  compiles a view, and do not end one call over long texts. The file alone
+  decides whether a source is a view. See [SQLite views](execution.md#sqlite-views)
+  before you read a file from somebody else.
+- DuckDB can plan one rare form of `==`
+  [without end](execution.md#when-a-deadline-or-a-cancel-ends-an-attempt). Such an attempt
+  passes its deadline and takes more and more memory.
+- Table walks can reach database limits such as MySQL's
+  `cte_max_recursion_depth`. Without a limit, shortest distances from a seed
+  that reaches a cycle and thousands of vertices can take minutes. See
+  [what to write instead](language.md#walk-costs).
+- `compile_query()` refuses some queries that `emit-sql` takes. In these a `let`
+  captures a column by which its table joins, where the column can be `None` and
+  comes from a `union all`, a walk or a `let`. See
+  [what to write instead](execution.md#known-limitations).
+- The time to compile the data rules of a project grows faster than their
+  number: 100 checks of one source took 3 seconds and 800 took 60.
+  [Select fewer](execution.md#data-checks) with `module` or `name`.
+- The check of a project query with hundreds of JOINs takes much memory, and more
+  with each field of the joined tables. With five fields in each, a chain of 256
+  LEFT JOINs takes about 280 MiB and one of 384 FULL JOINs 2.3 GiB. With 20 fields
+  the LEFT JOINs take 910 MiB.
+  [Split such a query](project-package.md#project-invocation-and-configuration)
+  into tables of about 32 JOINs each.
 - Project sessions keep a bounded set of plans in memory. Each call
   reopens inputs and verifies package pins. The [Linux review tools](../tools/pietto-review/README.md)
   require a separate build. Only `pietto-cache` offers reuse of a
   saved project batch across processes. The federation experiment runs
   joins only on two to four approved synthetic SQLite snapshots.
+- The four warehouse targets have no qualified service version or execution
+  route. For graph walks, they accept only literal graphs with integer
+  vertices. Their text filters read converted bytes, and their ASOF joins
+  compare each order with every start date of its key. Both can be [slow
+  and costly on large tables](spec/warehouse-sql-v1.md#text-comparison).
+- `pietto import` can give the place of a syntax error inside a `CASE` or a
+  subquery, or behind a `NOT`, [too early](import.md#read-an-inventory).
+- No SQL Server has run an original report in Pietto's tests of the
+  [T-SQL conversion](import.md#convert-a-sql-server-report). The tests compile
+  the converted projects and run the SQL of one on SQLite. Compare the rows
+  of both reports before you switch.
 
 ## Models, project sessions and SQL migration — 0.2.9
 
@@ -1310,7 +3346,11 @@ format changes.
   `Timestamp` or `UUID` column stopped every query of its table, with
   `source_temporal_storage_mismatch`. That word is gone.
 - On MySQL, a column that the user has no privilege on is
-  `source_column_missing` too, because MySQL hides it from the user.
+  `source_column_missing` too, because MySQL hides it from the user. This
+  needs a privilege on the table as a whole, such as `SHOW VIEW`. With
+  privileges on columns alone the attempt fails before that with
+  `PIE-R3003` and SQLSTATE `42000`, because MySQL refuses
+  `SHOW CREATE TABLE`.
 - `pietto contract check` proves NOT NULL and keys by the same rule as the
   routes, and both take a column's type from one table. So `contract check` now
   accepts, as the routes always did, a `Bool` field over a MySQL `TINYINT` of any
@@ -7636,7 +9676,7 @@ query content:
   one. A module whose labels differ is BLOCKED with `PIE-B1001` `enum_labels_mismatch`; a
   database whose labels differ is refused before the query, with `PIE-R2007`
   `source_enum_labels_mismatch`, also under `verify="trust"`.
-- **Data rules.** `SOURCE.FIELD.enum` has SQL in a project and finds the `''` that MySQL stores for a
+- **Data rules.** `SOURCE.FIELD.enum.ENUM` has SQL in a project and finds the `''` that MySQL stores for a
   text that is no label.
 - **Exports and imports.** `pietto export-dbt` and `pietto export-cube` write an enum as a text column and a `string`
   dimension. `pietto import convert` takes an enum column as an output, a group and a sort key, and declares its `enum` in

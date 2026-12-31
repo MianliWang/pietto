@@ -267,8 +267,8 @@ Expression lets introduce no relation entry.
 
 JOINs, ordinary lets and recursive lets may appear together. An explicit
 set operation or VALUES body in the file keeps the previous refusal.
-Implicit model JOINs and grouping sets still give PIE-I1000 at the IR
-stage. Failures have no partial metadata.
+Implicit model JOINs, `total(...)` and grouping sets still give PIE-I1000 at the
+IR stage. Failures have no partial metadata.
 
 ### Recursive walks
 
@@ -298,7 +298,7 @@ For example, this query asks for minimum distances within two steps.
 A smaller bound can leave out a reachable vertex. On literal graphs
 and tables, `distinct as distances` requests the shortest distance to
 every reachable vertex. Its `limit` is `null`, including when the SQL
-uses the edge count to terminate the recursion.
+counts the reached vertices to end the recursion.
 
 ```pietto
 query reached:
@@ -416,6 +416,10 @@ Projection objects contain:
 `expression_kind` is one of `field_ref`, `aggregate_call`,
 `bounded_expression`, `literal`, `call`, `predicate`, or `unknown`. Artifact v1
 does not serialize raw expression trees.
+
+`type.nullability` tells whether the output can be `None`, as `nullability` of the
+field at the same position of `output_schema.fields` does. So it is `nullable` where
+an outer JOIN can leave out a field that its shape declares without `None`.
 
 ### Aggregate Object
 

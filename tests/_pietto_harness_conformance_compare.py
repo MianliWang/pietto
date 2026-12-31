@@ -63,15 +63,15 @@ ADDED_CAPABILITIES = (
 HEX64 = re.compile(rb"[0-9a-f]{64}")
 # The accepted releases that replaced 0.2.3's, both ways and of one length each, so that no frame
 # or Content-Length changes. No input of the pack names a new one.
-_MOVED = ((b"18.6", b"18.7"), (b"8.4.12", b"8.4.13"))
+_MOVED = ((b"18.6", b"18.7"), (b"8.4.12", b"8.4.13"), (b"3.53.1", b"3.53.2"))
 RELEASES = {a: b for pair in _MOVED for a, b in (pair, pair[::-1])}
 _RELEASE = b"|".join(re.escape(text) for text in RELEASES)
 CONTRACT_RELEASE = re.compile(rb'("release"\s*:\s*"\s*)(%b)(?=")' % _RELEASE)
 # Where Pietto prints a release: a contract's member, a hint, a repr and a text header, each
-# perhaps inside a JSON string, a server's name, and the frame of a query's ``release`` alone.
+# perhaps inside a JSON string, an engine's name, and the frame of a query's ``release`` alone.
 PRINTED_RELEASE = re.compile(
     rb'(\brelease\\*"\s*:\s*\\*"\s*|\brelease is \\*"|\brelease=\'|\btarget: [a-z]+ '
-    rb"|\.repr [0-9]+\n'|\b(?:PostgreSQL|MySQL) )(%b)(?![0-9.])" % _RELEASE
+    rb"|\.repr [0-9]+\n'|\b(?:PostgreSQL|MySQL|SQLite) )(%b)(?![0-9.])" % _RELEASE
 )
 GLOB = re.compile(r"[*?\[]")
 BETWEEN = (

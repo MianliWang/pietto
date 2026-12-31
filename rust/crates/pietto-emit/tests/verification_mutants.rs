@@ -456,6 +456,9 @@ fn row_verifier_refuses_a_different_asof_page() {
         (" >= ", " > "),
         ("asof_direction", " ASC"),
         ("asof_count", "11"),
+        // The first times of the keys of the earlier rows, all of them.
+        ("asof_keyed_open", " WHERE NOT EXISTS (SELECT 1 FROM "),
+        ("asof_keyed_close", " AND `e`.`id` > 1)"),
     ] {
         let (mutant, changes) = reformed(&base.rendered, &[(old, new)]);
         assert_eq!(changes, 1, "{old}");
@@ -1357,7 +1360,7 @@ fn row_verifier_refuses_a_statement_without_a_column_that_it_needs() {
 /// `units` of one chain of stages, where each reads the one before it as it is now.
 fn chained(units: &[Unit]) -> Vec<Unit> {
     use pietto_emit::_project::project_sql_emission_ast::{
-        Producer, RowJoinUse, RowStageUse, Scan,
+        Producer, RowJoinUse, RowNamedUse, RowStageUse, Scan,
     };
     use pietto_emit::_project::project_sql_emission_joins::{JoinBody, JoinInput};
     let mut now: Vec<Unit> = Vec::new();
@@ -1383,6 +1386,10 @@ fn chained(units: &[Unit]) -> Vec<Unit> {
                     (Scan::Stage(scan), Unit::Row(body)) => Scan::Stage(Arc::new(RowStageUse {
                         body,
                         ..RowStageUse::clone(scan)
+                    })),
+                    (Scan::Named(scan), body) => Scan::Named(Arc::new(RowNamedUse {
+                        body,
+                        ..RowNamedUse::clone(scan)
                     })),
                     _ => panic!("a chain of stages"),
                 };
@@ -1569,6 +1576,53 @@ fn row_verifier_refuses_a_copy_of_a_test_that_the_query_does_not_have() {
         let lost = holding(&whole, and.operands[1].clone());
         assert!(!with(own.clone(), lost), "{family}");
         assert!(!with(own, None), "{family}");
+    }
+}
+
+/// MySQL can have the test of a later WHERE below a window only where each partition passes it as a
+/// whole. A window that nothing reads is not in the statement, and so in no test's way.
+#[test]
+fn row_verifier_refuses_a_copy_of_a_test_below_a_window_that_reads_the_rows_it_removes() {
+    use pietto_emit::_project::project_sql_emission_ast::{RowPredicate, statement_units};
+    use pietto_emit::_project::project_sql_emission_rows::value_nodes;
+
+    for (read, holds) in [("size", true), ("place", false), ("size, place", false)] {
+        let artifact = mysql_result(
+            &format!("verification_partitions_{}", read.replace(", ", "_")),
+            &format!(
+                "query rates:\n    from rows\n    select id, rate = 100 / id\nquery ranked:\n    from rates\n    select:\n        id\n        rate\n        size = count() window(partition by id)\n        place = rank() window(order by id)\nquery result:\n    from ranked\n    where id > 2\n    select id, rate, {read}\n"
+            ),
+        );
+        let base = artifact.base().expect("base");
+        let units = statement_units(&base.arena, &base.ast);
+        let id = |row: &RowBody| {
+            row.columns.iter().find_map(|column| match column {
+                RowColumn::Value(column) => (value_nodes(&column.value).into_iter())
+                    .find(|node| matches!(node, RowValue::SQLStageReference(_))),
+                _ => None,
+            })
+        };
+        let quotient = units.iter().enumerate().find_map(|(at, unit)| match unit {
+            Unit::Row(row) => Some((at, row, id(row)?)),
+            _ => None,
+        });
+        let (at, stage, id) = quotient.expect("the stage of the quotient");
+        let whole = units.iter().rev().find_map(|unit| match unit {
+            Unit::Row(row) => row.predicate.clone(),
+            _ => None,
+        });
+        let whole = whole.expect("the WHERE");
+        assert_eq!(stage.predicate.is_some(), holds, "{read}");
+        let copy = Arc::new(RowPredicate {
+            value: over(&whole.value, &id),
+            ..RowPredicate::clone(&whole)
+        });
+        for (predicate, holds) in [(Some(copy), holds), (None, true)] {
+            let mut other = units.to_vec();
+            let stage = RowBody::clone(stage);
+            other[at] = Unit::Row(Arc::new(RowBody { predicate, ..stage }));
+            assert_eq!(verifies(base, chained(&other)), holds, "{read}");
+        }
     }
 }
 
@@ -3067,6 +3121,19 @@ fn row_verifier_refuses_another_quantile() {
     refuses("mysql", "verification_median_float", "ratio", &floats);
     refuses("mysql", "verification_median_int", "key", &ints);
     refuses("mysql", "verification_median_ranks", "key", &ranks);
+    // PostgreSQL writes a Float again for each value and count that it reads, and each writing
+    // binds the parameter in it.
+    let name = "verification_median_parameter";
+    let query = "query result(n: Int):\n    from rows\n    select m = median(Float(key + n))\n";
+    let artifact = result_on("postgres", name, query);
+    let base = artifact.base().expect("base");
+    assert_eq!(base.parameter_uses.len(), 20);
+    for splice in [
+        ("aggregate_quantile", Some(" ORDER BY +"), " ORDER BY -"),
+        ("arithmetic_operator", None, " - "),
+    ] {
+        refuses_rewritten(&*artifact, name, &[splice]);
+    }
 }
 
 /// Of the MySQL calendar calls, a truncation from another first day, with another bound or
@@ -3875,7 +3942,12 @@ fn row_verifier_refuses_a_mysql_set_of_floats_of_other_groups() {
 /// The VERIFIED artifact of `result` over two sources of an Int and three Text columns, each
 /// stored in `storage`, the last one nullable.
 fn text_result(name: &str, storage: &str, query: &str) -> Arc<dyn EmissionArtifact> {
-    let family = if storage.contains("pg_") {
+    texts_result(name, [storage; 3], query)
+}
+
+/// `text_result` with a storage for each Text column.
+fn texts_result(name: &str, storages: [&str; 3], query: &str) -> Arc<dyn EmissionArtifact> {
+    let family = if storages[0].contains("pg_") {
         "postgres"
     } else {
         "mysql"
@@ -3895,6 +3967,7 @@ fn text_result(name: &str, storage: &str, query: &str) -> Arc<dyn EmissionArtifa
         ),
     };
     let text = |ordinal: usize, column: &str, nullable: bool| {
+        let storage = storages[ordinal - 1];
         format!(
             r#"{{"column":"{column}","name":"{column}","ordinal":{ordinal},"representation":{{"domain":{{"kind":"text","max_characters":4,{domain},"padding":"NO PAD"}},"nullable":{nullable},"storage":{storage}}}}}"#
         )
@@ -3950,25 +4023,56 @@ fn refuses_the_plain_statement(
 const ROWS: &str = "table result:\n    from rows\n";
 
 /// MySQL counts the NULL of a value that it computes once for all rows, so the least of that count
-/// and one of the value itself is the answer.
+/// and one of the value itself is the answer. With `big_tables=on` it counts such a value once for each
+/// row, so 1 stands for that count where no row can have another value.
 #[test]
 fn row_verifier_refuses_another_count_than_the_least_of_a_value_computed_once() {
-    let query = "table low:\n    from rows\n    select:\n        id\n        k = 1 if any(o.id == 9 for o in others) else None\nquery result:\n    from low\n    select c = count_distinct(k)\n";
-    let artifact = text_result("late_count", r#"{"kind":"my_varchar","length":4}"#, query);
-    let base = artifact.base().expect("base");
-    let verdict =
-        |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
-    let sql = String::from_utf8(base.rendered.sql.clone()).expect("UTF-8");
-    assert!(sql.contains("SELECT LEAST(COUNT("), "{sql}");
-    assert!(verdict(&base.rendered), "{sql}");
-    for (role, text) in [
-        ("aggregate_least_open", "GREATEST("),
-        ("aggregate_least_separator", "), 1, "),
-        ("aggregate_least_close", ", 1)"),
+    let late = "1 if any(o.id == 9 for o in others) else None";
+    let by_row = "1 if any(o.id == 9 for o in others) and note is None else None";
+    for (name, value, close, mutants) in [
+        (
+            "single",
+            late,
+            "1)",
+            &[
+                ("aggregate_least_open", "GREATEST("),
+                ("aggregate_least_separator", "), 1, "),
+                ("aggregate_least_close", "2)"),
+            ][..],
+        ),
+        (
+            "by_row",
+            by_row,
+            ")",
+            &[
+                ("aggregate_least_open", "GREATEST("),
+                ("aggregate_least_separator", "), 1, "),
+                ("aggregate_least_close", ", 1)"),
+            ],
+        ),
     ] {
-        let (other, changed) = reformed(&base.rendered, &[(role, text)]);
-        assert_eq!(changed, 1, "{role}: {sql}");
-        assert!(!verdict(&other), "{role}: {sql}");
+        let query = format!(
+            "table low:\n    from rows\n    select:\n        id\n        k = {value}\nquery result:\n    from low\n    select c = count_distinct(k)\n"
+        );
+        let artifact = text_result(
+            &format!("late_count_{name}"),
+            r#"{"kind":"my_varchar","length":4}"#,
+            &query,
+        );
+        let base = artifact.base().expect("base");
+        let verdict =
+            |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+        let sql = String::from_utf8(base.rendered.sql.clone()).expect("UTF-8");
+        assert!(sql.contains("SELECT LEAST(COUNT("), "{sql}");
+        assert_eq!(sql.contains("COUNT(DISTINCT "), name == "by_row", "{sql}");
+        assert!(verdict(&base.rendered), "{sql}");
+        let (same, _) = reformed(&base.rendered, &[("aggregate_least_close", close)]);
+        assert!(verdict(&same), "{sql}");
+        for form in mutants {
+            let (other, changed) = reformed(&base.rendered, &[*form]);
+            assert_eq!(changed, 1, "{form:?}: {sql}");
+            assert!(!verdict(&other), "{form:?}: {sql}");
+        }
     }
 }
 
@@ -4194,17 +4298,25 @@ fn row_verifier_refuses_a_mysql_extreme_that_a_char_index_answers() {
     }
 }
 
-/// For a grouped MIN or MAX, for DISTINCT and for COUNT(DISTINCT), MySQL reads one key of an index for
-/// each group and tests the condition on that key alone. Where the ranges of the index can leave a
-/// key that fails it, the argument is not the column as it is, and the DISTINCT counts the rows: a
-/// group would be lost.
+/// For a grouped MIN or MAX, for DISTINCT, for groups without a value and for COUNT(DISTINCT), MySQL reads
+/// one key of an index for each group and tests the condition on that key alone. Where the ranges of the
+/// index can leave a key that fails it, the argument is not the column as it is, and the DISTINCT and the
+/// groups count the rows: a group would be lost.
 #[test]
 fn row_verifier_refuses_a_mysql_group_from_a_key_that_fails_its_test() {
     let grouped = "    group by kind\n    select kind, low = min(id), high = max(id)\n";
     let listed =
         "table result:\n    from rows\n    where id in (1, 2) and (id == 1 or kind == \"a\")\n";
     let filtered = |condition: &str| format!("{ROWS}    where {condition}\n{grouped}");
+    // Nothing reads the count of these groups.
+    let groups = |condition: &str| {
+        format!(
+            "table groups:\n    from rows\n    where {condition}\n    group by kind\n    select kind, n = count()\ntable result:\n    from groups\n    select kind\n"
+        )
+    };
     for (name, query, tokens) in [
+        ("groups", groups("coalesce(id <= 3, False)"), 1),
+        ("groups_of_a_range", groups("id <= 3"), 0),
         ("function", filtered("coalesce(id <= 3, False)"), 4),
         ("columns", filtered("kind == \"a\" or id <= 3"), 4),
         ("null_safe", filtered("not same_value(id, 3)"), 4),
@@ -4246,10 +4358,398 @@ fn row_verifier_refuses_a_mysql_group_from_a_key_that_fails_its_test() {
                 ("aggregate_argument_coalesce_open", ""),
                 ("aggregate_argument_coalesce_close", ""),
                 ("distinct_having", ""),
+                ("group_having", ""),
             ],
         );
         assert_eq!(changed, tokens, "{name}");
         assert!(tokens == 0 || !verdict(&bare), "{name}");
+    }
+}
+
+/// The same of the groups that Pietto adds: the greatest time of each key before an asof JOIN, and the
+/// set of a membership. A key without its time finds no joined row, and a value that the set lost is
+/// `not in` it.
+#[test]
+fn row_verifier_refuses_a_group_that_pietto_adds_from_a_key_that_fails_its_test() {
+    let bound = |condition: &str| {
+        format!(
+            "table some:\n    from rows\n    where {condition}\n    select id, at\nquery result:\n    from some\n    let o = others\n    asof left join o on some.id == o.id and some.at >= o.at\n    select id = some.id, other = o.id\n"
+        )
+    };
+    // An index would serve the `in` of an `id`, without a set.
+    let set = |condition: &str| {
+        format!(
+            "table some:\n    from rows\n    where {condition}\n    select key\nquery result:\n    from others\n    where others.key not in some and not any(others.id < -5 and r.id == 3 for r in rows)\n    select id\n"
+        )
+    };
+    let folding = Some("utf8mb4_0900_ai_ci");
+    let late = "at > \"2024-01-01 00:00:00\"";
+    for (name, collation, query, tokens) in [
+        ("function", None, bound("coalesce(key < 3, False)"), 2),
+        ("list", None, bound(&format!("key in (1, 2) and {late}")), 2),
+        ("text", folding, bound("key == \"a\""), 2),
+        ("binary", Some("utf8mb4_0900_bin"), bound("key == \"a\""), 0),
+        ("range", None, bound(&format!("key < 3 and {late}")), 0),
+        (
+            "columns",
+            None,
+            set("(key is None or key >= 5 and key <= 5) and id <= key"),
+            2,
+        ),
+        ("null", None, set("key is None and id > 3"), 0),
+    ] {
+        let name = format!("verification_added_{name}");
+        let artifact = project_with("mysql", &name, &query, &[], collation);
+        let artifact = (artifact.artifact.clone()).expect("VERIFIED");
+        let base = artifact.base().expect("base");
+        let verdict =
+            |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+        let sql = String::from_utf8_lossy(&base.rendered.sql);
+        assert!(verdict(&base.rendered), "{name}: {sql}");
+        let (bare, changed) = reformed(
+            &base.rendered,
+            &[
+                ("MAX(COALESCE(", "MAX("),
+                (")) AS ", ") AS "),
+                ("(SELECT * FROM ", "(SELECT DISTINCT * FROM "),
+                (" GROUP BY 1 HAVING COUNT(*) > 0)", ")"),
+            ],
+        );
+        assert_eq!(changed, tokens, "{name}: {sql}");
+        assert!(tokens == 0 || !verdict(&bare), "{name}: {sql}");
+        let added = ["`hi`", "(SELECT DISTINCT * FROM ", " GROUP BY 1 "];
+        assert!(added.iter().any(|text| sql.contains(text)), "{name}: {sql}");
+    }
+}
+
+/// MySQL finds the keys of a Text of another collation than the binary one by that collation, and
+/// tests the value on the one key that it reads for a group, or on none for a MIN or MAX.
+#[test]
+fn row_verifier_refuses_a_key_found_by_another_collation() {
+    let folding = "utf8mb4_0900_ai_ci";
+    for (name, collation, rest, tokens) in [
+        (
+            "extreme",
+            folding,
+            "where key == \"a\"\n    select m = max(id)",
+            2,
+        ),
+        (
+            "list",
+            folding,
+            "where key in (\"a\",)\n    select m = max(id)",
+            2,
+        ),
+        (
+            "list_of_two",
+            folding,
+            "where key in (\"a\", \"b\")\n    select m = max(id)",
+            0,
+        ),
+        // MySQL knows that `id` is not NULL, and is left with the equality.
+        (
+            "or",
+            folding,
+            "where id is None or key == \"a\"\n    select m = max(id)",
+            2,
+        ),
+        // It writes the 3 into the comparison with `rows.id`, which then links no two tables.
+        (
+            "join",
+            folding,
+            "inner join others on others.id >= rows.id and rows.key == \"a\"\n    where same_value(rows.id, 3)\n    select m = max(rows.id), n = max(others.id)",
+            4,
+        ),
+        (
+            "counts",
+            folding,
+            "where key in (\"a\", \"b\")\n    select n = count_distinct(id)",
+            2,
+        ),
+        (
+            "less",
+            folding,
+            "where key < \"b\"\n    select m = max(id), n = count_distinct(id)",
+            0,
+        ),
+        (
+            "binary",
+            "utf8mb4_0900_bin",
+            "where key == \"a\"\n    select m = max(id)",
+            0,
+        ),
+    ] {
+        let body = format!("query result:\n    from rows\n    {rest}\n");
+        let name = format!("verification_folded_{name}");
+        let artifact = project_with("mysql", &name, &body, &[], Some(collation));
+        let artifact = (artifact.artifact.clone()).expect("VERIFIED");
+        refuses_the_column_itself(&*artifact, &name, tokens);
+    }
+}
+
+/// MySQL puts the constant of `key = 'A'` in the place of `key` in an equality of an OR beside it, and then
+/// compares the two constants by the collation of the column. It puts none into a list.
+#[test]
+fn row_verifier_refuses_an_equality_that_mysql_makes_one_of_two_constants() {
+    let folding = "utf8mb4_0900_ai_ci";
+    let beside = "(id < 3 and key == \"a\" or id == 4) and key == \"A\"";
+    for (name, collation, test, tokens) in [
+        ("equality", folding, beside, 2),
+        (
+            "negated",
+            folding,
+            "not ((id > 2 or key != \"a\") and id != 4) and key == \"A\"",
+            2,
+        ),
+        (
+            "null_safe",
+            folding,
+            "(id < 3 and same_value(key, \"a\") or id == 4) and key == \"A\"",
+            2,
+        ),
+        (
+            "of_each_arm",
+            folding,
+            "id < 3 and key == \"a\" or id > 3 and key == \"A\"",
+            4,
+        ),
+        (
+            "another_text",
+            folding,
+            "(id < 3 and key == \"a\" or id == 4) and key == \"b\"",
+            0,
+        ),
+        ("one_and", folding, "key == \"a\" and key == \"A\"", 0),
+        ("one_or", folding, "key == \"a\" or key == \"A\"", 0),
+        ("binary", "utf8mb4_0900_bin", beside, 0),
+    ] {
+        let body = format!("query result:\n    from rows\n    where {test}\n    select id\n");
+        let name = format!("verification_constants_{name}");
+        let artifact = project_with("mysql", &name, &body, &[], Some(collation));
+        let artifact = (artifact.artifact.clone()).expect("VERIFIED");
+        let base = artifact.base().expect("base");
+        let verdict =
+            |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+        let sql = String::from_utf8_lossy(&base.rendered.sql);
+        assert!(verdict(&base.rendered), "{name}: {sql}");
+        let equal = [(" IN (", " = "), (" NOT IN (", " <> "), (", NULL)", "")];
+        let (equality, changed) = reformed(&base.rendered, &equal);
+        assert_eq!(changed, tokens, "{name}: {sql}");
+        assert!(tokens == 0 || !verdict(&equality), "{name}: {sql}");
+    }
+}
+
+/// MySQL looks a MIN or MAX up in a table without a look at the LATERAL table that an inner JOIN fills
+/// for each of its rows, and that has none for some.
+#[test]
+fn row_verifier_refuses_an_extreme_beside_a_lateral_table_that_can_miss() {
+    let last = "    let last:\n        capture rows\n        from others\n        where others.id == rows.key\n        select oid = id\n        order by oid\n";
+    let limit = "        limit 1\n";
+    // Pietto ends this one in a LIMIT, as MySQL would give its value to a row without a match.
+    let computed = "    let last:\n        capture rows\n        from others\n        where others.id == rows.key\n        select oid = rows.key\n";
+    let of_rows = "select m = max(rows.id)";
+    let not_none = "left join last on True\n    where last.oid is not None";
+    for (name, last, limit, join, select, tokens) in [
+        ("inner", last, limit, "inner join last on True", of_rows, 2),
+        ("left_made_inner", last, limit, not_none, of_rows, 2),
+        ("computed_made_inner", computed, "", not_none, of_rows, 2),
+        ("left", last, limit, "left join last on True", of_rows, 0),
+        // MySQL merges a `let` without a LIMIT, and has no index of one with it.
+        ("merged", last, "", "inner join last on True", of_rows, 0),
+        (
+            "its_own",
+            last,
+            limit,
+            "inner join last on True",
+            "select m = max(last.oid)",
+            0,
+        ),
+    ] {
+        let body = format!("query result:\n{last}{limit}    from rows\n    {join}\n    {select}\n");
+        let name = format!("verification_lateral_{name}");
+        refuses_the_column_itself(&*mysql_result(&name, &body), &name, tokens);
+    }
+}
+
+/// `artifact` verifies with `tokens` tokens of a COALESCE around the arguments of its aggregates, and
+/// not without them.
+fn refuses_the_column_itself(artifact: &dyn EmissionArtifact, name: &str, tokens: usize) {
+    let base = artifact.base().expect("base");
+    let verdict =
+        |sql: &RenderedSQL| verify_row_bytes(&base.arena, &base.ast, sql).expect("verdict");
+    let sql = String::from_utf8_lossy(&base.rendered.sql);
+    assert!(verdict(&base.rendered), "{name}: {sql}");
+    let roles = [
+        "aggregate_argument_coalesce_open",
+        "aggregate_argument_coalesce_close",
+    ];
+    let (bare, changed) = reformed(&base.rendered, &roles.map(|role| (role, "")));
+    assert_eq!(changed, tokens, "{name}: {sql}");
+    assert!(tokens == 0 || !verdict(&bare), "{name}: {sql}");
+}
+
+/// Under a LEFT JOIN of a `let` with capture lines, MySQL takes a column of the `let` that is a value of
+/// the row around for NULL in an equality. The statement that compares that column does not verify.
+#[test]
+fn row_verifier_refuses_a_captured_value_through_the_column_of_its_let() {
+    let equal = "l.n == l.x";
+    for (name, value, on, order, repaired) in [
+        ("computed", "rows.key + 1", equal, "", true),
+        (
+            "ordered",
+            "rows.key + 1",
+            equal,
+            "        order by oid\n",
+            true,
+        ),
+        ("null_safe", "rows.key", "same_value(l.n, l.x)", "", true),
+        (
+            "in_the_on",
+            "rows.key",
+            "l.x + 1 == l.n and l.oid > 0",
+            "",
+            true,
+        ),
+        ("fields_of_one_type", "rows.key", equal, "", false),
+        ("another_test", "rows.key + 1", "l.n < l.x", "", false),
+        (
+            "limited",
+            "rows.key + 1",
+            equal,
+            "        order by oid\n        limit 3\n",
+            false,
+        ),
+    ] {
+        let name = format!("verification_captured_{name}");
+        let select = format!("n = key, x = {value}\n{order}");
+        let artifact = mysql_result(&name, &captured_query(&select, on));
+        compares_the_value(&*artifact, &name, repaired);
+    }
+    // A CHAR and a VARCHAR of one length are two types.
+    let [char, varchar] =
+        ["my_char", "my_varchar"].map(|kind| format!(r#"{{"kind":"{kind}","length":4}}"#));
+    for (name, code, kind, repaired) in [
+        ("char", &char, &varchar, true),
+        ("varchar", &varchar, &char, true),
+        ("two_chars", &char, &char, false),
+    ] {
+        let name = format!("verification_captured_{name}");
+        let query = captured_query("n = kind, x = rows.code\n", equal);
+        let artifact = texts_result(&name, [code, kind, &varchar], &query);
+        compares_the_value(&*artifact, &name, repaired);
+    }
+}
+
+fn captured_query(select: &str, on: &str) -> String {
+    format!(
+        "query result:\n    let l:\n        capture rows\n        from others\n        where others.id != rows.id\n        select oid = id, {select}    from rows\n    left join l on {on}\n    select id = rows.id, other = l.oid\n"
+    )
+}
+
+/// Whether the ON reads the value itself, and the statement that reads the column of the `let` in its
+/// place does not verify.
+fn compares_the_value(artifact: &dyn EmissionArtifact, name: &str, repaired: bool) {
+    use pietto_emit::_project::project_sql_emission_ast::query_units;
+    let base = artifact.base().expect("base");
+    let sql = String::from_utf8_lossy(&base.rendered.sql);
+    assert!(verify_row_bytes(&base.arena, &base.ast, &base.rendered).expect("verdict"));
+    let on = sql.rsplit(" ON ").next().expect("the ON");
+    let on = on.split(" SELECT ").next().expect("the ON");
+    assert_eq!(on.contains("`m0`."), repaired, "{name}: {sql}");
+    let as_written = verifies(base, query_units(&base.ast).to_vec());
+    assert_eq!(as_written, !repaired, "{name}: {sql}");
+}
+
+/// MySQL takes an `x IS NULL` for a constant where the database declares x NOT NULL. As a key of a
+/// rollup that a GROUPING reads it ends the server or loses a test of the key, and pushed into a set
+/// that of a day or a time fails. The statement with one does not verify.
+#[test]
+fn row_verifier_refuses_a_null_test_that_mysql_can_know() {
+    let grouped = |keys: &str| {
+        format!(
+            "query result:\n    from rows\n    let o = others\n    left join o on o.id == rows.key\n    let none = rows.id is None\n    group by {keys}\n"
+        )
+    };
+    let joined = grouped("rollup(none)");
+    let told = |none: &str| {
+        format!(
+            "table empty:\n    from others\n    select none = key is None\ntable told:\n    from rows\n    select id, none = {none}\nquery result:\n    from told\n    let o = others\n    left join o on o.id == told.id\n    group by rollup(told.none)\n    select g = grouping(told.none), n = count()\n"
+        )
+    };
+    let set = |operation: &str, more: &str| {
+        format!(
+            "table a:\n    from rows\n    select id, at{more}\ntable b:\n    from others\n    select id, at{more}\ntable both:\n    {operation}:\n        from a\n        from b\nquery result:\n    # asof \n    from both\n"
+        )
+    };
+    let united = set("union all", "");
+    let none = "    where at is None\n    select id\n";
+    for (name, body, repaired) in [
+        (
+            "hidden_key",
+            format!("{joined}    select g = grouping(none), n = count()\n"),
+            true,
+        ),
+        (
+            "shown_key",
+            format!("{joined}    select none, g = grouping(none), n = count()\n"),
+            true,
+        ),
+        (
+            "key_without_a_flag",
+            format!("{joined}    select none, n = count()\n"),
+            false,
+        ),
+        (
+            // A GROUPING numbers the sets.
+            "key_of_a_numbered_set",
+            grouped("grouping sets ((rows.key, none), ())") + "    select rows.key, n = count()\n",
+            true,
+        ),
+        (
+            "key_of_no_rollup",
+            grouped("grouping sets ((rows.key, rows.id), (rows.key), (none))")
+                + "    select rows.key, n = count()\n",
+            false,
+        ),
+        (
+            "beside_an_any_of_no_row",
+            told("id is None or any(z.id < 3 for z in others)"),
+            true,
+        ),
+        (
+            "beside_an_any_of_the_row",
+            told("id is None or any(z.id < rows.id for z in others)"),
+            false,
+        ),
+        ("looked_for", told("(id is None) in empty"), true),
+        ("under_a_not", told("not ((id is None) == True)"), true),
+        ("day_of_a_set", format!("{united}{none}"), true),
+        (
+            "day_of_groups",
+            set("except distinct", ", f = Float(id)") + none,
+            true,
+        ),
+        ("day_of_an_except", set("except distinct", "") + none, false),
+        (
+            "day_in_an_or",
+            format!("{united}    where at is None or id > 2\n    select id\n"),
+            false,
+        ),
+        (
+            "another_type",
+            format!("{united}    where id is None\n    select id\n"),
+            false,
+        ),
+    ] {
+        let name = format!("verification_known_null_{name}");
+        let artifact = mysql_result(&name, &body);
+        let sql =
+            String::from_utf8_lossy(&artifact.base().expect("base").rendered.sql).into_owned();
+        assert_eq!(sql.contains(" <=> NULL)"), repaired, "{name}: {sql}");
+        if repaired {
+            let known = [("is_null_test", Some(" <=> NULL"), " IS NULL")];
+            refuses_rewritten(&*artifact, &name, &known);
+        }
     }
 }
 
@@ -4393,6 +4893,21 @@ fn row_verifier_refuses_text_under_another_collation() {
             refuses_rewritten(&*artifact, &name, &[("collate_binary", None, "")]);
         }
     }
+    // PostgreSQL compares a tested constant with another one under no collation of a column.
+    let upper = "query result:\n    from rows\n    where key <= \"b\" <= \"c\"\n    select id\n";
+    let lower = "query result:\n    from rows\n    where \"a\" <= \"b\" <= key\n    select id\n";
+    let text = " AS pg_catalog.text)";
+    let marked = format!("{text} COLLATE \"C\"");
+    let plain = ("anchor_close", Some(marked.as_str()), text);
+    let artifact = on("postgres", binary[1].1, "verification_upper", upper);
+    refuses_rewritten(&*artifact, "a tested constant", &[plain]);
+    let artifact = on("postgres", binary[1].1, "verification_lower", lower);
+    let bare = [
+        plain,
+        ("between_operator", Some(" BETWEEN ("), " BETWEEN "),
+        ("between_separator", Some(") AND "), " AND "),
+    ];
+    refuses_rewritten(&*artifact, "a tested constant", &bare);
     // PostgreSQL's lower names the column's collation where its text has the binary one.
     let artifact = on("postgres", own[1].1, "verification_letters", letters);
     for (from, to) in [("en_US.utf8", "en_US"), ("en_US.utf8", "C")] {

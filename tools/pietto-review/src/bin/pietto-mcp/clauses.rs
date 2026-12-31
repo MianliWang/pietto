@@ -211,18 +211,10 @@ impl<'a> Clauses<'a> {
         measures: &[&'a Field],
     ) -> Result<Self, Invalid> {
         let mut clauses = Self::default();
-        // A selected dimension can bind a let with the name of a different
-        // model member. A bare WHERE name could then test the wrong value.
         let rows = predicates(
             list(args, "where", MAX_FILTERS).ok_or(Invalid::Where)?,
             granted.iter(),
-            |f| {
-                if f.path.contains('.') {
-                    f.path.clone()
-                } else {
-                    format!("{model}.{}", f.path)
-                }
-            },
+            |f| f.reference(model),
         )
         .ok_or(Invalid::Where)?;
         // HAVING reads the selected output. Repeating a measure path there

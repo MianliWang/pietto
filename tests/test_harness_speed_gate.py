@@ -3,6 +3,7 @@
 import importlib
 import json
 import random
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -344,6 +345,32 @@ def main(argv):
     assert (code, "holds 0 wheels, not one" in said) == (2, True), said
 
 
+def test_a_job_names_the_release_of_a_library_and_another_one_is_refused(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("duckdb")
+    says = """
+def main(argv):
+    print(json.dumps({"sql": "SELECT N", "artifacts": [{"name": pathlib.Path(argv[1]).stem, "sql": "SELECT N"}]}))
+"""
+    wheels = [
+        wheel(tmp_path / f"{n}.whl", says.replace("SELECT N", f"SELECT {n}"))
+        for n in "12"
+    ]
+    subprocess.run(
+        [sys.executable, "-B", str(TOOL / "gate.py"), *map(str, wheels)]
+        + ["--out", str(tmp_path / "out"), "--tasks", "T06"]
+        + ["--servers", "postgres=0,mysql=0,duckdb=0"]
+        + ["--runner", shlex.join([sys.executable, "-c", "pass"])],
+        capture_output=True,
+    )
+    job = json.loads((tmp_path / "out/sqlite1/job.json").read_text())
+    assert job["image"] == model.RELEASE["sqlite"]
+    for engine in (server.DuckDB(), server.SQLite()):
+        with pytest.raises(RuntimeError, match="and the contracts name 0.0.0"):
+            engine.start("0.0.0", {})
+
+
 # What a target does not have today: a relation let in a file, a nested result.
 REFUSED = {
     ("A11", "first", "postgres", "file"),
@@ -424,7 +451,7 @@ def called(at: Path, runner: str, texts: dict[str, tuple[str, str]]) -> dict[str
     (at / "runner.py").write_text(runner)
     job = {
         "engine": "sqlite",
-        "image": None,
+        "image": sqlite3.sqlite_version,
         "scale": 0.005,
         "seconds": 60,
         "pairs": [

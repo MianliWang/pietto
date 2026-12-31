@@ -40,18 +40,22 @@ def _load(name: str) -> Any:
 check_wheel = _load("check_wheel")
 install_matrix = _load("install_matrix")
 EXTENSION = b"\x7fELF built under /src and /cargo"
-# A native-wheel section as THIRD_PARTY_NOTICES.md carries it: one named text and
-# each platform's C++ runtime row.
+# The sections of THIRD_PARTY_NOTICES.md: one named text for the crates' own code, one in
+# the native-wheel section with each platform's C++ runtime row, and one that no wheel has.
 NOTICES = (
-    "# Third-party notices\n\n## Native wheels\n\n"
+    "# Third-party notices\n\n## Wheels and dependencies\n\n"
+    "| Material | Licence |\n|---|---|\n| The TOML parser | `LICENSES/tomli.txt` |\n\n"
+    "## Native wheels\n\n"
     "| Component | Licence |\n|---|---|\n| Rust crates | `LICENSES/Rust-crates.txt` |\n"
     "| libstdc++ | GPL-3.0-or-later WITH GCC-exception-3.1 |\n"
     "| libc++ | Apache-2.0 WITH LLVM-exception |\n"
-    "| The static MSVC runtime | Visual Studio's distributable code |\n\n## Sources\n"
+    "| The static MSVC runtime | Visual Studio's distributable code |\n\n## Sources\n\n"
+    "| Material | Licence |\n|---|---|\n| A tool | `LICENSES/tool.txt` |\n"
 ).encode()
 LICENSES = (
     "LICENSE",
     "LICENSES/SOURCES.md",
+    "LICENSES/tomli.txt",
     "LICENSES/Rust-crates.txt",
     *check_wheel.ALWAYS[3:],
     *(text for _, texts in check_wheel.CXX_RUNTIME.values() for text in texts),
@@ -175,6 +179,13 @@ def test_a_wheel_of_the_release_shape_passes(tmp_path: Path, platform: str) -> N
             id="a text the notices name",
         ),
         pytest.param(
+            {"drop": ("pietto-0.2.3.dist-info/licenses/LICENSES/tomli.txt",)},
+            "linux-x86_64",
+            [],
+            ("licenses: missing LICENSES/tomli.txt",),
+            id="a text for the crates' own code",
+        ),
+        pytest.param(
             {"drop": ("pietto-0.2.3.dist-info/licenses/LICENSES/LLVM-exception.txt",)},
             "macos-arm64",
             [],
@@ -187,6 +198,13 @@ def test_a_wheel_of_the_release_shape_passes(tmp_path: Path, platform: str) -> N
             [],
             ("RECORD hash differs for pietto/__init__.py",),
             id="a RECORD hash",
+        ),
+        pytest.param(
+            {"record": {"pietto/__init__.py": ""}},
+            "linux-x86_64",
+            [],
+            ("RECORD hash differs for pietto/__init__.py",),
+            id="a RECORD row without a hash",
         ),
         pytest.param(
             {"record": {"pietto/gone.py": "sha256=AAAA"}},

@@ -19,13 +19,14 @@ use crate::semantic::decimal_rounding::Rounding;
 use crate::semantic::decimal_types::{self, Computed, DecimalType, TooFine};
 use crate::semantic::expressions::{
     _fits_parameters, as_written, expression_text, unique_key, with_suggestion, with_way,
-    written_name, written_operand,
+    written_comparison, written_name, written_operand,
 };
-use crate::semantic::grouping_sets::is_flag;
+use crate::semantic::grouping_sets::{is_flag, name_of};
 use crate::semantic::model::{
     EffectiveNullability, ResolvedType, RowSchema, TypeKind, ValueType, ValueTypeKind,
 };
 use crate::semantic::type_aliases::DepthExceeded;
+use crate::semantic::window_semantics::WINDOW_FUNCTION_NAMES;
 use pietto_diag::python_words::{self, Kind, Order, ordered_way};
 
 /// py: `semantic/aggregates.py:37`
@@ -89,13 +90,15 @@ pub const LAST_AGGREGATE_NAME: &str = "last";
 pub const ORDERED_VALUE_AGGREGATE_NAMES: &[&str] = &[FIRST_AGGREGATE_NAME, LAST_AGGREGATE_NAME];
 /// Whether a row that a JOIN repeats changes an aggregate of a value: `min`, `max`,
 /// `count_distinct`, `any` and `all` read a set of values, `first` and `last` prove their order, and a
-/// flag of a grouping set reads no row.
+/// flag of a grouping set reads no row. A compiled query has a name of its own for a `count_distinct` of
+/// several values.
 #[must_use]
 pub fn counts_each_row(function_name: &str) -> bool {
     ![
         MIN_AGGREGATE_NAME,
         MAX_AGGREGATE_NAME,
         COUNT_DISTINCT_AGGREGATE_NAME,
+        "count_distinct_tuple",
     ]
     .contains(&function_name)
         && !GROUP_TEST_AGGREGATE_NAMES.contains(&function_name)
@@ -253,7 +256,7 @@ pub fn is_semantic_aggregate_call(ast: &Ast, expression: Expr) -> bool {
 
 /// Whether a call aggregates rows. `max(a, b)` and `min(a, b)`, which later stand as the
 /// conditionals that they mean, name an aggregate and are none.
-pub(crate) fn aggregates_rows(ast: &Ast, expression: Expr) -> bool {
+pub fn aggregates_rows(ast: &Ast, expression: Expr) -> bool {
     let compares = call_of(expression).is_some_and(|call| {
         let node = ast.get(call);
         node.arguments.len() == 2
@@ -2041,7 +2044,8 @@ pub fn aggregate_alias_required_diagnostic(ast: &Ast, expression: Id<CallExpr>) 
 }
 
 /// py: `semantic/aggregates.py:1410` — an aggregate argument of an unsupported type `actual`, which
-/// the message names as `shown`, over the rows of `row`, which are none of a JOIN.
+/// the message names as `shown`, over the rows of `row`, None for those of a project's JOIN. A call
+/// `in_having` has no generator in its place.
 pub fn wrong_argument_type_diagnostic(
     ast: &Ast,
     expression: Id<CallExpr>,
@@ -2049,6 +2053,7 @@ pub fn wrong_argument_type_diagnostic(
     actual: &ValueType,
     lets: Option<&IndexMap<String, Expr>>,
     row: Option<&RowSchema>,
+    in_having: bool,
 ) -> Arc<Diagnostic> {
     let name = callee_name(ast, expression);
     let call = Expr::CallExpr(expression);
@@ -2071,21 +2076,21 @@ pub fn wrong_argument_type_diagnostic(
         }
         let binder = &node.binding_name;
         let suggestion = match node.body {
-            Expr::NameExpr(body) if _is_builtin(actual, "Bool") => Some(format!(
-                "count with `sum(1 for {binder} in group if {binder}.{})`",
-                ast.get(body).name
-            )),
+            Expr::NameExpr(body) if _is_builtin(actual, "Bool") => {
+                Some(counting_way(ast, node, &ast.get(body).name))
+            }
             _ => None,
         };
-        return _diagnostic(
+        let refusal = _diagnostic(
             ast,
             call,
             "PIE-S2314",
             &format!(
                 "Aggregate function {name} of a generator adds an Int field of {binder}, got {shown}"
             ),
-            suggestion.as_deref(),
+            None,
         );
+        return with_way(refusal, suggestion);
     }
     let expected = if name == COUNT_AGGREGATE_NAME {
         "concrete non-Any"
@@ -2103,41 +2108,41 @@ pub fn wrong_argument_type_diagnostic(
         "Int, Float, Decimal, or Duration"
     };
     let argument = ast.get(expression).arguments.first().copied();
-    // The field a direct argument reads, bare or qualified (`sales.paid`).
-    let field = match argument.map(|argument| as_written(ast, argument)) {
-        Some(Expr::NameExpr(id)) => Some(ast.get(id).name.clone()),
-        Some(Expr::DottedNameExpr(id)) => ast.get(id).parts.last().cloned(),
-        _ => None,
-    };
+    // The field or `let` that a direct argument reads, bare or qualified (`sales.paid`), and bare
+    // where the generator of a `sum` over JOIN rows reads it.
+    let read = (argument.map(|argument| name_of(ast, as_written(ast, argument))))
+        .filter(|name| !name.is_empty());
+    let joined = row.is_none_or(|row| row.joined);
+    let counted = joined || in_having;
     let argument_way = |word: &str| {
-        // `first` reads a field: a `let` of a computed value is none.
-        let computed = argument.is_some_and(|argument| {
-            matches!(argument, Expr::NameExpr(id) if lets
-                .and_then(|lets| lets.get(&ast.get(id).name))
-                .is_some_and(|value| written_name(ast, *value).is_none()))
-        });
-        let written = argument
-            .filter(|_| !computed)
-            .and_then(|argument| written_name(ast, argument));
         let (key, source) = row
-            .and_then(|row| unique_key(ast, expression, row, written.as_deref()))
+            .and_then(|row| unique_key(ast, expression, row, read.as_deref()))
             .unwrap_or_default();
-        let order = Order { key: &key, source };
-        ordered_way(Kind::Operator, word, "", &[written], order).map(|way| way.text)
+        let operands = [read.clone()];
+        let computed = computed_lets(ast, &operands, lets);
+        let order = Order {
+            key: &key,
+            source,
+            joined,
+            computed: &computed,
+        };
+        ordered_way(Kind::Operator, word, "", &operands, order).map(|way| way.text)
     };
-    let suggestion = match (name.as_str(), field) {
-        (SUM_AGGREGATE_NAME, Some(field)) if _is_builtin(actual, "Bool") => {
-            Some(format!("count with `sum(1 for o in group if o.{field})`"))
+    let suggestion = match (name.as_str(), &read) {
+        (SUM_AGGREGATE_NAME, Some(read)) if _is_builtin(actual, "Bool") => {
+            Some(match member_field(read, lets, counted) {
+                Some(field) => format!("count with `sum(1 for o in group if o.{field})`"),
+                None => format!("count with `sum(1 if {read} else 0)`"),
+            })
         }
-        (MAX_AGGREGATE_NAME | MIN_AGGREGATE_NAME, Some(field)) if _is_builtin(actual, "Bool") => {
+        (MAX_AGGREGATE_NAME | MIN_AGGREGATE_NAME, Some(read)) if _is_builtin(actual, "Bool") => {
             let test = if name == MAX_AGGREGATE_NAME {
                 "any"
             } else {
                 "all"
             };
-            Some(format!(
-                "for a test of the group write `{test}(o.{field} for o in group)`"
-            ))
+            let test = group_test(test, read, lets, counted);
+            Some(format!("for a test of the group write `{test}`"))
         }
         // `first` reads one source.
         (MAX_AGGREGATE_NAME | MIN_AGGREGATE_NAME, _)
@@ -2161,6 +2166,60 @@ pub fn wrong_argument_type_diagnostic(
         None,
     );
     with_way(refusal, suggestion)
+}
+
+/// The way for the `sum` of the Bool `field` of the members of `generator`, whose own test still leaves
+/// out the same ones.
+pub(crate) fn counting_way(ast: &Ast, generator: &GeneratorExpr, field: &str) -> String {
+    let (binder, source) = (&generator.binding_name, generator.source.join("."));
+    let read = format!("{binder}.{field}");
+    let written = |test| written_name(ast, test).or_else(|| written_comparison(ast, test));
+    let test = match generator.condition.map(written) {
+        Some(Some(test)) if test != read => format!("{test} and {read}"),
+        Some(None) => format!("{read} and (...)"),
+        _ => read,
+    };
+    format!("count with `sum(1 for {binder} in {source} if {test})`")
+}
+
+/// The field of a group's row that a generator can test in place of `read`: it reads the fields of
+/// one input and no `let`. None where the rows are `counted`: those of a JOIN, and in `having`.
+fn member_field<'a>(
+    read: &'a str,
+    lets: Option<&IndexMap<String, Expr>>,
+    counted: bool,
+) -> Option<&'a str> {
+    let is_let = lets.is_some_and(|lets| lets.contains_key(read));
+    (!counted && !is_let).then(|| read.rsplit('.').next().unwrap_or(read))
+}
+
+/// The `test` of a group, `any` or `all`, over the Bool `read` of its rows.
+pub(crate) fn group_test(
+    test: &str,
+    read: &str,
+    lets: Option<&IndexMap<String, Expr>>,
+    counted: bool,
+) -> String {
+    match member_field(read, lets, counted) {
+        Some(field) => format!("{test}(o.{field} for o in group)"),
+        None if test == "any" => format!("sum(1 if {read} else 0) > 0"),
+        None => format!("sum(0 if {read} else 1) == 0"),
+    }
+}
+
+/// The names among `operands` that are a `let` of a computed value.
+pub(crate) fn computed_lets(
+    ast: &Ast,
+    operands: &[Option<String>],
+    lets: Option<&IndexMap<String, Expr>>,
+) -> Vec<String> {
+    let hops = lets.map_or(0, IndexMap::len);
+    let computed = |name: &&String| {
+        let value = lets.and_then(|lets| lets.get(*name));
+        value.is_some_and(|value| written_name(ast, _let_read(ast, *value, lets, hops).0).is_none())
+    };
+    let names = operands.iter().flatten();
+    names.filter(computed).cloned().collect()
 }
 
 /// What PIE-S2315 knows of the argument it refuses, which decides the way it names: a value
@@ -2291,6 +2350,17 @@ pub fn deferred_argument_expression_diagnostic(
                     Some(match cause {
                         None if always_none_branch(ast, *value, lets).is_some() => {
                             ALWAYS_NONE.to_owned()
+                        }
+                        None if expressions_below(ast, _let_read(ast, *value, lets, hops).0)
+                            .filter_map(call_of)
+                            .filter_map(|call| simple_callee(ast, call))
+                            .any(|callee| WINDOW_FUNCTION_NAMES.contains(&callee)) =>
+                        {
+                            format!(
+                                "a window function cannot stand in an aggregate; select it with its `window` \
+                                 specification under a name in one query and `{name}` that name in another \
+                                 that reads it with `from`"
+                            )
                         }
                         Some((cause, Some((way, true)))) if direct() => {
                             format!("{cause}; write {way}")

@@ -69,7 +69,7 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
                 .type_(super::PROJECT_ROOT_ARGUMENT)
                 .required()
                 .metavar("ROOT")
-                .help("explicit schema 2 project root"),
+                .help("explicit Pietto project root"),
         );
         draft.add_argument(Arg::option(&["--dialect"]).choices(DIALECTS).required());
         draft.add_argument(
@@ -117,7 +117,7 @@ pub(super) fn configure(parser: &mut ArgumentParser, columns: i64) {
                 .type_(super::PROJECT_ROOT_ARGUMENT)
                 .required()
                 .metavar("ROOT")
-                .help("explicit schema 2 project root"),
+                .help("explicit Pietto project root"),
         );
         check.add_argument(
             Arg::option(&["--emission-contract"])
@@ -310,9 +310,18 @@ fn columnar_format(path: &str) -> Option<Format> {
 }
 
 /// The schema of an Arrow or Parquet file as the native shell read it.
-fn read_columnar(path: &str, dialect: &str) -> Result<snapshot::Snapshot, Failure> {
+fn read_columnar(
+    path: &str,
+    dialect: &str,
+    explicit_target: bool,
+) -> Result<snapshot::Snapshot, Failure> {
     let refused = |message: String| Failure::new("draft_input_not_admitted", message, Some(path));
     if dialect != "duckdb" {
+        if explicit_target {
+            return Err(refused(format!(
+                "An Arrow or Parquet schema requires --target duckdb. The selected target is {dialect}."
+            )));
+        }
         return Err(refused(format!(
             "An Arrow or Parquet file drafts a contract for duckdb; --dialect is {dialect}."
         )));
@@ -335,11 +344,13 @@ pub(super) fn read_inputs(
     let mut inputs = Vec::new();
     let mut files = Vec::new();
     let mut last_artifact = None;
+    // On a T-SQL conversion --dialect names the source, while --from describes --target.
+    let explicit_target = ns_str(args, "target").is_some();
     for (position, from) in ns_list(args, "from").into_iter().enumerate() {
         let source = |label| draft::InputPath { label, position };
         let path = text_of(&path_of(&from), "--from")?;
         if columnar_format(&path).is_some() {
-            let read = read_columnar(&path, dialect)?;
+            let read = read_columnar(&path, dialect, explicit_target)?;
             inputs.push((source(path), read));
             continue;
         }
@@ -364,8 +375,15 @@ pub(super) fn read_inputs(
             files.push((path, data));
             last_artifact = Some(position);
         } else {
-            let read = snapshot::read_snapshot(&data, Some(dialect))
-                .map_err(|e| Failure::new(e.kind(), e.message(), Some(&path)))?;
+            let read = snapshot::read_snapshot(&data, Some(dialect)).map_err(|e| {
+                let message = match &e {
+                    snapshot::SnapshotError::Dialect { found, expected } if explicit_target => {
+                        format!("The snapshot is for {found}. The selected --target is {expected}.")
+                    }
+                    _ => e.message(),
+                };
+                Failure::new(e.kind(), message, Some(&path))
+            })?;
             inputs.push((source(path), read));
         }
     }
@@ -669,17 +687,11 @@ fn drafted(args: &Namespace, dialect: &str) -> Result<Drafted, Stop> {
                     .map_err(|m| Failure::new("output_write", m, Some(path)))?;
             }
             let wrote = match original {
-                Some(original) => inside(&root, &contract_path).and_then(|()| {
+                Some(original) => {
                     let changed = "emission contract changed while it was drafted; \
                                    the emission contract was not changed";
-                    super::_replace_file(
-                        &contract_path,
-                        text.as_bytes(),
-                        "emission contract",
-                        Some((original, changed)),
-                    )
-                    .map_err(|error| super::_cli_error_message(&error, None))
-                }),
+                    replace_contract(&root, &contract_path, text.as_bytes(), original, changed)
+                }
                 None => create_new(&root, &contract_path, text.as_bytes()),
             };
             wrote.map_err(|message| {
@@ -815,6 +827,43 @@ pub(super) fn create_new(root: &Path, path: &Path, data: &[u8]) -> Result<(), St
     })
 }
 
+/// Replaces the contract that still has the bytes `old`; `changed` is the refusal where it has not.
+/// On Unix it is locked until the new one stands there: of two writers that read the same bytes, the
+/// second finds the lock or another file. It does not wait, since its caller can hold the lock, as in
+/// `flock contract.json pietto contract draft --write`. A file system without locks refuses nobody.
+pub(super) fn replace_contract(
+    root: &Path,
+    path: &Path,
+    new: &[u8],
+    old: &[u8],
+    changed: &str,
+) -> Result<(), String> {
+    inside(root, path)?;
+    let replace = || -> Result<(), super::CliFailure> {
+        #[cfg(unix)]
+        let _held = {
+            use std::os::unix::fs::MetadataExt as _;
+            let file = std::fs::File::open(path)?;
+            super::at("contract-opened", "")?;
+            if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                return Err(super::CliFailure::Other(
+                    "another program holds a lock on the emission contract; \
+                     the emission contract was not changed"
+                        .to_owned(),
+                ));
+            }
+            let [own, named] =
+                [file.metadata()?, std::fs::metadata(path)?].map(|m| (m.dev(), m.ino()));
+            if own != named {
+                return Err(super::CliFailure::Other(changed.to_owned()));
+            }
+            file
+        };
+        super::_replace_file(path, new, "emission contract", Some((old, changed)))
+    };
+    replace().map_err(|error| super::_cli_error_message(&error, None))
+}
+
 fn run_check(args: &Namespace) -> Out<i64> {
     let json = ns_str(args, "format").is_some_and(|f| f == super::_FORMAT_JSON);
     let contract = ns_str(args, "emission_contract").unwrap_or_default();
@@ -917,5 +966,55 @@ mod tests {
         ] {
             assert!(relative(bad, "x").is_err(), "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn of_two_writers_of_one_contract_the_second_is_refused() {
+        use crate::cli::seam::AT;
+        let root = std::env::temp_dir().join(format!("pietto-writers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("contract.json");
+        std::fs::write(&path, "both read this").unwrap();
+        let write = {
+            let (root, path) = (root.clone(), path.clone());
+            move |new: &[u8]| replace_contract(&root, &path, new, b"both read this", "changed")
+        };
+        // The second comes when the first has compared the contract and is about to replace it.
+        let (second, answers) = (write.clone(), std::sync::mpsc::channel());
+        AT.set(Some(Box::new(move |point, _| {
+            if point == "replace-path" {
+                answers.0.send(second(b"of the second")).unwrap();
+            }
+            Ok(())
+        })));
+        assert_eq!(write(b"of the first"), Ok(()));
+        AT.set(None);
+        let locked = "another program holds a lock on the emission contract; \
+                      the emission contract was not changed";
+        assert_eq!(
+            answers.1.iter().collect::<Vec<_>>(),
+            [Err(locked.to_owned())]
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "of the first");
+        assert_eq!(write(b"of the second"), Err("changed".to_owned()));
+
+        // Another file with the same bytes took its place: a lock on the old one keeps nobody out.
+        std::fs::write(&path, "both read this").unwrap();
+        let (new, named) = (root.join("new.json"), path.clone());
+        AT.set(Some(Box::new(move |point, _| {
+            if point == "contract-opened" {
+                std::fs::copy(&named, &new)?;
+                std::fs::rename(&new, &named)?;
+            }
+            Ok(())
+        })));
+        assert_eq!(write(b"of the second"), Err("changed".to_owned()));
+        AT.set(None);
+        assert_eq!(write(b"of the second"), Ok(()));
+        // A refused writer leaves nothing.
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

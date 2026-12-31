@@ -59,6 +59,19 @@ fn int_literal_two_to_the_63_renders_as_python() {
     );
 }
 
+/// The minus of a -0.0 would be lost in SQLite, and every other Float below zero stays refused.
+#[test]
+fn sqlite_writes_a_negative_zero_as_a_product() {
+    let literal = |value| {
+        let written = pietto_sql::sql::sqlite_render::render_literal(&StaticValue::Float(value));
+        written.map_err(|failure| failure.message)
+    };
+    assert_eq!(literal(-0.0).unwrap(), "(-1.0 * 0.0)");
+    assert_eq!(literal(0.0).unwrap(), "0.0");
+    let refused = "SQLite Float literal must be finite and unsigned";
+    assert_eq!(literal(-1.5).unwrap_err(), refused);
+}
+
 /// A PostgreSQL string literal keeps a backslash and quote payload inside one `E'...'`
 /// literal, and an identifier or string literal refuses NUL (ported from
 /// `tests/test_cli_security.py`'s PSEC-003 and PSEC-004).

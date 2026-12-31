@@ -474,10 +474,12 @@ impl Session {
                     &target.contract,
                     target.details,
                 );
-                if name == "lineage" && report["status"] == "UNKNOWN" {
-                    report["hint"] = json!(
+                if report["status"] == "UNKNOWN" {
+                    report["hint"] = json!(if name == "lineage" {
                         "Check the selected query and module with explain --lineage. The module result must fit within 1 MiB."
-                    );
+                    } else {
+                        "Check the selection with the local CLI. Its JSON result must fit within 1 MiB."
+                    });
                 }
                 if let Some(index) = output
                     && report["status"] == "CHECKED"
@@ -540,11 +542,11 @@ fn main() -> ExitCode {
     }));
     let mut args = std::env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "--help") && args.len() == 1 {
-        eprintln!("{USAGE}");
+        let _ = writeln!(io::stderr(), "{USAGE}");
         return ExitCode::SUCCESS;
     }
     let Some(target) = Target::parse(args) else {
-        eprintln!("Invalid startup arguments. {USAGE}");
+        let _ = writeln!(io::stderr(), "Invalid startup arguments. {USAGE}");
         return ExitCode::from(2);
     };
     match serve(&target, io::stdin().lock(), io::stdout().lock()) {

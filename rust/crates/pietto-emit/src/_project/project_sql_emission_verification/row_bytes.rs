@@ -10,7 +10,9 @@ use crate::_project::project_sql_emission_ast::{
     RowBody, RowColumn, Scan, beside_equality, equated_types, query_units, statement_units,
 };
 use crate::_project::project_sql_emission_branches::{Branches, branch_outputs};
-use crate::_project::project_sql_emission_extremes::{misread_distinct, misread_extremes};
+use crate::_project::project_sql_emission_extremes::{
+    misread_distinct, misread_extremes, misread_keys,
+};
 use crate::_project::project_sql_emission_guards::{
     FENCE, Guards, KeptTests, ROW, Reading, Telling, Test, Told, guards, has_sets, is_true,
     kept_name, postgres_guards,
@@ -18,20 +20,26 @@ use crate::_project::project_sql_emission_guards::{
 use crate::_project::project_sql_emission_joins::{
     JoinColumn, NATIVE_KINDS, SENTINEL, null_rejected_ports, value_id,
 };
-use crate::_project::project_sql_emission_late::{counted_before, late_arguments, single_operands};
+use crate::_project::project_sql_emission_late::{
+    Late, counted_before, late_arguments, single_operands,
+};
+use crate::_project::project_sql_emission_listed::{listed_texts, text_test};
 use crate::_project::project_sql_emission_looked_up::{Form, LookedUp};
 use crate::_project::project_sql_emission_nested::{CollectLateral, CollectOrdinal};
 use crate::_project::project_sql_emission_pushed::pushed_equalities;
 use crate::_project::project_sql_emission_rendering::{
-    MysqlNeeds, OPERATORS, RenderingEvent, TIE_ITEM, WriterRequest, alone_units, laterals_apart,
-    limited_units, member_sets, operator_token,
+    MysqlNeeds, OPERATORS, RenderingEvent, TIE_ITEM, WriterRequest, alone_units, lateral_body,
+    laterals_apart, limited_units, member_set, member_sets, operator_token, stores_for_size,
 };
 use crate::_project::project_sql_emission_results::RowResultBody;
 use crate::_project::project_sql_emission_rows::{
     PlanRef, ReadCast, SQLBlockRead, SQLListOperation, SQLOperation, SQLParameterRead,
 };
-use crate::_project::project_sql_emission_sets::{SetBody, SetColumn, SetOperandBody};
+use crate::_project::project_sql_emission_sets::{
+    self as setting, SetBody, SetColumn, SetOperandBody,
+};
 use crate::_project::project_sql_emission_unnest as unnesting;
+use crate::_project::project_sql_emission_unread::relations;
 use crate::_project::project_sql_emission_values::{self as valuing, ValuesBody};
 use crate::_project::project_sql_emission_windows::{
     WindowColumn, WindowSpecification, WindowStage,
@@ -218,6 +226,7 @@ pub(super) fn verify(
         equated: HashSet::new(),
         markers: HashMap::new(),
         stored: HashSet::new(),
+        edges: HashSet::new(),
         asof_windows: Vec::new(),
         asof_page: mysql_page(writer, units),
         lean: HashSet::new(),
@@ -237,6 +246,7 @@ pub(super) fn verify(
         looked: LookedUp::default(),
         late: HashMap::new(),
         single: HashMap::new(),
+        listed: HashSet::new(),
         body: 0,
         names: HashMap::new(),
         reads: Vec::new(),
@@ -263,7 +273,7 @@ pub(super) fn verify(
         hinted: MysqlNeeds::default(),
         needs: MysqlNeeds::default(),
         handed: enums::handed(family, units),
-        char_sources: rows::char_sources(family, sources),
+        char_sources: rows::char_sources(family, &writer.read_sources()),
         testing: false,
         repeating: false,
         answer: Kept::Any,
@@ -279,8 +289,6 @@ pub(super) fn verify(
     } else {
         HashSet::new()
     };
-    // The earlier relations of the windows of asof JOINs that end in the LIMIT for no other JOIN.
-    let mut chained = HashSet::<Unit>::new();
     if family == "mysql" {
         r.asof_windows = (rendered.events.iter())
             .filter(|event| event.role == "asof_open")
@@ -296,7 +304,13 @@ pub(super) fn verify(
             .collect();
         // Subtotals end in a LIMIT before either guard pass, independently of size cuts.
         let sets = units.iter().filter(|u| has_sets(u)).cloned();
-        let recursive_edges = crate::_project::project_sql_emission_sets::recursive_edges(units);
+        // The rows of a walk are the same with the LIMIT and without it.
+        let ends = |unit: &Unit| r.cut.contains(unit);
+        let mut recursive_edges = setting::recursive_edges(units);
+        recursive_edges.retain(ends);
+        let mut walks = setting::walk_steps(units);
+        walks.retain(ends);
+        walks.extend(recursive_edges.iter().cloned());
         let mut untold = HashSet::new();
         let (mut stored, uncut) = loop {
             let (_, mut stored) = extended_values(ast, units, &r.extended, &HashSet::new());
@@ -310,7 +324,7 @@ pub(super) fn verify(
             ends.extend(limited_units(&apart));
             let (markers, _) = extended_values(ast, units, &r.extended, &ends);
             ends.extend(sets.clone());
-            ends.extend(recursive_edges.iter().cloned());
+            ends.extend(walks.iter().cloned());
             let filled = |column: &JoinColumn| markers.get(&column.r#match.r#ref()).cloned();
             let read =
                 |unit: &Unit| Reading::of(unit, apart.contains_key(unit), ends.contains(unit));
@@ -324,33 +338,58 @@ pub(super) fn verify(
                 break (stored, found);
             }
         };
-        // One of these ends in the LIMIT where its reader's window reads it twice.
-        let earlier: HashSet<Unit> = (windowed.iter())
-            .filter_map(|unit| match unit {
-                Unit::Join(join) => match &join.inputs.0.producer {
-                    Producer::Unit(earlier) => Some(earlier.clone()),
-                    _ => None,
-                },
-                _ => None,
+        // The earlier relations of the windows over another asof JOIN, which read them twice, end in
+        // the LIMIT. Of one that `laterals_apart` ends in it, here or beside these, such a window
+        // reads copies.
+        let copied = |unit: &Unit| {
+            unit_subject(unit).is_ok_and(|subject| {
+                (rendered.events.iter())
+                    .any(|event| event.role == "copy_open" && event.subject == subject)
             })
-            .collect();
-        let limited = |unit: &&Unit| r.cut.contains(*unit) && !stored.contains(*unit);
-        chained = earlier.iter().filter(limited).cloned().collect();
-        stored.extend(chained.iter().cloned());
-        r.cut.retain(|unit| {
-            !stored.contains(unit) && !has_sets(unit) && !recursive_edges.contains(unit)
-        });
-        // The relations that `laterals_apart` ends in the same LIMIT are none of the cuts, and it
-        // finds them beside the relations that the cuts store.
+        };
+        let mut chained = Vec::new();
+        for (at, unit) in units.iter().enumerate() {
+            if let Unit::Join(join) = unit
+                && windowed.contains(unit)
+                && let Producer::Unit(earlier) = &join.inputs.0.producer
+                && r.cut.contains(earlier)
+                && !copied(earlier)
+                && (relations(&units[..=at]).0.iter()).any(|read| read != unit && has_window(read))
+            {
+                chained.push(earlier.clone());
+            }
+        }
+        if !chained.is_empty() {
+            let apart = laterals_apart(ast, units, &r.extended, &stored);
+            chained.retain(|unit| apart.get(unit) != Some(&true));
+            stored.extend(chained);
+        }
+        r.cut
+            .retain(|unit| !stored.contains(unit) && !has_sets(unit) && !walks.contains(unit));
+        // The relations that `laterals_apart` ends in the same LIMIT are none of the cuts. It can find
+        // one only beside the relations that the other cuts store.
         for unit in limited_units(&laterals_apart(ast, units, &r.extended, &stored)) {
             r.cut.remove(&unit);
+        }
+        let refills =
+            |unit: &Unit| matches!(unit, Unit::Join(join) if lateral_body(join).is_some());
+        if units.iter().any(refills) {
+            for unit in ctes {
+                if r.cut.remove(unit) {
+                    let others = stored.union(&r.cut).cloned().collect();
+                    if laterals_apart(ast, units, &r.extended, &others).get(unit) != Some(&true) {
+                        r.cut.insert(unit.clone());
+                    }
+                }
+            }
         }
         stored.extend(r.cut.iter().cloned());
         r.apart = laterals_apart(ast, units, &r.extended, &stored);
         stored.extend(limited_units(&r.apart));
         (r.markers, _) = extended_values(ast, units, &r.extended, &stored);
         stored.extend(sets);
-        stored.extend(recursive_edges);
+        stored.extend(walks);
+        r.edges = recursive_edges;
         let filled = |column: &JoinColumn| r.markers.get(&column.r#match.r#ref()).cloned();
         let read =
             |unit: &Unit| Reading::of(unit, r.apart.contains_key(unit), stored.contains(unit));
@@ -389,6 +428,7 @@ pub(super) fn verify(
         r.equated = equated_types(ast, units);
         r.late = late_arguments(units);
         r.single = single_operands(ast, units);
+        r.listed = listed_texts(ast, units);
     }
     if family == "postgres" {
         r.guards = postgres_guards(ast, units);
@@ -398,13 +438,10 @@ pub(super) fn verify(
         r.cut.retain(kept);
     }
     // The groups that a partner's keys pick are stored, and not for their size.
-    let mut picked = partner_groups(ast, units);
+    let picked = partner_groups(ast, units);
     let recursive = ctes
         .iter()
         .any(|unit| matches!(unit, Unit::Set(set) if set.kind == SetOperationKind::RecursiveUnion));
-    picked.extend(crate::_project::project_sql_emission_sets::recursive_edges(
-        ctes,
-    ));
     // So is a set whose conversion of a value can fail.
     let converting: HashSet<Unit> = (ctes.iter())
         .filter(|unit| matches!(unit, Unit::Set(set) if r.conversion_fails(set)))
@@ -471,13 +508,6 @@ pub(super) fn verify(
     r.unhinted = family == "mysql";
     r.alone = alone.contains(last);
     r.unit_select(last)?;
-    // The LIMIT of an earlier relation that reads no asof JOIN is there for its size.
-    let over_asof: Vec<bool> = (0..ctes.len())
-        .map(|i| (reach(&r.reads, i).iter()).any(|&read| has_window(&ctes[read])))
-        .collect();
-    let sized =
-        |(unit, over): (&Unit, &bool)| (!over && chained.contains(unit)).then(|| unit.clone());
-    r.cut.extend(ctes.iter().zip(&over_asof).filter_map(sized));
     r.cut.retain(|unit| !has_sets(unit));
     let apart = |i: usize| r.apart.contains_key(&ctes[i]);
     // The LIMIT of each of these is there for its size, or as two reads of it could pick other tied
@@ -524,25 +554,21 @@ pub(super) fn verify(
         r.needs = r.needs.read_in(&rendered.sql);
         r.cut.retain(|unit| !kept.iter().any(|&i| ctes[i] == *unit));
         let stores = |i: usize, often: bool| !often || !native(i);
-        if !r.cuts_hold(ctes, rendered, false, stores)? {
+        let needed = || stores_for_size(ast, writer, units);
+        if !r.cuts_hold(ctes, rendered, false, stores, needed)? {
             return Ok(false);
         }
-    } else if !r.cuts_hold(ctes, rendered, rows::binary_sources(sources), |_, _| true)?
-        || !types::hold(ast, units, &r.untyped)
+    } else if !r.cuts_hold(
+        ctes,
+        rendered,
+        rows::binary_sources(&writer.read_sources()),
+        |_, _| true,
+        || false,
+    )? || !types::hold(ast, units, &r.untyped)
     {
         return Ok(false);
     }
     Ok(!r.unhinted && r.hinted == r.needs && r.t.finished() && r.t.ranges_match(rendered))
-}
-
-/// A CTE and those that it reads, at once or through others.
-fn reach(reads: &[Vec<usize>], from: usize) -> HashSet<usize> {
-    let mut seen = HashSet::from([from]);
-    let mut pending = vec![from];
-    while let Some(body) = pending.pop() {
-        pending.extend(reads[body].iter().filter(|&&read| seen.insert(read)));
-    }
-    seen
 }
 
 fn has_window(unit: &Unit) -> bool {
@@ -594,13 +620,16 @@ impl RowBytes<'_> {
     /// once where that is possible, and `cut` and `fenced` only where it would. On MySQL a column that
     /// a cut stores is read without the test of its row (`extended_values`), so the statement without
     /// the cuts can hold a little less than the one that made them: half of the nodes is enough there,
-    /// and any size where a guard went with the cuts.
+    /// and any size where a guard went with the cuts. It can also hold far less, as a reader of stored
+    /// rows writes an equality of two Floats once and not three times: then `needed` asks what the
+    /// writer makes of the statement without them.
     fn cuts_hold(
         &self,
         ctes: &[Unit],
         rendered: &RenderedSQL,
         binary: bool,
         stores: impl Fn(usize, bool) -> bool,
+        needed: impl Fn() -> bool,
     ) -> Check<bool> {
         let none = self.cut.is_empty() && self.fenced.is_empty();
         if !rows::extended_expressions(self.family) {
@@ -632,7 +661,7 @@ impl RowBytes<'_> {
         }
         if mysql {
             let large = self.guards_cut || size(&merged, true).nodes > MERGED / 2;
-            return Ok(large || cuts(&merged) != Cuts::default());
+            return Ok(large || cuts(&merged) != Cuts::default() || needed());
         }
         let cuts = cuts(&merged);
         let places = |units: &HashSet<Unit>| -> Vec<usize> {
@@ -675,6 +704,8 @@ struct RowBytes<'a> {
     /// LATERAL bodies of `unmerged_bodies`, the CTEs of `rerun_units` and `cut`, those of `apart` and
     /// those that `reads_hold` asks for.
     stored: HashSet<Unit>,
+    /// The relations of the edges of a recursive walk, which MySQL stores.
+    edges: HashSet<Unit>,
     /// The JOINs with the window of an asof JOIN in the statement.
     asof_windows: Vec<RenderSubject>,
     asof_page: Option<AsofPage>,
@@ -706,9 +737,11 @@ struct RowBytes<'a> {
     members: HashSet<Arc<SQLBlockRead>>,
     looked: LookedUp,
     /// `late_arguments` of a MySQL statement.
-    late: HashMap<PlanRef, Vec<bool>>,
+    late: HashMap<PlanRef, Late>,
     /// `single_operands` of a MySQL statement.
     single: HashMap<Arc<SQLOperation>, usize>,
+    /// `listed_texts` of a MySQL statement.
+    listed: HashSet<Arc<SQLOperation>>,
     /// The CTE whose body is read (the final body: the CTE count), each CTE's position by its
     /// name, and the CTEs that each body reads by name or by a copy of their SQL.
     body: usize,
@@ -1095,7 +1128,11 @@ impl RowBytes<'_> {
             let name = self.operand_collation(value);
             name.is_some_and(|name| !orders || self.by_code_points(&name))
         };
+        // A range is two comparisons, of the tested value with either bound.
+        let alone =
+            value.kind == "between" && position > 0 && value.operands.first().is_some_and(constant);
         self.pg()
+            && !alone
             && value.operands.get(position).is_some_and(constant)
             && beside.next().is_some_and(gives)
             && beside.all(gives)

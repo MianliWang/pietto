@@ -158,6 +158,13 @@ fn an_export_prints_one_line_and_a_refusal_prints_nothing_on_stdout() {
     assert_eq!((code, stdout.as_str()), (Some(2), ""));
     assert!(stderr.ends_with(refused), "{stderr}");
     assert!(!out.exists());
+    let (code, stdout, stderr) = run("source", Some("recent_orders"), &[]);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    assert_eq!(
+        stderr,
+        "pietto export-dbt: error: dbt_input: prefix source is reserved by dbt.\n"
+    );
+    assert!(!out.exists());
     let (code, stdout, stderr) = run("shop", Some("recent_orders"), &[]);
     let line = format!(
         "Wrote dbt package shop to {}: 1 model, 2 source tables.\n",

@@ -356,7 +356,7 @@ pub fn _locate_dependency_package(
             return Err(_dependency_path_error(occurrence));
         }
         canonical_path = parts.into_iter().fold(canonical_path, |path, part| {
-            pyvalue::path::joinpath(&path, &pyvalue::PyStr::from(part))
+            pyvalue::path::joinpath(path, &pyvalue::PyStr::from(part))
                 .expect("manifest text encodes")
         });
     }

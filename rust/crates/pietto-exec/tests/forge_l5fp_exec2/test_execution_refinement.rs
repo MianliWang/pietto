@@ -205,7 +205,8 @@ fn test_a_compiled_refinement_policy_gets_the_same_now_check() {
 
 /// native: a page groups the rows again, so it reads what MySQL may take from the wrong keys of an
 /// index as the statement does: a MIN, MAX or COUNT(DISTINCT) through the same COALESCE, and a
-/// DISTINCT through a CASE. Nothing else verifies.
+/// DISTINCT with a CASE of its first column beside its columns, which keep their types. Nothing else
+/// verifies.
 #[test]
 fn a_page_reads_a_mysql_group_from_the_rows_where_its_statement_does() {
     let (source, contract, policy) = fixture("bag/mysql");
@@ -244,14 +245,15 @@ fn a_page_reads_a_mysql_group_from_the_rows_where_its_statement_does() {
          groups between unbounded preceding and current row\n        )\n",
         rows(listed)
     );
+    // Nothing reads the count of these groups.
+    let groups = format!(
+        "table some:\n    {}    group by id\n    select id, n = count()\n\
+         table result:\n    from some\n    select id\n",
+        rows(listed)
+    );
     let coalesce = ("(COALESCE(`", "`))", "(`", "`)");
     let distinct_coalesce = (" COALESCE(`", "`))", " `", "`)");
-    let choice = (
-        "DISTINCT CASE WHEN (TRUE) THEN ",
-        " ELSE NULL END",
-        "DISTINCT ",
-        "",
-    );
+    let choice = ("CASE WHEN (TRUE) THEN ", " ELSE NULL END", "", "");
     for (query, (open, close, bare_open, bare_close), apart) in [
         (grouped("(id <= 5) == (text == \"a\")"), coalesce, 2),
         (grouped("text == \"a\" or id <= 5"), coalesce, 2),
@@ -260,6 +262,7 @@ fn a_page_reads_a_mysql_group_from_the_rows_where_its_statement_does() {
         (counted, distinct_coalesce, 1),
         (distinct(listed), choice, 1),
         (distinct("id == 1 or id == 5"), choice, 0),
+        (groups, choice, 1),
         (set, choice, 0),
         (peers, choice, 1),
     ] {
@@ -284,6 +287,8 @@ fn a_page_reads_a_mysql_group_from_the_rows_where_its_statement_does() {
         let honest = verify_native(&page, &refined, None, Some(7), None);
         assert!(honest.is_ok(), "{:?}: {sql}", honest.err());
         assert_eq!(sql.matches(open).count(), apart, "{sql}");
+        // MySQL makes a BIGINT of an INT in a CASE, and a key of a page has the type of its column.
+        assert!(!sql.contains("DISTINCT CASE"), "{sql}");
         let bare = sql
             .replace(open, bare_open)
             .replacen(close, bare_close, apart);

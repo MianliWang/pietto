@@ -776,22 +776,25 @@ fn refused_column(column: &GeneratedColumn) -> RefusedView {
     let ((schema, table), name) = (&column.relation, &column.column);
     let explanation = if column.index {
         format!(
-            "the index {name} of {schema}.{table} does not hold each value of its expression, and \
-             MySQL reads it in place of the same expression, so rows could be lost: give each CAST \
-             in it a type that holds the whole value, such as DOUBLE for a FLOAT; where a TIMESTAMP \
-             is read no type does, since the time zone of the session that wrote the row counts; or \
-             drop the index, or leave a column of its expression out of the query, and out of the \
-             view that names it"
+            "the index {name} of {schema}.{table} does not hold each value for which MySQL reads it, \
+             so rows could be lost: MySQL reads it in place of its expression, and in place of what \
+             stands in a CAST or a COLLATE around the whole expression. Give each CAST a type that \
+             holds the whole value, such as DOUBLE for a FLOAT, or index x in place of DATE(x) if x \
+             is no value that only a view computes; where a TIMESTAMP or FROM_UNIXTIME is read no \
+             type does, since the time zone of the session that wrote the row counts; or drop the \
+             index, or leave a column of its expression out of the query, and out of the view that \
+             names it"
         )
     } else if column.replaces {
         format!(
-            "the generated column {name} of {schema}.{table} does not hold each value of its \
-             expression, and MySQL reads a column that has an index in place of the same \
-             expression, so rows could be lost: give {name}, and each CAST in its expression, a type \
-             that holds the whole value, such as DOUBLE for a FLOAT; where a TIMESTAMP is read or \
-             stored no type does, since the time zone of the session that wrote the row counts; or \
-             drop its index, or leave a column of its expression out of the query, and out of the \
-             view that names it"
+            "the generated column {name} of {schema}.{table} does not hold each value for which \
+             MySQL reads it, so rows could be lost: MySQL reads a column that has an index in place \
+             of its expression, and in place of what stands in a CAST or a COLLATE around the whole \
+             expression. Give {name}, and each CAST, a type that holds the whole value, such as \
+             DOUBLE for a FLOAT, or write DATE(DATE(x)) for a column of days; where a TIMESTAMP is \
+             read or stored, or FROM_UNIXTIME read, no type does, since the time zone of the session \
+             that wrote the row counts; or drop its index, or leave a column of its expression out of \
+             the query, and out of the view that names it"
         )
     } else {
         format!(

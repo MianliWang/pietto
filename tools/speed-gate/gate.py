@@ -454,7 +454,7 @@ def main():
         image = (
             f"{pins[engine]['repository']}@{pins[engine]['platform_digest']}"
             if engine in pins
-            else None
+            else model.RELEASE[engine]  # of a library that server.py imports
         )
         for n in range(min(a.servers[engine], len(mine))):
             jobs[f"{engine}{n + 1}"] = {

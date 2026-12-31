@@ -422,6 +422,38 @@ def test_a_not_in_that_says_what_none_does_or_cannot_meet_none_has_no_nullable_w
     assert _check(body) == expected
 
 
+@pytest.mark.parametrize("pair", ["max(credit, 2)", "min(2, credit)"])
+def test_a_larger_of_two_values_beside_a_not_in_says_nothing_of_none(pair: str) -> None:
+    """No author wrote the test of None in the conditional that such a call means."""
+    test = "credit not in (3, 5)"
+    body = _query(
+        "pair", f"    from customers\n    where {test} and {pair} > 1\n    select id\n"
+    )
+
+    assert _check(body) == [("PIE-S2384", "warning", test, _not_in("credit"))]
+
+
+@pytest.mark.parametrize(
+    ("body", "pair", "warned"),
+    [
+        ("select x = id, y = credit", "max(x, y)", True),
+        ("select x = id + 1, y = credit + 1", "min(x, y)", True),
+        # The author's own tests count, of the output and of the field behind it.
+        ("select x = id, y = credit", "(max(x, 2) if y is not None else 0)", False),
+        ("where credit is not None\n    select y = credit + 1", "max(y, id)", False),
+    ],
+)
+def test_a_larger_of_two_outputs_in_a_check_says_nothing_of_none(
+    body: str, pair: str, warned: bool
+) -> None:
+    """The condition has the value of each output, which stands in the `select`."""
+    test = "y not in (3, 5)"
+    check = f"check pair:\n    from customers\n    {body}\n    ensure {test} and {pair} > 1\n"
+
+    found = [("PIE-S2384", "warning", test, _not_in("credit"))]
+    assert _check(check) == (found if warned else [])
+
+
 def test_a_where_is_not_none_conjunct_silences_not_in_in_every_clause() -> None:
     body = (
         _query(

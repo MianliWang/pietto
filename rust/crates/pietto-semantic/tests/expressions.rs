@@ -920,7 +920,9 @@ fn replay_calls() {
             let entry = totals.entry(name.clone()).or_default();
             entry.0 += 1;
             let (expected, actual) = match replayed {
-                Ok(pair) => pair,
+                Ok((expected, actual)) => {
+                    (expected, crate::common::in_old_condition_words(&actual))
+                }
                 Err(payload) => {
                     let message = payload
                         .downcast_ref::<&str>()

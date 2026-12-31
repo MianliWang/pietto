@@ -227,7 +227,7 @@ fn oracle(args: &[&str]) -> Option<Value> {
 
 fn profile() -> w::StorageProfile {
     w::StorageProfile::new(
-        "3.53.1".into(),
+        "3.53.2".into(),
         "test".into(),
         "ext4".into(),
         "/".into(),
@@ -292,7 +292,7 @@ fn create_sink_profiled(
         Err(w::JobError::Store(e)) if e.0 == "WORKSPACE_PROFILE_SQLITE" => {
             let (root, parent, name) = w::_canonical_root(root)?;
             let busy = w::_busy(busy)?;
-            let retention = retention_seconds;
+            let (epoch, retention) = (i64::try_from(epoch).expect("checked"), retention_seconds);
             sk::_create_sink_profiled(
                 root,
                 parent,

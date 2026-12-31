@@ -60,6 +60,10 @@ fn blocker_suggestions_match_the_oracle() {
                     {
                         INTERNAL_CHECK
                     }
+                    // `related` also has the fields after a missing one, which the dump does not say.
+                    "contract_fields_mismatch" => {
+                        "map every field of the source's shape once in \"fields\", in shape order; related lists each field that is not at its place there, beginning with the first one left out or out of order"
+                    }
                     _ if code == "PIE-B1008" => &want,
                     "count_distinct_tuple_not_admitted" => {
                         "For a MySQL distinct tuple use direct Int and Bool fields and Text fields of VARCHAR or CHAR columns. Check other tuples for PostgreSQL."
@@ -75,6 +79,10 @@ fn blocker_suggestions_match_the_oracle() {
                     ) =>
                     {
                         "For FULL JOIN use direct == or same_value comparisons between fields of the two inputs. Combine supported equalities with and. Check the target's comparison domains for other joins."
+                    }
+                    // A target that lacks the function has no form of it to try.
+                    "aggregate_function_not_admitted" => {
+                        "This target has no rule for this aggregate function: use one that the language page lists for it, or emit the query for another target."
                     }
                     // A set operation has given a None output its type since the dump.
                     "expression_evidence_missing" => {

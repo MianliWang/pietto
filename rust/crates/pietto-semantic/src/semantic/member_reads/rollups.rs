@@ -52,10 +52,17 @@ fn visit(ast: &Ast, root: Expr, mut leaf: impl FnMut(Expr, Role, bool) -> bool) 
 /// own occurrence. No divisor guards have been inserted yet.
 pub(super) fn roles(ast: &Ast, value: Expr, calls: &mut [MeasureCall]) {
     visit(ast, value, |expr, role, _| {
-        let Expr::CallExpr(id) = expr else {
+        // Over a path, `any` and `all` are written as a test of a count.
+        let (counted, tested) = match expr {
+            Expr::ComparisonExpr(id) => (ast.get(id).left, true),
+            _ => (expr, false),
+        };
+        let Expr::CallExpr(id) = counted else {
             return false;
         };
-        let Some(call) = calls.iter_mut().find(|call| call.span == ast.get(id).span) else {
+        let own =
+            |call: &&mut MeasureCall| call.span == ast.get(id).span && (call.row.free || !tested);
+        let Some(call) = calls.iter_mut().find(own) else {
             return false;
         };
         call.role = role;
@@ -121,10 +128,10 @@ pub(super) struct Component {
 pub(super) fn components(
     proofs: &QueryProofs,
     query: &QueryReads,
-    read: &MeasureRead,
+    place: usize,
 ) -> Option<Vec<Component>> {
-    read.calls
-        .iter()
+    (query.parts_of(place).into_iter())
+        .flat_map(|place| &query.measures[place].calls)
         .map(|call| {
             let keys = proofs.component_keys(query, &call.binding)?;
             Some(Component {

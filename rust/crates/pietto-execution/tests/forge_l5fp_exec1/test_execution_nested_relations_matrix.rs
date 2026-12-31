@@ -18,7 +18,7 @@ use pietto_execution::execution::_errors::RequestRejected;
 use pietto_execution::execution::_handle::execute;
 use pietto_execution::execution::_query::{CompiledQuery, Template, export_bundle, load_bundle};
 use pietto_execution::execution::_r2::{recover, save_recoverable};
-use pietto_execution::execution::_relay::{RelayError, relay_live};
+use pietto_execution::execution::_relay::relay_live;
 use pietto_execution::execution::_saved::save;
 use pietto_execution::execution::_workspace::{WorkspaceRef, new_operation};
 use pietto_execution::py::{Instance, Value};
@@ -203,11 +203,7 @@ fn public_call(
             &none,
             &supported(),
         )
-        .map(|_| ())
-        .map_err(|error| match error {
-            RelayError::RequestRejected(rejected) => rejected,
-            RelayError::Raised(raised) => panic!("not a RequestRejected: {raised:?}"),
-        }),
+        .map(|_| ()),
         "save_recoverable" => save_recoverable(
             &workspace,
             &q,

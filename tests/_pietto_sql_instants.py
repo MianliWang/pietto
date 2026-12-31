@@ -259,7 +259,7 @@ def project(
         document,
         f'{SHAPE}    row_key = unique(id)\n\nsource rows: Row = {connector}("rows")\n',
     )
-    return emitted(directory, target, entry.split()[-2], policy)
+    return emitted(directory, target, entry.splitlines()[-1].split()[0], policy)
 
 
 def emitted(

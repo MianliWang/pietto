@@ -104,11 +104,6 @@ pub struct CompiledQuery {
 }
 pyvalue::identity_eq!(CompiledQuery);
 impl CompiledQuery {
-    /// py: line 80: `CompiledQuery(...)` always raises this `TypeError`.
-    pub const NEW_REFUSAL: &str =
-        "CompiledQuery objects are created by compile_query() or load_bundle()";
-    /// py: lines 85 and 88: `__setattr__`/`__delattr__` always raise this `AttributeError`.
-    pub const IMMUTABLE: &str = "CompiledQuery is immutable";
     /// py: line 91: the `TypeError` text.
     pub fn __reduce_ex__(
         &self,

@@ -11,6 +11,7 @@
     clippy::enum_variant_names
 )] // Python names kept (RS-6)
 
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -29,9 +30,10 @@ use pietto_semantic::semantic::aggregates::{
 };
 use pietto_semantic::semantic::analyzer::_decimal_precision_scale_fact;
 use pietto_semantic::semantic::decimal_types::{DecimalType, Digits};
-use pietto_semantic::semantic::expressions::read_way;
+use pietto_semantic::semantic::expressions::{near_name_hint, read_way};
 use pietto_semantic::semantic::generators::{BEFORE_GROUPS_HINT, GROUP_SOURCE, is_argument_let};
 use pietto_semantic::semantic::modern_inputs::_lexical_any_scopes;
+use pietto_semantic::semantic::row_lookup::near_read;
 use pietto_semantic::semantic::type_aliases::caller_frames;
 use pietto_semantic::semantic::window_input_analysis::_projection_output_name;
 use pietto_semantic::semantic::window_stages::totals::checks_unused_total;
@@ -2611,7 +2613,7 @@ pub const _REFUSED_POSITION_LABELS: &[(ProjectExpressionBlockPosition, &str)] = 
     (ProjectExpressionBlockPosition::JoinOn, "JOIN ON"),
     (ProjectExpressionBlockPosition::Let, "a row let"),
     (ProjectExpressionBlockPosition::GroupBy, "GROUP BY"),
-    (ProjectExpressionBlockPosition::Satisfying, "SATISFYING"),
+    (ProjectExpressionBlockPosition::Satisfying, "HAVING"),
     (ProjectExpressionBlockPosition::Window, "a window"),
     (ProjectExpressionBlockPosition::Qualify, "QUALIFY"),
     (ProjectExpressionBlockPosition::OrderBy, "ORDER BY"),
@@ -3998,6 +4000,7 @@ pub fn _relation_row_state(
         .as_deref()
         .filter(|name| !name.is_empty())
         .unwrap_or(&from_clause.source_name);
+    let near = LazyCell::new(|| project_row_schema_to_semantic_row_schema(source_schema, false));
     let path = draft.module.path.clone();
     let mut fields: IndexMap<String, Arc<ProjectRowField>> = IndexMap::new();
     let mut diagnostics: Vec<Arc<ProjectModuleRelationResolutionIssue>> = Vec::new();
@@ -4032,7 +4035,8 @@ pub fn _relation_row_state(
                     _ => return None,
                 };
                 Some(source_schema.fields.get(field)?.resolved_type.name.clone())
-            });
+            })
+            .or_else(|| near_read(&near, parts, source_name).map(|read| near_name_hint(&read)));
             let message = way.as_ref().map_or_else(
                 || format!("Unknown field: {field_text}"),
                 |way| format!("Unknown field: {field_text}; {way}"),

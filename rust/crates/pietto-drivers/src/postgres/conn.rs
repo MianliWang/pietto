@@ -6,9 +6,9 @@
 //! The wire traffic is libpq's for the same calls: SSLRequest then TLS,
 //! the StartupMessage parameters in libpq's order, SCRAM-SHA-256(-PLUS) only
 //! (`require_auth=scram-sha-256`: no password leaves for any other request,
-//! and an `AuthenticationOk` before SCRAM finished is refused), `Query` for
-//! an execution without parameters, `Parse`/`Bind`/`Describe`/`Execute`/
-//! `Sync` with them, `Parse`+`Sync` then `Bind`... for a prepared one
+//! and an `AuthenticationOk` or a session before SCRAM finished is refused),
+//! `Query` for an execution without parameters, `Parse`/`Bind`/`Describe`/
+//! `Execute`/`Sync` with them, `Parse`+`Sync` then `Bind`... for a prepared one
 //! (psycopg's `PrepareManager`), `Close` for an evicted name, `Terminate`
 //! and a TLS close_notify on close, and the libpq 17+ encrypted cancel
 //! connection for `cancel_safe`.
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use postgres_protocol::IsNull;
 use postgres_protocol::authentication::sasl::{ChannelBinding, ScramSha256};
-use postgres_protocol::message::backend::{ErrorFields, Message, ParameterStatusBody};
+use postgres_protocol::message::backend::{ErrorFields, Header, Message, ParameterStatusBody};
 use postgres_protocol::message::frontend;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -295,7 +295,6 @@ pub struct Connection {
     prepared: PrepareManager,
     cancel: Arc<CancelHandle>,
     closed: Arc<AtomicBool>,
-    tls_in_use: bool,
     /// The bytes that the values of a result may hold ([`Cursor::execute_within`]).
     most_bytes: Option<usize>,
     /// When a call gives the server up ([`Connection::answer_by`]).
@@ -359,13 +358,22 @@ impl std::fmt::Debug for Connection {
     }
 }
 
-/// The next message; each read waits as long as the socket's timeout, or until `deadline`.
+/// The most bytes that a message of a server states before its AuthenticationOk: libpq's bound for
+/// an error, its widest one.
+const LOGIN_BYTES: i32 = 30_000;
+
+/// The next message; each read waits as long as the socket's timeout, or until `deadline`. One
+/// that states more than `most` bytes fails before it is read or given room.
 fn read_message(
     stream: &mut Stream,
     buf: &mut BytesMut,
     deadline: Option<Instant>,
+    most: i32,
 ) -> io::Result<Message> {
     loop {
+        if Header::parse(buf)?.is_some_and(|header| header.len() > most) {
+            return Err(io::Error::other("invalid message"));
+        }
         if let Some(message) = Message::parse(buf)? {
             return Ok(message);
         }
@@ -569,7 +577,7 @@ impl Connection {
             .map_err(failed)?;
         let mut buf = BytesMut::new();
         let mut scram: Option<ScramSha256> = None;
-        let mut scram_done = false;
+        let (mut scram_done, mut authenticated) = (false, false);
         let mut parameters = Vec::new();
         let (mut pid, mut key) = (0, 0);
         let refuse = |what: &str| {
@@ -578,13 +586,23 @@ impl Connection {
             ))
         };
         loop {
-            let message = read_message(stream, &mut buf, deadline).map_err(failed)?;
+            let most = if authenticated { i32::MAX } else { LOGIN_BYTES };
+            let message = read_message(stream, &mut buf, deadline, most).map_err(failed)?;
             out.clear();
             match message {
                 Message::AuthenticationOk => {
                     if params.require_scram && !scram_done {
                         return Err(refuse("did not complete authentication"));
                     }
+                    authenticated = true;
+                }
+                // A server that skips the login has proved nothing.
+                Message::ParameterStatus(_)
+                | Message::BackendKeyData(_)
+                | Message::ReadyForQuery(_)
+                    if !authenticated =>
+                {
+                    return Err(refuse("did not complete authentication"));
                 }
                 Message::AuthenticationCleartextPassword if params.require_scram => {
                     return Err(refuse("requested a cleartext password"));
@@ -704,7 +722,6 @@ impl Connection {
                             rows_open: AtomicBool::new(false),
                         }),
                         closed,
-                        tls_in_use,
                         most_bytes: None,
                         until: None,
                     });
@@ -758,12 +775,6 @@ impl Connection {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
-    }
-
-    /// Whether the connection runs over TLS (`pgconn.ssl_in_use`).
-    #[must_use]
-    pub fn ssl_in_use(&self) -> bool {
-        self.tls_in_use
     }
 
     /// The handle `cancel_safe` needs, for another thread.
@@ -990,7 +1001,7 @@ impl Connection {
             let Some(stream) = self.stream.as_mut() else {
                 return Err(operational("the connection is closed"));
             };
-            let message = match read_message(stream, &mut self.buf, self.until) {
+            let message = match read_message(stream, &mut self.buf, self.until, i32::MAX) {
                 Ok(m) => m,
                 // A server error then the close (a FATAL such as 57P01): libpq
                 // returns the error result and the connection is BAD.
@@ -1402,14 +1413,14 @@ impl Cursor {
         Ok(())
     }
 
-    /// A cell of a row of [`Self::execute_rows`], loaded.
+    /// A cell of a row of [`Self::execute_rows`], loaded as [`adapt::load_stored`] does.
     ///
     /// # Errors
     /// A loader's.
     pub fn value(&self, row: &Row, index: usize) -> Result<Value, PgError> {
         match row.cell(index) {
             None => Ok(Value::None),
-            Some(data) => adapt::load(self.type_oid(index)?, data, self.tz()),
+            Some(data) => adapt::load_stored(self.type_oid(index)?, data, self.tz()),
         }
     }
 
@@ -1515,6 +1526,11 @@ impl Cursor {
         stored: bool,
     ) -> Result<Vec<Vec<Value>>, PgError> {
         let tz = self.tz();
+        let load = if stored {
+            adapt::load_stored
+        } else {
+            adapt::load
+        };
         result.rows[start..end]
             .iter()
             .map(|row| {
@@ -1522,13 +1538,7 @@ impl Cursor {
                     .zip(&result.fields)
                     .map(|(cell, field)| match cell {
                         None => Ok(Value::None),
-                        Some(data) => match adapt::load(field.type_oid, data, tz) {
-                            Err(error) if stored && error.class == "DataError" => {
-                                let text = std::str::from_utf8(data).map_err(|_| error)?;
-                                Ok(Value::Str(text.into()))
-                            }
-                            loaded => loaded,
-                        },
+                        Some(data) => load(field.type_oid, data, tz),
                     })
                     .collect()
             })
@@ -1554,11 +1564,7 @@ impl Cursor {
     /// # Errors
     /// As `fetchone`.
     pub fn fetchmany(&mut self, size: usize) -> Result<Vec<Vec<Value>>, PgError> {
-        let result = self.check_fetch()?;
-        let end = (self.pos + size).min(result.rows.len());
-        let rows = self.load_rows(result, self.pos, end, false)?;
-        self.pos = end;
-        Ok(rows)
+        self.fetch(size, false)
     }
 
     /// `cursor.fetchall()`.
@@ -1566,21 +1572,28 @@ impl Cursor {
     /// # Errors
     /// As `fetchone`.
     pub fn fetchall(&mut self) -> Result<Vec<Vec<Value>>, PgError> {
-        self.rest(false)
+        self.fetch(usize::MAX, false)
     }
 
-    /// [`Self::fetchall`], with the server's text for a value that Python's type does not hold,
-    /// such as an infinite date.
+    /// [`Self::fetchmany`], each value loaded as [`adapt::load_stored`] does.
     ///
     /// # Errors
-    /// As `fetchone`, but for such a value.
-    pub fn fetchall_stored(&mut self) -> Result<Vec<Vec<Value>>, PgError> {
-        self.rest(true)
+    /// As `fetchone`, but for a value that Python's type does not hold.
+    pub fn fetchmany_stored(&mut self, size: usize) -> Result<Vec<Vec<Value>>, PgError> {
+        self.fetch(size, true)
     }
 
-    fn rest(&mut self, stored: bool) -> Result<Vec<Vec<Value>>, PgError> {
+    /// [`Self::fetchall`], each value loaded as [`adapt::load_stored`] does.
+    ///
+    /// # Errors
+    /// As [`Self::fetchmany_stored`]'s.
+    pub fn fetchall_stored(&mut self) -> Result<Vec<Vec<Value>>, PgError> {
+        self.fetch(usize::MAX, true)
+    }
+
+    fn fetch(&mut self, size: usize, stored: bool) -> Result<Vec<Vec<Value>>, PgError> {
         let result = self.check_fetch()?;
-        let end = result.rows.len();
+        let end = self.pos.saturating_add(size).min(result.rows.len());
         let rows = self.load_rows(result, self.pos, end, stored)?;
         self.pos = end;
         Ok(rows)
@@ -1617,6 +1630,69 @@ mod tests {
         tcp.write_all(b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c\0\0\0\x01\0\0\0\x02Z\0\0\0\x05I")
             .unwrap();
         tcp
+    }
+
+    /// What a connection to a server that answers the startup message with `answer` ends with.
+    fn answered(answer: Vec<u8>, require_scram: bool) -> Result<Connection, PgError> {
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = peer.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut tcp, _) = peer.accept().unwrap();
+            let _ = tcp.write_all(&answer);
+            let _ = tcp.read_to_end(&mut Vec::new());
+        });
+        Connection::connect(&to(port, SslMode::Disable, require_scram))
+    }
+
+    /// A message of `size` bytes after its type, and the first ones of its text.
+    fn message(kind: u8, size: usize, text: &[u8]) -> Vec<u8> {
+        let mut message = vec![kind];
+        message.extend(u32::try_from(size).unwrap().to_be_bytes());
+        message.extend(text);
+        message
+    }
+
+    /// The parameters, the key and the end of a login prove nothing without its beginning.
+    #[test]
+    fn a_server_that_skips_the_login_is_refused() {
+        let ready = message(b'Z', 5, b"I");
+        let key = message(b'K', 12, &[0, 0, 0, 1, 0, 0, 0, 2]);
+        let parameter = message(b'S', 8, b"a\0b\0");
+        for answer in [&ready, &key, &parameter] {
+            let answer = [answer.as_slice(), &ready].concat();
+            for require_scram in [true, false] {
+                let refused = answered(answer.clone(), require_scram).unwrap_err();
+                assert!(
+                    refused.message.contains("did not complete authentication"),
+                    "{refused:?}"
+                );
+            }
+        }
+        let login = [message(b'R', 8, &[0; 4]), parameter, key, ready].concat();
+        let connection = answered(login, false).unwrap();
+        assert_eq!(connection.parameter_status("a"), Some("b"));
+    }
+
+    /// The client keeps no long message of a server that has not logged it in, and does not wait for
+    /// one. The longest that libpq reads is read, and after the login a longer one.
+    #[test]
+    fn a_message_before_the_login_is_short() {
+        for (kind, size) in [(b'R', 30_001), (b'E', 1 << 30), (b'N', u32::MAX as usize)] {
+            // One that waits for the rest is a ConnectionTimeout.
+            let refused = answered(message(kind, size, b""), true).unwrap_err();
+            assert_eq!(refused.class, "OperationalError", "{refused:?}");
+        }
+        let mut told = message(b'E', 30_000, b"SFATAL\0C28000\0M");
+        told.resize(30_000 - 1, b'x');
+        told.extend(b"\0\0");
+        let told = answered(told, true).unwrap_err();
+        assert!(told.message.len() > 29_900, "{told:?}");
+        let mut notice = message(b'N', 100_000, b"M");
+        notice.resize(100_000 - 1, b'x');
+        notice.extend(b"\0\0");
+        let ready = message(b'Z', 5, b"I");
+        let login = [message(b'R', 8, &[0; 4]), notice, ready].concat();
+        assert!(answered(login, false).is_ok());
     }
 
     /// Two threads that read one socket each get a part of what comes, so the rows of a connection

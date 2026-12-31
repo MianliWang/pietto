@@ -24,7 +24,7 @@ use pietto_ir::ir::model::{
 use crate::sql::joins::{_exists_keyword, ConditionOf, is_outer, joined_tests};
 use crate::sql::latest_rows::conjuncts;
 use crate::sql::mysql_ctes::{digest, input_of};
-use crate::sql::mysql_expressions::{any_collation, is_text, reruns};
+use crate::sql::mysql_expressions::{any_collation, is_literal, is_text, reruns};
 use crate::sql::relations::{_read_targets, Sources, relation_expressions, source_order};
 
 /// A column of a table or a relation.
@@ -115,8 +115,13 @@ impl TextColumns {
         }
         for relation in statement {
             let below: HashMap<_, _> = plain_outputs(relation).collect();
+            let merged = columns.relations.get(&relation.symbol);
+            let merged = merged.is_some_and(|own| own.merged);
+            // Of a relation that it merges, MySQL reads a literal as NULL for the row that an outer
+            // JOIN lacks, but no constant that it computes, such as a literal with a COLLATE.
+            let bare = |value: &ExpressionIR| merged && is_literal(value);
             let texts = (relation.projections.iter())
-                .filter(|item| is_text(&item.expression))
+                .filter(|item| is_text(&item.expression) && !bare(&item.expression))
                 .filter_map(|item| item.name.clone());
             for name in texts {
                 let output = (relation.symbol.clone(), name.clone());

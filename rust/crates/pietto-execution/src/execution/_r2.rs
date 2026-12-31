@@ -29,17 +29,15 @@ use crate::execution::_saved::{
 use crate::execution::_saved_read::{_int, _text};
 use crate::execution::_workspace::_reply;
 use crate::py::{Instance, Value};
-use pietto_exec::_project::project_execution_template::{ExecutionBinding, ExecutionTemplate};
+use pietto_exec::_project::project_execution_template::ExecutionTemplate;
 use pietto_exec::_project::project_public_r2_proposal::{
     check_live_refinement, prepare_live_refinement,
 };
 use pietto_exec::py::EmissionArtifactOrCompiledEmissionArtifact as Artifact;
 use pietto_jobs::_project::project_job_extraction as extraction;
 use pietto_jobs::_project::project_job_runtime::Trust;
-use pietto_jobs::_project::project_job_store::{self as store, OperationResult};
-use pietto_jobs::_project::project_job_workspace::{
-    self as private_workspace, JobResult, Number, Workspace,
-};
+use pietto_jobs::_project::project_job_store as store;
+use pietto_jobs::_project::project_job_workspace::{self as private_workspace, Number};
 use pietto_jobs::_project::project_public_jobs as jobs;
 use pietto_plan::_project::project_sql_plan::Raised as PlanRaised;
 use pietto_project_base::_project::project_compiled_schema::Value as CompiledValue;
@@ -114,24 +112,6 @@ pub fn _recovery_trust(
         return Err(_refuse("PIE-R1008", "PUBLIC_R2_TRUST"));
     }
     Ok(trust)
-}
-
-/// py: `execution/_r2.py:53`: `project_public_jobs.register_generation`, line for line.
-///
-/// # Errors
-/// The store's refusals.
-pub fn _generation(
-    workspace: &Arc<Workspace>,
-    template: &ExecutionTemplate,
-    binding: &Arc<ExecutionBinding>,
-    route: &str,
-    isolation: &str,
-    operation: &str,
-    job: Option<&str>,
-) -> JobResult<(OperationResult, String, String)> {
-    pietto_jobs::_project::project_public_jobs::register_generation(
-        workspace, template, binding, route, isolation, operation, job,
-    )
 }
 
 /// py: `execution/_r2.py:79`. The shell passes the Python defaults (`isolation="stable"`,
@@ -311,7 +291,7 @@ pub fn recover(
                     failure: _reason::_recorded(&opened, operation, template)?,
                 }));
             }
-            extraction::accept_recovery(
+            let acceptance = extraction::accept_recovery(
                 &opened,
                 job,
                 generation,
@@ -327,6 +307,11 @@ pub fn recover(
                 named.as_ref(),
                 supported,
             )?;
+            // An attempt has the generation's isolation: a run with another one could not record
+            // its end, and an attempt without an end blocks the job.
+            if isolation.text() != Some(acceptance.isolation.as_str()) {
+                return Err(private_workspace::JobError::store("ACCEPTANCE_ISOLATION").into());
+            }
             Ok(ControlFlow::Continue(()))
         };
         let result = body();

@@ -382,14 +382,11 @@ impl<'a> ProjectModels<'a> {
                 name
             };
         }
+        let name = hidden_name(target);
         let mut hidden = self.names.hidden.borrow_mut();
         let own = hidden.entry(reading.path.clone()).or_default();
-        let known = (own.iter()).find(|(_, (found, _))| found.identity == target.identity);
-        if let Some((name, _)) = known {
-            return name.clone();
-        }
-        let name = format!("{HIDDEN}{}{}", own.len(), target.identity.declared_name);
-        own.insert(name.clone(), (Arc::clone(target), way.clone()));
+        own.entry(name.clone())
+            .or_insert_with(|| (Arc::clone(target), way.clone()));
         name
     }
 
@@ -528,7 +525,7 @@ impl<'a> ProjectModels<'a> {
             let Some((target, way)) = hidden.get(path).and_then(|own| own.get(name)) else {
                 continue;
             };
-            self.bring(path, target, way, Some(name), &mut found);
+            self.bring(path, target, way, &mut found);
         }
         (found.into_iter())
             .filter_map(|(path, crossing)| {
@@ -539,38 +536,46 @@ impl<'a> ProjectModels<'a> {
     }
 
     /// Lets the module at `path` read `target`, to the model of whose path `way` leads, and gives the
-    /// name there, `name` in the module that reads.
+    /// name there.
     fn bring(
         &self,
         path: &PyStr,
         target: &Occurrence,
         way: &[String],
-        name: Option<&str>,
         found: &mut IndexMap<PyStr, Crossing>,
     ) -> Option<String> {
         if let Some(name) = self.bound(path, target) {
+            return Some(name);
+        }
+        let name = hidden_name(target);
+        let mut imports = found.get(path).into_iter().flat_map(|own| &own.imports);
+        // Another way may have brought it.
+        if imports.any(|(.., own)| *own == name) {
             return Some(name);
         }
         let input = self.inputs.get(path)?;
         let (first, rest) = way.split_first()?;
         let Some(import) = (input.imported_models.iter()).find(|own| own.local == *first) else {
             // The model is this module's own.
-            return self.bring(path, target, rest, name, found);
+            return self.bring(path, target, rest, found);
         };
         let (from, there) = &import.from;
         let mut onward = vec![there.clone()];
         onward.extend_from_slice(rest);
-        let there = self.bring(from, target, &onward, None, found)?;
+        let there = self.bring(from, target, &onward, found)?;
         let kind = relation_kind(target)?;
         (found.entry(from.clone()).or_default().exports).insert((kind, there.clone()));
-        let name = match name {
-            Some(name) => name.to_owned(),
-            None => format!("{HIDDEN}{}", way.join(" ")) + &target.identity.declared_name,
-        };
         let item = (first.clone(), kind, there, name.clone());
         (found.entry(path.clone()).or_default().imports).insert(item);
         Some(name)
     }
+}
+
+/// The name of `relation` in a module that has none for it. It is the same in each module, whatever
+/// else the module reads.
+fn hidden_name(relation: &Occurrence) -> String {
+    let place = relation.module_position;
+    format!("{HIDDEN}{place}{}", relation.identity.declared_name)
 }
 
 fn relation_kind(relation: &Occurrence) -> Option<ModuleDeclarationKind> {

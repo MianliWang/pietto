@@ -3940,7 +3940,7 @@ pub use carriers::{
     case_collation, declared_text, operand_collates, own_collation, plain_text, set_collates,
     text_collates, text_collation, text_operands, typed_null_decimal, uncollated, written_most,
 };
-use carriers::{_of_branches, ASCII_CASE, collated_result};
+use carriers::{_of_branches, ASCII_CASE, collated_result, grows_in_case};
 pub(super) use carriers::{bool_carrier, deferred_text, document_or_bytes_carrier};
 
 /// py: `_project/project_sql_emission_rows.py:6992`

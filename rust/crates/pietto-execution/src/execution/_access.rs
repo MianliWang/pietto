@@ -304,10 +304,13 @@ pub trait CallerTable: Send + Sync {
     fn fields(&self) -> Vec<(Option<String>, Option<arrow_schema::DataType>)>;
     /// `str(table.schema.field(index).type)`, for the message about a column of another type.
     fn type_name(&self, index: usize) -> String;
-    /// `table.column(index).nbytes` as the caller's PyArrow counts it (the capture's byte limit).
-    fn nbytes(&self, index: usize) -> i64;
-    /// `table.column(index).chunks`, imported as they are: no validation beyond the import's own.
-    fn chunks(&self, index: usize) -> Vec<arrow_array::ArrayRef>;
+    /// The chunks of `table.column(index)` that have rows, imported as they are, and their
+    /// `nbytes` as the caller's PyArrow counts them (the capture's byte limit). `None` where the
+    /// column is not valid: it has another number of rows than the table, a chunk states another
+    /// number of NULLs than it has, or PyArrow's `validate()` finds that the buffers of one do not
+    /// hold what it states. The Arrow C data interface gives no buffer sizes, so no check after the
+    /// import can tell.
+    fn column(&self, index: usize) -> Option<(Vec<arrow_array::ArrayRef>, i64)>;
 }
 
 /// A `CallerTable` as a `Value`: equal only to itself (Python identity).

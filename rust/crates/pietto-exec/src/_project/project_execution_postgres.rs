@@ -635,7 +635,6 @@ impl PostgresControl {
 /// The deadline timer (`threading.Timer(seconds, self._deadline)`).
 #[derive(Debug)]
 struct Timer {
-    name: String,
     stop: Option<mpsc::Sender<()>>,
     handle: JoinHandle<()>,
     /// Disconnects when the thread ends (see [`PostgresExecution::take_timer`]).
@@ -1079,6 +1078,17 @@ impl PostgresExecution {
             return Err(exec("POSTGRES_SOURCE_NATIVE_CONTEXT"));
         }
         let context = rows.into_iter().next().unwrap_or_default();
+        if self._initial_profile_context.is_none() {
+            if finalizing {
+                return Err(exec("POSTGRES_TRANSACTION_NOT_ESTABLISHED"));
+            }
+            // Before its check: the end of a refused attempt rolls back the transaction that it names.
+            self._initial_profile_context = Some(context.clone());
+        }
+        let same = self._initial_profile_context.as_ref() == Some(&context);
+        if finalizing && same {
+            return Ok(context);
+        }
         let access = self.access();
         let text =
             |value: &Native, expected: &str| matches!(value, Native::Str(s) if *s == expected);
@@ -1099,14 +1109,8 @@ impl PostgresExecution {
         {
             return Err(exec("POSTGRES_SOURCE_NATIVE_CONTEXT"));
         }
-        if (self._initial_profile_context.as_ref()).is_some_and(|initial| *initial != context) {
+        if !same {
             return Err(exec("POSTGRES_TRANSACTION_CHANGED"));
-        }
-        if self._initial_profile_context.is_none() {
-            if finalizing {
-                return Err(exec("POSTGRES_TRANSACTION_NOT_ESTABLISHED"));
-            }
-            self._initial_profile_context = Some(context.clone());
         }
         self._profile_context = Some(context.clone());
         self._context_native = Some(reply);
@@ -1359,9 +1363,8 @@ impl PostgresExecution {
             })
             .map_err(|_| Raised::new("RuntimeError", "can't start new thread"))?;
         self.control_events
-            .push(("thread_registered", Fact::Str(name.clone())));
+            .push(("thread_registered", Fact::Str(name)));
         self._timer = Some(Timer {
-            name,
             stop: Some(stop),
             handle,
             ended: Some(ended),
@@ -1425,6 +1428,10 @@ impl PostgresExecution {
             })
             .collect();
         if texts.len() != 5 || !(texts.iter().zip(expected)).all(|(t, e)| t.as_deref() == Some(e)) {
+            if self.request.route == "postgres_rows" {
+                // Only to name the transaction that the end of this attempt then rolls back.
+                let _ = self._refresh_profile(false);
+            }
             return Err(exec("EXECUTION_CONTEXT"));
         }
         self.context = Some(texts.into_iter().map(Option::unwrap_or_default).collect());
@@ -1750,7 +1757,7 @@ impl PostgresExecution {
         let fault: Option<PgError> = None;
         let fetched = match fault {
             Some(error) => Err(error),
-            None => self.cursor()?.fetchmany(size),
+            None => self.cursor()?.fetchmany_stored(size),
         };
         Ok(fetched?.into_iter().map(result_row).collect())
     }
@@ -1871,7 +1878,7 @@ impl PostgresExecution {
             *phase = "read";
             let rows: Vec<Vec<Value>> = self
                 .cursor()?
-                .fetchall()?
+                .fetchall_stored()?
                 .into_iter()
                 .map(result_row)
                 .collect();
@@ -2113,12 +2120,6 @@ impl PostgresExecution {
             cancel_observed: control.cancel_observed,
             notes: Vec::new(),
         }
-    }
-
-    /// The deadline timer's thread name (`_timer.name`).
-    #[must_use]
-    pub fn timer_name(&self) -> Option<&str> {
-        self._timer.as_ref().map(|t| t.name.as_str())
     }
 
     /// A receiver that disconnects when the deadline timer's thread ends, once: the shell's

@@ -1157,6 +1157,7 @@ pub fn bind_script_relationship_predicates(
                 Some(&available_scalar),
                 Some(&mut observed),
                 first_ordinal,
+                0,
                 type_expansions,
                 type_nullability,
             );

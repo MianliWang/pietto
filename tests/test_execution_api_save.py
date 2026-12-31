@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from pathlib import Path
 import socket
 import subprocess
 import sys
@@ -72,6 +73,67 @@ def test_saved_surface_exports_only_opaque_public_carriers():
     object.__setattr__(workspace, "root", "/private-root")
     object.__setattr__(workspace, "identity", "ws-" + "1" * 32)
     assert "connection" not in repr(workspace)
+
+
+def test_relay_checks_a_sink_path_like_its_string(query, tmp_path):
+    path = tmp_path / "sink-雪"
+    # A matching sink reaches the absent workspace, before any source attempt.
+    workspace = execution.WorkspaceRef(str(tmp_path / "absent"), "ws-" + "0" * 32)
+    request: dict[str, Any] = dict(
+        operation=execution.new_operation(),
+        route="postgres_rows",
+        access=execution.PostgresAccess("192.0.2.1", 1, "app", "reader", "unused"),
+        premise=execution.PostgresDeploymentPremise(("fixture", "pg_catalog")),
+        expected_sink_identity="snk-" + "0" * 32,
+        sink_namespace="rows",
+        sink_epoch=1,
+        sink_retention="r",
+        sink_budget_bytes=1,
+    )
+
+    def refusal(root, **changes):
+        with pytest.raises(execution.RequestRejected) as caught:
+            execution.relay_live(
+                workspace, query, sink_root=root, **(request | changes)
+            )
+        return caught.value.failure
+
+    class BrokenPath:
+        def __fspath__(self):
+            raise ValueError("invalid path")
+
+    # These are no paths. Each wheel refuses them before the store, which only some can open.
+    assert refusal(BrokenPath()).detail == "sink_root_mismatch"
+    assert refusal(bytes(path)).detail == "sink_root_mismatch"
+    assert refusal(None).detail == "sink_root_missing"
+    if not probe.qualified(tmp_path):
+        return
+    sink = execution.create_reference_sink(
+        path, namespace="rows", epoch=1, retention_seconds=3600
+    )
+    request |= dict(
+        expected_sink_identity=sink.identity,
+        sink_namespace=sink.namespace,
+        sink_epoch=sink.epoch,
+        sink_retention=sink.retention,
+        sink_budget_bytes=sink.budget_bytes,
+    )
+    for root, changes, detail in (
+        (path, {}, "internal_workspace_object"),
+        (path, {"sink_epoch": 2}, "sink_epoch_mismatch"),
+        (path, {"expected_sink_identity": "snk-" + "0" * 32}, "sink_identity_mismatch"),
+        (path, {"sink_namespace": Path("rows")}, "sink_namespace_mismatch"),
+        (Path("relative"), {}, "internal_workspace_path"),
+        (tmp_path / "raw-\udcff", {}, None),
+    ):
+        reference = refusal(str(root), **changes)
+        assert reference.detail == detail
+        if detail is None:
+            assert (reference.code, reference.cause) == (
+                "PIE-R1009",
+                "UnicodeEncodeError",
+            )
+        assert refusal(root, **changes) == reference
 
 
 @pytest.mark.parametrize("target", ["postgres", "mysql"])
@@ -287,6 +349,31 @@ def test_a_failed_save_or_relay_says_what_execute_raises(project, query, tmp_pat
         str(failure),
         repr(failure),
     ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux enforces RLIMIT_AS")
+def test_a_save_has_its_threads_in_an_address_space_of_two_gibibytes(project, tmp_path):
+    """The control thread and the worker each ask for a stack of 512 MiB, beside that of the
+    command, and a limit of the address space counts a whole stack."""
+    if not probe.qualified(tmp_path):
+        return
+    pytest.importorskip("pyarrow", reason="the extension needs it to connect")
+    workspace = execution.create_workspace(tmp_path / "store", budget_bytes=1 << 26)
+    limit = "import resource as r\nr.setrlimit(r.RLIMIT_AS, (2 << 30, 2 << 30))"
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", limit + LATER, project]
+            + [workspace.root, workspace.identity, execution.new_operation()]
+            + [str(closed.getsockname()[1])],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    assert done.returncode == 0, done.stderr
+    terminal, failure, _ = json.loads(done.stdout)
+    # The worker ran, and found nobody at the port.
+    assert (terminal, failure[:9]) == ("FAILED", "PIE-R2004")
 
 
 def test_pending_save_cleanup_is_retained_until_the_explicit_close():

@@ -1879,6 +1879,7 @@ pub fn _diagnostic_fact_from_binding_issues(
                     item.namespace == request.identity.namespace
                         && item.declaration_kind == request.identity.declaration_kind
                         && item.local_name == *exported_name
+                        && !item.hidden
                 });
                 if !exported || failed {
                     target_spans = held
@@ -1906,7 +1907,10 @@ pub fn _diagnostic_fact_from_binding_issues(
                     exported_name,
                     (issue.target_surfaces.iter())
                         .flat_map(|surface| &surface.requests)
-                        .filter(|item| item.declaration_kind == request.identity.declaration_kind)
+                        .filter(|item| {
+                            item.declaration_kind == request.identity.declaration_kind
+                                && !item.hidden
+                        })
                         .map(|item| item.local_name.as_str()),
                 );
             }
@@ -2606,15 +2610,24 @@ pub fn import_hints(
         for surface in &candidates {
             for entry in &surface.entries {
                 if entry.exposed_name == name
+                    && !entry.request.hidden
                     && wanted.contains(&entry.declaration_kind.value())
                     && !surface.issues.iter().any(|issue| {
                         issue.request.local_name == name
                             && issue.request.declaration_kind == entry.declaration_kind
                     })
                 {
+                    let declared = as_module_kind(entry.declaration_kind);
+                    // A relation that only the export of its model brings is imported by the model.
+                    let kind = match &surface.module.parsed_input {
+                        Some(module) if !module.exports(ast, declared, name) => {
+                            ModuleDeclarationKind::Model
+                        }
+                        _ => declared,
+                    };
                     let item = (
                         spell(&surface.module.path).expect("a spellable candidate"),
-                        as_module_kind(entry.declaration_kind),
+                        kind,
                     );
                     if !found.contains(&item) {
                         found.push(item);
@@ -2630,7 +2643,7 @@ pub fn import_hints(
                     !surface
                         .requests
                         .iter()
-                        .any(|request| request.local_name == name)
+                        .any(|request| request.local_name == name && !request.hidden)
                 })
                 .flat_map(|surface| {
                     _declared_kinds(ast, &surface.module, name)

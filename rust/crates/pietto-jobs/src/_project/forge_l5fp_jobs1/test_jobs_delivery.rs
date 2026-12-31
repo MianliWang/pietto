@@ -1892,6 +1892,7 @@ fn test_sink_identity_envelope_and_schema_are_closed() {
         ("", 1, 1),
         ("a b", 1, 1),
         ("n", 0, 1),
+        ("n", 1 << 63, 1),
         ("n", 1, 0),
         ("n", 1, k::MAX_RETENTION_SECONDS + 1),
     ] {
@@ -2369,10 +2370,14 @@ fn test_sink_busy_full_budget_and_close_failures_keep_state() {
     let first = statuses(&[(0, "UNKNOWN")]);
     assert_eq!(busy.0.expect("send"), first);
     assert_eq!(busy.1.expect("reconcile"), first);
-    assert_eq!(
-        outcome(&item, 0),
-        Some(("UNKNOWN".to_owned(), "SINK_BUSY".to_owned()))
-    );
+    let refused = Some(("UNKNOWN".to_owned(), "SINK_BUSY".to_owned()));
+    assert_eq!(outcome(&item, 0), refused);
+    // That the acceptance is over now says nothing new of the row that was refused.
+    r::WALL.set(Some(r::_wall() + 601.0));
+    let late = delivery.reconcile(&item);
+    r::WALL.set(None);
+    assert_eq!(late.expect("reconcile"), first);
+    assert_eq!(outcome(&item, 0), refused);
     k::fault::OVER_BUDGET.set(true);
     let reconciled = delivery.reconcile(&item);
     k::fault::OVER_BUDGET.set(false);

@@ -119,20 +119,28 @@ pub(super) fn begin(
     binding: &Arc<pietto_exec::_project::project_execution_template::ExecutionBinding>,
     sizes: &[i64],
 ) -> Ordinary {
-    let attempt =
-        s::open_attempt(publisher, generation, binding, &forge::op()).expect("open_attempt");
+    try_begin(publisher, generation, binding, sizes).expect("begin")
+}
+
+/// `begin`, which the store may refuse.
+pub(super) fn try_begin(
+    publisher: &Arc<s::Publisher>,
+    generation: &str,
+    binding: &Arc<pietto_exec::_project::project_execution_template::ExecutionBinding>,
+    sizes: &[i64],
+) -> JobResult<Ordinary> {
+    let attempt = s::open_attempt(publisher, generation, binding, &forge::op())?;
     let typed = owner(binding, sizes);
     let session = c::begin_capture(
         publisher,
         &Arc::new(attempt),
         &dyn_owner(&typed),
         &forge::op(),
-    )
-    .expect("begin_capture");
-    Ordinary {
+    )?;
+    Ok(Ordinary {
         session,
         owner: typed,
-    }
+    })
 }
 
 /// `probe.ordinary(publisher, generation, binding, sizes, order=order, end=end, **close)`:

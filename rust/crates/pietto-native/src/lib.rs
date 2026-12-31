@@ -701,10 +701,11 @@ mod _native {
     /// `reader` (R-L5-4), `stdin.fileno()` is read as Python reads it, whatever the descriptor
     /// (`lsp::Feed`); without them (the L2-L4 shell, which calls only for a stdin that reads
     /// descriptor 0) a thread reads descriptor 0 itself. Each frame goes through `stdout`'s own
-    /// `write` and `flush`, so a frame it still buffers is left to `main`'s last flush; `_report`
-    /// writes through `sys.stderr`. Returns the exit code, or raises what `stdin.fileno()` or the
-    /// reader's start raised, what a signal handler raised while the session waited for input, or
-    /// what `stdout` raised other than OSError and ValueError when no handler survived it.
+    /// `write` and `flush`; a frame that the output refused may stay in its buffer, and the shell's
+    /// last flush then says why. `_report` writes through `sys.stderr`. Returns the exit code, or
+    /// raises what `stdin.fileno()` or the reader's start raised, what a signal handler raised while
+    /// the session waited for input, or what `stdout` raised other than OSError and ValueError when
+    /// no handler survived it.
     ///
     /// The server runs on the command stack (R-W9-44: a deep document must not exhaust a small
     /// caller stack); the caller's thread only answers its signal checks, as Python runs signal

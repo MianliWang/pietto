@@ -424,12 +424,12 @@ pub fn statement_diagnostics(
 ) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
     use pietto_diag::errors::Severity;
     use std::collections::{BTreeMap, HashMap};
-    if (diagnostics.iter()).all(|item| item.severity == Severity::Error) {
+    let root = bundle.root();
+    if root.completed.listed || (diagnostics.iter()).all(|item| item.severity == Severity::Error) {
         return diagnostics.to_vec();
     }
     // Where each other table, query or rule of a module starts, with its end.
     let mut others: HashMap<_, BTreeMap<(i64, i64), (i64, i64)>> = HashMap::new();
-    let root = bundle.root();
     let relations = relation_spans(ast, root.owners.iter().cloned());
     let rules = (root.completed.semantic_result.modules.iter())
         .filter_map(|module| module.parsed_input.as_ref())

@@ -115,6 +115,9 @@ pub struct ProjectModuleExportRequest {
     pub module_statement_position: i64,
     pub item_position: i64,
     pub source_item: Id<ExportItem>,
+    /// Native only: whether a path of a model added the item, which no text writes. Only an import
+    /// item that a path added may name it.
+    pub hidden: bool,
 }
 impl ProjectModuleExportRequest {
     /// py: line 105
@@ -391,6 +394,8 @@ fn source_requests(
                 module_statement_position: statement_position as i64,
                 item_position: item_position as i64,
                 source_item: *source_item,
+                // A written item has its kind and its name at two places.
+                hidden: item.declaration_kind_span == item.local_name_span,
             };
             request.__post_init__(ast)?;
             requests.push(Arc::new(request));

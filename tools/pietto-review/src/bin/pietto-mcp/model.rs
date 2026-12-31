@@ -34,11 +34,21 @@ fn identifier(name: &str) -> bool {
 }
 
 impl Field {
-    fn item(&self) -> String {
-        if self.path.rsplit('.').next() == Some(&self.label) {
+    /// The path as the request reads it. A bare name could mean a selected label.
+    fn reference(&self, model: &str) -> String {
+        if self.path.contains('.') {
             self.path.clone()
         } else {
-            format!("{} = {}", self.label, self.path)
+            format!("{model}.{}", self.path)
+        }
+    }
+
+    fn item(&self, model: &str) -> String {
+        let path = self.reference(model);
+        if self.path.rsplit('.').next() == Some(&self.label) {
+            path
+        } else {
+            format!("{} = {path}", self.label)
         }
     }
 }
@@ -197,11 +207,17 @@ pub(super) struct Selection<'a> {
 impl Selection<'_> {
     pub(super) fn report(&self, target: &Target, name: &str) -> Value {
         self.checked(target, name)
-            .unwrap_or_else(|| json!({"status":"UNKNOWN"}))
+            .unwrap_or_else(|| {
+                json!({"status":"UNKNOWN",
+                    "hint":"Select fewer fields or check the request with the local CLI. Its JSON result must fit within 1 MiB."})
+            })
     }
 
     fn checked(&self, target: &Target, name: &str) -> Option<Value> {
-        let items = |fields: &[&Field]| fields.iter().map(|f| f.item()).collect::<Vec<_>>();
+        let items = |fields: &[&Field]| {
+            let item = |f: &&Field| f.item(&target.model);
+            fields.iter().map(item).collect::<Vec<_>>()
+        };
         let mut request = json!({
             "format":"pietto.request.v1", "module":target.module, "model":target.model,
             "dimensions":items(&self.dimensions), "measures":items(&self.measures),
@@ -237,7 +253,7 @@ impl Selection<'_> {
         {
             return None;
         }
-        let mut outputs = self.outputs(&doc["measures"])?;
+        let mut outputs = self.outputs(&doc["measures"], &target.model)?;
         let rollups = rollups::public(
             &self.measures,
             &columns[self.dimensions.len()..],
@@ -263,7 +279,7 @@ impl Selection<'_> {
         Some(summary)
     }
 
-    fn outputs(&self, measures: &Value) -> Option<Vec<Value>> {
+    fn outputs(&self, measures: &Value, model: &str) -> Option<Vec<Value>> {
         let groups = measures["group_keys"].as_array()?;
         if groups.iter().ne(self.dimensions.iter().map(|f| &f.label)) {
             return None;
@@ -277,7 +293,7 @@ impl Selection<'_> {
             let field = self
                 .measures
                 .iter()
-                .find(|f| row["output"] == f.label && row["read"] == f.path)?;
+                .find(|f| row["output"] == f.label && row["read"] == f.reference(model))?;
             let keys = row["overlap_keys"].as_array()?;
             let additive = row["additive"].as_bool()?;
             let scope = match row.get("branch")? {
@@ -410,11 +426,11 @@ mod tests {
             grants
                 .select("describe", &Map::new(), "orders")
                 .ok()?
-                .outputs(measures)
+                .outputs(measures, "orders")
         }
         let read = |id| {
             json!({
-                "output":"share","read":"order_share","branch":id,"additive":true,"overlap_keys":[]
+                "output":"share","read":"orders.order_share","branch":id,"additive":true,"overlap_keys":[]
             })
         };
         let plan = json!({

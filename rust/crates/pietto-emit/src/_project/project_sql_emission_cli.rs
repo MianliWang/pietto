@@ -158,9 +158,9 @@ pub const POLICIES: &[(&str, ProjectSQLLiteralPolicy)] = &[
     ("bind-safe", ProjectSQLLiteralPolicy::BindSafeLiterals),
 ];
 
-/// `--rewrite-rules`: `off` gives the statement as authored; `v1` (PL.161 (6)) is a rule set that
+/// `--rewrite-rules`: `off` turns the rules off; `v1` (PL.161 (6)) is a rule set that
 /// only a PostgreSQL emission admits; `v2` (V5-20), the default, has rules for PostgreSQL and
-/// MySQL, and gives any other target the statement as authored.
+/// MySQL, and gives any other target the statement of `off`.
 pub const REWRITE_RULES: &[&str] = &["off", "v1", DEFAULT_RULES];
 
 /// The rule set of a compile that names none.
@@ -2540,18 +2540,24 @@ fn analyze(
 
 /// The project of `context`'s opened modules where `scripts`, nodes of `ast`, are the scripts of
 /// some of them; its owners are the tables and queries of every module. No file is read again.
+/// `told` are the diagnostics of the one statement that is wanted of it, in place of its own.
 pub(super) fn with_scripts(
     context: &_EmissionContext,
     rules: &RuleInputs,
     mut ast: Ast,
     scripts: &IndexMap<PyStr, Id<Script>>,
+    told: Option<Vec<Arc<Diagnostic>>>,
 ) -> Result<_EmissionContext, Arc<EmissionOutcome>> {
     let parsed = rules.project(&mut ast, scripts, context.anchor_ints);
     if !parsed.ok() {
         let found = &parsed.diagnostics;
         return Err(_normalized_failure("BLOCKED", found, &[], &[], None));
     }
-    let completed = analyze(&mut ast, &parsed, context.depth, &mut None)?;
+    let mut completed = analyze(&mut ast, &parsed, context.depth, &mut None)?;
+    if let Some(told) = told {
+        let completed = Arc::make_mut(&mut completed);
+        (completed.diagnostics, completed.listed) = (told, true);
+    }
     let bundle = plan_bundle(&ast, &completed).map_err(|raised| {
         planning_failure(&ast, raised, &parsed.diagnostics, &scripts_of(&parsed))
     })?;
@@ -3913,7 +3919,7 @@ pub fn _read_contract(
     let Ok(path) = parts
         .iter()
         .try_fold(pinned_root.canonical_path.clone(), |path, part| {
-            pyvalue::path::joinpath(&path, part)
+            pyvalue::path::joinpath(path, part)
         })
     else {
         return Err(fail(

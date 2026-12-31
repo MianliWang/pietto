@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Reordering the scan can change which failing row is seen first. Accept
+/// The bound can change which failing row is seen first. Accept
 /// direct fields and integer scaling only, so the only possible failure
 /// of these projections is integer overflow.
 fn probe_output(value: &ExpressionIR) -> bool {
@@ -19,44 +19,26 @@ fn probe_output(value: &ExpressionIR) -> bool {
         && matches!(&product.right, ExpressionIR::LiteralIR(v) if matches!(v.value, StaticValue::Int(_)))
 }
 
-/// The group must return its key and only extrema of direct Int fields.
-/// Both MIN and MAX keep NULL on a one-row NULL group. Other aggregates,
-/// expressions that can fail and predicates must retain their own evaluation.
-fn extrema(relation: &RelationIR, key: &ExpressionIR) -> Option<Arc<RelationIR>> {
-    if relation.filter.is_some()
-        || relation.result_predicate.is_some()
-        || relation.qualify.is_some()
-        || relation.limit.is_some()
-        || !relation.order_by.is_empty()
-        || relation.distinct.is_some()
-        || !relation.named_windows.is_empty()
-    {
-        return None;
-    }
-    let mut single = relation.clone();
-    single.group_keys.clear();
-    for projection in &mut single.projections {
-        if is_key(key, &projection.expression) {
-            continue;
-        }
-        let ExpressionIR::AggregateCallIR(call) = &projection.expression else {
-            return None;
-        };
-        let [argument] = call.arguments.as_slice() else {
-            return None;
-        };
-        if !matches!(call.function.as_str(), "min" | "max")
-            || !call.order_by.is_empty()
-            || call.or_zero
-            || !matches!(field(argument), Some((Input::From(0), _)))
-            || argument.value_type().canonical_name != "Int"
-        {
-            return None;
-        }
-        let value = argument.clone();
-        Arc::make_mut(projection).expression = value;
-    }
-    Some(Arc::new(single))
+/// The group must return its key and only extrema of direct Int fields,
+/// so that computing it can never fail.
+fn extrema(relation: &RelationIR, key: &ExpressionIR) -> bool {
+    relation.filter.is_none()
+        && relation.result_predicate.is_none()
+        && relation.qualify.is_none()
+        && relation.limit.is_none()
+        && relation.order_by.is_empty()
+        && relation.distinct.is_none()
+        && relation.named_windows.is_empty()
+        && relation.projections.iter().all(|projection| {
+            is_key(key, &projection.expression)
+                || matches!(&projection.expression, ExpressionIR::AggregateCallIR(call)
+                    if matches!(call.function.as_str(), "min" | "max")
+                        && call.order_by.is_empty()
+                        && !call.or_zero
+                        && matches!(call.arguments.as_slice(), [argument]
+                            if matches!(field(argument), Some((Input::From(0), _)))
+                                && argument.value_type().canonical_name == "Int"))
+        })
 }
 
 /// A declaration on the table itself, independent of narrowing by a reader.
@@ -100,10 +82,10 @@ fn counts(relation: &RelationIR) -> bool {
 }
 
 impl<'s, 'a> Plan<'s, 'a> {
-    /// A single Int key lookup determines the only group that can
-    /// participate. The scalar subquery is empty or single-valued by
-    /// declaration. No row or a NULL lookup value rejects every group,
-    /// exactly as the original equality does.
+    /// The rows with one value of an Int key determine the groups that can
+    /// participate. By declaration that is one row, so the list is short.
+    /// No row or a NULL lookup value rejects every group, exactly as the
+    /// original equality does.
     fn point(self, file: File<'_>, at: usize) -> Option<Lookup> {
         let reader = &self.selects[at];
         let r = reader.relation;
@@ -173,7 +155,7 @@ impl<'s, 'a> Plan<'s, 'a> {
             && !relation_expressions(r)
                 .iter()
                 .any(|e| checked(e) || holds_exists(e))
-            && extrema(group.relation, key).is_some())
+            && extrema(group.relation, key))
         .then_some(Lookup::GroupFirst)
     }
 
@@ -363,8 +345,10 @@ impl<'s, 'a> Plan<'s, 'a> {
             Some(at) => self.selects.get(at)?,
             None => reader,
         };
+        // MIN and MAX skip NULL, as an order that puts it last does.
         if call.identity.name != "row_number"
             || call.spec.frame.is_some()
+            || by.nulls_first
             || !ranked.relation.joins.is_empty()
             || driver.target(0)? != ranked.target(0)?
             || !is_key(partition, ranked.output(key)?)
@@ -490,17 +474,7 @@ impl<'s, 'a> Plan<'s, 'a> {
             }
             let key = total.group_keys.first()?;
             let (_, column) = field(key)?;
-            let single = extrema(total, key)?;
-            let direct = single_key(file, table, column);
-            if direct {
-                // When each group contains just one row, MIN/MAX can use
-                // the row itself. Start with the probed table. Starting
-                // with a tiny dimension can make SQLite scan the other
-                // table for every match under skew, even after ANALYZE.
-                inputs[summary].lookup = Some(Lookup::Single(single));
-                inputs[cte].lookup = Some(Lookup::Drive);
-                inputs[cte].behind = vec![inner.target_input];
-            } else if facts != table || field(second)?.1 != column {
+            if !extrema(total, key) || facts != table || field(second)?.1 != column {
                 return None;
             }
             order.lookup = Some(Lookup::Range {
@@ -508,7 +482,6 @@ impl<'s, 'a> Plan<'s, 'a> {
                 summary: Arc::clone(&total.symbol),
                 key: output.to_owned(),
                 value: other.clone(),
-                direct,
             });
             return Some(());
         }

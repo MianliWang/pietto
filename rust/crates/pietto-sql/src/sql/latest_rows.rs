@@ -15,7 +15,7 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::early_tests::{Certain, never_fails, simple};
-use crate::sql::joins::{JoinTarget, render_conjunction_sql, render_join_sql};
+use crate::sql::joins::{JoinTarget, MYSQL, render_conjunction_sql, render_join_sql};
 use crate::sql::mysql_ctes::{called, map_fields};
 use crate::sql::mysql_expressions::{canonical_key, hold_numbers, is_builtin, is_enum, is_text};
 use crate::sql::mysql_relations::{_full_outer_stage, _join_aliases, joined_prefix};
@@ -24,6 +24,7 @@ use crate::sql::relations::{
     relation_expressions, source_order, taken,
 };
 use crate::sql::render::{SqlError, SqlResultOf, from_py_error};
+use crate::sql::sqlite_render::check_derived_name;
 
 /// The most columns of a SQLite result or derived table.
 const SQLITE_COLUMNS: usize = 2000;
@@ -112,6 +113,13 @@ fn tests(join: &JoinIR, target: &JoinTarget) -> SqlResultOf<(Vec<Sides>, Sides)>
     Ok((keys, time.ok_or_else(|| refused(target))?))
 }
 
+/// What the `on` of an asof JOIN compares of the rows before it: its keys, and its time.
+pub(crate) fn earlier_sides(join: &JoinIR) -> Option<(Vec<ExpressionIR>, ExpressionIR)> {
+    let (keys, time) = tests(join, &MYSQL).ok()?;
+    let keys = keys.into_iter().map(|key| key.earlier).collect();
+    Some((keys, time.earlier))
+}
+
 /// The column `name` of `alias`, a derived table of SQLite SQL, which holds values of `like`.
 fn column(like: &ExpressionIR, alias: &str, name: &str) -> ExpressionIR {
     ExpressionIR::FieldRefIR(Arc::new(FieldRefIR {
@@ -158,6 +166,25 @@ fn alias(relation: &RelationIR, base: &str) -> String {
 fn free(base: &str, used: &mut BTreeSet<String>) -> String {
     let names = std::iter::once(base.to_owned()).chain((2..).map(|n| format!("{base}{n}")));
     generated(names, used)
+}
+
+/// The same. `next` holds the number after the last one given for each base: those before it are taken.
+fn numbered(
+    base: &'static str,
+    used: &mut BTreeSet<String>,
+    next: &mut HashMap<&'static str, u64>,
+) -> String {
+    let from = next.entry(base).or_insert(1);
+    loop {
+        let name = match *from {
+            1 => base.to_owned(),
+            n => format!("{base}{n}"),
+        };
+        *from += 1;
+        if used.insert(casefold(&name)) {
+            return name;
+        }
+    }
 }
 
 /// The SQL type of the times on MySQL and SQLite.
@@ -252,12 +279,7 @@ pub fn earlier_rows(
         return Ok((earlier, relation.filter.clone()));
     };
     let reads_earlier = |test: &&ExpressionIR| {
-        // A field of the relation that an `any` reads names no input.
-        let fields = _field_refs(&[*test]);
-        let mut inputs = fields.iter().filter_map(_input_of).peekable();
-        inputs.peek().is_some()
-            && inputs.all(|input| input <= earlier.joins.len() as i64)
-            && (native || !holds_any(test))
+        goes_before(relation, position, test) && (native || !holds_any(test))
     };
     let (tests, rest): (Vec<_>, Vec<_>) = conjuncts(&filter.expression)
         .into_iter()
@@ -267,6 +289,17 @@ pub fn earlier_rows(
     }
     earlier.filter = all_of(tests, filter);
     Ok((earlier, all_of(rest, filter)))
+}
+
+/// Whether PostgreSQL's SQL makes a test of the WHERE of `relation` before its JOIN at `position`
+/// ([`earlier_rows`]).
+pub(crate) fn goes_before(relation: &RelationIR, position: usize, test: &ExpressionIR) -> bool {
+    // A field of the relation that an `any` reads names no input.
+    let fields = _field_refs(&[test]);
+    let mut inputs = fields.iter().filter_map(_input_of).peekable();
+    inputs.peek().is_some()
+        && inputs.all(|input| input <= position as i64)
+        && !returns_unmatched(relation.joins.get(position..).unwrap_or_default())
 }
 
 /// `tests` of the WHERE `filter` as one of their own.
@@ -487,7 +520,7 @@ fn holds_any(test: &ExpressionIR) -> bool {
 }
 
 /// Whether a test holds an `any` over a table or a query of the file, not a source.
-fn reads_relation(test: &ExpressionIR) -> bool {
+pub(crate) fn reads_table(test: &ExpressionIR) -> bool {
     source_order(vec![test.clone()])
         .any(|part| matches!(part, ExpressionIR::ExistsIR(any) if any.connector.is_none()))
 }
@@ -529,10 +562,11 @@ pub fn limit_first(relations: &mut Relations, sources: &Sources, native: bool) {
         .flat_map(|item| _read_targets(item))
         .collect();
     let mut all = Relations::new();
+    let mut next = HashMap::new();
     let certain = Certain::new(relations, simple);
     for (symbol, relation) in relations.iter() {
         if !read.contains(symbol)
-            && let Some(page) = matches::page(relation, sources, native, &mut used)
+            && let Some(page) = matches::page(relation, sources, native, &mut used, &mut next)
         {
             all.extend(page);
             continue;
@@ -547,7 +581,7 @@ pub fn limit_first(relations: &mut Relations, sources: &Sources, native: bool) {
             all.insert(symbol.clone(), relation.clone());
             continue;
         };
-        let name = free("__pietto_first", &mut used);
+        let name = numbered("__pietto_first", &mut used, &mut next);
         // A relation that this refuses, its SQL refuses too.
         let first = first_rows(relation, position, &name, native, bounded.is_some());
         let (first, rest) = match first {
@@ -1129,7 +1163,7 @@ pub fn window_lines(
     let tests: Vec<_> = (filter
         .iter()
         .flat_map(|filter| conjuncts(&filter.expression)))
-    .filter(|test| !reads_relation(test))
+    .filter(|test| !reads_table(test))
     .collect();
     let few = tests.iter().any(|test| finds_few(test));
     let tests = (tests.into_iter())
@@ -1240,6 +1274,7 @@ pub fn window_lines(
     let mut used: BTreeSet<String> = fields.iter().map(|field| casefold(field)).collect();
     let mut read = Vec::new();
     for field in &fields {
+        check_derived_name(field)?;
         let column = quote(field)?;
         read.push(format!("{name}.{column} AS {column}"));
     }

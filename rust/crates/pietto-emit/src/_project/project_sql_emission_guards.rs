@@ -54,6 +54,7 @@ use crate::_project::project_sql_emission_ast::{
 };
 use crate::_project::project_sql_emission_durations as durations;
 use crate::_project::project_sql_emission_first::{PartitionFault, partition_guard, same_words};
+use crate::_project::project_sql_emission_grouping_sets::known_null_tests;
 use crate::_project::project_sql_emission_joins::{
     JoinBody, JoinColumn, JoinInput, JoinOutput, null_rejected_ports, same_value, value_id,
 };
@@ -233,13 +234,18 @@ pub struct Guards {
     pub untold: HashSet<Unit>,
     /// The CTEs of a PostgreSQL statement that end in an `OFFSET 0`.
     pub fences: HashSet<Unit>,
-    /// The null tests that are written `x <=> NULL`, by the address of x: of a column that
-    /// is `pushed_failing`, in a statement with an outer JOIN or a union. Where a condition makes that
-    /// JOIN inner, or tests a union of which another operand can be NULL, MySQL pushes the condition
-    /// into the CTE and takes an `x IS NULL` in it for a constant, as the value there is never NULL. It
-    /// then computes x while it plans, over the row that the buffer of the open table still holds, also
-    /// one that a filter removes (b-tz05/r2/live/natural4.py, b-tz05-check2/live/union.py).
-    // server fault: pushed-null-test-computed-early
+    /// The null tests that are written `x <=> NULL`, or `LENGTH(x) <=> NULL` for a text, by the address of
+    /// x: of a column that is `pushed_failing`, in a statement with an outer JOIN or a union. Where a
+    /// condition makes that JOIN inner, or tests a union of which another operand can be NULL, MySQL
+    /// pushes the condition into the CTE and takes an `x IS NULL` in it for a constant, as the value there
+    /// is never NULL. It then computes x while it plans, over the row that the buffer of the open table
+    /// still holds, also one that a filter removes (b-tz05/r2/live/natural4.py,
+    /// b-tz05-check2/live/union.py).
+    ///
+    /// Also those that MySQL makes `x = '0000-00-00'` of, which it then refuses to read (error 1525): of a
+    /// day or time of a set, in a condition of its reader, where the database declares each column
+    /// that it comes from NOT NULL. And those of `grouping_sets::known_null_tests`.
+    // server fault: pushed-null-test-computed-early, pushed-null-test-of-a-day
     pub nulls: HashSet<usize>,
     /// A MySQL BETWEEN reads an unneeded upper and skips the lower for a NULL middle.
     pub ranges: HashSet<Arc<SQLOperation>>,
@@ -379,6 +385,8 @@ struct Output {
     reads: Vec<Read>,
     /// Whether it passes a column on that is `pushed_failing`, one operand of a set at least.
     passes: bool,
+    /// Whether it is a column of a set, into whose operands MySQL pushes a condition on it.
+    united: bool,
     tests: Vec<Measured>,
     /// The tests of the columns that a set reads for it under `ReadCast::Checked`.
     checked: Vec<(Site, Vec<Measured>)>,
@@ -734,7 +742,7 @@ fn always_computes(ast: &Ast, test: &RowValue, value: &RowValue) -> bool {
         })
 }
 
-fn conjuncts<'v>(ast: &Ast, value: &'v RowValue) -> Vec<&'v RowValue> {
+pub(super) fn conjuncts<'v>(ast: &Ast, value: &'v RowValue) -> Vec<&'v RowValue> {
     match value {
         RowValue::SQLOperation(operation)
             if operation.kind == "logical" && operation.original.operator(ast) == Some("and") =>
@@ -1571,6 +1579,34 @@ impl Body<'_> {
         }
     }
 
+    /// Takes in `x IS NULL`, a conjunct that MySQL pushes, over a day or time that is `united`. It makes
+    /// no such date where a relation that it merges gives the column.
+    fn day_test(&mut self, part: &RowValue, negated: bool) {
+        let is_day = |column: Column<'_>| {
+            let read = self.read(column.0, column.1);
+            let output = read.as_ref().and_then(|read| self.output(read));
+            output.is_some_and(|(output, stored)| stored && output.united)
+                && matches!(
+                    &*column.1.realization().tag,
+                    "Date" | "Timestamp" | "Instant"
+                )
+        };
+        if let RowValue::SQLOperation(test) = part
+            && test.kind == "null_test"
+            && negated == test.original.negated(self.ast)
+            && let [operand] = &test.operands[..]
+            && column(operand).is_some_and(is_day)
+        {
+            self.nulls.push(value_id(operand));
+        }
+    }
+
+    /// Whether a column is `Output::united`.
+    fn united(&self, (alias, column): Column<'_>) -> bool {
+        let read = self.read(alias, column);
+        (read.as_ref().and_then(|read| self.output(read))).is_some_and(|(output, _)| output.united)
+    }
+
     /// Takes in the equalities of two columns that MySQL finds in a condition.
     fn compared(&mut self, value: &RowValue) {
         for equality in equalities(self.ast, value) {
@@ -1679,6 +1715,14 @@ impl Body<'_> {
             parts.extend(steps(self.ast, test, None));
         }
         self.later |= parts.iter().skip(1).any(|(step, _)| self.raises(step));
+        // MySQL pushes no condition of the ON of a JOIN into a set.
+        let on = matches!(self.unit, Unit::Join(join) if join.membership.is_none());
+        if !on || self.inside.is_some() {
+            for (part, test) in &parts {
+                let negated = matches!(test, RowValue::SQLOperation(not) if not.kind == "not");
+                self.day_test(part, negated);
+            }
+        }
         let around = std::mem::replace(&mut self.in_condition, true);
         let (before, complete) = (self.own.len(), self.complete);
         let mut movable = self.own.clone();
@@ -1866,6 +1910,7 @@ impl Body<'_> {
             reads: self.reads(value),
             passes: column(without_plus(self.ast, value))
                 .is_some_and(|column| self.pushed_failing(column)),
+            united: column(value).is_some_and(|column| self.united(column)),
             tests,
             checked: Vec::new(),
             stored: (nodes(value).into_iter().filter_map(column))
@@ -1903,6 +1948,7 @@ impl Body<'_> {
             behind: tests.iter().any(|test| !self.mysql || behind(&reach, test)),
             reach,
             passes: self.pushed_failing((alias, column)),
+            united: self.united((alias, column)),
             reads: read.into_iter().map(|read| (0, read)).collect(),
             tests,
             checked: Vec::new(),
@@ -2253,6 +2299,7 @@ impl Walk<'_> {
                                 .any(|test| behind(&reach, test)),
                             checked,
                             passes: columns().any(|column| body.pushed_failing(column)),
+                            united: true,
                             reads: columns()
                                 .filter_map(|(alias, column)| body.read(alias, column))
                                 .map(|read| (0, read))
@@ -2376,11 +2423,17 @@ pub fn guards(
         ..
     } = walk;
     found.outer = mysql && order.iter().any(leaves_out);
-    // The SQL of an INTERSECT or EXCEPT lets MySQL move no such test into an operand.
-    let is_union =
-        |unit: &Unit| matches!(unit, Unit::Set(set) if set.kind == SetOperationKind::Union);
-    if !mysql || !found.outer && !order.iter().any(is_union) {
+    // The SQL of an INTERSECT or EXCEPT lets MySQL move no such test into an operand, but for one with a
+    // Float, which is the groups of a UNION ALL.
+    let moves = |unit: &Unit| {
+        matches!(unit, Unit::Set(set)
+            if set.kind == SetOperationKind::Union || read(unit) == Reading::Pushed)
+    };
+    if !mysql || !found.outer && !order.iter().any(moves) {
         found.nulls.clear();
+    }
+    if mysql {
+        (found.nulls).extend(order.iter().flat_map(|unit| known_null_tests(ast, unit)));
     }
     // Whether a condition of a reader that MySQL merges with the unit reads each output, or only
     // one that it pushes into a CTE that it stores, and whether a condition does at all.

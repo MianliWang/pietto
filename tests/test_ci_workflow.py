@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from copy import deepcopy
+from dataclasses import replace
 import fnmatch
 import importlib.util
 import io
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from types import SimpleNamespace
 from typing import Any, cast
 from xml.etree import ElementTree
 
@@ -112,13 +114,13 @@ CACHE_ACTIONS = {
     step: REPO_ROOT / f".github/actions/rust-cache/{step}/action.yml"
     for step in ("restore", "save")
 }
-# The target jobs run on 3.13; the qualified job's CPython comes from uv. The wheel
+# The target jobs use 3.13. Qualification pins its own patch. The wheel
 # jobs build with 3.13 one abi3 wheel that every Python installs.
 EXPECTED_PINS = {
     job: [SETUP_PATCH[next((p for p, w in PRIMARY if job.endswith("_" + w)), "3.13")]]
     for job in (*EXPECTED_JOBS, *DAILY_JOBS)
 } | {
-    "qualified_thirteen": [],
+    "qualified_thirteen": ["3.13.13"],
     "native_lint": [],
     "native_duckdb": [],
     "native_tests": [],
@@ -419,7 +421,8 @@ def test_every_push_wheel_compares() -> None:
         assert _job(workflow, job).count(extra) == 1
     assert workflow.count(extra) == 2 == windows.count(extra)
     assert _job(workflow, "native_ab_linux").count("--ci-subset --exec ") == 1
-    assert workflow.count("uv python install --no-bin 3.13.13\n") == 3
+    for job in ("native_ab_linux", "native_ab"):
+        assert _job(workflow, job).count("uv python install --no-bin 3.13.13\n") == 1
     outcomes = '"$RUNNER_TEMP/ab-outcomes/ab-outcomes.json"'
     assert _job(workflow, "native_ab_linux").count("--outcomes " + outcomes) == 1
     assert _job(workflow, "native_ab").count("--against " + outcomes) == 1
@@ -1078,6 +1081,7 @@ def _expand(pattern: str) -> set[str]:
 
 def test_the_sqlite_build_checks_the_archive_before_opening_it(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     def changed(url: str, *, timeout: int) -> io.BytesIO:
         return io.BytesIO(b"changed archive")
@@ -1085,6 +1089,63 @@ def test_the_sqlite_build_checks_the_archive_before_opening_it(
     monkeypatch.setattr(ci_sqlite.urllib.request, "urlopen", changed)
     with pytest.raises(ValueError, match="differs from Cargo.lock"):
         ci_sqlite.amalgamation()
+    archive = tmp_path / "changed.crate"
+    archive.write_bytes(b"changed archive")
+    with pytest.raises(ValueError, match="differs from Cargo.lock"):
+        ci_sqlite.amalgamation(archive)
+
+
+def test_the_qualified_sqlite_builds_in_the_release_image_and_is_probed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The container is the release's by digest, offline and not root, and later steps
+    get the library only after a new process has checked the whole build."""
+    calls: list[tuple[str, ...]] = []
+    exported = tmp_path / "env"
+    exported.write_text("")
+
+    def run(command: list[str], *, check: bool, **_: object) -> None:
+        assert check and exported.read_text() == ""
+        calls.append(tuple(command))
+
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_ENV", str(exported))
+    monkeypatch.setattr(ci_sqlite, "amalgamation", lambda path: b"")
+    monkeypatch.setattr(ci_sqlite.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(ci_sqlite.sys, "argv", ["ci_sqlite.py", "--qualified"])
+    monkeypatch.setattr(ci_sqlite.subprocess, "run", run)
+    ci_sqlite.main()
+    build, check = calls
+    image = build.index(RELEASE_IMAGES["linux-x86_64"])
+    assert build[:3] == ("docker", "run", "--rm") and build[image + 1] == "gcc"
+    assert "--network=none" in build[:image]
+    assert build[build.index("--user") + 1] == f"{os.getuid()}:{os.getgid()}"
+    assert check == (sys.executable, "-c", "from ci_sqlite import probe; probe(True)")
+    assert exported.read_text().startswith(f"LD_LIBRARY_PATH={tmp_path.resolve()}/")
+
+
+@pytest.mark.parametrize(
+    ("release", "part"),
+    [
+        ("3.53.1", {}),
+        ("3.53.2", {"source_id": "other"}),
+        ("3.53.2", {"compile_options": ()}),
+    ],
+)
+def test_the_sqlite_probe_refuses_another_build(
+    monkeypatch: pytest.MonkeyPatch, release: str, part: dict[str, Any]
+) -> None:
+    import _pietto_sql_sqlite as files
+
+    engine = SimpleNamespace(
+        execute=lambda sql: SimpleNamespace(fetchone=lambda: (release, 2.0)),
+        close=lambda: None,
+    )
+    build = replace(files.QUALIFIED_SQLITE_BUILD, **part)
+    monkeypatch.setattr("sqlite3.connect", lambda name: engine)
+    monkeypatch.setattr(files, "observe", lambda db: build)
+    with pytest.raises(SystemExit, match="unexpected|SQLITE_BUILD"):
+        ci_sqlite.probe(True)
 
 
 def test_windows_jobs_run_the_platform_neutral_areas_outside_coverage() -> None:
@@ -1332,6 +1393,13 @@ def test_every_python_job_installs_the_run_wheel_never_the_project() -> None:
             "-r ci/maturin-requirements.txt"
         )
         assert "--no-install-project" in text and "uv build" not in text
+
+
+def test_the_build_back_end_is_the_maturin_installed_by_hash() -> None:
+    text = (REPO_ROOT / "ci/maturin-requirements.txt").read_text(encoding="utf-8")
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pins = re.findall(r"(?m)^maturin==\S+", text)
+    assert pins and project["build-system"]["requires"] == pins
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Ubuntu package jobs")
@@ -2137,7 +2205,7 @@ def _class_files(directory: Path) -> list[str]:
     ]
 
 
-def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None:
+def test_qualified_job_checks_both_prerequisites_on_dynamic_cpython() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     job = _job(workflow, "qualified_thirteen")
     patch = ci.QUALIFIED_PYTHON
@@ -2146,9 +2214,9 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
     for fragment in (
         'version: "0.11.19"',
         "enable-cache: false",
-        f"uv python install --no-bin {patch}\n",
-        f'interpreter="$(uv python find --system --managed-python {patch})"',
-        'echo "UV_PYTHON=$interpreter" >> "$GITHUB_ENV"',
+        f'python-version: "{patch}"',
+        'echo "UV_PYTHON=$(command -v python)" >> "$GITHUB_ENV"',
+        "run: uv run python scripts/ci_sqlite.py --qualified\n",
         'echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"',
         'echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"',
         "uv sync --locked --no-install-project --extra arrow\n",
@@ -2167,10 +2235,12 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
         assert job.count(fragment) == 1, fragment
     order = (
         "- name: Print the runner's filesystem facts\n",
-        "uv python install",
+        "uses: actions/setup-python@",
+        "UV_PYTHON=",
         "sudo mount",
         "TMPDIR=",
         "uv sync --locked",
+        "scripts/ci_sqlite.py --qualified",
         "check-qualified --python 3.13\n",
         "uv run pytest",
         "--junit ",
@@ -2178,10 +2248,9 @@ def test_qualified_job_runs_on_uv_cpython_under_both_qualified_classes() -> None
         "_pietto_execution_joint_acceptance.py run",
     )
     assert sorted(order, key=job.index) == list(order)
-    # Its interpreter comes from uv; it needs only the Linux wheel, and no job
-    # needs it.
+    # Only the Linux wheel precedes it. No job depends on qualification.
     assert job.count("\n    needs: native_wheel_linux\n") == job.count("needs:") == 1
-    for absent in ("setup-python", "pythonLocation", "--extra-env"):
+    for absent in ("--managed-python", "uv python install", "--extra-env"):
         assert absent not in job
     assert "qualified_" not in "".join(re.findall(r"(?m)^    needs: .*$", workflow))
     # The arrow extra is this job's alone; the coverage environments stay core.

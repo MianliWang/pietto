@@ -706,7 +706,13 @@ pub fn with_joined_read_hint(
     }
     match near_joined_read(ast, namespace, leaf) {
         Some(read) => {
-            pietto_semantic::semantic::expressions::with_near_name_hint(&diagnostic, &read)
+            let expression = _name_expr(leaf);
+            pietto_semantic::semantic::expressions::with_near_read_hint(
+                ast,
+                expression,
+                &diagnostic,
+                &read,
+            )
         }
         None => diagnostic,
     }

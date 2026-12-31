@@ -605,6 +605,85 @@ def test_two_fractions_across_totals_still_round_separately(tmp_path: Path) -> N
 @pytest.mark.parametrize(
     "value",
     (
+        "lines.mean * (o_totalprice / 12)",
+        "o_totalprice / 12 * abs(lines.mean)",
+        "coalesce(lines.mean, 0) * (o_totalprice / 12)",
+        "lines.mean * (order_total / 12)",
+        "lines.mean * (top_price / 12)",
+    ),
+)
+def test_two_fractions_beside_another_measure_still_round_separately(
+    tmp_path: Path, value: str
+) -> None:
+    """Each fraction rounds first, whichever queries compute its values and what stands beside it."""
+
+    models = """model orders:
+    lines = lineitem on LineOrder(lines, orders)
+    order_count = count()
+    order_total = sum(o_totalprice)
+    top_price = max(o_totalprice)
+
+model lineitem:
+    mean = avg(l_quantity)
+
+"""
+    # 0.06 times 1/12 is exactly half a cent. 1/12 at 12 places gives less.
+    data = {
+        "orders": [(1, 10, "1.00", "1995-01-05", "5-LOW")],
+        "lineitem": [(1, 1, "0.06", "12.00", "0.06", "AIR")],
+    }
+    found = []
+    for name, more in (("alone", ""), ("beside", "        order_count\n")):
+        body = (
+            "    from orders\n    group by o_orderkey, o_totalprice\n    select:\n"
+            f"        r = round({value}, 2)\n{more}"
+        )
+        query = _duckdb(tmp_path / name, body, models=models)
+        assert query.emission is not None
+        document = json.loads(query.emission)
+        assert [item["code"] for item in document["diagnostics"]] == ["PIE-S2115"]
+        [row] = _run(query, _inputs(("orders", "lineitem"), data))
+        found.append((row[0], document["columns"][0]["logical_type"]))
+    assert found[0][0] == D("0.00")
+    assert found[1] == found[0]
+
+
+def test_a_rounded_average_beside_a_window_and_a_path_keeps_its_value(
+    tmp_path: Path,
+) -> None:
+    models = """model orders:
+    lines = lineitem on LineOrder(lines, orders)
+    price = sum(o_totalprice)
+    mean_price = avg(o_totalprice)
+
+model lineitem:
+    line_count = count()
+
+"""
+    data = {
+        "orders": [
+            (1, 10, "1.01", "1995-01-05", "5-LOW"),
+            (2, 10, "2.00", "1995-01-05", "5-LOW"),
+        ],
+        "lineitem": [(1, i, "1.00", "12.00", "0.06", "AIR") for i in range(1, 4)],
+    }
+    for tables, more in (
+        (("orders",), ""),
+        (("orders", "lineitem"), "        lines.line_count\n"),
+    ):
+        body = (
+            "    from orders\n    group by o_orderkey\n    select:\n        o_orderkey\n"
+            "        r = round(mean_price, 2) * max(price) window()\n"
+            f"{more}    order by o_orderkey\n"
+        )
+        query = _duckdb(tmp_path / tables[-1], body, models=models)
+        rows = _run(query, _inputs(tables, {name: data[name] for name in tables}))
+        assert [row[:2] for row in rows] == [(1, D("2.02")), (2, D("4.00"))]
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
         "2 / total(sum(o_orderkey), by o_custkey) if sum(o_orderkey) != 0 else None",
         "2 / sum(o_orderkey) if total(sum(o_orderkey), by o_custkey) != 0 else None",
         "total(2 / sum(o_orderkey), by o_custkey) if sum(o_orderkey) != 0 else None",

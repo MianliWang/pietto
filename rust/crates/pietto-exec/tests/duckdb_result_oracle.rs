@@ -554,6 +554,46 @@ fn duckdb_result_matches_the_oracle() {
     assert!(counts.values().sum::<usize>() > 1000);
 }
 
+/// A result that was read in many batches is delivered in about the time of one that was read
+/// whole: no batch is looked for from the first chunk on.
+#[test]
+fn a_table_of_many_chunks_is_delivered_as_fast_as_one_chunk() {
+    let count = 40_000;
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let chunk = |values: std::ops::Range<i64>| {
+        let values: ArrayRef = Arc::new(Int64Array::from_iter_values(values));
+        RecordBatch::try_new(schema.clone(), vec![values]).expect("batch")
+    };
+    let delivered = |batches: Vec<RecordBatch>| {
+        let table = Table {
+            schema: schema.clone(),
+            batches,
+        };
+        let limits = ExecutionLimits {
+            batch_rows: 1,
+            ..ExecutionLimits::default()
+        };
+        let mut owner = DuckDBBatches::new(Some(table), limits);
+        let started = std::time::Instant::now();
+        for n in 0..count {
+            let batch = owner.next().expect("within the limits").expect("a row");
+            let values = batch.batch().column(0).as_primitive::<Int64Type>();
+            assert_eq!(values.values()[..], [n]);
+        }
+        assert!(owner.next().expect("within the limits").is_none());
+        started.elapsed()
+    };
+    let (mut one, mut many) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    // In turns, so that other tests slow both alike.
+    for _ in 0..3 {
+        one = one.min(delivered(vec![chunk(0..count)]));
+        many = many.min(delivered((0..count).map(|n| chunk(n..n + 1)).collect()));
+    }
+    let times = format!("{many:?} from {count} chunks, {one:?} from one");
+    println!("{times}");
+    assert!(many < 5 * one, "{times}");
+}
+
 /// The bytes a C Data Interface importer reads of `data` (PyArrow sizes each buffer from the
 /// length): the validity bitmap, then each buffer, hex; a string's data up to its last offset.
 fn seen(data: &arrow_data::ArrayData) -> Vec<String> {

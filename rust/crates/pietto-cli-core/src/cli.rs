@@ -150,8 +150,9 @@ pub(crate) mod seam {
         pub(crate) static REPLACE: RefCell<Option<std::io::Error>> = const { RefCell::new(None) };
         pub(crate) static SEMANTIC: RefCell<Option<Arc<pietto_semantic::semantic::model::SemanticResult>>> =
             const { RefCell::new(None) };
-        /// A test's action at each named point of formatting (`cli::at`), where the Python tests
-        /// wrap `_read_selected_source`, `format_source`, `open_replacement` and `os.replace`.
+        /// A test's action at each named point of formatting and of replacing a file (`cli::at`),
+        /// where the Python tests wrap `_read_selected_source`, `format_source`, `open_replacement`
+        /// and `os.replace`.
         pub(crate) static AT: RefCell<Option<Box<At>>> = const { RefCell::new(None) };
         /// `path_trust._supports_directory_relative_open` patched to `False`.
         pub(crate) static NO_DIRECTORY_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -166,8 +167,9 @@ fn reached(_stage: &'static str) {
     seam::REACHED.with_borrow_mut(|stages| stages.push(_stage));
 }
 
-/// Runs a test's action at the named point `_point` of formatting, on module `_name` where it
-/// has one (test builds only; see [`seam`]); its error is the fault the wrapped call raised.
+/// Runs a test's action at the named point `_point` of formatting or of replacing a file, on
+/// module `_name` where it has one (test builds only; see [`seam`]); its error is the fault the
+/// wrapped call raised.
 fn at(_point: &'static str, _name: &str) -> std::io::Result<()> {
     #[cfg(test)]
     if let Some(mut action) = seam::AT.take() {
@@ -617,22 +619,13 @@ fn _run_export_dbt(namespace: &Namespace, parser: &ArgumentParser, columns: i64)
     Ok(result.exit_code)
 }
 
-/// py: `cli.py:256`: `serve(sys.stdin.buffer, sys.stdout.buffer, version=...)`. Python's
-/// buffered stdout keeps a frame that failed but fit its buffer, so `main`'s last flush fails
-/// again: the session then ends as a `_StdoutWriteError`.
+/// py: `cli.py:256`: `serve(sys.stdin.buffer, sys.stdout.buffer, version=...)`.
 fn _run_lsp() -> Out<i64> {
     if SHELL.with_borrow(Option::is_some) {
         LSP.set(true);
         return Ok(0);
     }
-    let (code, unsent) = lsp_session();
-    match unsent {
-        Some(unsent) => Err(_StdoutWriteError {
-            note: None,
-            cause: Some(unsent.error),
-        }),
-        None => Ok(code),
-    }
+    Ok(lsp_session())
 }
 
 /// `pietto fetch` (Phase84): the native shell runs the request through pietto-fetch once
@@ -692,48 +685,17 @@ fn _command_usage_error(
     })
 }
 
-/// One session whose frames go to descriptor 1 itself, as the server flushes each one: nothing
-/// is left in Rust's stdout buffer for `main`'s flush. The unsent frame is kept only when it fit
-/// `sys.stdout.buffer`, whose size is `FileIO._blksize`: `st_blksize` when above 1, else
-/// `io.DEFAULT_BUFFER_SIZE`.
-#[cfg(unix)]
-fn lsp_session() -> (i64, Option<pietto_lsp::_lsp::Unsent>) {
-    use std::os::fd::AsFd as _;
-    use std::os::unix::fs::MetadataExt as _;
-    match std::io::stdout().as_fd().try_clone_to_owned() {
-        Ok(fd) => {
-            let file = std::fs::File::from(fd);
-            let buffer = file
-                .metadata()
-                .ok()
-                .map(|meta| meta.blksize())
-                .filter(|size| *size > 1)
-                .map_or(8192, |size| usize::try_from(size).unwrap_or(usize::MAX));
-            let (code, unsent) =
-                pietto_lsp::_lsp::serve(std::io::stdin(), file, &_package_version());
-            (code, unsent.filter(|unsent| unsent.bytes <= buffer))
-        }
-        // shortcut: a closed descriptor 1 (Python: `sys.stdout` is None, a traceback) fails as
-        // a closed output; upgrade if the harness tests it.
-        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), &_package_version()),
-    }
-}
-
-/// The same session on Windows, whose `FileIO` has no `st_blksize`: the buffer is
-/// `io.DEFAULT_BUFFER_SIZE`.
-#[cfg(windows)]
-fn lsp_session() -> (i64, Option<pietto_lsp::_lsp::Unsent>) {
-    use std::os::windows::io::AsHandle as _;
-    match std::io::stdout().as_handle().try_clone_to_owned() {
-        Ok(handle) => {
-            let (code, unsent) = pietto_lsp::_lsp::serve(
-                std::io::stdin(),
-                std::fs::File::from(handle),
-                &_package_version(),
-            );
-            (code, unsent.filter(|unsent| unsent.bytes <= 8192))
-        }
-        Err(_) => pietto_lsp::_lsp::serve(std::io::stdin(), std::io::stdout(), &_package_version()),
+/// One session whose frames go to descriptor 1 itself, as the server flushes each one: a frame
+/// that a closed output refused is not left in Rust's stdout buffer for `main`'s flush.
+fn lsp_session() -> i64 {
+    let (stdin, stdout, version) = (std::io::stdin(), std::io::stdout(), _package_version());
+    #[cfg(unix)]
+    let output = std::os::fd::AsFd::as_fd(&stdout).try_clone_to_owned();
+    #[cfg(windows)]
+    let output = std::os::windows::io::AsHandle::as_handle(&stdout).try_clone_to_owned();
+    match output {
+        Ok(output) => pietto_lsp::_lsp::serve(stdin, std::fs::File::from(output), &version),
+        Err(_) => pietto_lsp::_lsp::serve(stdin, stdout, &version),
     }
 }
 
@@ -792,7 +754,7 @@ fn rewrite_rules_argument() -> Arg {
     Arg::option(&["--rewrite-rules"])
         .choices(&["off", DEFAULT_RULES])
         .default(Some(Value::Str(DEFAULT_RULES.into())))
-        .help("v2 computes only what each result needs; off computes every part as authored")
+        .help("v2 computes only what each result needs, on postgres and mysql; off turns these rules off and no other form of the SQL")
 }
 
 fn check_mode_argument() -> Arg {
@@ -1602,7 +1564,16 @@ fn emitted_file(
                 .unwrap_or(result)
         }
         other => match pietto_sql::sql::warehouse::Dialect::named(other) {
-            Some(target) => pietto_sql::sql::warehouse::emit_file(target, script_ir, file),
+            Some(target) => {
+                use pietto_ir::ir::lowering::lower_span;
+                let tied = (FileRows::tied(ast, model).into_iter())
+                    .map(|window| SourceSpan::clone(&lower_span(&ast.get(window).span)));
+                let file = FileRelationsIR {
+                    tied: tied.collect(),
+                    ..file.clone()
+                };
+                pietto_sql::sql::warehouse::emit_file(target, script_ir, &file)
+            }
             None => unreachable!("enabled SQL dialect has no emitter: {other}"),
         },
     };
@@ -2915,6 +2886,15 @@ fn replace_in_directory(
         at("temporary", "")?;
         temporary.write_all(data)?;
         drop(temporary);
+        let verified = _open_pinned_directory(pinned, parent).map_err(trust_failure)?;
+        let directory_state = _fstat_state(&directory).map_err(trust_failure)?;
+        let verified_state = _fstat_state(&verified).map_err(trust_failure)?;
+        drop(verified);
+        if directory_state.physical_identity != verified_state.physical_identity {
+            return Err(changed());
+        }
+        at("directory", "")?;
+        // The last look before the rename: a save after it would be lost.
         let mut read = Vec::new();
         (&mut current)
             .take(expected.len() as u64 + 1)
@@ -2925,13 +2905,6 @@ fn replace_in_directory(
             || _fstat_state(&current).map_err(trust_failure)? != opened
             || filesystem_state(&leaf)? != opened
         {
-            return Err(changed());
-        }
-        let verified = _open_pinned_directory(pinned, parent).map_err(trust_failure)?;
-        let directory_state = _fstat_state(&directory).map_err(trust_failure)?;
-        let verified_state = _fstat_state(&verified).map_err(trust_failure)?;
-        drop(verified);
-        if directory_state.physical_identity != verified_state.physical_identity {
             return Err(changed());
         }
         at("replace-at", "")?;
@@ -3450,6 +3423,8 @@ pub fn _replace_file(
     noun: &str,
     expected: Option<(&[u8], &str)>,
 ) -> Result<(), CliFailure> {
+    use pietto_project_base::_project::path_trust::_stat_state;
+    let before = _stat_state(path).ok();
     _refuse_unwritable(path, noun)?;
     let (mut temporary, temporary_path) = open_replacement(path, None)?;
     let result = (|| -> Result<(), CliFailure> {
@@ -3468,6 +3443,13 @@ pub fn _replace_file(
         #[cfg(test)]
         if let Some(fault) = seam::REPLACE.take() {
             return Err(fault.into());
+        }
+        at("compared", "")?;
+        // The last look, at the name: a save between it and the rename would be lost.
+        if let Some((_, changed)) = expected
+            && _stat_state(path).ok() != before
+        {
+            return Err(CliFailure::Other(changed.to_owned()));
         }
         at("replace-path", "")?;
         std::fs::rename(&temporary_path, path)?;
@@ -3701,23 +3683,10 @@ pub const COMMAND_STACK_BYTES: usize = 512 << 20;
 
 /// Runs `run` on a fresh thread of [`COMMAND_STACK_BYTES`], so a seam called on a foreign
 /// thread (the native extension runs on its Python caller's: 1 MiB on a Windows main
-/// thread) reaches every depth bound as the `pietto` bin does. With no thread to be had,
-/// it runs on the caller's own stack, as the bin does.
+/// thread) reaches every depth bound as the `pietto` bin does. With no room for the thread,
+/// it runs on the caller's own stack.
 pub fn on_command_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
-    let run = std::sync::Mutex::new(Some(run));
-    let once = || run.lock().expect("one command").take().map(|run| run());
-    std::thread::scope(|scope| {
-        match std::thread::Builder::new()
-            .stack_size(COMMAND_STACK_BYTES)
-            .spawn_scoped(scope, once)
-        {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Err(_) => once(),
-        }
-        .expect("the command ran once")
-    })
+    pyvalue::threading::on_stack(COMMAND_STACK_BYTES, run)
 }
 
 /// Writes `bytes` as given to the capture when one is installed, else to fd 1 (`stdout`) or fd 2.

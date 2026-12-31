@@ -55,6 +55,7 @@ class _State:
     canonical_zero: Any
     canonical_zeros: Any
     capture_frames: Any
+    captured_let: Any
     captured: Any
     carried_collection_exports: Any
     carrier_group: Any

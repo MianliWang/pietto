@@ -99,7 +99,7 @@ def test_artifact_law_accepts_exact_declarations_and_rejects_coordinated_damage(
 
 
 IDENTITY_CHILD = """import sys
-sys.path.insert(0, sys.argv[1])
+sys.path[:0] = sys.argv[1:]
 from pietto import _native
 # None is the extension's refusal, which the shell raises as PIE-R1005
 # code_origin_unproven (pietto-native code_identity).
@@ -107,11 +107,12 @@ print(_native.code_identity() or "PIE-R1005 code_origin_unproven")
 """
 
 
-def _installed_identity(site: Path) -> str:
+def _installed_identity(site: Path, *first: Path) -> str:
     """The code identity a fresh process computes for the install in `site`,
-    or the code and detail of its refusal."""
+    or the code and detail of its refusal. The path entries `first`, such as a
+    working directory, come before `site`."""
     done = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", IDENTITY_CHILD, str(site)],
+        [sys.executable, "-I", "-B", "-c", IDENTITY_CHILD, *map(str, first), str(site)],
         capture_output=True,
         text=True,
         check=True,
@@ -189,7 +190,7 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
     unchanged (case 1) leaves it, and so does a package directory it cannot
     list (case 2: `rglob` skips it, so its modules stay outside the identity);
     a bundle exported before still loads. The native identity is the build's
-    digest only while every RECORD row holds its file's current bytes
+    digest only while the RECORD row of each code file holds its current bytes
     (R-W9-52), so case 1 gives the installed code's digest, and it lists every
     directory, so case 2 refuses it with PIE-R1005 code_origin_unproven. The
     earlier bundle is refused with PIE-R1005 accepted_compatibility_mismatch in
@@ -237,6 +238,59 @@ def test_a_record_row_or_an_unlistable_directory_changes_the_native_identity(
         assert seen[0] != before and len(seen[0]) == 64
     else:
         assert seen == ["PIE-R1005 code_origin_unproven"] * 2
+
+
+def test_only_code_and_a_distribution_beside_the_package_change_the_identity(tmp_path):
+    """In a copy of the install. The files that are no code and a second pietto
+    `*.dist-info` elsewhere on `sys.path`, as in a working directory, leave the
+    identity as it is. A changed `.py` file changes it, and so does that second
+    distribution beside the package: then a bundle exported before is refused.
+    Without the marker the install has no identity."""
+    import _pietto_execution_api as api
+    import pietto
+    from pietto import _native
+
+    package = Path(pietto.__file__).resolve().parent
+    site = tmp_path / "site"
+    shutil.copytree(
+        package, site / "pietto", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    (info,) = package.parent.glob("pietto-*.dist-info")
+    info = Path(shutil.copytree(info, site / info.name))
+    project, state = api.write_example(tmp_path / "example"), tmp_path / "bundle"
+    built = _installed_identity(site)
+    assert _bundle(site, project, state, "export") == ""
+    for file in (
+        site / "pietto/vocabulary.json",
+        info / "METADATA",
+        info / "licenses/LICENSE",
+    ):
+        with file.open("ab") as text:
+            text.write(b"\n")
+    extension = f"pietto/{Path(_native.__file__).name}"
+    second = tmp_path / "work" / "pietto-9.9.dist-info"
+    second.mkdir(parents=True)
+    (second / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: pietto\nVersion: 9.9\n", encoding="utf-8"
+    )
+    (second / "RECORD").write_text(
+        f"{site / extension},,\n{extension},,\n", encoding="utf-8"
+    )
+    assert _installed_identity(site, second.parent) == built
+    assert _bundle(site, project, state, "load") == "loaded"
+
+    beside = Path(shutil.copytree(second, site / second.name))
+    changed = [_installed_identity(site)]
+    refused = _bundle(site, project, state, "load")
+    assert refused == "PIE-R1005 accepted_compatibility_mismatch"
+    shutil.rmtree(beside)
+    with (site / "pietto/cli.py").open("ab") as code:
+        code.write(b"\n")
+    changed.append(_installed_identity(site))
+    assert all(len(identity) == 64 for identity in [built, *changed])
+    assert built not in changed
+    (site / "pietto/_native.marker").unlink()
+    assert _installed_identity(site) == "PIE-R1005 code_origin_unproven"
 
 
 def _facts(wheel: bytes) -> dict:

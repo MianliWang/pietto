@@ -10,14 +10,17 @@
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    AggregateCallIR, ExpressionIR, FieldRefIR, GROUPING_FLAG_FUNCTIONS, LiteralIR, ProjectionIR,
-    RelationIR, StaticValue,
+    _field_refs, AggregateCallIR, ExpressionIR, FieldRefIR, GROUPING_FLAG_FUNCTIONS, LiteralIR,
+    NullabilityIR, ProjectionIR, RelationIR, StaticValue, TypeRefIR,
 };
 
 use pietto_semantic::semantic::grouping_sets::Chain;
 
+use crate::sql::expressions::_builtin_type_name;
+use crate::sql::filter_guards::parsed;
 use crate::sql::joins::JoinTarget;
-use crate::sql::mysql_ctes::{coalesce, coalesced};
+use crate::sql::mysql_ctes::{aside, called, coalesce, coalesced, none};
+use crate::sql::mysql_nulls::typed;
 use crate::sql::relations::{Relations, casefold, generated, int_type, is_key, source_order};
 use crate::sql::render::SqlResultOf;
 use crate::sql::sqlite_stages::numbered;
@@ -180,17 +183,35 @@ const READ: usize = 500;
 // server fault: two-keys-of-one-item-under-rollup
 pub(crate) fn without_equal_keys(relation: &RelationIR, relations: &Relations) -> RelationIR {
     // A key is one more argument of a COALESCE each time that MySQL has it already. One of them can
-    // be the COALESCE of a column before this.
-    let times = |value: &ExpressionIR, count| match count {
-        1 => value.clone(),
-        _ => coalesce(vec![value.clone(); count]),
+    // be the COALESCE of a column before this. MySQL computes one of a `constant` time also for a row
+    // that an outer JOIN lacks, so such a key stands in a NULLIF each time.
+    // server fault: constant-of-a-missing-row
+    let times = |value: &ExpressionIR, count: usize, constant: bool| {
+        let name = _builtin_type_name(value);
+        if constant && matches!(name, Some("Date" | "Timestamp" | "Instant")) {
+            let nullif = |value: ExpressionIR, _| {
+                called("nullif", vec![value.clone(), none(&value)], &value)
+            };
+            return (1..count).fold(value.clone(), nullif);
+        }
+        match count {
+            1 => value.clone(),
+            _ => coalesce(vec![value.clone(); count]),
+        }
     };
     let mut own = relation.clone();
     let (mut read, mut long) = (Vec::new(), 1);
     for (at, key) in relation.group_keys.iter().enumerate() {
-        let mut count = 1;
-        if let Some(below) = read_below(key, relations) {
-            let read_as = |count| _runtime_semantic_value(&times(&below, count));
+        let (mut count, mut constant) = (1, false);
+        if let Some(below) = read_below(key, relations, ExpressionIR::clone) {
+            constant = _field_refs(&[&below]).is_empty();
+            // MySQL compares their SQL, which does not tell a value that can be None behind a JOIN. It
+            // tells `NOT (NOT k)` from a test `k` of a relation below. `aside` does not, so that key gets
+            // a COALESCE without need.
+            let read_as = |count| {
+                let value = times(&below, count, constant);
+                aside(&value).ok_or_else(|| _runtime_semantic_value(&parsed(&value)))
+            };
             while read.contains(&read_as(count)) {
                 count += 1;
             }
@@ -200,14 +221,19 @@ pub(crate) fn without_equal_keys(relation: &RelationIR, relations: &Relations) -
             count = long;
             long = long.max(2) + 1;
         }
-        replace_key(&mut own, at, key, &times(key, count));
+        replace_key(&mut own, at, key, &times(key, count, constant));
     }
     own
 }
 
 /// `key` over the columns that the relations below read, each with the places of the inputs on the
-/// way to it; None for a long one.
-fn read_below(key: &ExpressionIR, relations: &Relations) -> Option<ExpressionIR> {
+/// way to it, and `nullable`; None for a long one. `as_read` gives the form in which each relation has
+/// its expression.
+pub(crate) fn read_below(
+    key: &ExpressionIR,
+    relations: &Relations,
+    as_read: fn(&ExpressionIR) -> ExpressionIR,
+) -> Option<ExpressionIR> {
     let at_input = |read: &Arc<FieldRefIR>, way: &[String]| {
         let place = read.field.as_ref().and_then(|field| field.input);
         Arc::new(FieldRefIR {
@@ -215,7 +241,7 @@ fn read_below(key: &ExpressionIR, relations: &Relations) -> Option<ExpressionIR>
             ..(**read).clone()
         })
     };
-    let mut key = key.rewrite_field_refs(&mut |read| Some(at_input(read, &[])));
+    let mut key = as_read(key).rewrite_field_refs(&mut |read| Some(at_input(read, &[])));
     loop {
         let mut below = false;
         let mut room = Some(READ);
@@ -237,16 +263,27 @@ fn read_below(key: &ExpressionIR, relations: &Relations) -> Option<ExpressionIR>
             let nodes = source_order(vec![value.clone()]).take(READ + 1).count();
             room = room.and_then(|room| room.checked_sub(nodes));
             room?;
+            let value = as_read(value);
             Some(value.rewrite_field_refs(&mut |own| Some(at_input(own, &read.qualifier))))
         });
         room?;
         if !below {
-            return Some(_runtime_semantic_value(&key));
+            return Some(_runtime_semantic_value(&nullable(&key)));
         }
         if source_order(vec![key.clone()]).nth(READ).is_some() {
             return None;
         }
     }
+}
+
+/// `value` with the type of each value in it as one that can be None. A `round(u.x)` can be behind an
+/// outer JOIN where the `round(x)` of `u` itself is not, and MySQL has one item for both.
+fn nullable(value: &ExpressionIR) -> ExpressionIR {
+    let value_type = TypeRefIR {
+        nullability: NullabilityIR::Nullable,
+        ..(**value.value_type()).clone()
+    };
+    typed(value.map_expression_fields(nullable), Arc::new(value_type))
 }
 
 /// Refuses two of the texts `keys` that are one: a server tells keys apart by their text, and would

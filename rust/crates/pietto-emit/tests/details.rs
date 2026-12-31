@@ -111,6 +111,33 @@ fn an_internal_word_has_one_action() {
     assert!(INTERNAL_CHECK.starts_with("Report this code"));
 }
 
+/// The table of refusals on each page gives the texts that the target has of its own.
+#[test]
+fn each_suggestion_stands_in_the_table_of_the_page() {
+    let pages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/spec");
+    // A checkout of the Rust workspace alone has no `docs`.
+    if !pages.is_dir() {
+        return;
+    }
+    let duckdb = duckdb::_SUGGESTIONS.iter().map(|(k, v)| (*k, v.as_str()));
+    for (page, texts) in [
+        ("duckdb-arrow-route-v1.md", duckdb.collect()),
+        ("sqlite-project-v1.md", sqlite::_SUGGESTIONS.to_vec()),
+    ] {
+        let page = std::fs::read_to_string(pages.join(page)).unwrap();
+        for (detail, text) in texts {
+            let row = |line: &&str| line.starts_with("| ") && line.contains(&format!("`{detail}`"));
+            let written = text.replace('|', "\\|");
+            // The page names the accepted release, a Rust test build has 0.2.3's (`forge-release`).
+            let parts = || written.split(pietto_observe::postgres_release!());
+            assert!(
+                (page.lines().filter(row)).any(|line| parts().all(|part| line.contains(part))),
+                "{detail}: {text}"
+            );
+        }
+    }
+}
+
 /// A debug build refuses a blocker whose word is not registered for its code.
 #[test]
 #[cfg(debug_assertions)]

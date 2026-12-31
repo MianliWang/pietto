@@ -763,13 +763,18 @@ pub struct SQLSelect {
     pub columns: Vec<crate::py::SQLColumnOrSQLLiteralColumn>,
     pub definition: std::sync::Arc<crate::_project::project_sql_emission_scopes::ScopeDefinition>,
     pub ctes: Vec<std::sync::Arc<crate::_project::project_sql_emission_ast::SQLCTE>>,
-    /// `written_select` of this one, which the statement writes.
-    pub written: std::sync::OnceLock<Arc<SQLSelect>>,
+    /// `written_select` of this one, which the statement writes; None where that is this one,
+    /// which would never be freed if it held itself.
+    pub written: std::sync::OnceLock<Option<Arc<SQLSelect>>>,
 }
 impl SQLSelect {
     /// The SELECT that the statement of `select` writes.
     pub fn written(select: &Arc<Self>) -> &Arc<Self> {
-        (select.written).get_or_init(|| super::project_sql_emission_unread::written_select(select))
+        let written = select.written.get_or_init(|| {
+            let written = super::project_sql_emission_unread::written_select(select);
+            (!Arc::ptr_eq(&written, select)).then_some(written)
+        });
+        written.as_ref().unwrap_or(select)
     }
 }
 pyvalue::identity_eq!(SQLSelect);
@@ -1213,16 +1218,6 @@ pub fn resource_limits_of(family: &str, premises: &[Arc<Premise>]) -> ResourceLi
 }
 
 /// py: `_project/project_sql_emission_ast.py:269`
-#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
-pub fn representation_problem(
-    ast: &Ast,
-    field: &BoundField,
-    family: &str,
-) -> Option<(String, String)> {
-    let value = retained_json(&field.representation);
-    check_representation(ast, field, family, value.as_ref())
-}
-
 #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn check_representation(
     ast: &Ast,
@@ -2287,7 +2282,7 @@ pub fn _emission_blockers(
                 .zip(&original)
                 .all(|(f, p)| Arc::ptr_eq(&f.field, &p.field));
         if !in_order {
-            // Related: each shape field the contract leaves out or maps out of its shape order.
+            // Related: each shape field not at its place there, as those after a missing one.
             let related = original
                 .iter()
                 .enumerate()
@@ -7059,12 +7054,17 @@ fn written_units(
         WriterRequest::Project(request) => &request.family,
         WriterRequest::Compiled(request) => &request.family,
     };
-    let narrowed;
-    let units = if family == "postgres" {
-        narrowed = super::project_sql_emission_unread::without_orphans(ast, units);
-        &narrowed[..]
-    } else {
-        units
+    let own;
+    let units = match family.as_str() {
+        "postgres" => {
+            own = super::project_sql_emission_unread::without_orphans(ast, units);
+            &own[..]
+        }
+        "mysql" => {
+            own = super::project_sql_emission_captured::values_around(ast, units);
+            &own[..]
+        }
+        _ => units,
     };
     let read = |units: &[Unit]| {
         super::project_sql_emission_unread::written_units(

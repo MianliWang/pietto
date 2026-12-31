@@ -79,7 +79,9 @@ pub fn _runtime_capacity(root: &str, identity: &str, opener: Opener) -> JobResul
 }
 
 /// py: `_project/project_public_jobs.py:53`
-/// Persist the caller's first operation, then the remaining immutable setup.
+/// Persist the caller's first operation, then the remaining immutable setup. Of two calls that
+/// register a job for one operation, the later one gets the job, the observation that says so
+/// and no generation.
 pub fn register_generation(
     workspace_ref: &Arc<Workspace>,
     template: &ExecutionTemplate,
@@ -93,6 +95,10 @@ pub fn register_generation(
         None => {
             let registered = store::register_job(workspace_ref, template, operation)?;
             let job = registered.job.clone();
+            // The job is the other call's, which may be about to claim it.
+            if registered.observation != "COMMITTED_THIS_CALL" {
+                return Ok((registered, job, String::new()));
+            }
             (Some(registered), job)
         }
         Some(job) => (None, job.to_owned()),

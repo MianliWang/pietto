@@ -91,7 +91,9 @@ that name. In MySQL an unqualified `UTC_DATE`, `UTC_TIME` or
 MySQL can read a double-quoted value as a column under `ANSI_QUOTES`.
 Ambiguous separators also need review. For example DuckDB can read a
 trailing U+2028 as part of the column name.
-The comparison reports `unresolved_query` for these cases. Examine
+The comparison reports `unresolved_query` for these cases. A DuckDB
+text with a carriage return within a `--` comment stops the command with
+[`sql_conditional_comment`](EFFECTS.md#when-review-stops). Examine
 [other effects](EFFECTS.md) separately.
 
 `manual_review` means the supplied facts passed these comparisons.

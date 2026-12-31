@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -43,7 +44,7 @@ use rustix::io::Errno;
 
 use super::{
     FRAMES, Limits, Location, Made, Stop, Walk, asset_paths, beneath, decode, deepest, fold, join,
-    named, open_beneath, open_directory, open_locations, parent, read_local, same,
+    last, named, open_beneath, open_directory, open_locations, parent, read_local, same,
 };
 use crate::https::Resolve;
 use crate::texts::{changed, not_created, over_limit, slot, slot_py, unreadable};
@@ -124,13 +125,6 @@ pub(crate) fn run(
 }
 
 impl Walk<'_> {
-    fn poll(&self) -> Result<(), Stop> {
-        if (self.interrupted)() {
-            return Err(Stop::Interrupted);
-        }
-        Ok(())
-    }
-
     /// The directory `path` beneath the held root.
     fn open(&self, path: &str) -> Result<OwnedFd, Errno> {
         open_beneath(self.root.as_ref().ok_or(Errno::BADF)?, path)
@@ -305,8 +299,9 @@ impl Walk<'_> {
                     inside.packages.push(path);
                     continue;
                 }
-                let first = files.iter().find(|file| within(file, &path));
-                if let (Some(member), Some(file)) = (member, first) {
+                if let Some(member) = member
+                    && let Some(file) = files.iter().find(|file| within(file, &path))
+                {
                     return Err(shared(&join(mount, file), target.coordinate(), member));
                 }
                 pending.insert(path.clone());
@@ -501,7 +496,7 @@ impl Walk<'_> {
         let mut pins = BTreeMap::new();
         let mut enter = |by: &str, path, dependency: &PackageManifestDependency| {
             let wanted = wanted_text(dependency);
-            let entry = format!("{wanted} with sha256 {}", dependency.sha256);
+            let entry = format!("{wanted} at {path} with sha256 {}", dependency.sha256);
             if pins.insert(path, entry).is_none()
                 && let Some(anchor) = anchors.iter().find(|anchor| !beneath(path, anchor))
             {
@@ -777,7 +772,7 @@ impl Walk<'_> {
             let above = self
                 .open(parent(&path))
                 .map_err(|_| Stop::Refused(changed(&path)))?;
-            match self.make_directory(&above, last(&path), &path) {
+            match self.make_directory(&above, &Rc::from(""), &path) {
                 // One of the package's own folders.
                 Ok(_) | Err(Made::Exists) => {}
                 Err(Made::Changed) => return Err(Stop::Refused(changed(&path))),
@@ -826,7 +821,9 @@ impl Walk<'_> {
                     &[
                         &"The project is updated, but ".into(),
                         &slot(old),
-                        &" with the old package could not be removed; remove it by hand.".into(),
+                        &" with the old package could not be removed; look at it before you \
+                          remove it."
+                            .into(),
                     ],
                 ),
             );
@@ -1062,11 +1059,6 @@ fn stream_names(directory: &OwnedFd) -> Result<Vec<String>, Errno> {
     }
     names.sort_unstable();
     Ok(names)
-}
-
-/// The last component of `path`.
-fn last(path: &str) -> &str {
-    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 pub(crate) fn not_moved(from: &str, to: &str, error: Errno) -> Refusal {

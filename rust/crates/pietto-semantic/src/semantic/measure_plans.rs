@@ -32,7 +32,7 @@ use crate::py::{diagnostic, span};
 use crate::semantic::aggregates::{semantic_aggregate_call_name, value_over_no_rows};
 use crate::semantic::grouping_sets::{MOST_FLAGS, is_flag, sets_of};
 use crate::semantic::inline_functions::_tree_nodes;
-use crate::semantic::known_values::written;
+use crate::semantic::known_values::{Kind, Known, known, rounds_an_average, written};
 use crate::semantic::member_reads::{
     CallKey, Declared, GroupKey, MeasureCall, MeasureRead, PathUse, Place, QueryReads, call_key,
 };
@@ -42,9 +42,10 @@ use crate::semantic::total_order::once::{Body, fixed_inputs};
 use crate::semantic::total_order::{
     JoinedRows, RowFacts, RowJoin, determined, joined_rows, path_keys,
 };
+use crate::semantic::window_stages::totals::{Rounds, TotalNames};
 use crate::semantic::window_stages::{
-    ANCHORS, Clause, MEASURES, Query, Stage, StageInput, StageRules, conjunction, copied,
-    readable_name, rewrite, sets, shape, windows_in,
+    ANCHORS, Clause, MEASURES, Query, Stage, StageInput, StageRules, conjunction, copied, leaves,
+    readable_name, rewrite, rounds_mean, sets, shape, windows_in,
 };
 
 type Lowered<T> = Result<T, Arc<Diagnostic>>;
@@ -95,25 +96,30 @@ pub struct QueryProofs {
     overlaps: Vec<Arc<BTreeSet<usize>>>,
     /// The proof for each input before taking the union for a derived measure.
     by_binding: BTreeMap<String, Arc<BTreeSet<usize>>>,
-    /// The name of the key of [`strict_key`] of each input, where it is a declared one.
-    keys: BTreeMap<String, String>,
+    /// The key of [`strict_key`] of each input as a `unique(...)` declares it, where one does.
+    keys: BTreeMap<String, KeyProof>,
 }
 
 impl QueryProofs {
     /// The key by which `branch` names each row of its relation once.
     #[must_use]
     pub fn grain(&self, branch: &Branch) -> KeyProof {
-        KeyProof {
-            name: self.keys.get(&branch.binding).cloned(),
+        let declared = self.keys.get(&branch.binding).cloned();
+        declared.unwrap_or_else(|| KeyProof {
+            name: None,
             fields: branch.key.clone(),
-        }
+        })
     }
 
     /// The keys of `query` by which a row that its measure at `place` counts can be in several groups:
     /// it is in one of each grouping set too.
     #[must_use]
     pub fn overlap_keys<'q>(&self, query: &'q QueryReads, place: usize) -> Vec<&'q String> {
-        Self::group_keys(query, self.overlaps.get(place).map(Arc::as_ref))
+        let keys: BTreeSet<usize> = (query.parts_of(place).into_iter())
+            .filter_map(|place| self.overlaps.get(place))
+            .flat_map(|keys| keys.iter().copied())
+            .collect();
+        Self::group_keys(query, Some(&keys))
     }
 
     pub(super) fn component_keys<'q>(
@@ -141,14 +147,15 @@ pub fn prove(
     inputs: &[(String, Arc<RowFacts>)],
     joins: &[RowJoin],
 ) -> QueryProofs {
+    let declared = |(_, key): &SourceKey| KeyProof {
+        name: Some(ast.get(*key).name.clone()),
+        fields: ast.get(*key).field_names.clone(),
+    };
     let one = |from: &str, to: &str| {
         let keys = path_keys(inputs, joins, from, to);
         OneRow {
             one: keys.is_some(),
-            key: keys.iter().flatten().next().map(|(_, key)| KeyProof {
-                name: Some(ast.get(*key).name.clone()),
-                fields: ast.get(*key).field_names.clone(),
-            }),
+            key: keys.iter().flatten().next().map(declared),
         }
     };
     let mut known: HashMap<BTreeSet<&str>, Arc<BTreeSet<usize>>> = HashMap::new();
@@ -193,12 +200,13 @@ pub fn prove(
         keys: (inputs.iter())
             .filter_map(|(binding, rows)| {
                 let fields = strict_key(rows)?;
-                let declared = strict_key_relied(rows, &fields);
-                let [(_, key)] = declared[..] else {
+                let [key] = &strict_key_relied(rows, &fields)[..] else {
                     return None;
                 };
-                let key = ast.get(key);
-                (key.field_names == fields).then(|| (binding.clone(), key.name.clone()))
+                let key = declared(key);
+                // A project has the fields of a key in the order of the relation.
+                let same = key.fields.iter().collect::<BTreeSet<_>>() == fields.iter().collect();
+                same.then(|| (binding.clone(), key))
             })
             .collect(),
     }
@@ -651,11 +659,14 @@ struct Writer<'a> {
     windows: HashSet<NodeId>,
     /// The query as the split of windows reads it: it knows a key by each of its spellings.
     groups: Query<'a>,
+    /// Where it rounds an average: what the names in it are, and how it reads what such a `round` takes.
+    names: TotalNames,
+    rounds: Rounds,
     copies: RefCell<Vec<(NodeId, NodeId)>>,
 }
 
 /// The query `body` as one over private relations, by a plan that has another form than
-/// [`Form::Direct`].
+/// [`Form::Direct`]. `known` says what the names of a query are, as far as the texts say.
 ///
 /// # Errors
 /// PIE-S2909 where it holds what such a query cannot; a tree that cannot be written again.
@@ -663,6 +674,7 @@ pub fn split_measures(
     ast: &mut Ast,
     body: &SelectBody,
     rules: &PlanRules<'_>,
+    known: impl FnOnce(&mut Ast, &SelectBody) -> HashMap<String, Known>,
 ) -> Lowered<MeasurePlan> {
     let query = rules.query;
     let beside = |at: &Span, what: &str| {
@@ -712,6 +724,13 @@ pub fn split_measures(
         .collect();
     let mut groups = Query::read(ast, body, rules.stage);
     groups.expand_lets(ast)?;
+    let mut names = TotalNames::default();
+    let rounds = |node| Expr::of(ast, node).is_some_and(|value| rounds_mean(ast, value));
+    if (roots(body).into_iter().chain(body.let_clause.map(Id::raw)))
+        .any(|root| _tree_nodes(ast, root).into_iter().any(rounds))
+    {
+        names.known = known(ast, body);
+    }
     let mut writer = Writer {
         rules,
         body,
@@ -727,6 +746,8 @@ pub fn split_measures(
         parts: Vec::new(),
         windows,
         groups,
+        names,
+        rounds: Rounds::default(),
         copies: RefCell::default(),
     };
     writer.find_parts(ast);
@@ -894,7 +915,8 @@ impl Writer<'_> {
     /// `node` of `clause`, read of the groups, over the parts.
     fn over(&mut self, ast: &mut Ast, node: NodeId, clause: Clause) -> Lowered<NodeId> {
         let mut replace = |ast: &mut Ast, node| self.replaced(ast, node, clause);
-        rewrite(ast, node, &mut replace, None)
+        let read = rewrite(ast, node, &mut replace, None)?;
+        self.groups.boundaries(ast, read, &self.rounds, None)
     }
 
     fn replaced(&mut self, ast: &mut Ast, node: NodeId, clause: Clause) -> Lowered<Option<NodeId>> {
@@ -903,8 +925,15 @@ impl Writer<'_> {
         {
             return self.flag(ast, call).map(Some);
         }
+        if let Some(value) = Expr::of(ast, node)
+            && matches!(clause, Clause::Select | Clause::Window)
+            && rounds_mean(ast, value)
+            && let Some(column) = self.rounded(ast, value, clause)?
+        {
+            return Ok(Some(column.raw()));
+        }
         if let Some(call) = self.aggregate(ast, node) {
-            return self.column(ast, call).map(Some);
+            return Ok(Some(self.value(ast, call)?.raw()));
         }
         if ast.kind(node) == NodeKind::WindowExpr && clause != Clause::Window {
             // Its keys and its value read an output before a field.
@@ -980,14 +1009,71 @@ impl Writer<'_> {
         Ok(ast.push(DottedNameExpr { span, parts }).raw())
     }
 
-    /// The value of `call` where the query over the parts reads it.
-    fn column(&mut self, ast: &mut Ast, call: Id<CallExpr>) -> Lowered<NodeId> {
-        let place = self.part_of(ast, call).unwrap_or(0);
+    /// `value`, the `round` of an average in `clause`, where one part computes it whole: that rounds as
+    /// the query does without the other parts. Otherwise its aggregates are columns, which have to
+    /// round alike. A Float has no digits to lose.
+    fn rounded(&mut self, ast: &mut Ast, value: Expr, clause: Clause) -> Lowered<Option<Expr>> {
+        let names = |parts: &[String]| self.names.known.get(&parts.join(".")).copied();
+        if known(ast, value, &|parts| names(parts).unwrap_or_default()).kind == Kind::Float {
+            return Ok(None);
+        }
+        // Over several grouping sets no part of a file computes with its aggregates: the query over the
+        // parts does, and rounds the average first unless an output computes with a window and one too.
+        let above = !self.sets.is_empty() && !self.rules.stage.project;
+        if above && !(clause == Clause::Select && self.groups.mixes_means(ast)) {
+            return Ok(None);
+        }
+        let calls: Option<Vec<_>> = (leaves(ast, value))
+            .map(|leaf| self.aggregate(ast, leaf.raw()))
+            .collect();
+        if let Some(calls) = calls
+            && !above
+            && rounds_an_average(ast, value)
+        {
+            let mut parts = calls.iter().map(|call| self.part_of(ast, *call));
+            let part = parts.next();
+            if parts.all(|other| Some(other) == part) {
+                return self.column(ast, &calls, value).map(Some);
+            }
+        }
+        (self.groups).note_round(ast, value, clause, &self.names, &mut self.rounds);
+        Ok(None)
+    }
+
+    /// The value of `call`, whose sum and count give the exact average that a `round` takes with values
+    /// of other parts.
+    fn value(&mut self, ast: &mut Ast, call: Id<CallExpr>) -> Lowered<Expr> {
         let value = Expr::CallExpr(call);
+        let Some(input) = self.rounds.mean(ast, value) else {
+            return self.column(ast, &[call], value);
+        };
+        let at = ast.get(call).span.clone();
+        let copy = self.copied(ast, input.raw())?;
+        let copy = Expr::of(ast, copy).unwrap_or(input);
+        let mut part = |ast: &mut Ast, name, input| {
+            let part = self.call(ast, name, vec![input], &at);
+            // It reads the rows of the average, each once.
+            let own = (call_key(&at), call_key(span(ast, part.raw())));
+            self.rules.stage.copies.borrow_mut().push(own);
+            self.column(ast, &[call], part)
+        };
+        let (sum, count) = (part(ast, "sum", input)?, part(ast, "count", copy)?);
+        Ok(self.groups.average(ast, sum, count, &at))
+    }
+
+    /// `value`, which one part computes of its aggregates `calls`, where the query over the parts reads
+    /// it.
+    fn column(&mut self, ast: &mut Ast, calls: &[Id<CallExpr>], value: Expr) -> Lowered<Expr> {
+        let [call, ..] = *calls else {
+            return Ok(value);
+        };
+        let place = self.part_of(ast, call).unwrap_or(0);
         // Two of one text can read the rows of different inputs.
         let mut key = shape(ast, value);
-        if let (_, Some(own)) = self.planned(ast, call) {
-            key.push_str(&own.reads());
+        for call in calls {
+            if let (_, Some(own)) = self.planned(ast, *call) {
+                key.push_str(&own.reads());
+            }
         }
         let name = if let Some(name) = self.parts[place].columns.columns.get(&key) {
             name.clone()
@@ -1007,10 +1093,11 @@ impl Writer<'_> {
         let parts = vec![self.parts[place].input.clone(), name];
         let span = self.place(&at);
         let column = Expr::DottedNameExpr(ast.push(DottedNameExpr { span, parts }));
-        if place == 0 || self.keys.is_empty() {
-            return Ok(column.raw());
+        // A `round` of an average, and the average, are None for a group without a row there.
+        if place == 0 || self.keys.is_empty() || value != Expr::CallExpr(call) {
+            return Ok(column);
         }
-        // A group without a row there has the value of no row.
+        // Any other aggregate has its value of no row.
         let zero = self.planned(ast, call).1.and_then(|own| own.zero);
         let name = semantic_aggregate_call_name(ast, value).unwrap_or_default();
         let zero = match zero {
@@ -1021,8 +1108,8 @@ impl Writer<'_> {
             zero => zero,
         };
         Ok(match zero {
-            Some(zero) => self.call(ast, "coalesce", vec![column, zero], &at).raw(),
-            None => column.raw(),
+            Some(zero) => self.call(ast, "coalesce", vec![column, zero], &at),
+            None => column,
         })
     }
 

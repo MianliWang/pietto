@@ -12,7 +12,7 @@ use pietto_ir::ir::model::{
 };
 
 use super::early_tests::{either, output, plain, row_wise};
-use super::filter_guards::{GUARD_SIZE, computes};
+use super::filter_guards::{GUARD_SIZE, computes, reads_relation};
 use super::latest_rows::both;
 use super::mysql_durations::read_through;
 use super::relations::{
@@ -274,10 +274,13 @@ fn null_without(value: &ExpressionIR, omitted: &impl Fn(&str) -> bool) -> bool {
 
 /// A statement's relations with guards on the values that a reader only uses in branches.
 /// The final relation itself shows its outputs, so only its dependencies can change.
+/// A guard has an `any(...)` only in a relation that `takes` one: the server can store a relation for it,
+/// and then computes the value for each row, also for one that a reader asks nothing of.
 pub(super) fn for_reader(
     relation: &Arc<RelationIR>,
     relations: &Relations,
     fails: fn(&ExpressionIR) -> bool,
+    takes: impl Fn(&RelationIR) -> bool,
 ) -> Option<Relations> {
     let mut statement = _relation_dependencies(relation, relations).ok()?;
     if statement.is_empty() {
@@ -362,7 +365,10 @@ pub(super) fn for_reader(
             omitted.contains(&key) && reads.get(&key) == Some(&paths)
         };
         if !null_without(value, &same) {
-            if !computes(value, fails) {
+            let mut tests = paths.iter().flat_map(|read| &read.tests);
+            if !computes(value, fails)
+                || tests.any(|(test, _)| reads_relation(test)) && !takes(item)
+            {
                 continue;
             }
             let expression = asked(&paths, value)?;

@@ -76,6 +76,18 @@ fn semantic(ast: &Ast, script: pietto_ast::ast_nodes::Id<Script>) -> Vec<String>
     lines
 }
 
+/// The sources with an ordered let that a JOIN reads by an alias. Changed since the oracle: such a
+/// let is no longer refused, as one that a JOIN reads by its name is not.
+const JOINED_BY_ALIAS: [&str; 7] = [
+    "docs/69c804bd87079852.pietto.ast.json",
+    "inline/0d94ff2616ebeb17.pietto.ast.json",
+    "inline/3b60c88cad70aa30.pietto.ast.json",
+    "inline/4f03e567819764b7.pietto.ast.json",
+    "inline/9c3656a07a61ec75.pietto.ast.json",
+    "inline/dd35b0d358fd1cc6.pietto.ast.json",
+    "inline/f95dc3b7e23b644b.pietto.ast.json",
+];
+
 #[test]
 fn corpus_capture_facts() {
     let expected = common::expected("PIETTO_CAPTURES_FACTS", "captures.jsonl.zst");
@@ -92,7 +104,10 @@ fn corpus_capture_facts() {
         total += 1;
         let mut found = structural(&ast, script);
         found.extend(semantic(&ast, script));
-        let want = expected.get(&name).cloned().unwrap_or_default();
+        let mut want = expected.get(&name).cloned().unwrap_or_default();
+        if JOINED_BY_ALIAS.contains(&&*name) {
+            want.retain(|line| !line.contains(rc::_ORDER_HINT));
+        }
         found.sort();
         with_facts += usize::from(!found.is_empty());
         lines += found.len();

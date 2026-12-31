@@ -95,6 +95,13 @@ SHOWS: dict[str, str] = {
     "RG-GS7-1": r"\Aexit 0\s+\S",
     "RG-GS7-2": r"needs a type that goes with the others|with the digits that it needs",
     "RG-GS7-3": r"kind=unknown|\"kind\":\"unknown\"",
+    "RG-HAVING-1": r"only in WHERE and in the SELECT of an ungrouped query, not in HAVING\.",
+    "RG-HINTS-1": (
+        r"did you mean `(?:email|n)`\?|a second read of a relation needs its own name"
+        r"|`o\.status` is None|write `sum\([01] if |A test that also reads the outer row"
+        r"|write `from x`\.(?! \()|one row per line below it\.(?! \()"
+        r"|Ambiguous ANY input: b.*Duplicate query local name: z"
+    ),
     "RG-K2J-1": r"\Aexit 0\s+\S",
     "RG-K2O-1": r"\A(?!.*(?:cannot order by a SELECT output yet|(?!PIE-S2(?:10[24]|335))PIE-))(?:exit 0\s+\S|.*PIE-)",
     "RG-K2O-2": r"ORDER BY",
@@ -102,6 +109,7 @@ SHOWS: dict[str, str] = {
     "RG-K2W-1": r"MySQL emits a GROUPS ",
     "RG-L2DEBTS-1": r"\A(?!.*\(alpha\)).*\n +lsp +serve editor",
     "RG-LOWS-1": r"rn = row_number\(\) window",
+    "RG-MIGRATE-1": r"\Aexit 1\n(?!.*Unexpected 'None').*PIE-P100[0-9] error: ",
     "RG-MSGS-1": r"another query that reads this|select an aggregate|joined by `\+`|select projection; (?:`having`|to test)|, got [A-Z]\w* and|, got [A-Z]\w+ \(|to `group by`|Float takes an Int or|`-` or `\*`, here|branch types, |with year, quarter|did you mean `|in the other operand|convert a number, `Text|only Int-to-Text|which `collect` reads, ends|sum expects arg|Nested aggregate",
     "RG-MSGS-ASOF": r"A project takes an asof JOIN only in",
     "RG-N03-1": r"CAST\(9223372036854775807 AS SIGNED\)",
@@ -115,7 +123,7 @@ SHOWS: dict[str, str] = {
     "RG-N07-2": r"AS pg_catalog\.float8\)|[0-9]e0\b|> 150\b| \+ 6\b|\(-[0-9]|0\.49999999999999999|\"nullable\": ?false|non_null",
     "RG-N07-3": r"PIE-S2105|Decimal",
     "RG-N07-4": r"\Aexit 0\s+\S|PIE-B1000|PIE-S2364|got Decimal|`Decimal`, `Text`|\A(?!.*has type Decimal\(\.\.\.\)).*PIE-S2397",
-    "RG-N07-5": r"or `ensure`; |got Decimal|Decimal and Float; |Decimal\(value, precision, scale\)|a number such|Float\(1\.5\)|SQL has no|or 2\b|Float, Decimal, or NULL",
+    "RG-N07-5": r"or `ensure`; |got Decimal|Decimal and Float; |Pietto has no cast: |a number such|Float\(1\.5\)|SQL has no|or 2\b|Float, Decimal, or NULL",
     "RG-N08-1": r"round\(div\(",
     "RG-N08-2": r"\Aexit 0\s+\S|PIE-B1000",
     "RG-N08-3": r"does not mix with a Float in `/`",

@@ -1,6 +1,6 @@
 {
   "format": "pietto.emission-contract.v1",
-  "target": {"family": "sqlite", "release": "3.53.1"},
+  "target": {"family": "sqlite", "release": "3.53.2"},
   "sources": [
     {
       "selector": {"module": "binding.pietto", "kind": "source", "name": "nation"},

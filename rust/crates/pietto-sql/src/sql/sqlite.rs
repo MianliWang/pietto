@@ -11,12 +11,15 @@ use pietto_semantic::semantic::window_stages::is_window_stage;
 
 use crate::sql::branch_guards::for_reader;
 use crate::sql::early_tests::{Certain, for_statement, split_ors};
+use crate::sql::filter_guards::computes;
 use crate::sql::latest_rows::finds_few;
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::mysql_ctes::declared;
 use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, definition_facts, over_output_limit};
-use crate::sql::relations::{Relations, measure_apart, refuse_time_types, time_relations};
-use crate::sql::render::{SqlErrorKind, statement};
+use crate::sql::relations::{
+    _relation_dependencies, Relations, measure_apart, refuse_time_types, time_relations,
+};
+use crate::sql::render::{SqlErrorKind, SqlResultOf, statement};
 use crate::sql::sqlite_relations::{File, fails, holds, render_sqlite_relation};
 use crate::sql::sqlite_render::sqlite_error;
 
@@ -28,15 +31,13 @@ pub struct SQLiteBuild {
     pub compile_options: &'static [&'static str],
 }
 
-/// py: `sql/sqlite.py:38`: the SQLite target of D78.03: family sqlite, release 3.53.1, this
-/// source id and these compile options together; a version alone is no identity. The Rust
-/// implementation's qualified build is its own bundled SQLite (owner 2026-12-02; flags in
-/// `rust/.cargo/config.toml`): Python's options except `COMPILER=`, the real compiler string of
-/// the release recipe's linux-x86_64 build (PL.138 (8); `manylinux_2_28_x86_64@sha256:d086f64c…`,
-/// gcc-toolset-14). The route checks Linux x86-64 itself (`execution::_sqlite::qualified_build`).
+/// py: `sql/sqlite.py:38`. The contract names the SQLite release (D78.03). The route also checks
+/// Linux x86-64, the bundled source id and every compile option (`execution::_sqlite::qualified_build`).
+/// The release build uses `rust/.cargo/config.toml` and records `COMPILER=` from gcc-toolset-14
+/// in `manylinux_2_28_x86_64@sha256:d086f64c…` (PL.138 (8), owner 2026-12-02).
 pub const QUALIFIED_SQLITE_BUILD: SQLiteBuild = SQLiteBuild {
-    release: "3.53.1",
-    source_id: "2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9",
+    release: "3.53.2",
+    source_id: "2026-06-03 19:12:13 d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24",
     compile_options: &[
         "ATOMIC_INTRINSICS=1",
         "COMPILER=gcc-14.2.1 20250110 (Red Hat 14.2.1-11)",
@@ -131,7 +132,6 @@ pub fn emit_sqlite_file_within(
     split_ors(&mut relations, true, holds);
     let certain = Certain::new(&relations, holds);
     let unique = declared(script_ir, &[]).unique;
-    let asof = (relations.values().flat_map(|item| &item.joins)).any(|join| join.latest.is_some());
     let timed = time_relations(&relations, &sources, &["Instant"]);
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
@@ -163,20 +163,7 @@ pub fn emit_sqlite_file_within(
                     };
                     statement(emitted, limit, || render_sqlite_relation(relation, file))
                 };
-                let render = |relation: &Arc<RelationIR>, all: &Relations, early| {
-                    for_reader(relation, all, fails)
-                        .and_then(|guarded| write(relation, &guarded, early).ok())
-                        .map_or_else(|| write(relation, all, early), Ok)
-                };
-                // The tests that stand earlier can take a statement past one of SQLite's limits.
-                let moved = for_statement(relation, &certain, finds_few);
-                let first = moved.and_then(|(own, all)| render(&own, &all, true).ok());
-                let own = || {
-                    let own = asof && certain.statement(relation);
-                    own.then(|| render(relation, &relations, true).ok())?
-                };
-                (first.or_else(own))
-                    .map_or_else(|| render(relation, &relations, false), Ok)
+                guarded(relation, &certain, false, write)
                     .and_then(|sql| refuse_time_types(relation, &relations, &timed).map(|()| sql))
             }
         };
@@ -205,6 +192,37 @@ pub fn emit_sqlite_file_within(
         artifacts,
         diagnostics,
     }
+}
+
+/// What `write` makes of `relation` and those that it reads, with the tests that go before an asof JOIN
+/// (`for_statement`, `File::early`) and the guards of their values where it takes them. In a data `rule`
+/// no guard has an `any(...)` above a relation with a value that can fail: SQLite would store that one.
+pub(super) fn guarded(
+    relation: &Arc<RelationIR>,
+    certain: &Certain,
+    rule: bool,
+    write: impl Fn(&Arc<RelationIR>, &Relations, bool) -> SqlResultOf<String>,
+) -> SqlResultOf<String> {
+    let render = |relation: &Arc<RelationIR>, all: &Relations, early| {
+        let stores = |item: &RelationIR| {
+            let below = _relation_dependencies(item, all).unwrap_or_default();
+            let mut outputs = below.iter().flat_map(|item| &item.projections);
+            outputs.any(|output| computes(&output.expression, fails))
+        };
+        for_reader(relation, all, fails, |item| !rule || !stores(item))
+            .and_then(|guarded| write(relation, &guarded, early).ok())
+            .map_or_else(|| write(relation, all, early), Ok)
+    };
+    // The tests that stand earlier can take a statement past one of SQLite's limits.
+    let moved = for_statement(relation, certain, finds_few);
+    let first = moved.and_then(|(own, all)| render(&own, &all, true).ok());
+    let own = || {
+        let below = _relation_dependencies(relation, certain.relations).ok()?;
+        let mut joins = below.iter().chain([relation]).flat_map(|item| &item.joins);
+        let own = joins.any(|join| join.latest.is_some()) && certain.statement(relation);
+        own.then(|| render(relation, certain.relations, true).ok())?
+    };
+    (first.or_else(own)).map_or_else(|| render(relation, certain.relations, false), Ok)
 }
 
 /// py: `sql/sqlite.py:155`: one unsupported SQLite emission target at its IR span.

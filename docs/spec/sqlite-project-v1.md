@@ -2,7 +2,7 @@
 
 ## Status
 
-Pietto 0.2.10 emits SQL for SQLite 3.53.1 from a schema 2 or 4 project.
+Pietto 0.2.10 emits SQL for SQLite 3.53.2 from a schema 2 or 4 project.
 See [admission](#admission) for project queries, [single files](#single-files)
 for the smaller single-file language and [change reports](cli-json-v1.md#emit-change)
 for SQL that Pietto never runs.
@@ -15,17 +15,19 @@ together. Review the [file checks and side effects](#attempt) before use.
 
 | Question | Scope in 0.2.10 |
 | --- | --- |
-| Which engine does the contract name? | SQLite `3.53.1`. A different release gives `PIE-B1003` `target_release_mismatch` at emission. |
-| Which builds were measured? | The [support matrix](support-matrix-v1.md#targets-and-accepted-releases) gives the source ID and distinguishes the interpreter's SQLite for SQL tests from the wheel's SQLite for execution. Both have 46 compile options. Their `COMPILER` entries differ. |
-| Where is execution qualified? | Linux x86-64, CPython 3.13.13, the wheel's exact SQLite build and `pyarrow==27.0.0`. Other interpreters have no execution qualification. |
+| Which engine does the contract name? | SQLite `3.53.2`. Any other release, including `3.53.1`, gives `PIE-B1003` `target_release_mismatch` at emission. |
+| Which builds does Pietto check? | The [support matrix](support-matrix-v1.md#targets-and-accepted-releases) gives the source ID and compile options for the SQL tests and the wheel. |
+| What does execution require? | Linux x86-64, the wheel's exact SQLite build and `pyarrow==27.0.0`. See [execution routes](support-matrix-v1.md#execution-routes) for qualification on CPython 3.13.13. |
 | What does the route check? | `execute()` checks the Linux x86-64 target and the linked SQLite release, source ID and all compile options. A mismatch gives `RequestRejected` with `PIE-R2002` `engine_build_mismatch` before opening the requested file. It does not select the interpreter's `sqlite3`. |
 
 The [qualification record](#qualification) gives the limits of the native
 tests and saved PostgreSQL comparisons. A successful SQL emission does
 not check a database file, establish the execution platform or qualify
-another SQLite build. The SQL is proven on 3.53.1 alone, and an older SQLite can
-give other rows: 3.46.1 loses rows of an `inner join` on `same_value` that stands
+another SQLite build. An older SQLite can give other rows. For example,
+3.46.1 loses rows of an `inner join` on `same_value` that stands
 after a `right join`, where the compared column has an index.
+Observations about earlier SQLite releases below explain why Pietto
+emits particular SQL forms. Each observation applies to the release named.
 
 From the freeze release `0.2.3`, the emission side changes only as the
 [compatibility policy](compatibility-policy-v1.md) allows: the `sqlite`
@@ -58,9 +60,9 @@ decisions behind the original specifications.
 | Relational shape | A single input or the JOINs below can use `let`, `where`, `group by`, `select`, `having`, windows, `qualify`, `distinct`, `order by` and `limit`, each with or without any other that [`check`](../language.md) allows beside it. A row `let` can name a value for any later clause, and windows stand over rows and groups. `select distinct` compares outputs of every kind, computed values, aggregates and windows among them, of the types `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Instant`, `Duration` and `UUID`. The input can be another table or query of these forms ([queries over tables and queries](#queries-over-tables-and-queries)). `where`, `on`, `select` and `let` can test [`any(...)`](#existence-tests) over any of these inputs, and `where` and `select` can [read one whole](#reads-of-a-whole-relation). `qualify` takes [any test that `where` takes](#filtering-by-a-window). A clause that reads what an earlier one computes, as a `where` over a `let`, reads a [relation of its own](#clauses-that-read-a-computed-value). `union`, `intersect` and `except` combine such inputs ([set operations](#set-operations)). No table function or `let` with `capture` lines. |
 | JOINs | `inner`, `left`, `right` and `full join x on ...` read a source, a typed `values` relation, a table or a query, also one bound by `let x = name`, as in a self-join. The `on` is any test that `where` takes, over the fields of `x` and of the earlier inputs: a comparison of fields, with a literal, a parameter or a computed value, a function, a `Bool` field, `any(...)`, combined with `and`, `or` and `not`. A relationship call is checked as its body, which the SQL writes. A `cross join x` has no `on` clause. Subsequent expressions can read fields of any input. Aggregates sensitive to repeated rows can fail `check` with `PIE-S2333`. See the [fan-out rules](../language.md#aggregates-and-grouping). One backward [`asof left join` or `asof inner join`](../language.md#backward-asof-join) can stand among them, with a source as `x` and `Int`, `Text`, `Bool`, `Date`, `Timestamp` or `Instant` keys. No relationship match without a call. |
 | Columns | The source fields that the query reads are `Int`, `Decimal(p, s)` of at most 18 digits, `Text`, `Bool`, `Float`, `Bytes`, `Date`, `Timestamp`, `Instant` or `UUID`, each with its compiled nullability. A shape can also declare a field of another type, such as `Json`, that the query does not read ([its contract value](#emission-contract-values)). Results follow the projection. |
-| Binary fields | A `Bytes` field only supports direct projection, `union all`, NULL tests and `==`, `!=` or `same_value` with another `Bytes` field. No parameter, grouping, ordering, DISTINCT, aggregate, JOIN match or window use. |
+| Binary fields | A `Bytes` field only supports direct projection, `union all`, NULL tests and `==`, `!=` or `same_value` with another `Bytes` field. No parameter, grouping, ordering, DISTINCT, aggregate, asof JOIN key or window use. |
 | UUIDs | A `UUID` value supports projection, NULL tests, every comparison with another UUID, inclusive chains, `in` lists and `same_value`, `coalesce`, `nullif` and conditionals, wherever those stand, the condition of an aggregate included, and every [set operation](#set-operations). It orders by its bytes, as on PostgreSQL. A `Text` literal beside one is the [UUID that it spells](../language.md#uuid-literals), written `X'...'`. It is a `group by`, `order by`, DISTINCT and window key, orders the rows of `first` and `last`, and `count` and `count_distinct` take it. No other aggregated value, asof JOIN key or window value. |
-| Expressions | In `select`, `where` and `having`, and in `on`, `let` and `qualify` as in `where`: a field of the source, a literal, a query parameter, a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) of two values of one type, of a `Date` and a `Timestamp` or of an `Int` and a `Float`, which stands as [`CAST(n AS REAL)`](../language.md#int-beside-float), inclusive chains (`lo <= x <= hi`) of one type or [of `Int` and `Float` values](../language.md#chains-with-a-float), nonempty `in` or `not in` lists of one type, where a `Text` literal beside a `Date` or `Timestamp` is the [civil value it spells](#civil-dates-and-timestamps), `and`, `or`, `not`, `is None` and `is not None`; in `having` and in the `select` of an aggregated relation also an admitted aggregate, and there `select` [computes over aggregates](#outputs-computed-over-aggregates). In `select`, `where` and `having` also `Int` arithmetic with `+`, `-`, `*`, `/`, `%`, unary `-` and `abs(x)`, whose operands are `Int` fields, literals, parameters, calls and such arithmetic. Where the bounds of a result do not prove it, the SQL [checks it](#checked-int-results). `check` refuses arithmetic over `group by` keys in the `select` of an aggregated relation that selects no aggregate (PIE-S2319). Unary `+` accepts either numeric type, and unary `-` and `abs` accept `Float`. The calls `sign`, `Text` and `Float` take an `Int`. In `select`, `where` and `having`, `+`, `-`, `*` and `/` also take a `Float` and another `Float` or an `Int`, a parameter or a call among them, and their SQL [checks the result](#checked-float-results). SQLite itself converts the `Int` to binary64 there, and a [number literal](../language.md#number-literals) beside a `Float` is a `Float`. `Decimal` values take `+`, `-`, `*`, `/` and `%` with one another and with `Int` values, a sign, `abs`, `sign`, `round` with its six [modes](../language.md#rounding-modes), `Decimal(...)` and `Float(...)`, and compare with one another, with `Int` values and, as the nearest binary64, with `Float` values ([`Decimal` values](#decimal-values)); a number with a dot beside no `Float` is one. No `Float` `%`. In `select` and `where` also [`any(...)`](#existence-tests), [`exists r`, `value in r` and `scalar r.c`](#reads-of-a-whole-relation). A `None` literal can stand for one bound, some but not all list options or a typed branch or argument. |
+| Expressions | In `select`, `where` and `having`, and in `on`, `let` and `qualify` as in `where`: a field of the source, a literal, a query parameter, a comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) of two values of one type, of a `Date` and a `Timestamp` or of an `Int` and a `Float`, which stands as [`CAST(n AS REAL)`](../language.md#int-beside-float), inclusive chains (`lo <= x <= hi`) of one type or [of `Int` and `Float` values](../language.md#chains-with-a-float), nonempty `in` or `not in` lists of one type, where a `Text` literal beside a `Date` or `Timestamp` is the [civil value it spells](#civil-dates-and-timestamps), `and`, `or`, `not`, `is None` and `is not None`; in `having` and in the `select` of an aggregated relation also an admitted aggregate, and there `select` [computes over aggregates](#outputs-computed-over-aggregates). In `select`, `where` and `having` also `Int` arithmetic with `+`, `-`, `*`, `/`, `%`, unary `-` and `abs(x)`, whose operands are `Int` fields, literals, parameters, calls and such arithmetic. Where the bounds of a result do not prove it, the SQL [checks it](#checked-int-results). `check` refuses arithmetic over `group by` keys in the `select` of an aggregated relation that selects no aggregate (PIE-S2320). Unary `+` accepts either numeric type, and unary `-` and `abs` accept `Float`. The calls `sign`, `Text` and `Float` take an `Int`. In `select`, `where` and `having`, `+`, `-`, `*` and `/` also take a `Float` and another `Float` or an `Int`, a parameter or a call among them, and their SQL [checks the result](#checked-float-results). SQLite itself converts the `Int` to binary64 there, and a [number literal](../language.md#number-literals) beside a `Float` is a `Float`. `Decimal` values take `+`, `-`, `*`, `/` and `%` with one another and with `Int` values, a sign, `abs`, `sign`, `round` with its six [modes](../language.md#rounding-modes), `Decimal(...)` and `Float(...)`, and compare with one another, with `Int` values and, as the nearest binary64, with `Float` values ([`Decimal` values](#decimal-values)); a number with a dot beside no `Float` is one. No `Float` `%`. In `select` and `where` also [`any(...)`](#existence-tests), [`exists r`, `value in r` and `scalar r.c`](#reads-of-a-whole-relation). A `None` literal can stand for one bound, some but not all list options or a typed branch or argument. |
 | Conditional and scalar expressions | In `select` or `where`, a conditional, `coalesce`, `nullif` or `same_value` over a single type, `Date`, `Timestamp`, `Instant` and `UUID` included; `same_value` takes the two values that `==` takes, two `Bytes` fields among them. Text operations are `lower`, `upper`, `trim`, `len`, `substr`, `replace`, `concat`, `contains`, `starts_with`, `ends_with`, bounded `lpad` and literal `like` or `not like`. The compiler keeps the [language rules](../language.md#expressions) for arguments, including literal indices of `substr`. For calendar operations see [calendar calls](#calendar-calls). For `+`, `-`, `*` and `/` of times and durations and the calls that make them see [durations](#durations). Other scalar calls are limited to the numeric forms above. |
 | Aggregates | `count()` and `count(x)`; `count_distinct(x)` of one `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Instant`, `Duration` or `UUID` field; `min(x)` and `max(x)` of an `Int`, `Decimal`, `Float`, `Date`, `Timestamp`, `Instant` or `Duration` field; `sum(x)` and `avg(x)` of a `Duration` field or of the [arithmetic that gives one](#durations); `sum(x)`, `avg(x)`, `median(x)` and `quantile(x, q)` of a `Decimal` field or of a `Decimal` that the [language](../language.md#aggregates-and-grouping) lets them compute, such as `+`, `-` and `*` of `Decimal` and `Int` fields and number literals; `avg(x)` and `sum(x)` of an `Int` field or of `Int` arithmetic, where a `sum` without the [proof described below](#aggregate-inputs-and-integer-sums) adds the high and the low halves of its values; and `avg(x)` and `sum(x)` of a `Float` field or of `+`, `-` and `*` of `Float` fields, parameters and literals, whose SQL [checks the result](#checked-float-results). `count`, `min` and `max` also accept `Int` row arithmetic and such `Float` row arithmetic. These aggregates also take a [conditional](../language.md#conditionals-inside-aggregates), such as `sum(qty if paid else 0)` or `count_distinct(day if paid else None)`. See below for multi-field `count_distinct`, `median`, `quantile`, `first`, `last`, filtered counts and integer sums, group `any` and `all` and ordered `string_agg`. `check` refuses `abs` in an aggregate argument (PIE-S2315). |
 | Windows | A window stands in a result field or in `qualify`, over rows, the JOINs above or groups. A window's argument fields, partition keys and order keys are `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Instant` or `Duration` fields. Partition keys, order keys and the argument of `count(x)` can also be `UUID` fields. No window returns a `UUID`. The ranking and distribution functions are `row_number()`, `rank()`, `dense_rank()`, `percent_rank()`, `cume_dist()` and `ntile(n)`. The value functions are `lag(x)`, `lead(x)`, `first_value(x)`, `last_value(x)` and `nth_value(x, n)` over a direct field. For `lag` and `lead` an optional offset may be followed by a literal default, with at most the decimal places of `x`. The offset is a nonnegative Int literal, the bucket count and position positive Int literals. The aggregate forms are `count()`, which with no partition or order key takes only the default frame, `range` from `unbounded preceding` to `current row`, where every row is a peer, since another frame counts rows in the order SQLite scans them (D78.16); `count(x)` of any supported field, `min(x)` and `max(x)` of an `Int`, `Decimal`, `Float`, `Date`, `Timestamp`, `Instant` or `Duration` field, `sum(x)` of an `Int`, `Decimal` or `Duration` field, `avg(x)` of a `Decimal` or `Duration` field, and `avg(x)` of an `Int` or `Float` field and `sum(x)` of a `Float` field in a frame that starts at `unbounded preceding` and ends at `current row` or `unbounded following`, the omitted frame included. Inline and named windows admit field keys, `Int`, `Decimal` and [`Duration`](#durations) arithmetic and [calendar calls](#calendar-calls) as partition and order keys, [checked](#checked-int-results) where their bounds are not proved. A frame is `rows`, `range` or `groups`, with no `exclude` other than `exclude no others`, which excludes nothing and is left out, and, in `range`, no offset. A selected window can supply an `order by` key. A window can also [read a computed value or stand inside a larger expression](../language.md#windows-over-computed-values), of the types above. |
@@ -101,7 +103,8 @@ and a `having` without `group by` (`PIE-S2323`).
 - A query reads no Json or nested field, and no field of an `enum` (`enum_storage_not_admitted`):
   declare it as `Text` and test its labels with a `check`. Use bare table
   names. Attached databases and schema-qualified names are unsupported.
-- Queries exclude relationship matches and single-match obligations.
+- Queries exclude a relationship match without a call (PIE-S2335) and single-match
+  obligations.
 - `Float` arithmetic has no `%`. `stddev`,
   `variance`, regular expressions
   and dynamic `like` patterns are also excluded.
@@ -336,6 +339,24 @@ where that could change what the statement returns or how long it takes:
   `select` that the statement returns, where this `==` is the whole `on` and no `where` or other
   JOIN stands beside it. Its check then runs for every row, also where the other relation has
   none. Elsewhere it stays as it is, and SQLite can read every pair of rows;
+- where a query joins a `union all`, or a relation that takes its rows from one, and has an INNER
+  JOIN with an `on`, or an asof JOIN, before a RIGHT or FULL JOIN, itself or in anything that it
+  joins. SQLite 3.53.2 copies such a query for each operand, and every copy but the last loses rows
+  that the RIGHT or FULL JOIN keeps without a match. After `from sales inner join cust on cust.id
+  == sales.cust full join prod on prod.id == sales.prod`, a product without a sale would so come
+  once from `inner join both on both.id == prod.id`, though each of the two operands of `both` has
+  it. SQLite 3.54.1 does not have this fault. A [checked](#checked-int-results) value of the
+  `union all` then runs its check for every row, also for one that the query leaves out: leave it
+  out in the operands. Where only a relation over the `union all` has such a value, the SQL computes
+  just the `union all` first, so that this check runs only for the rows that the query needs. The
+  `union all` stays as it is where the query groups or has `distinct`, since SQLite makes no copy
+  there. So it does in a `left join` of the `select` that the statement returns, if no other JOIN
+  follows and the `where` tests only the inputs before it. SQLite can still copy such SQL inside a
+  view or query of your own that tests a column of the `union all`: write this test in Pietto. A
+  view of the file that is a `UNION ALL` itself, or has such JOINs, can lose rows in the same way.
+  So can a query that joins literal rows with a view that is a `UNION ALL`, and has a window or an
+  `order by` over a field of the view. Pietto does not see that. Write the view as a table or query
+  of the project;
 - where aggregates or a `distinct` over all rows of the relation read a computed
   value of it so often that SQLite would spend most of its time computing the
   value again, as `sum(v)` beside `sum(v * tax)` for
@@ -370,6 +391,32 @@ where that could change what the statement returns or how long it takes:
   `v = ok and big or not ok and small`, more than 40 times again, as a chain of
   such values does: SQLite combines each two equal tests of the sides of an `OR`
   and would take minutes and gigabytes before it runs. This is such a limit too.
+
+A relation that does no more than filter another one or compute with its fields can
+join one row more, `INNER JOIN (SELECT 1)`. So it is where the other relation has an
+outer JOIN, itself or in a relation that it reads, and where a query reads the first
+one before a RIGHT or FULL JOIN. SQLite 3.53.2 can otherwise lose the filter, and give
+`None` for what the relation computes. This needs another table, query or view between the
+relation and the next RIGHT or FULL JOIN, and a test that needs a row of it. An example is
+`from big inner join paid on paid.sale == big.id full join banks on banks.id ==
+paid.bank` with `where paid.id is not None`. The test can also stand in a later query. A
+RIGHT or FULL JOIN below counts only for the relation in `from`, and a LEFT JOIN below
+only for a filter that reads its right side. SQLite has this fault from 3.44 to 3.54.1,
+but 3.48 to 3.50 fail with `ON clause references tables to its right` in place of losing
+the filter. 3.55.0 does not have it.
+
+The one row changes no result, and SQLite still finds the rows of the relation by an
+index of a table where it could before. Where it cannot, it computes the whole relation
+by itself. A [check](#checked-int-results) of the relation would then run for every row.
+So where the relation has one and the relation below it has none, the SQL writes
+`AS MATERIALIZED` at the one below instead. SQLite then computes that whole one, also for
+a query that asks for one row. Where both have a check, that of the first one can run for
+a row that the query leaves out. The SQL also writes `AS MATERIALIZED`, at the relation
+itself, where all SELECTs of the statement together have 64 inputs or more, since SQLite
+joins at most 64 tables. `sqlite_file` reads a [view](#views) of the file as a table.
+Where another program runs the SQL, a view that is such a relation, or holds such a JOIN,
+can meet the same fault. Pietto does not see that. Write the view as a table or query of
+the project.
 
 ### Measures of several relations
 
@@ -494,10 +541,12 @@ SQLite runs each of them once for the statement, not for each row.
 - `value in r` is `value IN (SELECT sN.c FROM ... AS sN)` and `not in` is
   `NOT IN`, both with SQL's rule for NULL: over rows that hold a NULL, a value
   that equals none of them gives NULL. `r` has one column, of the type of
-  `value`: `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Instant` or
-  `Duration`; an `Int` and a `Decimal` also compare. `Text` compares with `COLLATE BINARY`. A
-  bare `None` value stays refused.
-- `scalar r.c` is `(SELECT sN.c FROM ... AS sN)`, and NULL where `r` has no row.
+  `value`: `Int`, `Decimal`, `Text`, `Bool`, `Float`, `Date`, `Timestamp`, `Instant`,
+  `Duration` or `UUID`; an `Int` and a `Decimal` also compare. `Text` compares by its
+  bytes. A bare `None` value stays refused.
+- `scalar r.c` is `(SELECT sN.c FROM ... AS sN)`, and NULL where `r` has no row. Alone in a list it
+  has a `+`, as in `id IN (+(SELECT ...))`: SQLite would otherwise read the rows of the subquery, and
+  take one without a row for an empty list.
   An `Int` keeps the bounds that [the relation gives it](#queries-over-tables-and-queries),
   so `(scalar total.n) + 1` is admitted over a `count`. SQLite takes the first of
   several rows without an error, where the other targets fail. The compiler
@@ -625,6 +674,16 @@ The `COLLATE BINARY` changes no value. SQLite 3.53.1 skips an operand that holds
 subquery beside a NULL, and runs it after the right operand of an `or`, but it does not
 see one behind a COLLATE. So the checks in the call run as those of any other.
 
+A later read of a time runs no check, and past 9999 it is NULL. Where SQLite would skip the first
+read beside that NULL, `months_between`, `add_months`, a difference and `w + ts` name their operands
+in the same way, without the `COLLATE`. So the check of `add_months(ts, n)` runs in
+`months_between(add_months(ts, n), ts if any(...) else tn)`, whose other operand holds a subquery.
+Where SQLite would skip a check beside a `None`, `months_between` and `add_months` do so too, and the
+other operations have the test that [checked `Int` results](#checked-int-results) describe.
+A comparison such as `==` or `<` and `concat` keep their form, as in a single file: beside a `None`
+they leave out an operand that holds a subquery, with its checks. Where `m` is `None`,
+`(5 / n if any(...) else 1) < m` is `None`, also for an `n` of 0.
+
 SQLite tests the parts that `and` joins at the top of a `where` or an `on` in the order
 of the SQL, but each that holds a subquery of the row after all others. It copies those of a
 reader into a relation that groups its rows, returns each once or has a window, and into the
@@ -639,6 +698,10 @@ a SELECT of its own too, and does not run for a row that the part before it leav
 ```sql
 (SELECT CASE TYPEOF(`s0`.`c2` + 1) WHEN 'real' THEN ... END) COLLATE BINARY < 100
 ```
+
+Behind a `not any(...)`, or an `any(...)` read through a column, a check waits in the same way. An
+`any(...)` that is itself a part does not hold it back: SQLite can make a JOIN of it and run the
+check first. Write `(n + 1 < 100 if any(...) else False)`, or name the `any(...)` in a `let`.
 
 The other operand of a comparison or a range stays as it is, so an index still serves an
 `on` such as `r.id == t.n + 1`. SQLite computes `t.n + 1` before it looks up a row of `r`. So the
@@ -694,10 +757,8 @@ NULL in `x.u`, so a check in it does not fail for that pair alone.
 The other `or` can stand in the same `where`, in an `on`, a `having` or an `any(...)`, in a
 relation that SQLite writes into this one, or in a reader. SQLite moves a test of a reader also
 into a relation that is `distinct` or a set operation, and into one with windows where it reads
-only their partition keys. Where there is no other `or`, each part stays as it is, and indexes
-over `id` and `n` find the rows of `(id == 9 and x > c1) or (n == 5 and x > c1)`. Beside
-another `or` no index finds the rows of the `CASE`: SQLite tests it for each row that the other
-parts leave.
+only their partition keys. Beside another `or`, SQLite tests the `CASE` on each row
+that the other parts leave. The `CASE` itself cannot drive an index search.
 
 SQLite computes each branch of such an `or` by itself where indexes find the rows of all, and
 runs the right operand first where only the left one reads a relation. So a check that comes in
@@ -711,6 +772,264 @@ For `id == 9 or (n == 5 and x > c1)` the SQL is
 The whole `or` is one `CASE` where such a check is all that a branch holds and a branch before it
 reads a relation, as in `n in keep or x > c1`. So is one that reads a relation and has more than
 eight branches, where a test in the branch of the check itself does not guard it.
+Any other `or` of more than eight branches stays plain. Where indexes find the rows of all of them,
+SQLite can then run a check also for a row that an earlier branch takes, and the statement fails if
+this check does.
+
+### Indexes of an `or` over texts and times
+
+Project SQL compares `Text`, `Date`, `Timestamp` and `Instant` values by their bytes, whatever
+collation the file gives a column, and names the collation `BINARY` for that. SQLite 3.53.2 looks
+for no index in an `or` in which it sees a `COLLATE`, neither for several values of one column nor
+for each branch. SQLite 3.53.1 did. So where an `or` compares texts or times of an input, the SQL
+reads this input through a subquery. The subquery lists the columns that the SELECT reads and
+gives the collation to each one that is kept as text. The comparisons in the `or` then name none:
+
+```pietto
+query urgent:
+    from orders
+    where note == "late" or amount == 500
+    select id
+```
+
+is
+
+```sql
+SELECT `s0`.`id` AS `id` FROM (SELECT `s0`.`id`, `s0`.`amount`, `s0`.`note` COLLATE BINARY AS `note` FROM `main`.`orders` AS `s0`) AS `s0` WHERE (`s0`.`note` = 'late') OR (`s0`.`amount` = 500)
+```
+
+SQLite merges the subquery into the query and finds the rows by an index on `note` and one on
+`amount`. The rows are those of a `COLLATE BINARY` at each comparison. An input that an `==` of
+two texts or times ties to one with a subquery gets one too. Other comparisons in the SELECT name
+no collation either where each column in them comes from such a subquery, unless a part with a
+[check](#checked-int-results) stands there before a test of one column with a constant.
+`EXPLAIN QUERY PLAN` names the input by its alias as before, as in `SEARCH s0 USING INDEX`.
+
+A computed value, as `lower(note)`, has no collation of its own, so SQLite compares it by its
+bytes without a subquery. An `or` that compares only such values, as
+`lower(note) == "late" or lower(code) == "x"`, needs none, and an index on such a call serves it.
+In `lower(note) in names` the SQL names the collation after the column of `names`.
+
+The SQL has this form for an `or` that is a part of a `where`, an `on`, a `having` or the test of
+an `any(...)`, or a `Bool` output that is a whole part of the `where` or an `on` of a reader, if
+
+- one input has in each branch a test by which an index can find its rows: `==`, `<`, `<=`, `>`,
+  `>=`, a range, `in`, `is None`, `like` or `same_value` of a field, beside values that read no
+  field of the same input, or a range of a constant between two fields. With a branch that has
+  only a `!=`, a `not in`, two stored fields of one input or, beside a field in another branch, a
+  computed value, no index of a column served the `or` on SQLite 3.53.1 either;
+- no calculation with a [check](#checked-int-results) stands behind the first of these tests, as in
+  `note == "late" and amount + 1 > 2 or note == "lost"`, and none in a later branch. Its SQL is a
+  `CASE`, by which SQLite finds no rows. Name the value before the `where`: `let next = amount + 1`,
+  then `note == "late" and next > 2 or note == "lost"`;
+- a subquery can stand around the input of each text or time field that it compares;
+- it compares no `Text(n)` of a field, except behind a text field as in `note == Text(n)`, and no
+  call over a computed time that the SQL puts in [a subquery with a collation](#calendar-calls), as
+  `c1 - at` where another table computes `c1`;
+- it has at most eight branches where one holds a [check](#checked-int-results).
+
+A subquery can stand around the `from` input, the right input of a JOIN and the input of an
+`any(...)`, but not
+
+- around the right input of a LEFT JOIN, if its `on` reads a text or time of that input or the
+  SELECT has a `distinct` or a `count_distinct` of several fields;
+- around a source that an `any(...)` reads, if the `any(...)` is a part of a `where` or of the test
+  of another one, and another part of its own test is an `==` or a `same_value` of a field of the
+  source with a value of the row around it;
+- around the input of an `any(...)`, for an `or` in another one nested in it;
+- around an input with a column named `true` or `false`, which SQLite names otherwise there;
+- in a SELECT with a RIGHT, FULL or asof JOIN, or in one that SQLite writes into the right side
+  of a LEFT or FULL JOIN or into the left side of a RIGHT or FULL JOIN.
+
+In the `on` of a LEFT JOIN an `or` that only compares one text or time of the right input by `==`
+with fields of earlier inputs is written as a list, as in
+``ON `s1`.`note` COLLATE BINARY IN (`s0`.`note`, `s0`.`code`)``. So an index of several columns
+serves it beside a test of another one. It stays an `or` where one of its values comes with a
+[check](#checked-int-results) from another table, since SQLite computes all values of a list.
+
+In any other `or` of this form there the earlier input brings the collation, and the SQL writes its
+field first, as in ``ON (`s0`.`note` = `s1`.`note`) OR (`s1`.`id` = `s0`.`amount`)``. It turns
+`visits.day < orders.day` into `` `s0`.`day` > `s1`.`day` ``, and a range into two such
+comparisons. So the `or` compares each text or time of the right input there with a field of an
+earlier input, and by no list. Where it, or an `or` in parentheses in it, begins with two `==` of
+texts or times, the second has an `AND 1`, as in
+``ON (`s0`.`note` = `s1`.`note`) OR (`s0`.`code` = `s1`.`code` AND 1)``. Without it SQLite makes a
+list of an `or` of `==` over one column, and compares that by the collation of the column. Two
+columns of a view, or of a table of the project, can be one column of the file. With the `AND`
+indexes still serve each branch. A `like` compares bytes and needs no collation.
+SQLite looks up the collation that the file gives the compared column of the right
+input, so such a query fails with `no such collation sequence` where the connection lacks it. An
+outer JOIN that [counts as INNER](#sql), and whose right input has a subquery or is a relation
+with one, is written as `INNER JOIN`.
+
+A column that is kept as text loses its declared type in the subquery. So a client that converts
+values by it, as Python's `detect_types=sqlite3.PARSE_DECLTYPES` does, gets the text. An index on an
+expression over such a column, as `lower(note)`, and a partial index with a condition on it serve no
+other test of the query and no `order by`. For a test, name the value first: `let low = lower(note)`,
+then `low == "late" and (...)`. For an order, name it in a table that the query reads.
+
+Beside such an `or`, a test in an `any(...)` that reads only the row around it, as
+`orders.id == 5`, finds that row by no index. Write it beside the `any(...)`.
+
+A `limit` does not protect a row that the query drops, even with a unique order. A scan in `id`
+order can stop after the first match for `order by id limit 1`. A search by the index of each
+branch finds every match and sorts them, and a time that a later match shifts out of range fails
+the statement. Guard the shift on the row itself.
+
+Where this form passes a [limit on bytes](#compile-refusals), the SQL keeps the collation at each
+comparison, and is refused with `PIE-B1007` only where that text passes the limit too. SQLite
+chooses the plan, so no form guarantees that it uses an index. Without the statistics of `ANALYZE`
+it can prefer the indexes of an `or` to a better index or order, as 3.53.1 did.
+
+#### An `or` that still reads the whole table
+
+Any other `or` keeps `COLLATE BINARY` at its comparisons, and SQLite 3.53.2 finds no rows by it. A
+filter then reads the whole table. A JOIN or an `any(...)` reads its input again for each row,
+which on large tables can pass the deadline of `sqlite_file`. These forms used an index on SQLite
+3.53.1:
+
+| The `or` | Write |
+| --- | --- |
+| in the `on` of a LEFT JOIN, compares a text or time of the right input with a constant or a computed value | this value as a column of a table `small` in `from`: `low = lower(note)`, then `visits.note == small.low or visits.id == small.amount` |
+| in the `on` of a LEFT JOIN, compares a text or time of the right input by a list | an `==` for each value: `visits.note == orders.note or visits.note == orders.code or visits.id == orders.amount` |
+| reads a text or time of the right input of an earlier LEFT JOIN, whose `on` reads one too or which stands beside a `distinct` | a table with that LEFT JOIN, and the next JOIN over this table; for an `any(...)`, one for each branch; in a `where` that keeps no row without a match, an INNER JOIN in place of the LEFT JOIN |
+| stands in a table that a LEFT JOIN reads as its right input, by another test than `==` | for several values of one column a list, `note in ("late", "lost")`; else `select distinct` in that table, with a field that is unique there |
+| stands beside a RIGHT, FULL or asof JOIN | a table with the filter or the JOIN that holds the `or`, and the other JOIN over this table |
+| stands in an `any(...)` where one of its inputs can have no subquery | one `any(...)` for each branch: `any(v.note == orders.note for v in visits) or any(v.id == orders.amount for v in visits)` |
+| stands in an `any(...)` beside an `==` with a constant, `(v.note == orders.note or v.code == orders.code) and v.kind == "a1"`, over a table with no index on these columns | an index on them, or a table of the rows with that constant, `where kind == "a1"` with `select distinct note, code`, and the `any(...)` over this table |
+| compares `Text(n)` of a field with a constant, or a call over a computed time in a subquery of its own | a name for the value or for the test, in a `let` or in a table that the query reads: `let gap = c1 - at`, then `id == 9 and gap > hours(1) or amount == 500` |
+| compares a field with another of the same input that is one value for all rows, as `h = scalar r.c` in a table | the value itself: `day >= scalar r.c` |
+| has more than eight branches, one with a check | `amount in (100, 200, 300) and far > at`, where each branch has the same check |
+
+An `or` over fields of other types names no collation, and a [single file](#single-files) names none
+at a column. Both keep their indexes.
+
+### A constant beside a joined text or time
+
+By `visits.day == "2000-03-05"` SQLite can find the rows of each input that an `==` ties to
+`visits.day`. SQLite 3.53.2 carries the constant over only where it sees no `COLLATE` at the
+column. So in a query with a JOIN or an `any(...)`, where another test reads the column too, the
+collation stands behind the constant, but not beside
+[a call over the column](#a-constant-beside-a-call-over-its-column). An `==` with another input then
+has this column on its right:
+on the left SQLite counts the constant twice, and can take the index of the column before one that
+finds fewer rows. Where a constant fixes both columns, the one of the later input stands there, and
+in an `any(...)` the one of its own input. The constant can also be a parameter or another value that
+reads no row:
+
+```pietto
+query visited:
+    from orders
+    cross join visits
+    where visits.day == orders.day and visits.day == "2000-03-05"
+    select order_id = orders.id, visit_id = visits.id
+```
+
+is
+
+```sql
+SELECT `s0`.`id` AS `order_id`, `s1`.`id` AS `visit_id` FROM `main`.`orders` AS `s0` CROSS JOIN `main`.`visits` AS `s1` WHERE ((`s0`.`day` COLLATE BINARY = `s1`.`day`) AND ((+`s0`.`day`) COLLATE BINARY = `s1`.`day`)) AND (`s1`.`day` = '2000-03-05' COLLATE BINARY)
+```
+
+SQLite finds the rows of both tables by their indexes on `day`. This holds in a `where`, in the test
+of an `any(...)` and in the `on` of an INNER JOIN. SQLite 3.53.1 also carried over these, and 3.53.2
+does not:
+
+- a list, a range, a `like` or a `same_value`, as `visits.day in ("2000-03-05",)`;
+- a constant behind a part with a [check](#checked-int-results), or in a query in which a check
+  reads a text or a time. SQLite writes the constant into that check too, and would run it before
+  any row;
+- a constant that is the only test of its column in a table that the query reads;
+- a constant beside [a call over its column](#a-constant-beside-a-call-over-its-column);
+- a constant over a second `==`, as from `a.day` to `c.day` in
+  `b.day == a.day and b.day == c.day and a.day == "2000-03-05"`;
+- an `==` that follows from two others, also without a constant, as `a.day == c.day` from
+  `b.day == a.day and b.day == c.day`.
+
+A `cross join` keeps its order, so SQLite then reads whole each input that the constant does not
+reach, and every pair of rows where these are two. Write
+`inner join visits on visits.day == orders.day`: SQLite can start from the input that has the
+constant. In an `any(...)`, or to keep the `cross join`, test each of the tied fields with the
+constant. For three inputs that two `==` tie, write `inner join`s in the order of these, or the
+third `==`.
+
+Behind a part with a check the collation stays at the column, so SQLite cannot use the constant to
+skip the check, and runs it for each row of the first input. In
+`visits.day == orders.day and orders.amount * 7 > 5 and visits.day == "2000-03-05"` an order of
+another day whose product overflows fails the statement. On SQLite 3.53.1 an index on `orders.day`
+kept that order from the check. Guard the calculation itself, as in
+`(orders.amount * 7 > 5 if orders.day == "2000-03-05" else False)`. Where the constant stands in a
+`having`, or in a query that reads the table with the check, SQLite can still skip the check for the
+rows that the constant leaves out.
+
+### A constant beside a call over its column
+
+SQLite writes the constant of `late.note == "Late"` into the other tests that read `late.note`. It can
+then compute `lower(late.note)` before it has found a row of `late`. With an index on that call, as
+`CREATE INDEX low ON orders (LOWER(note))`, SQLite 3.40 to 3.54.1 reads the value from the index all
+the same. The value is then NULL or that of an earlier row, and the query loses rows or gives too
+many, without an error. SQLite 3.55.0 does not have this fault.
+
+The contract does not say which indexes a table has. So if a condition computes with a column, the
+collation stands at that column in each test with a constant, also for a number or a `Bool`:
+
+```pietto
+query answered:
+    from orders
+    let late = orders
+    inner join late on lower(late.note) == lower(orders.note)
+    where late.note == "Late"
+    select id = orders.id, late_id = late.id
+```
+
+is
+
+```sql
+SELECT `s0`.`id` AS `id`, `s1`.`id` AS `late_id` FROM `main`.`orders` AS `s0` INNER JOIN `main`.`orders` AS `s1` ON (LOWER(`s1`.`note`)) COLLATE BINARY = (LOWER(`s0`.`note`)) WHERE `s1`.`note` COLLATE BINARY = 'Late'
+```
+
+The `COLLATE BINARY` changes no value, and SQLite still finds the rows of `late` by an index on `note`.
+But it carries a constant beside a `COLLATE` nowhere. `amount == 5` is
+`` `s1`.`amount` COLLATE BINARY = 5 `` there. SQLite then uses no partial index for this test, as
+`CREATE INDEX fives ON orders (id) WHERE amount = 5`.
+
+That condition can be any `where`, `qualify`, `on` or `any(...)` of the statement, also in a table or
+query that it reads. These count:
+
+- a call, a calculation or a `like`, also in a field that a table computes, as `low = lower(note)`;
+- a field that the SQL converts, as an `Int` beside a `Float`, and each one in the `on` of an outer JOIN
+  with a list, where the SQL [can have a `COALESCE`](#sql);
+- a test whose result another one reads, as in `(late.amount > 2) == orders.ok`, and each field in an `or`,
+  a `not` or a range that also holds one of these or an `any(...)`;
+- each field in the tests of a SELECT with a RIGHT or FULL JOIN behind a JOIN whose `on` has an `or`, and in
+  those of its reader, where the SQL can have a [`+` before a test](#sql).
+
+A null test and an `and` with `False` can be constants too, as in `late.ok == (orders.id is None)`: SQLite
+knows the result where the column of `orders.id` is `NOT NULL`.
+
+A call over `stops.day` counts for `late.day` too, if an `==` ties the two. But SQLite computes a table
+with groups or a `limit`, and one that is [computed once](#queries-over-tables-and-queries), by itself. So
+its tests and those of its readers do not count for each other, nor does a `having` for the `where`: SQLite
+carries no constant from one to the other. The `+` that the SQL puts before a [joined date or time](#sql)
+counts for that field alone, and not for a field of such a table. Every other constant keeps its form, also
+beside a call that only a `select` has.
+
+SQLite then carries the constant to no [joined text or time](#a-constant-beside-a-joined-text-or-time)
+either. After a `cross join`, which keeps its order, it reads each row of the first input. And it can
+compute a joined table with groups, a window or a set operation, as the totals of each day, for all days in
+place of the one of the constant. Test each of the joined fields with the constant: that avoids both.
+
+SQLite then also computes the call for each row that the constant finds, where it could compute it once
+before. So it cannot start from the rows of the other input that have this value. An example is
+`inner join orders on orders.customer_id == customers.id` with
+`where customers.tier == 3 and orders.tier == customers.tier + 1`. Without the statistics of `ANALYZE`
+SQLite can take an index on `orders.tier` and pair each customer of tier 3 with each order of tier 4.
+With 20,000 rows in each table and seven tiers this took a second in place of two milliseconds. Run
+`ANALYZE`, or write the value of the call yourself, here `orders.tier == 4`.
+
+The contract does not say what a view of your database holds either. A view that computes such a
+call, or that keeps the rows with such a constant, can meet the fault in a query that reads it. Write
+it as a table or query of the project.
 
 ### Durations
 
@@ -836,7 +1155,8 @@ of fields declared without `None`. A `where note is not None` satisfies
 `check` for a `note: Text | None`, but not this rule. The value cannot be `Bytes`
 or `UUID`, nor a field of the order `Bytes`. The file reader checks the
 key before running the query. A derived table, which lists only the columns
-that the clauses around it name, ranks rows per group with `ROW_NUMBER`.
+that the clauses around it name, ranks rows per group with `ROW_NUMBER`. A column
+named `true` or `false` in any case ends in `_` there, since SQLite would name it by its place.
 `last` reverses every key direction. Only rank one contributes to
 `MAX(CASE WHEN ... THEN x END)`, so a NULL there stays NULL.
 No `where`, `group by` or other aggregate in the query
@@ -1031,7 +1351,9 @@ A check runs only where SQLite runs its operation:
   otherwise, SQLite tests those of one input in the order of the program, also [behind a
   computed time](#calendar-calls), but one with an `any(...)` after the others, except
   for the [guarded comparisons inside an `any(...)`](#calendar-calls) above. To keep a
-  later check behind that test, the SQL can give the check its own subquery. An
+  later check behind a `not any(...)`, or an `any(...)` read through a column, the SQL can
+  give the check its own subquery. Behind an `any(...)` that is itself a part it
+  [can run first](#calendar-calls). An
   `any(...)` stands before the others where a grouped query has a `having` that takes a
   relation of its own, as one over a key that `select` leaves out. So an
   index serves an
@@ -1059,7 +1381,7 @@ A check runs only where SQLite runs its operation:
   `HAVING CASE WHEN COUNT(*) THEN ... END`, which it leaves in place. The tests of
   a `having` run in their order, and one that is None ends them as a False
   does: where one behind the first holds a check, the SQL is
-  `HAVING CASE WHEN (t1) IS NOT TRUE THEN 0 ... ELSE tn END`. The `WHERE` of a
+  `HAVING CASE WHEN NOT COALESCE(t1, 0) THEN 0 ... ELSE tn END`. The `WHERE` of a
   query [over the groups](../language.md#conditions-on-groups) has the same
   form where the groups have none of its tests and something can fail. A test
   that holds a subquery, as some `Decimal` operations do, starts a second such
@@ -1130,7 +1452,10 @@ A nested operand runs its own test in the first read of the result, and the rest
 repeats it without the test. Where an operand holds both a test and an
 `any(...)` or a [read of a whole relation](#reads-of-a-whole-relation), the test
 `(l IS NULL) + (r IS NULL)` of [`Float` results](#checked-float-results) stands
-first, before an operation without a test too. A check runs only where SQLite
+first, before an operation without a test too. The test in such an operand can also
+come in with a column that another table or query computes. Then
+`(l IS NULL) + (r IS NULL)` stands first where the other operand can be `None`.
+A check runs only where SQLite
 runs its operation, by the rules there: `100 / n if n != 0 else 0` never fails, and a part of a `where` such as
 `100 / n > 5` beside `n != 0` can. A part that reads no column can fail
 before any row is read.
@@ -1193,6 +1518,11 @@ query totals:
   than the value stands as the units that compare alike: `qty < 1.5` of a
   `Decimal(6, 0)` is `qty < 2`, and `qty == 1.5` is false, and NULL where `qty`
   is NULL. Two literals compare by their own values.
+  A `Decimal("7.2199999991")` counts as a value with the places that it
+  writes. It stands as a literal does only where signed 64 bits do not hold
+  its own units. Beside a `Float` such a constant with decimal places, a
+  top-level one too, can be refused with `expression_not_admitted`: write the
+  plain number there.
   Where the units of both sides can leave 64 bits at the common places, the SQL
   tests them and fails with `decimal_overflow`.
 - `sum` adds the quotients and the remainders of the units by 10^9 apart,
@@ -1270,8 +1600,8 @@ No limit gives a wrong number. Each one fails the statement:
 - a divisor past 9,223,372,036,854,775 units, 15 digits with its decimal places.
   A field of 16 to 18 digits divides in shorter steps, up to
   922,337,203,685,477,580 units;
-- a divisor that is itself a quotient or an average from about
-  18,000,000,000,000 on;
+- a divisor from about 18,000,000,000,000 on where it or its dividend is
+  itself a quotient or an average;
 - the numerator of a `round` around a quotient with other operands, which is one
   64-bit integer. A constant quotient of many digits
   [meets this limit soon](#a-round-beside-a-constant-quotient);
@@ -1382,7 +1712,7 @@ where the table has a column so named or, in `where`, beside an output so
 named. By the owner's ruling (PL.54) this changes published
 single-file bytes and the reviewed single-file golden; a statement without a
 `Bool` literal keeps its bytes. Single-file SQL keeps B1's premises, the
-`BINARY` collation among them, and writes no `COLLATE`.
+`BINARY` collation among them, and writes no `COLLATE` at a column.
 
 A relation refused before with the reason `... no having yet`,
 `... no aggregate count_distinct yet` or `... no aggregate avg yet` now
@@ -1424,7 +1754,7 @@ values. Everything else keeps the rules of
 
 | Member | SQLite value |
 | --- | --- |
-| `target` | `{"family": "sqlite", "release": "3.53.1"}`. The family must equal `--dialect`, or the command fails with `emission_contract_schema`; another release is BLOCKED with `PIE-B1003` `target_release_mismatch`. The release names the reviewed library; it is not the qualified build, which its source id and compile options identify with it (D78.03), and a contract cannot name a build. |
+| `target` | `{"family": "sqlite", "release": "3.53.2"}`. The family must equal `--dialect`, or the command fails with `emission_contract_schema`. Another release is BLOCKED with `PIE-B1003` `target_release_mismatch`. The contract names a release. Execution also checks the source ID and compile options (D78.03). |
 | `sources[].relation` | *Derived:* `{"namespace": "main", "name": NAME}`, where `NAME` is the `sqlite.table` string. Another namespace, or a name that holds a dot or NUL or starts with `sqlite_` in any ASCII case, is BLOCKED with `PIE-B1001` `source_identifier_unrepresentable` (SQLite reserves `sqlite_` names, so no user table has one); a name other than the connector's string with `PIE-B1001` `contract_relation_mismatch`. |
 | `sources[].scan` | *Derived:* `"relation_rows"`, as on PostgreSQL and MySQL. Another value fails with `emission_contract_schema` at `sources/N/scan`. |
 | `sources[].fields[].column` | The column of the table that the source field reads. A `column` equal to an earlier one of the same source fails with `emission_contract_schema`, as on DuckDB. SQLite matches names without ASCII case, so a `column` equal to an earlier one only under ASCII case folding (`A` to `Z` against `a` to `z`; other letters stay distinct, as in SQLite), or one that holds NUL, is BLOCKED with `PIE-B1001` `column_identifier_unrepresentable`. Every shape field is described once, in shape order, as on the other targets (`contract_fields_mismatch`). |
@@ -1523,7 +1853,7 @@ declaration: SQLite matches every identifier, quoted or not, without ASCII
 case and no setting changes that, and the SQL (see [SQL](#sql)) reads no
 session mode or time zone, and SQLite has no row security.
 
-The SQLite limits are Pietto's, inside the measured build's compile options.
+Pietto sets limits within those of the required SQLite build.
 `sql_bytes` 8 MiB, `artifact_bytes` 16 MiB and `nodes` 32,768 are as on the
 other targets. `columns` is 2,000 and `parameters` 32,766 (*derived*), the
 build's `MAX_COLUMN` and `MAX_VARIABLE_NUMBER`. The columns of a derived table
@@ -1566,8 +1896,10 @@ verifier, and consumes `ProjectSQLPlan`).
 
 - One `SELECT` statement with no subquery other than those of `any(...)` and
   of the reads of a whole relation, the SELECTs without a table of a
-  [`Decimal` computation](#decimal-quotients-and-averages) and of a
-  [calendar call over a computed value](#calendar-calls), and the derived
+  [`Decimal` computation](#decimal-quotients-and-averages), of a
+  [calendar call over a computed value](#calendar-calls) and of a
+  [check or a value that waits for another part](#calendar-calls), the SELECT around an
+  [input that an `or` compares](#indexes-of-an-or-over-texts-and-times), and the derived
   SELECTs below, and no second statement, its
   clauses in the order `SELECT` (optionally `SELECT DISTINCT`), `FROM`, `WHERE`, `GROUP BY`, `HAVING`,
   `ORDER BY`, `LIMIT`, on one line, separated by single spaces, with no final
@@ -1593,7 +1925,12 @@ verifier, and consumes `ProjectSQLPlan`).
   [set operation](#set-operations), whose operands `s1`, `s2`, ... stand in it. Each JOIN, in
   input order but for [one case](#order-in-a-relation), adds `` <kind> JOIN `main`.`<table>` AS `sN` ``, or the same
   with a relation or a `(VALUES ...)`, with N counting the inputs from 0 so
-  each input of a self-join has its own alias.
+  each input of a self-join has its own alias. A table whose texts or times an
+  [`or` compares](#indexes-of-an-or-over-texts-and-times) is
+  `` (SELECT `sN`.`<column>`, `sN`.`<column>` COLLATE BINARY AS `<column>`, ... FROM `main`.`<table>` AS `sN`) AS `sN` ``
+  with the columns that the SELECT reads, and a relation the same over `` `qN` ``.
+  A relation that joins [one row more](#queries-over-tables-and-queries) has
+  `` INNER JOIN (SELECT 1) `` behind its one input.
   For INNER, LEFT, RIGHT and FULL, `ON` introduces the test, written as in
   `WHERE`. `cross join` has no
   predicate. Every column is written `` `sN`.`<column>` `` with its input's
@@ -1705,7 +2042,10 @@ verifier, and consumes `ProjectSQLPlan`).
   agreement without any key, and both columns stay in the SQL. The plan
   retains all the authored keys in both cases. When the groups can drive
   a lookup of a few matching rows, the first column keeps its `+` even
-  when it is the only column left in the order.
+  when it is the only column left in the order. If you run the SQL yourself,
+  first count the rows that break these keys with
+  [`--kind check --name`](../language.md#the-rules-that-a-query-relies-on). Over a
+  table that holds such a key twice, the page can show other rows.
 - SQLite sorts the rows of each operand of a [set operation](#set-operations) that compares
   them, so there every column of an operand whose relation has such JOINs counts as a key.
   It writes a reader without groups and `distinct` into each operand of a `union all`, so
@@ -1748,17 +2088,35 @@ verifier, and consumes `ProjectSQLPlan`).
   the input or of arithmetic over it, such a value `in` a list, and a `Bool`
   field, each also under `not`, and `is not None`. In an `or`, and in an `and`
   under `not`, both sides must be such tests of the input.
-- SQLite 3.53.1 can match `None` with `None` in a `left join` or `full join` whose rows an
-  index gives by an `==` and then by a list, as for
-  `stock.item == orders.item and stock.shop in (1, 2)`. An `or` of two values is such a
-  list, and so is one in the `where` of a relation that SQLite writes into the JOIN. A value
+- SQLite 3.53.1 and 3.53.2 can match `None` with `None` in a `left join` or `full join` whose rows
+  an index gives by an `==` and then by a list, as for
+  `stock.item == orders.item and stock.shop in (1, 2)`. A list in the `where` of a relation that
+  SQLite writes into the JOIN counts too, and so does an `or` of `==` over one column, but not one
+  with an [`AND 1`](#indexes-of-an-or-over-texts-and-times). A value
   that can be `None` stands there as ``COALESCE(`s0`.`item`, '')``, for an empty text equals
   no number, `UUID` or `Bytes`, and that of a `Text`, a `Date` or a time with the empty blob
   `x''`, which equals no text. With two lists a `None` in one is written so too. Such a
   `left join` that counts as INNER is written as `INNER JOIN`.
+- In a SELECT with a `right join` or `full join` behind a JOIN whose `on` has an `or`, SQLite 3.39
+  to 3.53.4 copies tests of the `where` into each side of that `or` where indexes serve both. The
+  rows that a copy leaves out there never reach the later JOIN, which then gives their partners as
+  rows without one. So the SQL writes a `+` before each test that can hold for `None` and that
+  SQLite can run with the inputs before the last such JOIN alone, as in
+  ``+(`s0`.`shop` IS NULL)``. Such a test is an `is None`, a `same_value(...)`, an `or`, or one over
+  a call or a conditional, as `coalesce(x, 7) == 7`. It stands in the `where`, in the `having`, in
+  the `qualify` or in an `any(...)`, of which SQLite makes a JOIN. An `or` has the `+` if one of its sides reads no
+  other input, as in `orders.shop is None or late.shop == 2`, since SQLite can leave out the other
+  side: it knows that `late.id is None` is false where the file declares `id` as `NOT NULL`. SQLite
+  also writes a constant for a field that another test equates with one, as `late.shop == 1` does,
+  and for one that a table computes from constants alone. Such a field does not count as one of
+  another input. The same holds for a relation with such a SELECT and the tests of its reader, also
+  those in an `on`. A relation that SQLite writes into such a SELECT counts as part of it, also with
+  an `or` in its own `where`. Pietto does not see the `or` of a view of the file. Beside such a view
+  write the test as `not (x is not None)`.
 - Each `any(...)` reads its input in
   `` EXISTS (SELECT 1 FROM `main`.`<table>` AS `sN` WHERE <predicate>) ``,
-  or the same with a relation or a `(VALUES ...)`, numbered after the FROM and JOIN inputs in the plan's order of these
+  or the same with a relation, a `(VALUES ...)` or the SELECT around an input as above,
+  numbered after the FROM and JOIN inputs in the plan's order of these
   reads, also when it reads the statement's own table; only its predicate,
   and a subquery nested in it, reads `sN`. `not any(...)` writes
   `NOT EXISTS (...)`.
@@ -1787,7 +2145,8 @@ verifier, and consumes `ProjectSQLPlan`).
   The `on` of a `LEFT`, `RIGHT` or `FULL JOIN` has the test with the `+` alone. Everywhere
   else the test stands there twice, without the `+` and with it, as in
   `` WHERE (`s1`.`day` COLLATE BINARY = `s0`.`day`) AND (`s1`.`day` COLLATE BINARY = (+`s0`.`day`)) ``:
-  where another test compares `s1` with a constant, SQLite finds the rows of `s0` by the index of
+  where a [constant](#a-constant-beside-a-joined-text-or-time) reaches `s0` from an `==` of `s1`,
+  SQLite finds the rows of `s0` by the index of
   its own column, which it does not use behind a `+`. SQLite can begin an `INNER JOIN` with
   either input, so its `on` has both tests beside a field with that CAST.
   An `INNER JOIN` of two columns of tables has one test. If one of them is a `DATE` and the
@@ -1800,14 +2159,16 @@ verifier, and consumes `ProjectSQLPlan`).
   keep their order and the same rule applies to times stored as text.
 - `exists r` writes the same without a `WHERE`. `value in r` writes
   `` <value> [NOT ]IN (SELECT `sN`.`<column>` FROM `main`.`<table>` AS `sN`) ``,
-  with `COLLATE BINARY` after a `Text` value and `+` before a `Float` column,
-  and `scalar r.c` the SELECT in parentheses alone. They take their numbers in
+  with the `COLLATE BINARY` of a comparison after a text or a time and `+` before a `Float` column,
+  and `scalar r.c` the SELECT in parentheses alone, but for
+  [one alone in a list](#reads-of-a-whole-relation). They take their numbers in
   the same order. Without the `+`, SQLite 3.46.1 and 3.53.1 give a whole
   `avg` or `min` that they tested so back as an INTEGER.
 - An `or` in a `where` or an `on` over more than one input has further tests beside it,
   which it implies: each test of two inputs that all of its branches hold word for word,
-  and for each input that every branch tests alone the `or` of these tests. SQLite finds
-  no row by a test inside such an `or`: of 1,200,000 order lines beside 40,000 parts, the
+  and for each input that every branch tests alone the `or` of these tests. SQLite builds no
+  index for a test inside such an `or`, and uses those of the tables only where each branch has
+  one: of 1,200,000 order lines beside 40,000 parts, the
   few that one of three groups of tests keeps took 2.2 seconds without these and take
   13 ms with them. The `or` stays as it is in a statement that holds
   [a test that can fail](../language.md#a-test-that-can-fail), which here is one with a
@@ -1818,7 +2179,8 @@ verifier, and consumes `ProjectSQLPlan`).
   fields that the statement reads and with the keys `k0`, `k1`, ... and the time
   `t` of that earlier row, and `ON` compares the earlier row with these by `IS`.
   Where the joined source has a field named like one of them, all of them end in
-  as many `_` as make them differ.
+  as many `_` as make them differ. A column named `true` or `false` in any case ends
+  in `_` too, since SQLite would name it by its place in a derived table.
   - `` `w` `` gives each earlier key and time the latest joined time `best` at or
     before it:
     `` MAX(`u`.`rt`) OVER (PARTITION BY <keys> ORDER BY `u`.`t`, `u`.`side` ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) ``
@@ -1887,7 +2249,7 @@ verifier, and consumes `ProjectSQLPlan`).
   larger test, and whose `hi` holds a `Float` operation, uses the `CASE` of
   [checked `Float` results](#checked-float-results). Membership uses `x IN (...)` or
   `x NOT IN (...)`, preserving the order and repetitions of the options.
-  For a `Text` test, `COLLATE BINARY` follows `x`. A missing bound or option
+  The `COLLATE BINARY` of a comparison follows a text or a time `x`. A missing bound or option
   is `NULL`. Parameters are numbered by their first SQL use, including when
   the middle operand of a chain is a parameter.
 - A conditional writes `CASE WHEN condition THEN x ELSE y END`, with
@@ -1896,7 +2258,7 @@ verifier, and consumes `ProjectSQLPlan`).
   `NULLIF` returns NULL for equal operands. `same_value` writes
   `IS NOT DISTINCT FROM`, which also matches two NULLs and yields a
   non-null Bool. When its operands are text, the first argument of
-  `NULLIF` or `same_value` carries `COLLATE BINARY`.
+  `NULLIF` or `same_value` carries the `COLLATE BINARY` of a comparison.
 - `concat` writes the operands in order joined by `||`. A single NULL
   makes the result NULL. Above four operands, each half is parenthesized
   recursively to limit SQL expression depth. A call accepts up to 500 operands,
@@ -1911,9 +2273,16 @@ verifier, and consumes `ProjectSQLPlan`).
   takes percent signs and underscores literally. The SQLite route
   checks for NUL before these functions read any source values.
 - Each `Text`, `Date`, `Timestamp` and `Instant` comparison writes `COLLATE BINARY`
-  after its left operand, and each such `GROUP BY` key, `ORDER BY` key,
+  after its left operand, or [behind a constant](#a-constant-beside-a-joined-text-or-time) on
+  the right of an `==`. It writes none in an
+  [`or` that keeps its indexes](#indexes-of-an-or-over-texts-and-times), nor elsewhere in that SELECT
+  where a column with the collation from the SELECT around its input stands on the left or beside a
+  constant. But where a part with a [check](#checked-int-results) stands before an `==` with a
+  constant, only the `or` has none. An `Int`, `Float`, `Bool` or `Decimal` field has it only beside
+  [some constants](#a-constant-beside-a-call-over-its-column).
+  Each such `GROUP BY` key, `ORDER BY` key,
   window partition or order key, `count_distinct` argument and `min` or
-  `max` argument, also of a window, after itself, as in
+  `max` argument, also of a window, has it after itself, as in
   `` COUNT(DISTINCT `s0`.`name` COLLATE BINARY) ``, so a `COLLATE NOCASE`
   column still compares by its bytes (PL.47). `min` and
   `max` of a `Text`, which `check` refuses on every target, never reach the
@@ -1963,7 +2332,7 @@ verifier, and consumes `ProjectSQLPlan`).
   or `avg` of a `Float` is `SUM(x)` or `AVG(x)` in its
   [check](#checked-float-results), with `COUNT(x)`. The argument
   of `count`, `min`, `max`, `avg` or `sum` may be arithmetic, as in `` SUM(`s0`.`a` * `s0`.`b`) ``.
-- `sign(n)` uses the qualified build's `SIGN(n)`. Explicit `Int` conversions
+- `sign(n)` uses the required build's `SIGN(n)`. Explicit `Int` conversions
   use `CAST(n AS REAL)` or `CAST(n AS TEXT)`. Unary `+` retains the operand,
   including a negative zero. On `Float`, negation uses `-1.0 * x` and
   `abs(x)` uses `ABS(x) + 0.0` so that `-(0.0)` is negative zero and
@@ -2054,7 +2423,7 @@ column names its select `expression`.
 
 ## Differences from PostgreSQL and MySQL
 
-The facts are observations of S05, at Gate 0 on the measured build under
+The facts are observations of S05, at Gate 0 on SQLite 3.53.1 under
 CPython 3.13.13 and 3.12.13 with identical results, unless a row says
 *inferred* or names another source. Each row states what this tier does
 about it.
@@ -2123,27 +2492,27 @@ table in it.
 | # | Code | Detail | Fails when | Site | Suggestion |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | `PIE-B1005` | `declared_scope_conflict` | Two declarations of one premise key in one scope have different values | The later declaration | Existing |
-| 2 | `PIE-B1003` | `target_release_mismatch` | `target.release` is not `"3.53.1"` | None, as today | `the reviewed sqlite release is "3.53.1"` |
+| 2 | `PIE-B1003` | `target_release_mismatch` | `target.release` is not `"3.53.2"` | None, as today | `the reviewed sqlite release is "3.53.2"` |
 | 3 | `PIE-B1003` | `literal_policy_not_admitted` | The literal policy is not `preserve` | The statement | `SQLite emission takes --literal-policy preserve only` |
 | 3a | `PIE-B1003` | `rewrite_rules_not_admitted` | `--rewrite-rules` ([rewrite rules](../language.md#rewrite-rules)) is `v1` | The statement | `SQLite emission does not take --rewrite-rules v1; leave the option out, as its rules are reviewed for PostgreSQL 18.7` |
 | 4 | `PIE-B1003` | `premise_not_admitted` | An `identifier_case`, `row_security`, `session_sql_mode` or `session_time_zone` premise is declared | The declaration | `remove this premise; SQLite project SQL does not use it` |
 | 5 | `PIE-B1003` | `query_shape_not_admitted` | The plan is unavailable at another clause or uses a relation shape outside [admission](#admission) | The first such stage other than a JOIN of source reads | `read or join sqlite.table sources, VALUES relations, tables and queries. Test the rows of a let with capture lines with any(...) instead, such as any(i.k == a.k and i.n > 1 for i in items). For a collected list join the rows and read them flat. Under distinct, select Int, Decimal, Text, Bool, Float, Date, Timestamp, Instant, Duration or UUID values` |
 | 5 | `PIE-B1003` | `order_by_evidence_missing` | The plan is unavailable, and its first blocker is an `order by` key without a known type, such as `None is None` | The key, or the `order by` | `without GROUP BY, a key must be an input field, an expression, a let name or a SELECT output, with every part of a known type that orders` |
-| 5a | `PIE-B1003` | `join_condition_not_admitted` | A JOIN is outside the source and match forms of [admission](#admission); an `on` that calls a relationship is checked as the body the plan expands | The JOIN clause | `use cross join without on, or test the inputs that are joined so far in on. An asof join compares fields of one type (Int, Text, Bool, Float, Date, Timestamp or Instant)` |
+| 5a | `PIE-B1003` | `join_condition_not_admitted` | A JOIN is outside the source and match forms of [admission](#admission); an `on` that calls a relationship is checked as the body the plan expands | The JOIN clause | `use cross join without on, or test the inputs that are joined so far in on. An asof join compares fields of one type (Int, Text, Bool, Date, Timestamp or Instant)` |
 | 5b | `PIE-B1003` | `window_not_admitted` | A window or one of its arguments, keys or modifiers is outside [admission](#admission), apart from the frame check of rule 5c | The window | `use a window without RANGE offsets or exclusions, with sum of an Int, Decimal, Float or Duration field, min and max of an Int, Decimal, Float, Date, Timestamp, Instant or Duration field, avg of a Decimal or Duration field, avg of an Int or Float field without a frame or over the frame from unbounded preceding to current row or unbounded following, and other value functions of an Int, Decimal, Text, Bool, Float, Date, Timestamp, Instant or Duration field. Use literals for offsets, positions, bucket counts and defaults, and a default of lag or lead with no more decimal places than the argument` |
 | 5c | `PIE-B1003` | `window_sum_frame_not_admitted` | A window sum of a `Float` has neither a cumulative nor a whole-partition frame | The window | `write a window sum of a Float over the frame from unbounded preceding to current row or unbounded following, or omit the frame: SQLite keeps the rounding of the rows that leave a sliding frame` |
 | 6 | `PIE-B1003` | `source_count_not_admitted` | The statement reads no physical or literal input, or an `any(...)` or another [read of a whole relation](#reads-of-a-whole-relation) stands where it is not admitted | The first such read in the text, or the statement | `read a sqlite.table source or a VALUES relation, directly or through other queries` |
 | 7 | `PIE-B1003` | `field_type_not_admitted` | A source field that the statement reads has no logical type in the representation table, or is a `Decimal` of more than 18 digits or without digits | The source field | `read only Int, Decimal(p, s) with p at most 18, Text, Bool, Float, Bytes, Date, Timestamp, Instant or UUID fields. A source may declare a field of another type that nothing reads` |
 | 7 | `PIE-B1003` | `enum_storage_not_admitted` | A source field that the statement reads is an `enum` | The source field | `A SQLite project has no storage for an enum: declare the field as Text and test its labels with a check.` |
 | 8 | `PIE-B1003` | `parameter_not_admitted` | A header parameter's type falls outside the parameters of [admission](#admission) | The parameter declaration | `declare Int, Text, Bool, Float, Date, Timestamp or UUID parameters, with or without None` |
-| 9 | `PIE-B1003` | `expression_not_admitted` | An expression in `select`, `where` or `having`, or arithmetic in an aggregate's argument, is outside the expressions of [admission](#admission), or is a `Text` literal that holds NUL, or an `Int` literal of 9223372036854775808 anywhere but right after a unary `-`, or a number literal in arithmetic whose digits, with the decimal places of the value beside it, do not fit signed 64 bits | The expression | `use comparisons of two values of one type or of two numbers, two of them for an Int or a Decimal between one and a Float, logical and NULL tests, supported scalar calls, +, -, *, / and % of two Int values or of a Decimal and a Decimal or Int value, or +, -, * and / of a Float with a Float or an Int. Add and subtract times and Durations, and multiply or divide a Duration by an Int, without a literal None. Float(x) converts a Decimal. In an aggregate argument use +, - and * of fields and number literals. Compare a Date or Timestamp with the other of the two or with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), a UUID with one that spells it, and Bytes fields with == or !=. Instead of matches(...) or a like with another pattern use like with a literal pattern, contains, starts_with or ends_with. For round(x) of a Float test the bounds of x. A query that in reads has one column. One that scalar reads has at most one row: aggregate it without group by or give it an order by a unique key and limit 1. Write a number literal in arithmetic with at most 18 digits, the decimal places of the value beside it included` |
-| 9a | `PIE-B1002` | `decimal_scale_limit_exceeded` | A [computed `Decimal`](#decimal-values), or a literal or a constant that no comparison reads or that is the middle of a chain such as `lo <= 0.5 <= hi`, has more than 18 decimal places, or `Decimal(x, p, s)` has fewer places than `x`, where `check`, which gives that PIE-S2104, does not know the digits of `x` | The expression | `declare the fields or write the numbers with fewer decimal places: SQLite project SQL computes with at most 18 in a Decimal, and a quotient or an average without round has 12 or more. Round one before it is multiplied by another, as in round(a / b, 4) * c. Decimal(x, p, s) drops no decimal place of x, so give it an s that keeps them all` |
+| 9 | `PIE-B1003` | `expression_not_admitted` | An expression in `select`, `where` or `having`, or arithmetic in an aggregate's argument, is outside the expressions of [admission](#admission), or is a `Text` literal that holds NUL, or an `Int` literal of 9223372036854775808 anywhere but right after a unary `-`, or a number literal in arithmetic whose digits, with the decimal places of the value beside it, do not fit signed 64 bits, or a `Decimal` constant with decimal places [beside a `Float`](#decimal-values) whose digits do not | The expression | `use comparisons of two values of one type or of two numbers, two of them for an Int or a Decimal between one and a Float, logical and NULL tests, supported scalar calls, +, -, *, / and % of two Int values or of a Decimal and a Decimal or Int value, or +, -, * and / of a Float with a Float or an Int. Add and subtract times and Durations, and multiply or divide a Duration by an Int, without a literal None. Float(x) converts a Decimal. In an aggregate argument use +, - and * of fields and number literals. Compare a Date or Timestamp with the other of the two or with a Text literal that spells one value (YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.ffffff]), a UUID with one that spells it, and Bytes fields with == or !=. Instead of matches(...) or a like with another pattern use like with a literal pattern, contains, starts_with or ends_with. For round(x) of a Float test the bounds of x. A query that in reads has one column. One that scalar reads has at most one row: aggregate it without group by or give it an order by a unique key and limit 1. Write a number literal in arithmetic with at most 18 digits, the decimal places of the value beside it included` |
+| 9a | `PIE-B1002` | `decimal_scale_limit_exceeded` | A [computed `Decimal`](#decimal-values), or a literal or a constant that no comparison reads or that is the middle of a chain such as `lo <= 0.5 <= hi`, or a `Decimal` constant beside a `Float`, has more than 18 decimal places, or `Decimal(x, p, s)` has fewer places than `x`, where `check`, which gives that PIE-S2104, does not know the digits of `x` | The expression | `declare the fields or write the numbers with fewer decimal places: SQLite project SQL computes with at most 18 in a Decimal, and a quotient or an average without round has 12 or more. Round one before it is multiplied by another, as in round(a / b, 4) * c. Decimal(x, p, s) drops no decimal place of x, so give it an s that keeps them all` |
 | 9b | `PIE-B1003` | `time_zone_not_admitted` | `local` or `instant` names another time zone than `"UTC"` | The call | `convert with "UTC", or emit for another target: SQLite has no time zones` |
 | 10 | `PIE-B1003` | `aggregate_not_admitted` | An aggregate is outside the aggregates of [admission](#admission), or is a `count_distinct` of several fields inside an expression | The aggregate | `use count or count_distinct of a value that is not Bytes, min or max of a number, Date, Timestamp, Instant or Duration, avg or sum of an Int, Decimal, Float or Duration, median or quantile of an Int field, a Decimal or a Float, or a group test, filtered count or filtered Int sum. Select first and last of one sqlite.table source in a query where no where, group by or other aggregate reads a computed let. Their value has a type other than Bytes or UUID, and their order and the group by keys cover a unique key of fields declared without None. Select count_distinct of several fields as the only output of a query without group by` |
 | 11 | `PIE-B1003` | `select_expression_not_admitted` | In an aggregated relation, a result field reads something other than `group by` keys, aggregates and literals | The result field | `in a relation with group by or an aggregate, select group by keys, aggregates, literals and expressions over them` |
 | 12 | `PIE-B1003` | `group_key_not_admitted` | A `group by` key falls outside [admission](#admission) | The key | `group by direct Int, Decimal, Text, Bool, Float, Date, Timestamp, Instant, Duration or UUID fields of the relations that this one reads, or by a let that computes a value of such a type` |
 | 13 | `PIE-B1003` | `order_key_not_admitted` | An ordering key is outside the grouping and order row of [admission](#admission) | The key | `order by a field, a SELECT output or a calculation of a type other than Bytes. After grouping, use selected outputs` |
-| 14 | `PIE-B1003` | `limit_not_admitted` | The `limit` is not an `Int` literal from 0 to 9223372036854775807 | The `limit` | `write limit as an Int literal` |
+| 14 | `PIE-B1003` | `limit_not_admitted` | The `limit` is neither an `Int` parameter nor an `Int` literal from 0 to 9223372036854775807 | The `limit` | `write limit as an Int literal` |
 | 15 | `PIE-B1005` | `target_profile_conflict` | As on the other targets | As today | Existing |
 | 16 | `PIE-B1006` | `requirement_profile_conflict` | As on the other targets | As today | Existing |
 | 17 | `PIE-B1004`; `PIE-B1005` | `operator_environment_premise_missing`; `operator_environment_premise_mismatch` | The statement-scope premise is needed and missing; it has another value than `"builtin_only"` | The statement | By the premise rule |
@@ -2154,7 +2523,7 @@ table in it.
 | 22 | `PIE-B1006` | `requirement_enforcement_missing` | As on the other targets | As today | Existing |
 | 23 | `PIE-B1001` | `source_family_mismatch` | A read source is not a `sqlite.table` source | The source | Existing |
 | 24 | `PIE-B1001` | `source_mapping_missing` | A read source has no contract entry | The source | Existing |
-| 25 | `PIE-B1001` | `contract_fields_mismatch` | The entry does not describe every shape field once, in shape order; `related` lists the fields left out or out of order, as today | The source | Existing |
+| 25 | `PIE-B1001` | `contract_fields_mismatch` | The entry does not describe every shape field once, in shape order; `related` lists each field that is not at its place there, beginning with the first one left out or out of order | The source | Existing |
 | 26 | `PIE-B1001` | `source_identifier_unrepresentable` | `relation.namespace` is not `"main"`, or `relation.name` holds a dot or NUL or starts with `sqlite_` in any ASCII case | The source | `use the relation namespace "main" and a bare table name with no dot or NUL that does not start with sqlite_` |
 | 27 | `PIE-B1001` | `contract_relation_mismatch` | `relation.name` is not the connector's string | The source | `make the contract relation name equal the sqlite.table name` |
 | 28 | `PIE-B1001` | `row_domain_premise_missing` | The premise is missing or not `true` | The source | Existing |
@@ -2168,7 +2537,7 @@ table in it.
 | 37 | `PIE-B1007` | `sql_byte_limit_exceeded` | The rendered SQL exceeds `sql_bytes` | None | Existing |
 | 38 | `PIE-B1008` | `internal_artifact_correspondence` | The artifact verifier refuses the document | None | Existing |
 | 39 | `PIE-B1007` | `artifact_byte_limit_exceeded` | The public document exceeds `artifact_bytes`. A statement whose `ranges` would pass it at 200 bytes a record is refused before the document is built | None | Existing |
-| 40 | `PIE-B1008` | `internal_lineage_mismatch` | The plan and the statement's [column lineage](lineage-v1.md#check-in-project-emission) name different source fields for one output | The statement | `The column lineage and the plan of this statement name different source fields for one output, a defect in Pietto. Please report this code and detail with the statement; no edit of the contract or of the generated SQL repairs it.` |
+| 40 | `PIE-B1008` | `internal_lineage_mismatch` | The plan and the statement's [column lineage](lineage-v1.md#check-in-project-emission) name different source fields for one output | The statement | Existing |
 
 PostgreSQL and MySQL emission of a `sqlite.table` source is BLOCKED with
 `PIE-B1001` `source_family_mismatch` where those emitters place that detail
@@ -2194,7 +2563,7 @@ the command prints. A verified document's bytes come only from the adapter.
 ## Execution
 
 Use the [calendar project](../../examples/projects/sqlite/main.pietto)
-from the repository root with an existing database matching
+from the [repository root](../../examples/README.md#get-the-files) with an existing database matching
 [its contract](../../examples/projects/sqlite/contract.json). The example
 expects an `events` table with a non-null INTEGER `id` and a non-null
 TEXT `occurred_at` in the [canonical timestamp format](#civil-dates-and-timestamps).
@@ -2278,12 +2647,13 @@ Entering the handle, or the first `next()`, runs these steps within
    and `0.2.10`, and `pyarrow==26.0.1` in `0.2.8` (`PIE-R2001`
    `dependency_missing`, `PIE-R2002` `pyarrow_version_mismatch`).
 2. Defences 1 and 6 and the file limit: the path, as the operating system
-   reads it, is an existing regular file that is not empty and the same file
+   reads it, is an existing regular file of more than one byte and the same file
    that it resolves to through symbolic links, and each of the
    `-wal`, `-journal` and `-shm` files beside it that exists is a regular
    file too, the `-shm` file with no other link (`PIE-R2004`
    `file_type_mismatch`; `/dev/null` would open as an empty database, SQLite
-   deletes the `-wal` file beside a 0-byte one, it opens each of the three
+   deletes the `-wal` file beside one of no byte or of one byte, which it takes
+   for empty too, it opens each of the three
    files itself, where a FIFO would block it beyond the deadline, and it
    truncates an `-shm` file in place); the file and its `-wal` file hold at
    most 128 MiB together (`PIE-R3004` `file_size_limit_exceeded`, whose text
@@ -2302,8 +2672,9 @@ Entering the handle, or the first `next()`, runs these steps within
    creates no missing file. Defensive mode is on, trusted schema off,
    extension loading off, `cell_size_check` on, `mmap_size` 0 and
    `query_only` on, each read back (`PIE-R2006` `session_setting_mismatch`).
-   The progress handler is installed, then the busy timeout is set to the
-   time left (Python's default would wait 5 s), then the authorizer; `BEGIN`
+   The progress handler is installed, then the busy timeout is set to 0.1 s,
+   so that the attempt can look at the deadline and at `cancel()` while it waits
+   for a lock, then the authorizer; `BEGIN`
    and `PRAGMA schema_version`, the first read, open the read transaction
    that every later step shares, so the checks and the statement see one
    snapshot of schema and data.
@@ -2335,8 +2706,10 @@ Entering the handle, or the first `next()`, runs these steps within
    its rows is read (`PIE-R2007` `source_integrity_failed`; it finds an
    index that disagrees with its table, which `quick_check` misses and
    which makes a query return wrong rows, and a `STRICT` type or `NOT NULL`
-   violation that a tampered file holds; on this read-only connection it
-   checks no `CHECK` constraint, which the route never relies on); the
+   violation that a tampered file holds; it runs no `CHECK` constraint,
+   an expression of the file on which the route never relies: SQLite leaves
+   them out on this read-only connection, and `ignore_check_constraints`
+   on a [copy in memory](#views)); the
    table holds at most 1,048,576
    rows (`PIE-R3004` `source_row_limit_exceeded`); and every row holds the
    domain of each of these columns (`PIE-R2007` `source_null_found` for a NULL
@@ -2348,8 +2721,12 @@ Entering the handle, or the first `next()`, runs these steps within
    `failure.found_type` is that type as SQLite's `typeof` names it, the first by
    name where there are several, and `failure.expected_type` the field's. A
    `PRIMARY KEY` other than `INTEGER PRIMARY KEY` can hold NULL in a table that is
-   neither `STRICT` nor `WITHOUT ROWID`; the count includes those rows. No other column is looked
-   up, checked or read, and the authorizer refuses one. One scan
+   neither `STRICT` nor `WITHOUT ROWID`; the count includes those rows. The values of no other
+   column are checked or read, and the authorizer refuses a read of one. The PRAGMA statements
+   above name the other columns and the indexes of the table too, with each type and default
+   value: where one of these texts is no UTF-8, the attempt ends with `PIE-R3003` without a
+   detail. The same holds for a literal or a comment in the definition of a [view](#views) that
+   it reads, while the name of a table or a column there gives `engine_call_failed:23`. One scan
    checks the storage class by `typeof`, NULL only in a nullable field, an
    `Int` within its `int_range`, a `Bool` of 0 or 1, a finite `Float`
    and exactly 16 bytes for every non-NULL `UUID`,
@@ -2407,20 +2784,22 @@ those of the whole statement, with the queries that it reads: `scalar g.s` over
 `s = sum(amount)` relies on the key that bounds that sum. The check includes
 rows that a later `where` would discard.
 
-A statement that joins sources reads its result in batches as delivery cuts and measures
+A statement that joins sources, has a [set operation](#set-operations), gives
+[subtotals](#subtotals) or [walks a table](../language.md#vertices-from-tables) can return more
+rows than its sources hold. It reads its result in batches as delivery cuts and measures
 them, `batch_rows` rows at a time with the bytes that delivery counts, and
 stops after the first batch that crosses `max_rows`, `max_bytes` or
 `batch_bytes`; each row read passes the result check of step 6 as it is
 read, inside the read transaction, so a value that fails it is `PIE-R3005`
-in the phase `query`, where a statement over one source reports it in the
+in the phase `query`, where any other statement reports it in the
 phase `result`. Delivery then runs to the limit and the crossing batch
 fails with `PIE-R3004`. An error that only a row past the stop would raise
 (`PIE-R3003`, `PIE-R3005`) may not be seen, depending on how much SQLite
 computes before it returns a row: Python's driver steps one row past the
 last it returns, so a `GROUP BY` read row by row computes one more group,
 and a statement ordered by an aggregate computes every group before its
-first row (the native cells). A statement over one source reads and checks
-its whole result when the attempt opens, as before.
+first row (the native cells). Any other statement reads and checks
+its whole result when the attempt opens.
 
 #### Views
 
@@ -2455,8 +2834,12 @@ The user's page on views is [SQLite views](../execution.md#sqlite-views). A sour
    [limits each value](../execution.md#sqlite-views) during the read, with
    `PIE-R3004` `view_resource_limit_exceeded` for either bound.
 7. Each previous connection closes as the next one takes over. The final copy gets the settings of step 3 of the attempt but
-   `mmap_size`, which memory does not have, the same limits and the authorizer of any other statement,
-   under which the view is a table. Steps 4 to 6 of the attempt run there.
+   `mmap_size`, which memory does not have, and `ignore_check_constraints` in its place, the same limits and the authorizer of any other statement,
+   under which the view is a table. Steps 4 to 6 of the attempt run there. SQLite runs no `CHECK`
+   of the file in a copy, but it still reads each one, of any table, when it opens the copy. Where
+   one calls a function of your program under the name of a SQLite function that takes another
+   number of arguments, or that is an aggregate or a window function, the attempt ends with
+   `PIE-R3003` `engine_call_failed:11`, though the file is sound.
 
 The one read is needed for a right answer. SQLite chooses the rows for each reader. With an index on `lots(ok, n)`
 whose two smallest `n` stand in the rows 3 and 4, SQLite 3.53.1 gives
@@ -2479,9 +2862,9 @@ a JOIN input that the statement reads only by its rowid alias, an `INTEGER
 PRIMARY KEY`), whose database is `main` or, unqualified, None; reads of no
 column of one of the statement's own
 [relations](#queries-over-tables-and-queries), without a database; `SELECT`;
-the functions `count`, `min`, `max`, `avg`, `sum`, `row_number`, `rank`,
+the functions `count`, `min`, `max`, `avg`, `sum`, `percentile_cont`, `row_number`, `rank`,
 `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`,
-`first_value`, `last_value`, `nth_value`, `typeof`, `abs`, `coalesce`, `nullif`, `trim`, `lower`, `upper`, `length`, `substr`,
+`first_value`, `last_value`, `nth_value`, `typeof`, `abs`, `round`, `coalesce`, `nullif`, `trim`, `lower`, `upper`, `length`, `substr`,
 `replace`, `instr`, `glob`, `string_agg`, `sign`, `date`,
 `datetime`, `strftime`, `unixepoch` and `json_extract`, each under the lower-case name SQLite
 reports to the authorizer; the PRAGMA statements of steps 3 and 4, with no
@@ -2494,9 +2877,17 @@ named in its `anchor` and `step`. Even at limit zero, selecting only
 `depth` still requires access to each component of the edge destination.
 
 The authorizer allows the compiler's recursive step only for a verified
-statement that uses [`recursive union distinct` over source columns](../language.md#recursive-relation-lets).
+statement that uses [`recursive union distinct` over source columns](../language.md#recursive-relation-lets)
+or a walk over them with `as distances`.
 It makes this decision separately for the query in step 5 and for each
 violation count and optional sample in [`check()`](../execution.md#data-checks).
+Where the `anchor`, or both ends of the `step`, are only the rowid alias of a source,
+SQLite reports that source under the name of the recursion too, as a read of no
+column in `main`. The authorizer allows that report for a source of the statement,
+and no read of a column there: the statement reads each field under the rules above.
+Another relation of the statement can count the rows of the recursion, as the SQL
+of `as distances` does. SQLite reports that as a read of no column of the recursion,
+without a database, and the authorizer allows it.
 Permission ends with that statement and grants no additional access to
 source tables, columns or views. Everything else is
 denied, `ATTACH`, writes and any access through a view or trigger included,
@@ -2515,6 +2906,9 @@ The progress handler stops a running statement once the deadline passes or
 `cancel()` was called; `cancel()` also calls `interrupt()` while the
 connection is open, and the steps in Python check between batches of 4,096
 rows. The end is `DEADLINE` (`PIE-R3001`) or `CANCELLED` (`PIE-R3009`).
+SQLite looks for both only between the instructions of a statement. So one call over
+long texts, such as `contains(a, b)` of two fields, runs to its end first, and
+the compilation of [a view](../execution.md#sqlite-views) can run on for minutes.
 The attempt waits for a lock that the caller's writer holds in steps of
 0.1 s, SQLite's busy timeout, since SQLite's wait does not see an
 interrupt; between two steps it looks at the deadline (`PIE-R3001`
@@ -2535,7 +2929,7 @@ The message is never shown.
 
 The outcome's `transaction` is `COMMIT_ACK` once the result is read and
 `ROLLBACK_ACK` after a failure inside the transaction, and `cleanup` is
-`CLOSED`. Since the whole result, or a joined statement's up to its stop,
+`CLOSED`. Since the whole result, or one read in batches up to its stop,
 is read when the attempt opens, an early `close()` ends `STOPPED_EARLY`
 with `COMMIT_ACK`.
 
@@ -2549,12 +2943,14 @@ WAL file SQLite writes the `-shm` file, its shared index, on every read: it
 creates the `-wal` and `-shm` files when they are missing and leaves them,
 and when no other connection has the file open it truncates and rebuilds
 an existing `-shm` file (step 2 refuses one with another link, which would
-be rewritten too). When a sort, a grouping or `count_distinct` outgrows
-its memory, SQLite writes temporary files to the first directory it can
-write of these: a temporary directory set for the whole process, where one
+be rewritten too). When a sort, a grouping, a `count_distinct` or an index that SQLite
+makes for a JOIN, an `in` or a `references` [check](../execution.md#data-checks) outgrows
+its memory, SQLite writes temporary files to the first
+directory it can write of these: a temporary directory set for the whole process, where one
 is, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and the
 working directory; each is deleted as it is opened (S12 saw them under
-`/var/tmp`). Pietto creates and writes no other file and starts no
+`/var/tmp`). Where it can write to none, the attempt ends with `PIE-R3003`
+`engine_call_failed:6410`. Pietto creates and writes no other file and starts no
 thread.
 
 Known limits. The types and sizes of the file and of the files beside it
@@ -2563,11 +2959,13 @@ and the open is not detected (a FIFO put there would block the attempt
 beyond its deadline); the checks inside the transaction still read what was
 opened. In a directory that cannot be written, a WAL file whose `-wal` and
 `-shm` files are missing cannot be read (`PIE-R2004`
-`engine_call_failed:1544`). For a statement over one source, `max_rows` and
-`max_bytes` bound delivery, not the result read when the attempt opens, which
-the source's row limit bounds. For a statement that joins sources they bound
-the read too, plus one batch, so a large limit still lets a JOIN's fan-out hold
-many rows in memory. The unique keys are checked only as the plan keeps them.
+`engine_call_failed:1544`). Where a statement reads its result in batches, `max_rows` and
+`max_bytes` bound the read too, plus one batch, so a large limit still lets the rows of a
+JOIN's fan-out or of many operands stand in memory. For any other statement they bound
+delivery, not the result read when the attempt opens. That has at most as many rows as the
+source in its `from`, but it can take many times the bytes of the file where outputs repeat or
+lengthen a text: 40 copies of a text of 10,000 characters in each of 10,000 rows took 7.6 GiB
+of memory from a file of 97 MiB before delivery refused them. The unique keys are checked only as the plan keeps them.
 
 For [`check()`](../execution.md#data-checks) steps 1 to 3 are the same, and step 4
 checks the object, its indexes and columns, the integrity and the row limit of each
@@ -2578,23 +2976,30 @@ runs the scan of the values and the checks of the keys above; a refusal makes th
 `UNPROVEN`. The statements then run in turn in the one read transaction, which
 `COMMIT` ends. A sampled `Date`, `Timestamp`, `Instant` or `UUID` that is not in the forms above
 comes as SQLite stores it. For these attempts alone the authorizer also admits the
-functions `char`, `date` and `datetime`, which the fixed statement of a `domain` rule
-calls with a column's value.
+function `char`, which the fixed statement of a `domain` rule calls.
 
 ## Qualification
 
+On 2026-12-30 the integration host ran the [SQLite 3.53.2 cases](support-matrix-v1.md#receipts)
+on Linux x86-64 under CPython 3.13.13. Both the shared library for SQL tests and
+the development wheel built by the release recipe passed the full identity checks.
+The result applies to those tests and that environment.
+
 The [support matrix](support-matrix-v1.md#receipts) records the original
-SQLite cases and the native-wheel requalification separately. The
-original Python implementation ran SQLite tests on CPython 3.13.13 and
-3.12.13. The wheels from 0.2.4 on require CPython 3.13 or later. The
-earlier 3.12 evidence applies to the original implementation only.
+SQLite 3.53.1 cases and the native-wheel requalification separately.
+Those results apply only to 3.53.1. The original Python implementation
+ran SQLite tests on CPython 3.13.13 and 3.12.13. The wheels from 0.2.4
+on require CPython 3.13 or later. The earlier 3.12 evidence applies to
+the original implementation only.
 
 Two kinds of tests run under the [qualified 3.13 job](../../.github/workflows/ci.yml)
 on Linux x86-64, CPython 3.13.13, with the Arrow extra.
 
 - [Native SQL tests](../../tests/test_sql_sqlite_native.py) run emitted
-  SQL through the interpreter's SQLite on `:memory:` or test-owned files.
-  The [fixture](../../tests/_pietto_sql_sqlite.py) checks that build.
+  SQL through Python's `sqlite3` on `:memory:` or test-owned files. The
+  [fixture](../../tests/_pietto_sql_sqlite.py) checks the independently
+  built SQLite shared library against the same release, source ID and
+  compile options required of the wheel.
 - [Execution tests](../../tests/test_execution_api_sqlite_file.py) check
   result values, types and failure modes on test-owned files through the
   installed Pietto wheel. Its [build identity](../../rust/crates/pietto-sql/src/sql/sqlite.rs)

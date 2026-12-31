@@ -231,13 +231,17 @@ fn an_interrupt_at_any_step_restores_the_tree() {
     let leaf = versioned(b(PAIR), "1.1.0");
     let outer = versioned(a(&b(POINT), "1.0.0"), "2.0.0");
     let [first, second, third] = chain();
-    let streams = [&leaf, &outer, &first, &second, &third];
-    // Five streams, the creation, two or three renames, one or two manifests, the check; for
-    // 1.2.0 also two streams and two creations.
+    let modules: Vec<String> = (0..100).map(|n| format!("f{n}/m.pietto")).collect();
+    let modules: Vec<(&str, &str)> = modules.iter().map(|path| (path.as_str(), "")).collect();
+    let large = versioned(package("b", &modules, ""), "1.3.0");
+    let streams = [&leaf, &outer, &first, &second, &third, &large];
+    // Six streams, the creation, two or three renames, one or two manifests, the check; for
+    // 1.2.0 also two streams and two creations, and for 1.3.0 a poll among its many modules.
     let cases = [
-        ("acme/b", "1.1.0", 11),
-        ("acme/a", "2.0.0", 11),
-        ("acme/b", "1.2.0", 15),
+        ("acme/b", "1.1.0", 12),
+        ("acme/a", "2.0.0", 12),
+        ("acme/b", "1.2.0", 16),
+        ("acme/b", "1.3.0", 13),
     ];
     for (name, version, steps) in cases {
         let (dir, from) = start("update-interrupt", &streams);
@@ -344,11 +348,15 @@ fn a_place_that_is_taken_during_the_run_is_left() {
         false
     };
     let outcome = run(&request(&dir, "acme/b", "1.2.0", &[&from]), &interrupted);
-    let expected: String = [
+    let left = |path: &str| {
         format!(
-            "Fetch could not remove {mount}.pietto-new/deps, which it created; remove it by hand."
-        ),
-        format!("Fetch could not remove {mount}.pietto-new, which it created; remove it by hand."),
+            "Fetch left {mount}.pietto-new{path}, which another program may have changed; look at \
+             it before you remove it."
+        )
+    };
+    let expected: String = [
+        left("/deps"),
+        left(""),
         format!("Path {mount}/deps/d changed while fetch wrote it."),
     ]
     .iter()
@@ -378,13 +386,20 @@ fn a_package_that_cannot_come_along_is_refused_by_name() {
     };
     let outside = format!(
         "acme/b@1.1.0 declares acme/c@1.0.0 at c, outside vendor, the directory of the dependency \
-         the project declares. Declare acme/c@1.0.0 with sha256 {} in pkg/pietto-package.toml \
-         too, and write the new pin of that manifest into pietto.toml if it holds one. Then run \
-         pietto fetch --from with the streams, and update again.",
+         the project declares. Declare acme/c@1.0.0 at c with sha256 {} in \
+         pkg/pietto-package.toml too, and write the new pin of that manifest into pietto.toml if \
+         it holds one. Then run pietto fetch --from with the streams, and update again.",
         pin(&c.stream)
     );
     // The root may name a directory that a package may not.
-    let dotted = outside.replace("at c,", "at .c,");
+    let dotted = outside.replace("at c", "at .c");
+    // Of 84 names the refusal gives the first 65.
+    let deep = ["x"; 80].join("/");
+    let too_deep = format!(
+        "Path vendor/a/deps/b/{} of acme/c@1.0.0 has a name that fetch does not create: a place \
+         deeper than 64 names.",
+        ["x"; 61].join("/")
+    );
     let cases = [
         (
             "e.pietto",
@@ -404,6 +419,12 @@ fn a_package_that_cannot_come_along_is_refused_by_name() {
             "fetch_destination",
             "Path vendor/a/deps/b/deps/aux of acme/c@1.0.0 has a name that fetch does not create: \
              a Windows device name.",
+        ),
+        (
+            "e.pietto",
+            deep.as_str(),
+            "fetch_destination",
+            too_deep.as_str(),
         ),
         (
             "e.pietto",
@@ -437,7 +458,7 @@ fn a_package_that_cannot_come_along_is_refused_by_name() {
     let text = format!(
         "acme/b@1.1.0 declares acme/c@1.0.0 at o/in, outside vendor and acme/b@1.1.0 declares \
          acme/d@1.0.0 at o, outside vendor, the directory of the dependency the project declares. \
-         Declare acme/d@1.0.0 with sha256 {} and acme/c@1.0.0 with sha256 {} in \
+         Declare acme/d@1.0.0 at o with sha256 {} and acme/c@1.0.0 at o/in with sha256 {} in \
          pkg/pietto-package.toml too, and write the new pin of that manifest into pietto.toml if \
          it holds one. Then run pietto fetch --from with the streams, and update again.",
         pin(&plain.stream),
@@ -505,8 +526,8 @@ fn a_package_that_cannot_come_along_is_refused_by_name() {
             "acme/d@1.0.0 declares acme/c@1.0.0 at vendor/a/deps/b/sub, where the old version has \
              a directory",
             &format!(
-                "declare acme/d@1.0.0 with sha256 {} and acme/c@1.0.0 with sha256 {} in \
-                 pkg/pietto-package.toml too, and ",
+                "declare acme/d@1.0.0 at d with sha256 {} and acme/c@1.0.0 at \
+                 vendor/a/deps/b/sub with sha256 {} in pkg/pietto-package.toml too, and ",
                 pin(&outside.stream),
                 pin(&c.stream)
             ),
@@ -525,7 +546,7 @@ fn a_package_that_cannot_come_along_is_refused_by_name() {
             "vendor/a",
             "acme/a@2.0.0 declares acme/b@1.0.0 at b, which the old version has at vendor/a/deps/b",
             &format!(
-                "declare acme/b@1.0.0 with sha256 {} in pkg/pietto-package.toml too, and ",
+                "declare acme/b@1.0.0 at b with sha256 {} in pkg/pietto-package.toml too, and ",
                 pin(&b(POINT).stream)
             ),
         ),
@@ -950,7 +971,8 @@ fn a_change_made_during_the_run_is_never_deleted() {
     assert_eq!(
         stderr,
         "pietto package update: error: fetch_destination: The project is updated, but \
-         vendor/a/deps/b.pietto-old with the old package could not be removed; remove it by hand.\n"
+         vendor/a/deps/b.pietto-old with the old package could not be removed; look at it before \
+         you remove it.\n"
     );
     assert_eq!(fs::read_to_string(old.join("b.pietto")).unwrap(), "mine");
     fs::remove_dir_all(&dir).unwrap();
@@ -1117,7 +1139,7 @@ fn a_dependency_around_a_package_in_the_old_versions_folder_needs_the_long_way()
     // `x` stands elsewhere already, where fetch in a fresh copy does not place it for `a`.
     let x = package("x", &[("x.pietto", POINT)], "");
     let entry = format!(
-        "declare acme/x@1.0.0 with sha256 {} in pkg/pietto-package.toml too, and ",
+        "declare acme/x@1.0.0 at far/x with sha256 {} in pkg/pietto-package.toml too, and ",
         pin(&x.stream)
     );
     let elsewhere = dependency("x", &pin(&x.stream), "../../far/x");

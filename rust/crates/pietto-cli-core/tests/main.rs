@@ -22,6 +22,8 @@ mod forge_l5fp_pcore2;
 mod forge_l5fp_pkg1;
 #[path = "forge_l5fx_pcore.rs"]
 mod forge_l5fx_pcore;
+#[path = "lsp_entry.rs"]
+mod lsp_entry;
 #[path = "nonutf8_paths.rs"]
 mod nonutf8_paths;
 

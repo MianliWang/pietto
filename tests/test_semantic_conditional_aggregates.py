@@ -5,8 +5,11 @@ diagnostic with its hint."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+import _pietto_cli_public as cli
 from _pietto_semantic_public import Checked, checked, output_types
 from _pietto_semantic_messages import aggregate_argument, staging
 
@@ -389,6 +392,12 @@ def test_generators_outside_a_group_select_item_are_refused(
             "Aggregate function sum of a generator adds an Int field of o, got Bool",
             "count with `sum(1 for o in group if o.paid)`",
         ),
+        # The rows that the test leaves out stay out.
+        (
+            "sum(o.paid for o in group if o.amount > 1)",
+            "Aggregate function sum of a generator adds an Int field of o, got Bool",
+            "count with `sum(1 for o in group if o.amount > 1 and o.paid)`",
+        ),
         (
             "sum(o.status for o in group if o.paid)",
             "Aggregate function sum of a generator adds an Int field of o, got Text",
@@ -410,6 +419,23 @@ def test_a_generator_sum_adds_int_fields_only(
 
     text = message if hint is None else f"{message}; {hint}"
     assert _rows(result) == [("PIE-S2314", "error", LINE, 29, text, hint)]
+    if hint is not None and hint.startswith("count with"):
+        assert _analyze(_grouped(hint.split("`")[1])).diagnostics == ()
+
+
+@pytest.mark.parametrize(
+    "test", ["o.amount > 1 or o.amount < 0", "not o.paid", "0 < o.amount < 9"]
+)
+def test_a_generator_sum_of_a_bool_keeps_a_test_that_its_way_does_not_repeat(
+    test: str,
+) -> None:
+    (error,) = _analyze(_grouped(f"sum(o.paid for o in group if {test})")).diagnostics
+
+    way = "count with `sum(1 for o in group if o.paid and (...))`"
+    assert error.message.endswith(f"; {way}")
+    assert error.suggestion is None
+    written = way.split("`")[1].replace("...", test)
+    assert _analyze(_grouped(written)).diagnostics == ()
 
 
 def test_member_reads_and_the_test_are_typed_as_input_row_reads() -> None:
@@ -427,10 +453,104 @@ def test_member_reads_and_the_test_are_typed_as_input_row_reads() -> None:
             LINE + 4,
             53,
             "Expected Bool expression in generator test; a condition is a test: write "
-            "`amount != 0`",
-            "a condition is a test: write `amount != 0`",
+            "`o.amount != 0`",
+            "a condition is a test: write `o.amount != 0`",
         ),
     ]
+
+
+# A JOIN with `customers` keeps one row for each order.
+KEYED = PREFIX.replace(
+    "shape Customer:\n    id: Int\n",
+    "shape Customer:\n    id: Int\n    customer_key = unique(id)\n",
+)
+JOIN = "    inner join customers on orders.customer_id == customers.id\n    group by"
+
+
+@pytest.mark.parametrize("clause", ["    group by", JOIN])
+@pytest.mark.parametrize(
+    ("test", "way", "written"),
+    [
+        (
+            "not o.amount",
+            "a condition is a test: write `o.amount != 0` for `o.amount`",
+            "not o.amount != 0",
+        ),
+        ("isnull(o.status)", "write `o.status is None`", "o.status is None"),
+        ("float(o.amount) > 1", "write `Float(o.amount)`", "Float(o.amount) > 1"),
+        (
+            "pow(o.amount, 2) > 9",
+            "a power is a product: write `o.amount * o.amount`",
+            "o.amount * o.amount > 9",
+        ),
+        (
+            "o.exact * o.price > 9",
+            "write Float(o.exact) * o.price",
+            "Float(o.exact) * o.price > 9",
+        ),
+        ('o.stats == "x"', "did you mean `o.status`?", 'o.status == "x"'),
+        # The receiver of a method is a member too, with its own type.
+        (
+            'o.status.startswith("a")',
+            'write `starts_with(o.status, "a")`',
+            'starts_with(o.status, "a")',
+        ),
+        (
+            'o.status.str.contains("a")',
+            'write `contains(o.status, "a")`',
+            'contains(o.status, "a")',
+        ),
+        (
+            "o.price.sign() > 0",
+            "write `1 if o.price > 0.0 else -1 if o.price < 0.0 else 0`, which is 0 for None",
+            "(1 if o.price > 0.0 else -1 if o.price < 0.0 else 0) > 0",
+        ),
+        (
+            "o.price.round(2) > 1",
+            "write `round(o.price * 100.0) / 100.0` (not on SQLite), or declare the field a "
+            "Decimal",
+            "round(o.price * 100.0) / 100.0 > 1",
+        ),
+        (
+            "o.amount.clip(0, 5) > 1",
+            "write `min(max(o.amount, 0), 5)`",
+            "min(max(o.amount, 0), 5) > 1",
+        ),
+    ],
+)
+def test_a_way_in_the_test_of_a_generator_names_the_member(
+    clause: str, test: str, way: str, written: str
+) -> None:
+    source = KEYED.replace("    paid:", "    exact: Decimal(10, 2)\n    paid:")
+    for call in ("sum(1 for o in group if {})", "sum(o.amount for o in group if {})"):
+        query = source + _grouped(call).replace("    group by", clause)
+        # Over the rows of a JOIN a file can name the aggregate before the call in it.
+        *_, error = checked(query.format(test)).diagnostics
+        assert (error.message.endswith(way), error.suggestion) == (True, way)
+        assert checked(query.format(written)).diagnostics == ()
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_a_generator_leaves_the_ways_of_other_queries_alone(
+    tmp_path: Path, project: bool
+) -> None:
+    """`o.status` is a member in one query, and a field of the input `o` in another."""
+    joined = (
+        "query q:\n    from orders\n    let o = orders\n    inner join o on o.id == orders.amount\n"
+        '    where o.status.startswith("a")\n    select orders.id\n'
+    )
+    grouped = _grouped('sum(1 for o in group if o.status == "a")').replace("q:", "p:")
+    way = 'write `starts_with(o.status, "a")`'
+
+    if not project:
+        (error,) = _analyze(grouped + joined).diagnostics
+        assert error.suggestion == way
+        return
+    files = {"a.pietto": PREFIX + grouped, "b.pietto": PREFIX + joined}
+    root = cli.project(tmp_path, files)
+    run = cli.run("check", "--project", root, "--format", "json")
+    (found,) = run.json["diagnostics"]
+    assert (found["location"]["path"], found["suggestion"]) == ("b.pietto", way)
 
 
 def test_a_generator_needs_the_field_types_of_its_input() -> None:
@@ -518,6 +638,7 @@ def _schema_field(result: Checked, relation: str, name: str) -> tuple[str | None
         _grouped("any(o.paid for o in group)"),
         _grouped("all(o.paid and o.status == 'x' for o in group)".replace("'", '"')),
         _grouped("all(not o.paid or customer_id > 3 for o in group)"),
+        _grouped("any(max(o.id, o.amount) == min(o.id, 5) for o in group)"),
         "query q:\n    from orders\n    select:\n"
         "        n = all(big(o.amount) for o in group)\n"
         "        s = sum(1 for o in group if o.paid)\n",
@@ -525,7 +646,7 @@ def _schema_field(result: Checked, relation: str, name: str) -> tuple[str | None
         "        customer_id\n        n = any(o.status is None for o in group)\n"
         "    having n\n    order by n desc\n",
     ],
-    ids=("any", "all", "key", "no_group_by", "having"),
+    ids=("any", "all", "key", "two_values", "no_group_by", "having"),
 )
 def test_a_group_test_is_a_bool_that_is_never_none(body: str) -> None:
     """`any(TEST for o in group)` and `all(TEST for o in group)` are a whole
@@ -590,6 +711,13 @@ _RENAME = "rename the relation group to read this group's rows"
             None,
         ),
         (
+            "any(max(o.id, 1) == max(o.amount) for o in group)",
+            "max(o.amount)",
+            "PIE-S2311",
+            "Nested aggregate max() is not supported",
+            None,
+        ),
+        (
             "max(sum(o.qty for o in group if o.paid))",
             "sum",
             "PIE-S2311",
@@ -639,6 +767,17 @@ def test_each_refused_group_test_reports_its_first_broken_rule(
     assert _rows(result) == [(code, "error", LINE, _at(at, call), text, hint)]
 
 
+def test_a_group_test_reads_no_max_that_the_file_declares() -> None:
+    """A constraint of that name keeps the call an aggregate, as everywhere else."""
+    declared = "constraint max(value: Int, other: Int) -> Bool: return value > other\n"
+    call = "any(max(o.id, 1) == 1 for o in group)"
+
+    message = "Nested aggregate max() is not supported"
+    assert _rows(_analyze(declared + _grouped(call))) == [
+        ("PIE-S2311", "error", LINE + 1, _at("max(", call), message, None)
+    ]
+
+
 @pytest.mark.parametrize(
     ("call", "hint"),
     [
@@ -669,6 +808,47 @@ def test_a_group_test_body_that_is_no_bool_suggests_a_test(
     ]
 
 
+@pytest.mark.parametrize("name", ("any", "all"))
+@pytest.mark.parametrize(
+    ("body", "at", "code", "message", "hint"),
+    [
+        ("missing(o.id)", "missing", "PIE-S2103", "Unknown function: missing", None),
+        (
+            "not missing(o.id)",
+            "missing",
+            "PIE-S2103",
+            "Unknown function: missing",
+            None,
+        ),
+        (
+            'o.status.startswith("a")',
+            "o.status",
+            "PIE-S2103",
+            "Unknown function: o.status.startswith",
+            'write `starts_with(o.status, "a")`',
+        ),
+        (
+            "o.status == 1",
+            "o.status",
+            "PIE-S2105",
+            "Invalid operands for operator ==: expected comparable operands, got Text "
+            "and Int",
+            "compare a Text with a Text, such as a quoted literal",
+        ),
+    ],
+)
+def test_a_group_test_reports_the_error_in_its_body(
+    name: str, body: str, at: str, code: str, message: str, hint: str | None
+) -> None:
+    """That the body has no type is no error beside the one that says why."""
+    call = f"{name}({body} for o in group)"
+
+    text = message if hint is None else f"{message}; {hint}"
+    assert _rows(_analyze(_grouped(call))) == [
+        (code, "error", LINE, _at(at, call), text, hint)
+    ]
+
+
 @pytest.mark.parametrize(
     ("call", "hint"),
     [
@@ -681,6 +861,9 @@ def test_a_group_test_body_that_is_no_bool_suggests_a_test(
         ("any(paid, amount)", "write `any(o.x for o in group)`"),
         # A relation is no member field.
         ("all(orders)", "write `all(o.x for o in group)`"),
+        # A generator needs another name alone.
+        ("every(o.paid for o in group)", "did you mean `all`?"),
+        ("bool_or(o.paid for o in group)", "did you mean `any`?"),
     ],
 )
 def test_a_group_test_habit_names_the_generator(call: str, hint: str) -> None:
@@ -691,23 +874,141 @@ def test_a_group_test_habit_names_the_generator(call: str, hint: str) -> None:
     ]
 
 
+@pytest.mark.parametrize("join", [False, True])
+@pytest.mark.parametrize(
+    ("call", "way"),
+    [
+        ("sum({})", "count with `sum(1 if {} else 0)`"),
+        ("max({})", "for a test of the group write `sum(1 if {} else 0) > 0`"),
+        ("min({})", "for a test of the group write `sum(0 if {} else 1) == 0`"),
+        ("bool_or({})", "write `sum(1 if {} else 0) > 0`"),
+        ("every({})", "write `sum(0 if {} else 1) == 0`"),
+    ],
+)
+def test_a_way_reads_a_let_and_a_joined_row_without_a_generator(
+    join: bool, call: str, way: str
+) -> None:
+    """A generator over the group reads fields of one relation: no `let`, and `any` and `all` no
+    rows of a JOIN."""
+    query = KEYED + _grouped(call)
+    if join:
+        query, read = query.replace("    group by", JOIN), "orders.paid"
+    else:
+        let = "    let large = amount > 10\n    group by"
+        query, read = query.replace("    group by", let), "large"
+
+    (error,) = checked(query.format(read)).diagnostics
+
+    assert error.suggestion == way.format(read)
+    written = way.format(read).split("`")[1]
+    assert checked(query.replace(call, written)).diagnostics == ()
+
+
+@pytest.mark.parametrize("read", ["paid", "orders.paid"])
+@pytest.mark.parametrize("clause", ["having", "ensure"])
+@pytest.mark.parametrize(
+    ("name", "way"),
+    [
+        ("bool_or", "sum(1 if {} else 0) > 0"),
+        ("every", "sum(0 if {} else 1) == 0"),
+    ],
+)
+def test_a_group_test_habit_above_the_groups_counts_their_rows(
+    clause: str, read: str, name: str, way: str
+) -> None:
+    """`having` takes no generator, and neither it nor `ensure` reads a row of the groups. With
+    `orders.paid` the rows are those of a JOIN."""
+    query = KEYED + _grouped("count()")
+    if clause == "ensure":
+        query = query.replace("query q", "check c").rpartition("    select")[0]
+    if read == "orders.paid":
+        query = query.replace("    group by", JOIN)
+    query += f"    {clause} {{}}\n"
+
+    error = checked(query.format(f"{name}({read})")).diagnostics[0]
+
+    assert (error.code, error.suggestion) == (
+        "PIE-S2103",
+        f"write `{way.format(read)}`",
+    )
+    assert checked(query.format(way.format(read))).diagnostics == ()
+
+
+@pytest.mark.parametrize(
+    ("call", "test", "way"),
+    [
+        (
+            "max(paid)",
+            "{}",
+            "for a test of the group write `sum(1 if paid else 0) > 0`",
+        ),
+        (
+            "min(paid)",
+            "{}",
+            "for a test of the group write `sum(0 if paid else 1) == 0`",
+        ),
+        ("sum(paid)", "{} > 1", "count with `sum(1 if paid else 0)`"),
+    ],
+)
+def test_having_counts_the_rows_of_a_refused_bool(
+    call: str, test: str, way: str
+) -> None:
+    """A generator over the group stands in a select item alone, also in one of such a query."""
+    query = KEYED + _grouped("{}") + "    having {}\n"
+
+    error = checked(query.format("count()", test.format(call))).diagnostics[0]
+
+    assert (error.code, error.suggestion) == ("PIE-S2314", way)
+    written = test.format(way.split("`")[1])
+    assert checked(query.format("count()", written)).diagnostics == ()
+    item = checked(query.format(call, "count() > 2")).diagnostics[0]
+    assert item.suggestion is not None and "for o in group" in item.suggestion
+
+
+@pytest.mark.parametrize(
+    ("call", "hint", "written"),
+    [
+        (
+            "every(c.id > 1 for c in customers)",
+            "`all` reads the rows of a group alone: write `not` before an `any` with the opposite "
+            "test",
+            "not any(c.id <= 1 for c in customers)",
+        ),
+        (
+            "bool_or(c.id == orders.id for c in customers)",
+            "did you mean `any`?",
+            "any(c.id == orders.id for c in customers)",
+        ),
+    ],
+)
+def test_a_renamed_test_of_another_relation_names_any(
+    call: str, hint: str, written: str
+) -> None:
+    query = PREFIX + "query q:\n    from orders\n    where {}\n    select id\n"
+
+    error = checked(query.format(call)).diagnostics[0]
+
+    assert (error.code, error.suggestion) == ("PIE-S2103", hint)
+    assert checked(query.format(written)).diagnostics == ()
+
+
 @pytest.mark.parametrize(
     ("clause", "hint"),
     [
-        ("    select a = all(c.id)\n", "write `all(o.id for o in group)`"),
+        ("    select a = all(c.id)\n", "write `sum(0 if c.id else 1) == 0`"),
         (
             "    where all(c.id)\n    select x = c.id\n",
-            "write `all(o.id for o in group)`",
+            "write `sum(0 if c.id else 1) == 0`",
         ),
-        ("    select a = any(paid)\n", "write `any(o.paid for o in group)`"),
-        ("    select a = all(orders)\n", "write `all(o.x for o in group)`"),
+        ("    select a = any(paid)\n", "write `sum(1 if paid else 0) > 0`"),
+        ("    select a = all(orders)\n", "write `sum(0 if x else 1) == 0`"),
     ],
 )
 def test_a_project_group_test_habit_over_join_rows_names_its_field(
     tmp_path, capsys, clause: str, hint: str
 ) -> None:
     """A project types each field read of a JOIN's row before the call, so its
-    hint names the field as a file's does; a relation is still `o.x`."""
+    hint names the field as a file's does; a relation is still `x`."""
     import json
 
     from pietto import cli
@@ -991,7 +1292,7 @@ def test_conditional_habits_without_a_generator_name_it() -> None:
         # `else 0` stages as written: a sum of zeros is 0, not None.
         staging("sum"),
         "count with `sum(1 for o in group if o.paid)`",
-        "write `sum(1 for o in group if ...)` or `sum(o.v for o in group if ...)`",
+        "write `sum(amount if x > 5 else 0)`",
     ]
     assert [
         (code, line - first, column, message, hint)

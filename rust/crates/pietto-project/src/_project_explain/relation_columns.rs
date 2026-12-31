@@ -437,7 +437,7 @@ pub fn _result(
         .map(|item| {
             (
                 Arc::clone(item),
-                related.get(item).cloned().unwrap_or_default(),
+                related.get(item).unwrap_or(&item.related).clone(),
             )
         })
         .collect();

@@ -359,6 +359,7 @@ fn replay_bind(doc: &Doc, args: &Value, out: &Value) -> (String, String) {
             ),
             matches!(get(args, "observer"), Value::Bool(true)).then_some(&mut observe as _),
             int(get(args, "first_ordinal")),
+            0,
             Some(&expansions),
             Some(&nullability),
         );
@@ -1278,11 +1279,12 @@ fn replay_emission_warnings(doc: &Doc, args: &Value, out: &Value) -> (String, St
                 &calls,
                 &expansions,
                 &values,
+                ew::FullJoinOn::default(),
             ));
         }
     }
-    let readers =
-        |connector| ew::_connector_readers(ast, script, &from, &IndexMap::new(), connector);
+    let families = ew::_table_families(ast, script, &joins, &from, &IndexMap::new());
+    let readers = |family| ew::readers(&families, family);
     let (mysql, sqlite) = (readers("mysql"), readers("sqlite"));
     found.extend(ew::_all_null_relation_reads(
         ast,
@@ -1312,7 +1314,6 @@ fn replay_emission_warnings(doc: &Doc, args: &Value, out: &Value) -> (String, St
         &lets,
         &from,
         &IndexMap::new(),
-        &mysql,
         &errors,
     ));
     (

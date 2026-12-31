@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+import _pietto_cli_public as public
 from _pietto_project_check import _check
 import pietto.cli as cli
 from pietto.parser_api import parse_source
@@ -39,6 +42,37 @@ def test_parse_source_rejects_utf8_bytes_over_budget() -> None:
     assert diagnostic.severity.value == "error"
     assert diagnostic.location.path == "oversized-unicode.pietto"
     assert (diagnostic.location.line, diagnostic.location.column) == (1, 1)
+
+
+# A parse asks for a stack of 512 MiB, and a limit of the address space counts it whole. So
+# the stack is smaller there, and most of the room is left for the heap. With less room than
+# 512 MiB the parse runs on the stack of its caller.
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux enforces RLIMIT_AS")
+@pytest.mark.parametrize(
+    ("items", "terms", "room"),
+    [
+        *((2000, 0, room) for room in (64, 560, 1130, 1600)),
+        # More than the 8 MiB of the caller's stack.
+        *((1, 8000, room) for room in (560, 740, 1130)),
+        # About 390 MiB of heap.
+        (24000, 0, 780),
+    ],
+)
+def test_a_large_source_parses_in_a_limited_address_space(
+    items: int, terms: int, room: int
+) -> None:
+    call = f"""
+item = "        x{{}} = a + b * 2" + " + a" * {terms} + "\\n"
+items = "".join(item.format(n) for n in range({items}))
+print(parse_source("query q:\\n    from r\\n    select:\\n" + items).diagnostics)
+"""
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", public.in_room(room, call)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert (child.returncode, child.stdout, child.stderr) == (0, "()\n", "")
 
 
 def test_token_budget_stops_at_first_excess_non_eof_token() -> None:

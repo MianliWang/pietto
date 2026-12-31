@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use pietto_ast::syntax_admission::EDGE_KEY;
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 use pietto_ir::ir::model::{
     _field_refs, AggregateCallIR, BinaryIR, ComparisonIR, ConnectorIR, ExistsIR, ExpressionIR,
@@ -34,8 +35,8 @@ use crate::sql::mysql_expressions::{column, node_id};
 use crate::sql::mysql_relations::derived_name;
 use crate::sql::null_order::{NullOrderDialect, order_key_sql, settle_tested_keys};
 use crate::sql::render::{
-    SqlResultOf, dropped, from_py_error, quote_identifier, quote_qualified_identifier,
-    render_literal, value_error,
+    FILE_ONE_ZERO, SqlResultOf, dropped, from_py_error, quote_identifier,
+    quote_qualified_identifier, render_literal, value_error,
 };
 use crate::sql::server_limits::keep_apart;
 use crate::sql::sets::render_postgres_set;
@@ -325,25 +326,33 @@ fn render_values(relation: &RelationIR, rows: &[Vec<StaticValue>]) -> SqlResultO
     ))
 }
 
-/// A walk's edge may have a different collation from its seed. PostgreSQL
-/// needs an explicit collation on the comparison even for a CTE key in C.
+/// A step of a walk compares its text twice (`walk_text`), so that an index of the key serves it and
+/// a nondeterministic collation of the key makes no two texts equal.
 #[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn walk_condition(condition: &ExpressionIR) -> SqlResultOf<String> {
-    let tests = conjuncts(condition).into_iter().map(|test| match test {
-        ExpressionIR::ComparisonIR(eq)
-            if eq.operator == "==" && eq.left.value_type().canonical_name == "Text" =>
-        {
-            Ok(format!(
-                r#"{} COLLATE "C" = {}"#,
-                render_expression_sql(&eq.left)?,
-                render_expression_sql(&eq.right)?
-            ))
+    let mut tests = Vec::new();
+    for test in conjuncts(condition) {
+        match test {
+            ExpressionIR::ComparisonIR(eq)
+                if eq.operator == "==" && eq.left.value_type().canonical_name == "Text" =>
+            {
+                let vertex = render_expression_sql(&eq.left)?;
+                let key = render_expression_sql(&eq.right)?;
+                tests.push(format!("{vertex} = {key}"));
+                tests.push(format!(r#"{vertex} COLLATE "C" = {key}"#));
+            }
+            _ => tests.push(render_expression_sql(test)?),
         }
-        _ => render_expression_sql(test),
-    });
-    Ok(render_conjunction_sql(
-        &tests.collect::<SqlResultOf<Vec<_>>>()?,
-    ))
+    }
+    Ok(render_conjunction_sql(&tests))
+}
+
+/// A text of a walk. A column that has the collation `default` takes that of the column which it is
+/// compared with, in the walk and after it, and an index serves no other. The cast keeps the letter
+/// case of a `citext` column.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn walk_text(sql: &str) -> String {
+    format!(r#"CAST({sql} AS pg_catalog.text) COLLATE "default""#)
 }
 
 /// `shown` names the outputs whose declared type a reader shows, all of them where it is None.
@@ -477,7 +486,8 @@ pub(crate) fn render_file_relation(
     {
         return Err(value_error(decision.reason.clone().unwrap_or_default()));
     }
-    let mut relation = one_zeros(relation);
+    let over_sets = over_sets(relation, shown)?;
+    let mut relation = one_zeros(relation, over_sets.is_none());
     let mut alias = None;
     if relation.joins.is_empty() {
         // A qualified field already aliases the input with its Pietto name; else a captured
@@ -491,15 +501,13 @@ pub(crate) fn render_file_relation(
     }
     let positions = order_output_positions(&relation, false);
     let projections = relation.projections.iter().map(|projection| {
-        let name = projection.name.as_deref();
-        let shown = name
-            .zip(shown)
-            .is_none_or(|(name, shown)| shown.contains(name));
+        let shown = is_shown(projection, shown)
+            && (over_sets.is_none() || !is_group_key(&relation, &projection.expression));
         Ok(format!(
             "    {}",
             _render_projection(
                 &projection.expression,
-                name,
+                projection.name.as_deref(),
                 named_decision.as_deref(),
                 shown,
                 walk,
@@ -572,6 +580,10 @@ pub(crate) fn render_file_relation(
     }
     if let Some(limit) = &relation.limit {
         lines.push(format!("LIMIT {}", _render_limit(limit.value)?));
+    }
+    if let Some(outputs) = over_sets {
+        lines.splice(..0, ["SELECT".to_owned(), outputs, "FROM (".to_owned()]);
+        lines.push(") AS \"__pietto_sets\"".to_owned());
     }
     _with_dependencies(
         &lines.join("\n"),
@@ -1639,7 +1651,11 @@ pub fn _render_projection(
         render_expression_sql(expression)?
     };
     let sql = if walk && expression.value_type().canonical_name == "Text" {
-        format!(r#"{sql} COLLATE "C""#)
+        // The key of an edge stays the column itself, which its index serves.
+        match name {
+            Some(name) if name.starts_with(EDGE_KEY) => sql,
+            _ => walk_text(&sql),
+        }
     } else if shown || checked(expression).is_some() {
         output_sql(expression, sql)
     } else {
@@ -1868,14 +1884,14 @@ pub(crate) fn one_zero(
     }
 }
 
-/// native: the relation with `one_zero` on its outputs, so that an ORDER BY key reads its field and
-/// not the sum under the same name, which has no index. PostgreSQL orders the rows of a DISTINCT
-/// only by the values that it selects.
-fn one_zeros(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
+/// native: the relation with `one_zero` on its outputs, on its keys only with `keys`, so that an ORDER
+/// BY key reads its field and not the sum under the same name, which has no index. PostgreSQL orders the
+/// rows of a DISTINCT only by the values that it selects.
+fn one_zeros(relation: &Arc<RelationIR>, keys: bool) -> Arc<RelationIR> {
     let mut shown = (**relation).clone();
     for output in &mut shown.projections {
         let output = Arc::make_mut(output);
-        output.expression = one_zero(&output.expression, relation, true);
+        output.expression = one_zero(&output.expression, relation, keys);
     }
     if relation.distinct.is_some() {
         for item in &mut shown.order_by {
@@ -1884,6 +1900,52 @@ fn one_zeros(relation: &Arc<RelationIR>) -> Arc<RelationIR> {
         }
     }
     Arc::new(shown)
+}
+
+/// native: the outputs of a SELECT around the groups of several sets, where one of them writes more
+/// than its key: the zero of a `Float` or the CAST of a computed Decimal. In the SELECT of the groups
+/// PostgreSQL can take such an output from another key or from a constant, and then it has a value in a
+/// total over its own key, so the groups show each key alone. A column that is the only `Float` among
+/// the keys is neither. The groups stand in a query of their own, which has no ORDER BY and no LIMIT.
+// server fault: self-joined-key-in-a-total, constant-key-in-a-total
+fn over_sets(
+    relation: &RelationIR,
+    shown: Option<&HashSet<String>>,
+) -> SqlResultOf<Option<String>> {
+    if relation.grouping_sets.is_empty() {
+        return Ok(None);
+    }
+    let is_float = |key: &&ExpressionIR| _builtin_type_name(key) == Some("Float");
+    let one_float = relation.group_keys.iter().filter(is_float).count() == 1;
+    let (mut computes, mut outputs) = (false, Vec::new());
+    for output in &relation.projections {
+        let Some(name) = &output.name else {
+            return Ok(None);
+        };
+        let (key, name) = (&output.expression, quote_identifier(name)?);
+        let mut sql = name.clone();
+        if is_group_key(relation, key) {
+            if is_float(&key) {
+                sql.push_str(FILE_ONE_ZERO);
+            }
+            if is_shown(output, shown) {
+                sql = output_sql(key, sql);
+            }
+            let is_alone = one_float && matches!(key, ExpressionIR::FieldRefIR(_));
+            computes |= sql != name && !is_alone;
+        }
+        outputs.push(format!("    {sql} AS {name}"));
+    }
+    Ok(computes.then(|| outputs.join(",\n")))
+}
+
+fn is_group_key(relation: &RelationIR, expression: &ExpressionIR) -> bool {
+    (relation.group_keys.iter()).any(|key| is_key(key, expression))
+}
+
+/// Whether a reader shows the declared type of this output.
+fn is_shown(output: &ProjectionIR, shown: Option<&HashSet<String>>) -> bool {
+    (output.name.as_ref().zip(shown)).is_none_or(|(name, shown)| shown.contains(name))
 }
 
 /// Whether an expression is `key`, by the field alone where each reads one.

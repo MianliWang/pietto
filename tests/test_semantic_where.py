@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -61,6 +63,62 @@ def test_known_non_bool_table_where_reports_pie_s2202(
     assert [(d["code"], d["severity"], d["message"]) for d in diagnostics] == [
         ("PIE-S2202", "error", _not_a_test(way))
     ]
+
+
+@pytest.mark.parametrize(
+    ("test", "way"),
+    [
+        ("not count", "not count != 0"),
+        ("count and count < 2", "count != 0 and count < 2"),
+        ("count < 1 or count", "count < 1 or count != 0"),
+        ("count < 2 and not count", "count < 2 and not count != 0"),
+    ],
+)
+def test_a_number_beside_an_operator_is_named_with_its_test(
+    tmp_path: Path, test: str, way: str
+) -> None:
+    """The message stands at more than the number. The way in the place of the number alone keeps
+    the rows that SQLite gives for the number itself."""
+    (error,) = _diagnostics(tmp_path, _filtered(test))
+
+    assert error["code"] == "PIE-S2105"
+    assert (
+        error["suggestion"] == "a condition is a test: write `count != 0` for `count`"
+    )
+    run = cli.emit_sql(
+        tmp_path, _filtered(way).replace("postgres.", "sqlite."), "sqlite"
+    )
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute('create table rows("text", "count", "optional_text")')
+        db.executemany(
+            "insert into rows values (?, ?, null)", enumerate([0, 1, -3, 2, 0])
+        )
+        own = db.execute(f'select "text" from rows where {test}').fetchall()
+        assert db.execute(run.text).fetchall() == own != []
+
+
+@pytest.mark.parametrize("negated", [False, True])
+@pytest.mark.parametrize("truth", ["true", "FALSE"])
+def test_a_truth_test_of_a_number_is_named_with_its_rows(
+    tmp_path: Path, truth: str, negated: bool
+) -> None:
+    """SQL's `IS TRUE` tests a number against 0, and NULL is neither true nor false."""
+    test = f"size is {'not ' if negated else ''}{truth}"
+    source = _filtered("{}").replace("    count: Int\n", "    size: Int | None\n")
+    (error,) = _diagnostics(tmp_path, source.format(test))
+
+    assert error["code"] == "PIE-P1000"
+    way = error["suggestion"].split("`")[3]
+    run = cli.emit_sql(
+        tmp_path, source.format(way).replace("postgres.", "sqlite."), "sqlite"
+    )
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute('create table rows("text", "size", "optional_text")')
+        db.executemany(
+            "insert into rows values (?, ?, null)", enumerate([0, 1, None, -3, 0])
+        )
+        own = db.execute(f'select "text" from rows where {test}').fetchall()
+        assert db.execute(run.text).fetchall() == own != []
 
 
 def test_non_bool_where_diagnostic_uses_expression_span(tmp_path: Path) -> None:
@@ -272,7 +330,7 @@ def test_a_built_in_call_over_an_unknown_row_has_its_result_type_everywhere(
             "PIE-S2105",
             27,
             12,
-            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `n != 0`",
+            "Invalid operands for operator and: expected Bool operands; a condition is a test: write `n != 0` for `n`",
         ),
         ("PIE-S2330", 30, 19, "Let binding cannot reference a later binding: k"),
     ]

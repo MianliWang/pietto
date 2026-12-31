@@ -575,7 +575,8 @@ fn the_postgres_statements_quote_names_compare_bytes_and_leave_null_keys_out() {
 }
 
 /// The hint ends each MySQL statement at the time left in whole milliseconds, rounded up, at least
-/// 1 (0 would set no limit) and at most 10,000.
+/// 1 (0 would set no limit) and at most 10,000. Where a key column has the name of an output, MySQL
+/// warns, which ends the attempt: no column has the empty name that the scans give theirs.
 #[test]
 fn the_mysql_statements_compare_bytes_join_the_zeros_and_end_at_the_time_left() {
     let (mut relation, key) = quoted("sales `eu`", "na`me");
@@ -588,11 +589,11 @@ fn the_mysql_statements_compare_bytes_join_the_zeros_and_end_at_the_time_left() 
     let groups = "FROM `sales ``eu```.`orders` WHERE (`tier` IS NOT NULL) AND (`na``me` IS NOT NULL) AND (`x` IS NOT NULL) GROUP BY `tier`, `na``me` COLLATE utf8mb4_0900_bin, CASE WHEN `x` = 0 THEN 0e0 ELSE `x` END HAVING (count(*) > 1)";
     assert_eq!(
         key_scan("mysql", &relation, &key, 20.0).expect("a statement"),
-        head(10_000) + " SQL_BIG_RESULT 1 " + groups + " LIMIT 1"
+        head(10_000) + " SQL_BIG_RESULT 1 AS `` " + groups + " LIMIT 1"
     );
     assert_eq!(
         key_count("mysql", &relation, &key, 20.0).expect("a statement"),
-        head(10_000) + " COUNT(*) FROM (SELECT SQL_BIG_RESULT 1 AS `one` " + groups + ") AS `d`"
+        head(10_000) + " COUNT(*) FROM (SELECT SQL_BIG_RESULT 1 AS `` " + groups + ") AS `d`"
     );
     for (remaining, n) in [
         (10.0, 10_000),
@@ -659,14 +660,20 @@ fn the_not_null_read_asks_for_the_constraints_of_its_own_table() {
 
 /// One text of each catalog read serves PostgreSQL 15 to 18: a column that 15 has not is read by its
 /// quoted name out of `to_jsonb`, or by a bare name that is the NULL of `absent` where the server has
-/// none.
+/// none. So is `datlocprovider`, which 14 has not: there `d.datlocprovider` calls a function.
 #[test]
-fn the_catalog_reads_name_no_column_that_postgresql_15_has_not() {
-    let locales = ["datlocale", "daticurules", "colllocale", "collicurules"];
+fn the_catalog_reads_name_no_column_that_a_server_may_lack() {
+    let locales = [
+        "datlocprovider",
+        "datlocale",
+        "daticurules",
+        "colllocale",
+        "collicurules",
+    ];
     for (kind, sql) in SQL {
         for column in locales {
             assert!(!sql.contains(&format!(".{column}")), "{kind}: {sql}");
-            let absent = sql.contains(&format!("NULL::text AS {column}"));
+            let absent = sql.contains(&format!("NULL::pg_catalog.text AS {column}"));
             assert_eq!(absent, *kind == "collations", "{kind}: {sql}");
         }
         for column in ["inherit_option", "set_option"] {
@@ -1159,6 +1166,10 @@ fn the_live_queries_rely_on_the_keys_of_their_cells() {
             "{name}"
         );
     }
+    assert_eq!(
+        premises(&mysql_request(&my_named("1"), Verify::Catalog)),
+        ["orders: region, cid, amount |", "customers: 1 | (1)"]
+    );
 }
 
 /// A typed cell of the live rows: what the server holds and what the in-process `==` compares.
@@ -1556,7 +1567,7 @@ fn live_postgres_cells() {
             ],
             vec![("view", VIEW_SUM, no_view, "pass")],
         ),
-        // The route qualifies no view with a JOIN, so no proof has to refuse its outer side.
+        // The catalog proves no column of a view that joins; `orders archive` has no rows.
         (
             "left_view",
             vec![
@@ -1564,7 +1575,7 @@ fn live_postgres_cells() {
                 drop_view,
                 "CREATE VIEW p87.orders_v AS SELECT o.id, a.region, o.code, o.cid, o.amount FROM p87.orders o LEFT JOIN p87.\"orders archive\" a ON a.id = o.id",
             ],
-            vec![("view", VIEW_SUM, "refused", "refused")],
+            vec![("view", VIEW_SUM, no_view, "NULL_FOUND orders_v(region) 5")],
         ),
         (
             "qualification_first",
@@ -1768,6 +1779,19 @@ fn my_project(case: &str, query: &str) -> PathBuf {
     project_in("mysql", case, &my_shapes(), &my_sources(), "p87", query)
 }
 
+/// [`JOIN`]'s sum, where the key column of `customers` is named `name`.
+fn my_named(name: &str) -> Arc<ExecutionTemplate> {
+    let dir = my_project("my_named", &format!("{JOIN}{GROUP}{SUM}"));
+    let path = dir.join("contract.json");
+    let contract = std::fs::read_to_string(&path).expect("the contract");
+    let customers = contract.find(r#""name":"customers""#).expect("customers");
+    let (before, customers) = contract.split_at(customers);
+    let column = format!(r#""column":"{name}""#);
+    let customers = customers.replacen(r#""column":"cid""#, &column, 1);
+    std::fs::write(&path, format!("{before}{customers}")).expect("a contract");
+    template_on("mysql", &dir)
+}
+
 fn my_admin(port: u16, root: &str, ca: &str) -> MyConnection {
     let mut admin = MyConnection::new();
     admin
@@ -1917,7 +1941,8 @@ fn my_attempt(
 
 /// Whether the statement `sql` of an attempt verifies premises.
 fn verifies(sql: &str) -> bool {
-    sql.starts_with(MY_SCAN) || sql.contains("IS_NULLABLE") || sql.contains("NON_UNIQUE=0")
+    (sql.starts_with(MY_SCAN) || sql.starts_with("SELECT COLUMN_NAME,COLLATION_NAME FROM "))
+        || (sql.contains("IS_NULLABLE") || sql.contains("NON_UNIQUE=0"))
 }
 
 const MY_SCAN: &str = "SELECT /*+ MAX_EXECUTION_TIME(";
@@ -2105,8 +2130,27 @@ fn live_mysql_cells() {
         &mut admin,
         &["SET GLOBAL big_tables = OFF, GLOBAL internal_tmp_mem_storage_engine = TempTable"],
     );
+    cells += my_names(&mut admin, &access);
     cells += my_bounds(&mut admin, &access, port, &root, &ca);
     println!("CELLS {cells}");
+}
+
+/// MySQL warns where a key column has the name of an output of the scan, which ends the attempt or
+/// leaves out the count: `1` is the name of an output `1` that has no other.
+fn my_names(admin: &mut MyConnection, access: &Arc<MySQLAccess>) -> usize {
+    let twice = "INSERT INTO p87.customers VALUES (10, 'zoe', 9)";
+    for name in ["1", "one"] {
+        let template = my_named(name);
+        let rename = format!("ALTER TABLE p87.customers RENAME COLUMN cid TO `{name}`");
+        let repeated = format!("UNIQUE customers({name}) 1");
+        let (rename, repeated) = (rename.as_str(), repeated.as_str());
+        for (changes, want) in [(vec![rename], "pass"), (vec![rename, twice], repeated)] {
+            my_lay(admin, &changes);
+            let (end, ..) = my_attempt(&template, access, "stable", Verify::Data, 20.0);
+            assert_eq!(verdict(&end), want, "{name}");
+        }
+    }
+    4
 }
 
 /// A scan that a writer's row lock holds (`serializable` reads take shared locks) ends at its own

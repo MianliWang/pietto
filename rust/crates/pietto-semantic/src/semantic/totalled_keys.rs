@@ -21,6 +21,8 @@ use pietto_diag::errors::{Diagnostic, Severity};
 use crate::py::{SourceDefOrTableDefOrQueryDef as Relation, TableDefOrQueryDef};
 use crate::semantic::aggregates::{callee_name, child_expressions, simple_callee};
 use crate::semantic::catalog::is_builtin_function_name;
+use crate::semantic::constructor_calls::written_extremum;
+use crate::semantic::data_rules::zero_width;
 use crate::semantic::expressions::{as_written, expression_text};
 use crate::semantic::grouping_sets::{is_flag, name_of, sets_of, written_name};
 use crate::semantic::joins::{_conjuncts, _expression_nodes};
@@ -268,6 +270,8 @@ pub fn totalled_key_diagnostics<I: Clone + Eq + Hash>(
             totals.selected(relation, definition, &mut found);
         }
     }
+    // No author wrote the tests of None that the queries of a check add.
+    found.retain(|item| !zero_width(&item.location));
     without_errors(found, reported)
 }
 
@@ -721,7 +725,13 @@ impl<I: Clone + Eq + Hash> Totals<'_, I> {
                 .flat_map(|root| _expression_nodes(ast, root))
                 .collect();
             let flags = self.flags(relation, &nodes);
-            for node in &nodes {
+            // No author wrote the tests in the conditional that a `max` or `min` of two values means.
+            let extrema = nodes.iter().filter_map(|node| match node {
+                Expr::ConditionalExpr(id) => written_extremum(ast, *id),
+                _ => None,
+            });
+            let unwritten: HashSet<Expr> = extrema.flat_map(|(.., parts)| parts).collect();
+            for node in nodes.iter().filter(|node| !unwritten.contains(node)) {
                 // A test or a replacement of None, and an equality that None never meets.
                 let (values, equality) = match *node {
                     Expr::IsNullExpr(id) => (vec![ast.get(id).value], false),
@@ -774,9 +784,11 @@ impl<I: Clone + Eq + Hash> Totals<'_, I> {
         equality: bool,
     ) -> Arc<Diagnostic> {
         let ast = self.ast;
+        // `...` stands for a value whose text no message repeats.
         let text = |value: Expr| {
-            let text = expression_text(ast, value, None);
-            text.unwrap_or_else(|| name_of(ast, as_written(ast, leaf)))
+            let name = || Some(written_name(ast, value)).filter(|name| !name.is_empty());
+            let text = expression_text(ast, value, None).or_else(name);
+            text.unwrap_or_else(|| "...".to_owned())
         };
         let name = &self.keys[&key.groups].written[key.place];
         let query = self.label(&key.groups);
@@ -1040,7 +1052,8 @@ impl<I: Clone + Eq + Hash> Totals<'_, I> {
     }
 }
 
-fn parts_of(ast: &Ast, name: Expr) -> Option<&[String]> {
+/// The names that the read `name` is written with, if it is one.
+pub(crate) fn parts_of(ast: &Ast, name: Expr) -> Option<&[String]> {
     match name {
         Expr::NameExpr(id) => Some(std::slice::from_ref(&ast.get(id).name)),
         Expr::DottedNameExpr(id) => Some(&ast.get(id).parts),

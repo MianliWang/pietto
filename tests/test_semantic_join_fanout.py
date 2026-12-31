@@ -2305,6 +2305,62 @@ _THROUGH = {
             "0)`, and take `sum(line_value)` in a second query that reads `from` it",
         ],
     ),
+    # The bare name reads a field outside the generator, whose row reads it inside.
+    "a generator's test of the other side": (
+        """from facts
+    select total = sum(r.amount for r in group if r.qty > 1)
+""",
+        [
+            "An aggregate may read rows repeated by JOIN lines of table facts: "
+            "`sum(r.amount for r in group if r.qty > 1)` reads a row of orders once "
+            "for each of its rows of lines",
+            "to read each row of orders once, `group by oid, amount` in a first "
+            "query, select them and `hit = max(1 if qty > 1 else 0)`, and take "
+            "`sum(row.amount for row in group if row.hit == 1)` in a second query that "
+            "reads `from` it",
+            "to read it once for each row of lines, `group by oid, line_no` in a "
+            "first query, select them and `line_value = sum(r.amount for r in group "
+            "if r.qty > 1)`, and take `sum(line_value)` in a second query that reads "
+            "`from` it",
+        ],
+    ),
+    "a generator over one order": (
+        """from facts
+    group by oid
+    select oid, total = sum(r.fee for r in group if r.fee > 5)
+""",
+        [
+            "An aggregate may read rows repeated by JOIN lines of table facts: "
+            "`sum(r.fee for r in group if r.fee > 5)` reads a row of orders once for "
+            "each of its rows of lines",
+            "to read each row of orders once, take `coalesce(max(fee if fee > 5 else "
+            "None), 0)`, the one value of each group",
+            "to read it once for each row of lines, `group by oid, line_no` in a "
+            "first query, select them and `line_value = sum(r.fee for r in group if "
+            "r.fee > 5)`, and take `sum(line_value)` in a second query that reads "
+            "`from` it",
+        ],
+    ),
+    "a generator over the rows of a JOIN": (
+        """from facts
+    inner join parts on parts.region == facts.region
+    group by parts.n
+    select parts.n, total = sum(r.amount for r in group if r.qty > 1)
+""",
+        [
+            "An aggregate may read rows repeated by JOIN lines of table facts: "
+            "`sum(amount if qty > 1 else None)` reads a row of orders once for each "
+            "of its rows of lines",
+            "to read each row of orders once, `group by parts.n, facts.oid, "
+            "facts.amount` in a first query over the same JOINs, select them and `hit "
+            "= max(1 if qty > 1 else 0)`, and take `sum(amount if hit == 1 else "
+            "None)` in a second query that reads `from` it",
+            "to read it once for each row of lines, `group by parts.n, facts.oid, "
+            "facts.line_no` in a first query over the same JOINs, select them and "
+            "`line_value = sum(amount if qty > 1 else None)`, and take "
+            "`sum(line_value)` in a second query that reads `from` it",
+        ],
+    ),
     "window": (
         """from orders
     inner join lines on lines.order_id == orders.id

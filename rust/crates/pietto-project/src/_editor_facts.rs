@@ -394,6 +394,9 @@ pub fn _declaration(
             Node::SetRelationDef(node) if node.kind == ModuleDeclarationKind::Table => {
                 EditorRole::Table
             }
+            Node::ValuesRelationDef(node) if node.kind == ModuleDeclarationKind::Table => {
+                EditorRole::Table
+            }
             Node::ConstantDef(_) => EditorRole::Constant,
             _ => EditorRole::Other,
         },
@@ -421,6 +424,7 @@ pub fn _kind(ast: &Ast, definition: NodeId) -> String {
     match ast.node(definition) {
         Node::SetRelationDef(node) => return node.kind.value().to_owned(),
         Node::BlockRelationDef(node) => return node.kind.value().to_owned(),
+        Node::ValuesRelationDef(node) => return node.kind.value().to_owned(),
         _ => {}
     }
     match ast.kind(definition) {

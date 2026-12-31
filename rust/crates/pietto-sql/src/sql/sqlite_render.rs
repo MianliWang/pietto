@@ -54,7 +54,24 @@ pub fn quote_identifier(name: &str, context: &str) -> SqlResultOf<String> {
     Ok(format!("`{}`", name.replace('`', "``")))
 }
 
-/// py: `sql/sqlite_render.py:28`: one unsigned Int, Float, Bool or Text literal for SQLite.
+/// Whether SQLite names a column of a derived table by its place, as `column1`, where `name` is its own
+/// name: TRUE or FALSE in any case.
+#[must_use]
+pub fn is_truth_word(name: &str) -> bool {
+    name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false")
+}
+
+/// Refuses `name`, by which a SELECT reads a column of a derived table, if SQLite does not keep it.
+pub fn check_derived_name(name: &str) -> SqlResultOf<()> {
+    if is_truth_word(name) {
+        return Err(sqlite_error(format!(
+            "SQLite does not keep the column name {name} in a derived table; select it under another name, here or in a table that this one reads"
+        )));
+    }
+    Ok(())
+}
+
+/// py: `sql/sqlite_render.py:28`: one unsigned Int, Float, Bool or Text literal for SQLite, or -0.0.
 pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
     match value {
         // SQLite reads TRUE and FALSE as a column or output alias so named.
@@ -64,6 +81,10 @@ pub fn render_literal(value: &StaticValue) -> SqlResultOf<String> {
             Err(sqlite_error("SQLite Int literal is outside 0 to 2**63 - 1"))
         }
         StaticValue::Int(value) => Ok(value.to_string()),
+        // SQLite's unary minus loses the sign of a zero.
+        StaticValue::Float(value) if *value == 0.0 && value.is_sign_negative() => {
+            Ok("(-1.0 * 0.0)".to_owned())
+        }
         StaticValue::Float(value) if !value.is_finite() || value.is_sign_negative() => Err(
             sqlite_error("SQLite Float literal must be finite and unsigned"),
         ),

@@ -506,7 +506,7 @@ def contract(target: str, module: str = "main.pietto") -> dict[str, Any]:
             "arrow_registration",
         ),
         "sqlite": (
-            "3.53.1",
+            "3.53.2",
             (("client_encoding", "UTF-8"),),
             "main",
             "relation_rows",

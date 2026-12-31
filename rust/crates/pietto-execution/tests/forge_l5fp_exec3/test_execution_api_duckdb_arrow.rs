@@ -93,11 +93,9 @@ impl CallerTable for Table {
     fn type_name(&self, index: usize) -> String {
         arrow_name(self.read().column(index).data_type())
     }
-    fn nbytes(&self, index: usize) -> i64 {
-        nbytes(self.read().column(index))
-    }
-    fn chunks(&self, index: usize) -> Vec<ArrayRef> {
-        vec![self.read().column(index).clone()]
+    fn column(&self, index: usize) -> Option<(Vec<ArrayRef>, i64)> {
+        let column = self.read().column(index);
+        Some((vec![column.clone()], nbytes(column)))
     }
 }
 

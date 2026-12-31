@@ -10,7 +10,7 @@ use pyo3::prelude::*;
 
 use pietto_execution::execution::_errors::{ExecutionError, Failure, RequestRejected};
 use pietto_execution::execution::_r2;
-use pietto_execution::execution::_relay::{self, RelayCloseHandle, RelayError};
+use pietto_execution::execution::_relay::{self, RelayCloseHandle};
 use pietto_execution::execution::_saved::{self, SaveCloseHandle, SaveReply};
 use pietto_execution::execution::_workspace::OperationReply;
 
@@ -253,8 +253,6 @@ pub(crate) fn recover<'py>(
 }
 
 /// `_relay.relay_live`, its keyword arguments with Python's defaults applied.
-/// `float(sink_busy_seconds)` raises its OverflowError
-/// outside the refusal path, as in Python.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)] // relay_live's arguments, in its order
 pub(crate) fn relay_live<'py>(
@@ -284,7 +282,6 @@ pub(crate) fn relay_live<'py>(
         route,
         access,
         premise,
-        sink_root,
         expected_sink_identity,
         sink_namespace,
         sink_epoch,
@@ -299,24 +296,25 @@ pub(crate) fn relay_live<'py>(
     .map(|item| value(py, item, 0))
     .into_iter()
     .collect::<PyResult<Vec<_>>>()?;
-    let [w, q, o, r, a, p, sr, si, sn, se, st, sb, sk, l, i, v, n] = &arguments[..] else {
-        unreachable!("seventeen arguments")
+    let [w, q, o, r, a, p, si, sn, se, st, sb, sk, l, i, v, n] = &arguments[..] else {
+        unreachable!("sixteen arguments")
+    };
+    // Only sink_root takes PathLike[str]. Let the relay check the exact string,
+    // or reject an invalid path in its usual request order.
+    let root = match crate::workspace::root(py, sink_root)? {
+        Ok(Value::PathLike { fspath, .. }) => *fspath,
+        Ok(root) => root,
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyException>(py) => {
+            value(py, sink_root, 2)?
+        }
+        Err(error) => return Err(error),
     };
     let (supported, unsupported) = compatibility(py)?;
     let result = detached(py, || {
         _relay::relay_live(
-            w, q, o, r, a, p, sr, si, sn, se, st, sb, sk, l, i, v, n, &supported,
+            w, q, o, r, a, p, &root, si, sn, se, st, sb, sk, l, i, v, n, &supported,
         )
     });
-    let result = match result {
-        Ok(reply) => Ok(reply),
-        Err(RelayError::RequestRejected(error)) => Err(error),
-        Err(RelayError::Raised(raised)) => {
-            return Err(pyo3::exceptions::PyOverflowError::new_err(
-                raised.text.clone(),
-            ));
-        }
-    };
     match replayed(py, result, unsupported) {
         Ok(reply) => fields(
             py,

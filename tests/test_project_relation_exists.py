@@ -62,7 +62,7 @@ REFUSED = {
         "query q:\n    from lhs\n    group by:\n        id\n    select:\n        id\n"
         "        n = count()\n    having:\n        n > 0 and exists rhs\n",
         (14, 19),
-        "SATISFYING",
+        "HAVING",
         [],
     ),
     "window_order": (

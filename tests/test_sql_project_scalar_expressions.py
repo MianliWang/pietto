@@ -119,6 +119,96 @@ query result:
         assert len(replayed.slots) == document["sql"].count("?")
 
 
+@pytest.mark.parametrize("policy", ("preserve_literals", "bind_safe_literals"))
+@pytest.mark.parametrize("test", ("id is not None", "id == n", "n > 1"))
+@pytest.mark.parametrize("read", ["", "size", "place"])
+def test_mysql_tests_groups_below_a_window_that_nothing_reads(
+    tmp_path, policy, test, read
+):
+    """The SQL leaves such a window out, so a test of any key or count can stand before a product
+    that can fail. Below a window that it writes, only one of a partition can."""
+    body = f"""query ranked:
+    from rows
+    group by id
+    select:
+        id
+        n = count()
+        twice = count() * 2
+        size = count() window(partition by id)
+        place = rank() window(order by count())
+
+query result:
+    from ranked
+    where {test}
+    select id, twice{read and f", {read}"}
+"""
+    _, data = emit(tmp_path, "mysql", body, policy)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document
+    fixed = policy == "preserve_literals" or "1" not in test
+    copied = {"": fixed, "size": test == "id is not None", "place": False}[read]
+    assert document["sql"].count(" OVER ") == bool(read)
+    assert document["sql"].count(" WHERE ") == 1 + copied
+    replayed = _verify_execution_replay(tmp_path, "mysql", "query", policy)
+    assert len(replayed.slots) == document["sql"].count("?")
+
+
+@pytest.mark.parametrize(
+    "target,extra",
+    (
+        ("mysql", "place = rank() window(order by id)"),
+        ("postgres", "place = rank() window(order by id)"),
+        ("postgres", "others = collect mine"),
+    ),
+)
+def test_a_filter_of_a_stored_statement_passes_what_nothing_reads(
+    tmp_path, target, extra
+):
+    """The server stores a relation for its size, so the filter also stands before a quotient below
+    it. The SQL has no window and no list that nothing reads, and neither is in the way."""
+    lets = "".join(f"    let v{n + 1} = v{n} + v{n}\n" for n in range(12))
+    mine = (
+        "    let mine:\n        capture grown\n        from rows\n"
+        "        where rows.id == grown.id\n        select other = rows.id\n"
+        "        order by rows.id\n        limit 1\n"
+    )
+    body = (
+        f"query grown:\n    from rows\n    let v0 = 100 / id\n{lets}"
+        "    select id, v0, v = v12\n"
+        f"query marked:\n{mine if 'mine' in extra else ''}    from grown\n"
+        f"    select:\n        id\n        v0\n        v\n        {extra}\n"
+        "query result:\n    from marked\n    where id != 0 and v != 7\n    select id, v0\n"
+    )
+    _, data = emit(tmp_path, target, body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    # PostgreSQL estimates a repeated test twice, so its SQL has the copy alone.
+    *_, first, last = document["sql"].split(" WHERE ")
+    assert "<> CAST(0 " in first and ("<> CAST(0 " in last) == (target == "mysql")
+    assert " OVER " not in document["sql"] and "LATERAL" not in document["sql"]
+    _verify_execution_replay(tmp_path, target, "query")
+
+
+def test_mysql_tests_a_key_before_a_value_of_its_group_and_again_before_a_later_one(
+    tmp_path,
+):
+    """The product of a group's count can fail, and so can the quotient over it, in a statement for
+    which MySQL stores a relation. The filter has a copy before each."""
+    lets = "".join(f"    let v{n + 1} = v{n} + v{n}\n" for n in range(12))
+    body = (
+        "query counted:\n    from rows\n    group by id\n    select id, n = count() * 2\n"
+        f"query grown:\n    from counted\n    let v0 = 100 / n\n{lets}"
+        "    select id, v = v12\n"
+        "query result:\n    from grown\n    where id != 3 and v != 7\n    select id, v\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert document["sql"].count("<> CAST(3 ") == 3
+    assert " LIMIT 18446744073709551615" in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
 @pytest.mark.parametrize("local", [True, False])
 def test_mysql_only_the_inner_partition_test_moves_out_of_any(tmp_path, local):
     bound = "r.id < 50" if local else "rows.id < 50"
@@ -415,6 +505,10 @@ def test_joined_string_agg_preserves_delimiters_and_order_keys(
             ("PIE-B1003", "aggregate_function_not_admitted", 18),
             ("PIE-B1003", "aggregate_function_not_admitted", 17),
         ]
+        assert {b["suggestion"] for b in doc["blockers"]} == {
+            "This target has no rule for this aggregate function: use one that the language page "
+            "lists for it, or emit the query for another target."
+        }
         return
     assert doc["status"] == "VERIFIED"
     # Rows and c each contribute five fields. The first value comes from
@@ -1713,6 +1807,46 @@ def test_mysql_stores_a_relation_for_the_size_of_the_guards_above_it(tmp_path, t
     assert (" LIMIT 18446744073709551615" in document["sql"]) is (tests > 2)
 
 
+@pytest.mark.parametrize(
+    ("kinds", "rows"),
+    [(("my_varchar", "my_char"), False), (("my_char", "my_varchar"), True)],
+)
+def test_mysql_looks_an_extreme_up_beside_a_char_of_another_table(
+    tmp_path, kinds, rows
+):
+    """The contract also binds `rhs`, which the statement does not read."""
+    body = (
+        "query result:\n    from lhs\n    where key == 7\n    select high = max(id)\n"
+    )
+    item = probe.labelled_join_witness("mysql", body)
+    contract = json.loads(item["contract"])
+    for source, kind in zip(contract["sources"], kinds, strict=True):
+        source["fields"][2]["representation"]["storage"] = {"kind": kind, "length": 64}
+    _, data = probe.compile_case(tmp_path, item["source"], json.dumps(contract))
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert ("MAX(COALESCE(" in document["sql"]) == rows
+
+
+@pytest.mark.parametrize("steps", [1, 2, 3, 4])
+def test_mysql_stores_a_relation_for_an_equality_that_is_then_shorter(tmp_path, steps):
+    """MySQL needs three tests for two computed Floats, and one once it stores their relation. So
+    without its LIMIT the statement is far smaller than the one that needed it."""
+    body = "query t0:\n    from rows\n    select id, v = Float(id), w = nullif(Float(id), Float(7))\n"
+    for n in range(1, steps + 1):
+        body += f"query t{n}:\n    from t{n - 1}\n    select id, v = min(v, w), w = max(w, v)\n"
+    body += (
+        f"query result:\n    from rows\n    let t = t{steps}\n"
+        "    inner join t on t.id == rows.id and t.v == t.w\n"
+        "    select rows.id, x = t.v\n    order by rows.id\n"
+    )
+    _, data = emit(tmp_path, "mysql", body)
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert (" LIMIT 18446744073709551615" in document["sql"]) is (steps > 1)
+    _verify_execution_replay(tmp_path, "mysql", "query")
+
+
 @pytest.mark.parametrize("later", ["inner", "left", "right", "full", "cross"])
 @pytest.mark.parametrize("filtered", [False, True])
 def test_mysql_asks_in_an_on_only_what_is_joined_before_it(tmp_path, later, filtered):
@@ -2206,6 +2340,43 @@ def test_mysql_has_no_warning_for_a_row_that_a_filter_removes(
             text = sql.replace(other, changed, 1)
             with pytest.raises(ValueError, match="a row that is not kept"):
                 emission_public.decode_public(probe.encoded({**document, "sql": text}))
+
+
+@pytest.mark.parametrize("policy", ["preserve_literals", "bind_safe_literals"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "add_months(kept.d, months)",
+        'date_trunc("month", add_months(kept.d, months))',
+        "add_months(add_months(kept.d, months), kept.n)",
+    ],
+)
+def test_mysql_shifts_a_day_by_a_parameter_behind_an_outer_join(
+    tmp_path, value, policy
+):
+    """What stands for the value of a row that the filter removes holds no parameter."""
+    fields = (("id", "Int", False), ("d", "Date", False), ("n", "Int", False))
+    _, data = probe.temporal_case(
+        tmp_path,
+        "mysql",
+        "    from kept\n    left join rows on rows.id == kept.id\n"
+        f"    where {value} >= rows.d or rows.id is None\n    select id = kept.id\n",
+        policy,
+        fields=fields,
+        entry="table kept:\n    from rows\n    where n > id\n    select id, d, n\n"
+        "query result(months: Int):",
+        environment=(
+            {
+                "key": "parameter_protocol",
+                "scope": "statement",
+                "value": "mysql_prepared",
+            },
+        ),
+    )
+    document = json.loads(data)
+    assert document["status"] == "VERIFIED", document["blockers"]
+    assert " * 0 MONTH)" in document["sql"]
+    _verify_execution_replay(tmp_path, "mysql", "query", policy)
 
 
 TESTS_FIRST = (

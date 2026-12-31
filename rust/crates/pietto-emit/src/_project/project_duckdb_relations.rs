@@ -18,16 +18,19 @@ use crate::_project::project_sql_emission_rows::{
 };
 use crate::_project::project_sql_emission_windows as frames;
 use pietto_ast::ast_nodes::{AuthoredJoinKind, Expr, LiteralExpr};
+use pietto_ast::syntax_admission::MAX_SOURCE_STEPS;
 use pietto_plan::_project::project_sql_plan::{ProjectSQLDefinition, ProjectSQLSelectBlock};
 use pietto_plan::_project::project_sql_plan_aggregation::{
     aggregate_key, sum_or_zero, window_sum_or_zero,
 };
 use pietto_plan::_project::project_sql_plan_expressions::{
     ProjectSQLCapturedField, ProjectSQLFilter, ProjectSQLLetValue, ProjectSQLListOperation,
+    ProjectSQLMembership,
 };
 use pietto_plan::_project::project_sql_plan_nested::{ProjectSQLCollect, ProjectSQLUnnest};
 use pietto_plan::_project::project_sql_plan_reads::{
-    Branches, Edges, ListReads, branch_values, edges, read_values, read_values_of_lists,
+    Branches, Edges, ListReads, branch_values, branch_values_in_extremes, edges, read_values,
+    read_values_of_lists,
 };
 use pietto_plan::_project::project_sql_plan_results::{
     ProjectSQLResultLimit, projected_key_values,
@@ -307,6 +310,8 @@ struct Fragment {
     narrowing: bool,
     // Each possible product fits the result's precision and scale.
     exact_product: bool,
+    // DuckDB fails on this operation for some values, which its text does not tell.
+    fallible: bool,
 }
 
 /// The ordered, typed lowering of the verified blocks. Only the builder below
@@ -603,8 +608,14 @@ struct Builder<'a> {
     // which the stages between the two carry on.
     moved: Vec<(IdRef, IdRef)>,
     edges: Option<Edges<'a>>,
+    // Whether a test for None has its other form (`none_tests`), and what stands in the CASEs so far.
+    loses_fields: bool,
+    guards: Guards,
     // The conditional reads of this statement and the values already guarded for them.
     asked: HashMap<IdRef, Vec<Branches>>,
+    // The same without the tests of a `max(a, b)` or `min(a, b)`, for a value whose tests in `asked`
+    // are too many to repeat.
+    extremes: HashMap<IdRef, Vec<Branches>>,
     left_out: HashSet<IdRef>,
     testing: bool,
     // The port that each output hands on, while the conditions of later queries are written before the
@@ -614,6 +625,8 @@ struct Builder<'a> {
     early: HashSet<IdRef>,
     // Inner joins of two sources, through filters and projections of bare columns.
     joined: HashSet<IdRef>,
+    // Whether a window computes one value for each partition.
+    regroups: bool,
     // The relations that such a condition reads and that have no stage yet, each after the definition
     // that they have to stand before.
     wanted: Vec<(IdRef, IdRef)>,
@@ -623,6 +636,8 @@ struct Builder<'a> {
     // An order probe only needs to know whether a conjunct reads a relation or can fail.
     // Probing the predicates of nested ANYs again would double the work at each level.
     probing: bool,
+    // Whether a test is written into a CASE or a SELECT.
+    cased: bool,
     // The SQL of each text that was read: every call of a `def` shares its texts, and so do their
     // fragments, which are all built before the limit of the SQL is tested. A text is checked and
     // written once.
@@ -711,8 +726,15 @@ impl<'a> Builder<'a> {
             spared: HashSet::new(),
             moved: Vec::new(),
             edges: None,
+            loses_fields: values.loses_fields,
+            guards: HashMap::new(),
             asked: if keep.is_some() {
                 branch_values(&values.plan)
+            } else {
+                HashMap::new()
+            },
+            extremes: if keep.is_some() {
+                branch_values_in_extremes(values.ast, &values.plan)
             } else {
                 HashMap::new()
             },
@@ -722,9 +744,11 @@ impl<'a> Builder<'a> {
             passed: HashMap::new(),
             early: HashSet::new(),
             joined: HashSet::new(),
+            regroups: false,
             wanted: Vec::new(),
             ordering: false,
             probing: false,
+            cased: false,
             arguments: Vec::new(),
             captured: Vec::new(),
             alias: "r",
@@ -750,6 +774,14 @@ impl<'a> Builder<'a> {
     }
 }
 impl<'a> Builder<'a> {
+    /// The pass after this one, which writes the lists with the fields that this one read.
+    fn of_lists(&self) -> Self {
+        let keep = read_values_of_lists(&self.values.plan, &self.used);
+        Self {
+            loses_fields: self.loses_fields,
+            ..Self::new(self.values, Some(keep))
+        }
+    }
     /// Build one clause. A refusal inside it names the clause's rule.
     fn within<T>(
         &mut self,
@@ -787,6 +819,7 @@ impl<'a> Builder<'a> {
             self.statement.code.push(Fragment {
                 narrowing: false,
                 exact_product: false,
+                fallible: false,
                 owner: owner.clone(),
                 kind,
                 role,
@@ -1068,14 +1101,23 @@ impl<'a> Builder<'a> {
         self.parameter(owner, parameter)
             .filter(|shape| shape.tag == "Int" && !shape.nullable)
     }
-    /// `$1` for the parameter that the SQL reads first, as one stage numbers them.
+    /// `$1` for the parameter that the SQL reads first, as one stage numbers them. The counts take the order of
+    /// the SQL too: some of what was written on the way to it is gone or stands elsewhere.
     fn placeholders(&mut self) -> Option<()> {
         let mut numbers: IndexMap<i64, i64> = IndexMap::new();
+        let mut places = IndexMap::new();
         for fragment in (self.statement.code.iter_mut()).filter(|f| f.kind == "parameter") {
+            let ordinal = fragment.text.parse().ok()?;
+            places.insert((fragment.owner.clone(), ordinal), ());
             let next = numbers.len() as i64 + 1;
-            let number = *numbers.entry(fragment.text.parse().ok()?).or_insert(next);
+            let number = *numbers.entry(ordinal).or_insert(next);
             fragment.text = format!("${number}").into();
         }
+        let place = |(owner, (ordinal, _)): &(IdRef, CountBounds)| {
+            places.get_index_of(&(owner.clone(), *ordinal))
+        };
+        self.statement.counts.retain(|count| place(count).is_some());
+        self.statement.counts.sort_by_key(place);
         self.statement.parameters = numbers.into_keys().collect();
         Some(())
     }
@@ -1296,7 +1338,7 @@ impl<'a> Builder<'a> {
                 self.relation(&self.target(&a.r#use)?.0.r#ref.clone())?;
                 let start = self.statement.code.len();
                 self.syntax(id, &format!(" AS \"u{}\" WHERE ", a.r#use.position));
-                if self.condition(&a.predicate, depth + 1)?.tag != "Bool" {
+                if self.condition(&a.predicate, depth + 1, true)?.tag != "Bool" {
                     return None;
                 }
                 self.exists_end(id, start);
@@ -1376,25 +1418,33 @@ impl<'a> Builder<'a> {
             }
             E::ProjectSQLMembership(m) => {
                 self.wider = true;
-                self.syntax(id, "(");
-                let start = self.statement.code.len();
-                // PostgreSQL's emission takes no list of a Date beside a Timestamp.
-                let common = (self.common_type(&[&m.value])).filter(|tag| *tag == "Float");
-                let operands: Vec<_> = std::iter::once(&m.value).chain(&m.options).collect();
-                let civil = self.civil(&operands);
-                let value = self.civil_operand((&m.value, civil[0]), None, depth)?;
-                let json = value.tag == "Json";
                 let negated = ast.get(m.expression).negated;
-                let mut options = vec![(start..self.statement.code.len(), value)];
-                let mut absent = false;
-                self.syntax(id, if negated { " NOT IN (" } else { " IN (" });
-                for (i, option) in operands.into_iter().zip(civil).skip(1).enumerate() {
-                    self.comma(id, i);
-                    absent |= self.option(&m.value, option, common, &mut options, depth)?;
+                // Alone in a WHERE, DuckDB takes an `in` for an `or` and computes no option behind one that
+                // equals the value. In a CASE it computes all, so those before one that can fail are
+                // tested first.
+                let mut first = 0;
+                for (at, option) in m.options.iter().enumerate().skip(1) {
+                    let mut before = m.options.iter().take(at).skip(first);
+                    if self.cased
+                        && values.early
+                        && before.any(|option| !null_literal(values, option))
+                        && self.needs_guard(option)
+                        && self.written(option, fails)
+                    {
+                        self.syntax(id, if first == 0 { "CASE WHEN " } else { " WHEN " });
+                        self.listed(id, m, first..at, false, depth)?;
+                        self.syntax(id, if negated { " THEN FALSE" } else { " THEN TRUE" });
+                        first = at;
+                    }
                 }
-                let tested = self.tested(id, &options, absent);
-                self.syntax(id, "))");
-                tested.filter(|_| !json)
+                if first > 0 {
+                    self.syntax(id, " ELSE ");
+                }
+                let tested = self.listed(id, m, 0..m.options.len(), negated, depth);
+                if first > 0 {
+                    self.syntax(id, " END");
+                }
+                tested
             }
             E::ProjectSQLConditional(c) => {
                 // Two-argument min/max are conditionals. Keep the first value
@@ -1524,9 +1574,11 @@ impl<'a> Builder<'a> {
                     return self.time_binary(id, op, tag, [&b.left, &b.right], depth);
                 }
                 let common = (tag == "Float").then_some("Float");
+                // `logical` writes both sides into a CASE.
+                let guarded = matches!(op, " AND " | " OR ") && self.needs_guard(&b.right);
                 let start = self.statement.code.len();
                 self.syntax(id, "(");
-                let l = self.compared(&b.left, common, depth)?;
+                let l = self.in_case(guarded, |s| s.compared(&b.left, common, depth))?;
                 let middle = self.statement.code.len();
                 self.syntax(id, op);
                 let r = if op == " / " {
@@ -1534,7 +1586,7 @@ impl<'a> Builder<'a> {
                     let shape = self.divisor(&b.right, depth)?;
                     self.in_type(&b.right, at, shape, common)
                 } else {
-                    self.compared(&b.right, common, depth)?
+                    self.in_case(guarded, |s| s.compared(&b.right, common, depth))?
                 };
                 if tag == "Decimal" {
                     let out = self.exact(id, op, start, middle, &l, &r)?;
@@ -1556,10 +1608,13 @@ impl<'a> Builder<'a> {
                 }
                 let mut out = Shape::new(&l.tag, l.nullable || r.nullable);
                 if matches!(op, " AND " | " OR ") {
-                    if !self.needs_guard(&b.right) {
-                        self.syntax(id, ")");
-                    } else {
+                    if guarded {
+                        for test in self.operands(&b.right, "and") {
+                            self.guard(&test, std::slice::from_ref(&b.left));
+                        }
                         self.logical(id, start, middle, op, l.nullable)?;
+                    } else {
+                        self.syntax(id, ")");
                     }
                     return (l.tag == "Bool").then_some(out);
                 }
@@ -1598,16 +1653,16 @@ impl<'a> Builder<'a> {
                 self.int_unary(id, &u.operand, depth, op)
             }
             E::ProjectSQLIsNull(n) => {
-                self.syntax(id, "(");
+                let (open, close) = if ast.get(n.expression).negated {
+                    ("(", " IS NOT NULL)")
+                } else if self.asks_none(id) {
+                    ("(NOT (", " IS NOT NULL))")
+                } else {
+                    ("(", " IS NULL)")
+                };
+                self.syntax(id, open);
                 self.expression(&n.value, depth + 1)?;
-                self.syntax(
-                    id,
-                    if ast.get(n.expression).negated {
-                        " IS NOT NULL)"
-                    } else {
-                        " IS NULL)"
-                    },
-                );
+                self.syntax(id, close);
                 Some(Shape::new("Bool", false))
             }
             E::ProjectSQLCast(c) => {
@@ -1627,9 +1682,17 @@ impl<'a> Builder<'a> {
         }
     }
     /// The operands of a comparison already have their types here, including
-    /// a literal typed by its neighbour. Only the operands can still fail.
-    fn needs_guard(&self, id: &IdRef) -> bool {
+    /// a literal typed by its neighbour. Only the operands can still fail, a
+    /// Decimal that the common type of its conditional or `coalesce` cannot hold
+    /// and a `like` that `reads_pattern`.
+    fn needs_guard(&mut self, id: &IdRef) -> bool {
         let value = self.values.expression(id);
+        if (matches!(value, E::ProjectSQLConditional(_)) || callee_name(value) == Some("coalesce"))
+            && value.value_type().resolved_type.name == "Decimal"
+            && self.written(id, |code| code.iter().any(|part| part.narrowing))
+        {
+            return true;
+        }
         let parts = match value {
             E::ProjectSQLAny(_) => return !self.certain(value, &mut |_| true),
             // As in `in_type`, converting an Int or Decimal to Float cannot fail.
@@ -1637,6 +1700,7 @@ impl<'a> Builder<'a> {
             E::ProjectSQLCast(c) if c.value_type.resolved_type.name == "Float" => {
                 return self.needs_guard(&c.value);
             }
+            _ if reads_pattern(self.values.ast, &self.values.plan, value) => return true,
             E::ProjectSQLComparison(_)
             | E::ProjectSQLBetween(_)
             | E::ProjectSQLMembership(_)
@@ -1652,6 +1716,18 @@ impl<'a> Builder<'a> {
             _ => return true,
         };
         parts.iter().any(|part| self.needs_guard(part))
+    }
+    /// Whether `holds` is true of the SQL of a value, which stands nowhere yet.
+    fn written(&mut self, id: &IdRef, holds: impl Fn(&[Fragment]) -> bool) -> bool {
+        if self.probing {
+            return false;
+        }
+        let (start, refused) = (self.statement.code.len(), self.refused.take());
+        let codes = self.probed(std::slice::from_ref(id));
+        // The second copy of a value can pass the limit of a statement that fits.
+        self.statement.code.truncate(start);
+        self.refused = refused;
+        codes.is_none_or(|codes| codes.iter().any(|code| holds(code)))
     }
 
     /// DuckDB evaluates both sides of a Boolean value. Only a decisive left
@@ -1727,6 +1803,14 @@ impl<'a> Builder<'a> {
         self.syntax(id, &format!(" {op} "));
         let right = self.statement.code.len();
         let mut r = self.civil_operand((right_id, civil[1]), common, depth)?;
+        // Where another condition has a constant for a field, DuckDB 2.0.1 writes the field and a
+        // conditional value that reads it into each other, and can plan their equality without end. It
+        // takes no `coalesce` for an equality, and no JOIN finds a row by this one. A `<>` below a NOT or
+        // beside a FALSE becomes such an equality too.
+        let (first, second) = self.statement.code[left..].split_at(middle - left);
+        let is_circular = !self.element
+            && (chooses_by(&second[1..], first) || chooses_by(first, &second[1..]))
+            && (op == "=" || op == "<>" && self.is_negated(id));
         if !l.compatible(&r) {
             let end = self.statement.code.len();
             if let Some(typed) = self.typed(right_id, right..end, &l) {
@@ -1748,8 +1832,30 @@ impl<'a> Builder<'a> {
         } else if !comparable(&l.kind(), &r.kind(), &mut (0, 0)) || !admitted {
             return None;
         }
-        self.syntax(id, ")");
+        let is_apart = is_circular || self.asks_none(id);
+        if is_apart {
+            self.statement.code.get_mut(left - 1)?.text = "coalesce((".into();
+        }
+        self.syntax(id, if is_apart { "), NULL)" } else { ")" });
         Some(Shape::new("Bool", l.nullable || r.nullable))
+    }
+    /// Whether a test for None has its other form here.
+    fn asks_none(&mut self, id: &IdRef) -> bool {
+        let v = self.values;
+        self.loses_fields && {
+            let edges = self.edges.get_or_insert_with(|| edges(&v.plan, None));
+            asks_none(v.ast, &v.plan, edges, v.expression(id))
+        }
+    }
+    /// Whether a test stands in a `not`, or in a comparison as with False, through `and`s and `or`s.
+    fn is_negated(&self, id: &IdRef) -> bool {
+        let values = self.values;
+        let operand = values.plan.operands.iter().find(|o| o.child == *id);
+        operand.is_some_and(|operand| match values.expression(&operand.parent) {
+            E::ProjectSQLBinary(_) => self.is_negated(&operand.parent),
+            E::ProjectSQLUnary(_) | E::ProjectSQLComparison(_) => true,
+            _ => false,
+        })
     }
     /// A literal beside a `Date`, `Timestamp`, `UUID` or `Decimal` value takes its type, as in
     /// one stage (`_Values::constant`): a `Text` literal the value it spells, a number the
@@ -1780,6 +1886,7 @@ impl<'a> Builder<'a> {
         let fragment = Fragment {
             narrowing: false,
             exact_product: false,
+            fallible: false,
             text: format!("{start}{text}{end}").into(),
             kind: "literal",
             role: "literal",
@@ -1819,6 +1926,35 @@ impl<'a> Builder<'a> {
         }
         parts.push((start..self.statement.code.len(), shape));
         Some(false)
+    }
+    /// `value in (options)`, or `not in`, with these options of an `in`.
+    fn listed(
+        &mut self,
+        id: &IdRef,
+        m: &ProjectSQLMembership,
+        options: Range<usize>,
+        negated: bool,
+        depth: usize,
+    ) -> Option<Shape> {
+        self.syntax(id, "(");
+        let start = self.statement.code.len();
+        // PostgreSQL's emission takes no list of a Date beside a Timestamp.
+        let common = (self.common_type(&[&m.value])).filter(|tag| *tag == "Float");
+        let operands: Vec<_> = std::iter::once(&m.value).chain(&m.options).collect();
+        let civil = self.civil(&operands);
+        let value = self.civil_operand((&m.value, civil[0]), None, depth)?;
+        let json = value.tag == "Json";
+        let mut parts = vec![(start..self.statement.code.len(), value)];
+        let mut absent = false;
+        self.syntax(id, if negated { " NOT IN (" } else { " IN (" });
+        let all = operands.into_iter().zip(civil).skip(1);
+        for (i, option) in all.skip(options.start).take(options.len()).enumerate() {
+            self.comma(id, i);
+            absent |= self.option(&m.value, option, common, &mut parts, depth)?;
+        }
+        let tested = self.tested(id, &parts, absent);
+        self.syntax(id, "))");
+        tested.filter(|_| !json)
     }
     /// The test of the first of these parts against the others, each of its type or, as two exact
     /// numbers are, comparable with it; `absent` for a None among them.
@@ -2031,7 +2167,7 @@ impl<'a> Builder<'a> {
         let units = shape.units(common.1);
         let most = decimal_most(common.0);
         if let Some(cast) = self.statement.code.get_mut(start) {
-            cast.narrowing = units.is_none_or(|(lo, hi)| lo < -most || hi > most);
+            cast.narrowing = !holds(common.0, units);
         }
         *shape = Shape::new("Decimal", shape.nullable);
         shape.decimal = Some(common);
@@ -2085,9 +2221,9 @@ impl<'a> Builder<'a> {
             Some((form, out))
         })
     }
-    /// Writes the form that `asked` gives for operands of these shapes, which has as many reads
-    /// under each guard but `Guard::Read`. An operand with a type may be a None, which takes that
-    /// type.
+    /// Writes the form that `asked` gives for operands of these shapes. Under each guard but
+    /// `Guard::Read` it reads the same operands more than once. An operand with a type may be a None,
+    /// which takes that type.
     fn read_operands(
         &mut self,
         id: &IdRef,
@@ -2139,7 +2275,10 @@ impl<'a> Builder<'a> {
             );
         }
         if written != again {
-            form = asked(&shapes, Guard::Nested)?.0;
+            let mut parts = written.iter().flatten();
+            let known = !parts.any(|part| matches!(part.role, "column" | "relation"));
+            let guard = if known { Guard::Known } else { Guard::Nested };
+            form = asked(&shapes, guard)?.0;
         }
         self.write_form(id, &form, &written, &again)?;
         Some(out)
@@ -2475,8 +2614,11 @@ impl<'a> Builder<'a> {
             if let (Some((_, bounds)), E::ProjectSQLParameterRead(read)) =
                 (fixed_argument(operator, position), values.expression(arg))
             {
-                let count = (read.parameter.ordinal, bounds);
-                self.statement.counts.push((arg.clone(), count));
+                let count = (arg.clone(), (read.parameter.ordinal, bounds));
+                // A call is written more than once, also to see whether it can fail.
+                if !self.statement.counts.contains(&count) {
+                    self.statement.counts.push(count);
+                }
             }
             written.push(self.statement.code.split_off(start));
         }
@@ -2580,6 +2722,23 @@ impl<'a> Builder<'a> {
                 self.syntax(id, &close);
             }
         }
+        // A `round` to more places than its value has can pass 38 digits, and a row can hold a pattern
+        // that DuckDB cannot read.
+        let fallible = match (operator, &shapes[..], &node.operands[..]) {
+            ("round", [Some(value), ..], _) => {
+                (node.rounded_decimal()).is_some_and(|(precision, scale)| {
+                    value.decimal.is_some_and(|(_, own)| own < scale)
+                        && !holds(precision, value.units(scale))
+                })
+            }
+            ("matches" | "like" | "not like", _, [_, Term::DuckDBRead(_)]) => {
+                !matches!(values.expression(&args[1]), E::ProjectSQLParameterRead(_))
+            }
+            _ => false,
+        };
+        if let Some(part) = self.statement.code.last_mut().filter(|_| fallible) {
+            part.fallible = true;
+        }
         let nullable = match operator {
             "same_value" | "now" => false,
             "nullif" => true,
@@ -2631,11 +2790,12 @@ impl<'a> Builder<'a> {
         out.decimal = Some(result);
         // A value outside the result's digits fails.
         out.units = computed_units(op.trim(), l, r, result.1);
-        if operator == "*"
-            && let Some((low, high)) = out.units
-        {
-            let most = decimal_most(result.0);
-            self.statement.code.get_mut(middle)?.exact_product = low >= -most && high <= most;
+        let fits = holds(result.0, out.units);
+        let part = self.statement.code.get_mut(middle)?;
+        if operator == "*" {
+            part.exact_product = fits;
+        } else {
+            part.fallible = !fits;
         }
         Some(out)
     }
@@ -3181,6 +3341,14 @@ impl<'a> Builder<'a> {
         if partition.len() != policy.partitions.len() || order.len() != policy.orders.len() {
             return None;
         }
+        let whole_frame = [Some("unbounded_preceding"), Some("unbounded_following")];
+        if matches!(name, "count" | "sum" | "avg" | "min" | "max")
+            && !partition.is_empty()
+            && (order.is_empty() || kinds == whole_frame)
+            && (resolved.exclusion.and_then(frames::EXCLUSION_SPELLING)).is_none()
+        {
+            self.regroups = true;
+        }
         for (i, u) in partition.iter().enumerate() {
             if i == 0 {
                 self.syntax(id, "PARTITION BY ");
@@ -3517,9 +3685,9 @@ impl<'a> Builder<'a> {
         }
     }
     /// A CTE that two or more fragments after it read, a stage that numbers its rows, a
-    /// JOIN stage over a CTE of the first kind and one of `store_deep` keep `AS MATERIALIZED (`:
-    /// the first is a shared computation, and the third keeps DuckDB from joining two reads of
-    /// it first. DuckDB inlines any other CTE.
+    /// JOIN stage over a CTE of the first kind, one of `store_deep`, the edges of a walk and VALUES that
+    /// DuckDB would copy keep `AS MATERIALIZED (`: the first is a shared computation, and the third keeps
+    /// DuckDB from joining two reads of it first. DuckDB inlines any other CTE.
     fn fence(&mut self) {
         let code = &self.statement.code;
         // The definition and at least two reads.
@@ -3542,6 +3710,18 @@ impl<'a> Builder<'a> {
             .map(|(stage, _)| stage)
             .collect();
         self.store_deep(&mut stored);
+        // DuckDB 2.0.1 makes a window that `regroups` a JOIN of its rows with their groups. Its copy of the
+        // input has no value for a parameter, unless the statement reads a table: then DuckDB plans it again
+        // for the values. It copies no stored stage.
+        let reads_table = |part: &Fragment| part.text.starts_with("temp.main.");
+        if self.regroups
+            && code.iter().any(|part| part.kind == "parameter")
+            && !code.iter().any(reads_table)
+        {
+            let stages = self.ctes.iter().enumerate();
+            let values = stages.filter(|(_, (name, ..))| name.starts_with("\"v"));
+            stored.extend(values.map(|(stage, _)| stage));
+        }
         for (stage, (_, at, _)) in self.ctes.iter().enumerate() {
             if !stored.contains(&stage)
                 && let Some(fence) = self.statement.code.get_mut(*at)
@@ -3632,7 +3812,8 @@ impl<'a> Builder<'a> {
     ) -> Option<Shape> {
         let start = self.statement.code.len();
         let shape = write(self)?;
-        let Some(reads) = self.asked.get(id).cloned() else {
+        let reads = self.asked.get(id).or_else(|| self.extremes.get(id));
+        let Some(mut reads) = reads.cloned() else {
             return Some(shape);
         };
         if !fails(&self.statement.code[start..]) {
@@ -3643,19 +3824,37 @@ impl<'a> Builder<'a> {
             return Some(shape);
         }
         let own = Vec::from_iter(own.iter().filter_map(|out| self.slots.remove_entry(out)));
-        let mut left = crate::_project::project_sql_emission_guards::GUARD_SIZE;
-        if (reads.iter().flatten()).all(|(test, _)| self.knows(test, 0, &mut left)) {
+        let held = |reads: &[Branches]| {
+            let mut left = crate::_project::project_sql_emission_guards::GUARD_SIZE;
+            (reads.iter().flatten()).all(|(test, _)| self.knows(test, 0, &mut left))
+        };
+        let mut known = held(&reads);
+        if !known && let Some(fewer) = self.extremes.get(id) {
+            known = held(fewer);
+            reads.clone_from(fewer);
+        }
+        if known {
             self.left_out.insert(id.clone());
+            let tests = reads.iter().flatten().map(|(test, _)| test.clone());
+            self.guard(id, &tests.collect::<Vec<_>>());
             let value = self.statement.code.split_off(start);
-            if let [branches] = &reads[..] {
+            // A `max` or `min` writes a value up to four times, each time below the same tests.
+            let mut tests = IndexMap::new();
+            for branches in &reads {
+                self.branch_of(id, branches, |s| s.syntax(id, "TRUE"))?;
+                let test = self.statement.code.split_off(start);
+                let text: String = test.iter().map(|part| &*part.text).collect();
+                tests.entry(text).or_insert((branches, test));
+            }
+            if let (1, Some((branches, _))) = (tests.len(), tests.values().next()) {
                 self.branch_of(id, branches, |s| s.copy(&value))?;
             } else {
                 self.syntax(id, "CASE WHEN ");
-                for (i, branches) in reads.iter().enumerate() {
+                for (i, (_, test)) in tests.values().enumerate() {
                     if i > 0 {
                         self.syntax(id, " OR ");
                     }
-                    self.branch_of(id, branches, |s| s.syntax(id, "TRUE"))?;
+                    self.copy(test);
                 }
                 self.syntax(id, " THEN ");
                 self.copy(&value);
@@ -3995,10 +4194,16 @@ impl<'a> Builder<'a> {
                 self.read(&o.port, id)?;
             }
         }
-        if self.each(id, o.body.as_ref()?, depth)? != tag || out.tag != tag {
+        let body = self.each(id, o.body.as_ref()?, depth)?;
+        if body.tag != tag || out.tag != tag {
             return None;
         }
         self.syntax(id, close);
+        // The total of a list can leave the range of an Int, but not where it counts.
+        let counts = (body.bounds).is_some_and(|(low, high)| low >= -1 && high <= 1);
+        if let Some(part) = self.statement.code.last_mut() {
+            part.fallible = tag == "Int" && !counts;
+        }
         if list.nullable {
             self.syntax(id, " END");
         }
@@ -4008,16 +4213,17 @@ impl<'a> Builder<'a> {
     fn kept(&mut self, id: &IdRef, port: &IdRef, test: &IdRef, depth: usize) -> Option<()> {
         self.syntax(id, "list_filter(");
         self.read(port, id)?;
-        (self.each(id, test, depth)? == "Bool").then_some(())
+        (self.each(id, test, depth)?.tag == "Bool").then_some(())
     }
-    /// The last argument of a list function: `value` for each row of its list.
-    fn each(&mut self, id: &IdRef, value: &IdRef, depth: usize) -> Option<String> {
+    /// The last argument of a list function: `value`, which is a number or a condition, for each row of
+    /// its list.
+    fn each(&mut self, id: &IdRef, value: &IdRef, depth: usize) -> Option<Shape> {
         self.syntax(id, ", lambda \"x\": ");
         let outer = std::mem::replace(&mut self.element, true);
-        let shape = self.expression(value, depth + 1);
+        let shape = self.row_test(value, depth + 1);
         self.element = outer;
         self.syntax(id, ")");
-        Some(shape?.tag)
+        shape
     }
     /// The value of an output. One that is only None is read by nothing but set operations.
     fn output(&mut self, id: &IdRef) -> Option<Shape> {
@@ -4286,7 +4492,7 @@ impl<'a> Builder<'a> {
             self.relation(sources[1])?;
             let start = self.statement.code.len();
             self.syntax(id, " AS \"r\" WHERE ");
-            if self.expression(j.on.as_ref()?, 0)?.tag != "Bool" {
+            if self.condition(j.on.as_ref()?, 0, true)?.tag != "Bool" {
                 return None;
             }
             self.exists_end(id, start);
@@ -4304,7 +4510,8 @@ impl<'a> Builder<'a> {
                     self.expression(test, 1)?;
                     self.syntax(id, " AND ");
                 }
-                if self.condition(on, usize::from(!shared.is_empty()))?.tag != "Bool" {
+                let depth = usize::from(!shared.is_empty());
+                if self.condition(on, depth, true)?.tag != "Bool" {
                     return None;
                 }
             } else if kind != "CROSS" {
@@ -4772,7 +4979,9 @@ impl<'a> Builder<'a> {
             | E::ProjectSQLWindowReference(_)
             | E::ProjectSQLIsNull(_)
             | E::ProjectSQLAny(_) => true,
-            E::ProjectSQLComparison(c) => name(&c.left) == name(&c.right),
+            E::ProjectSQLComparison(c) => {
+                name(&c.left) == name(&c.right) && !reads_pattern(v.ast, &v.plan, value)
+            }
             E::ProjectSQLBetween(b) => {
                 name(&b.value) == name(&b.lower) && name(&b.value) == name(&b.upper)
             }
@@ -4865,7 +5074,7 @@ impl<'a> Builder<'a> {
         self.syntax(id, " AS \"l\") AS \"r\"");
         if let Some(test) = test.filter(|_| j.kind.value() == "inner") {
             self.syntax(id, " WHERE ");
-            if self.expression(test, 0)?.tag != "Bool" {
+            if self.row_test(test, 0)?.tag != "Bool" {
                 return None;
             }
         }
@@ -5185,6 +5394,16 @@ impl<'a> Builder<'a> {
             if recursive && written != def.exports.len() {
                 return None;
             }
+            // Each round reads the edges again: `fence` stores them, since a scan of Arrow data costs more
+            // than one of a stage.
+            if recursive && i == 1 {
+                let step = self.tables.get(&op.producer);
+                if let Some((name, _, joined)) =
+                    (self.ctes.iter_mut()).find(|(name, ..)| Some(name) == step)
+                {
+                    joined.push(name.clone());
+                }
+            }
             if !edges.is_empty() {
                 self.syntax(id, " INNER JOIN ");
                 self.part(id, "identifier", "relation", table.clone());
@@ -5211,21 +5430,20 @@ impl<'a> Builder<'a> {
                 self.syntax(id, ")");
             }
         }
-        // A vertex can occur at each positive depth through the edge count.
-        // Each such layer has at most one visit per edge destination.
-        let mut rows = Some(0_i128);
-        for op in p.set_operands.iter().filter(|o| o.body == *id) {
-            let operand = self.rows.get(&op.producer);
-            rows = rows.and_then(|rows| {
-                let count = *operand?;
-                let visits = if distances && body.operands.get(1) == Some(&op.r#ref) {
-                    count.checked_mul(count)?
-                } else {
-                    count
-                };
-                rows.checked_add(visits)
-            });
-        }
+        let operands = p.set_operands.iter().filter(|o| o.body == *id);
+        let rows: Option<Vec<i128>> = operands
+            .map(|op| self.rows.get(&op.producer).copied())
+            .collect();
+        let rows = rows.and_then(|rows| {
+            let all = (rows.iter()).try_fold(0_i128, |all, rows| all.checked_add(*rows))?;
+            // A step gives each destination once. A walk has fewer steps than vertices, or a limit.
+            match (distances, &rows[..]) {
+                (true, [_, edges]) => {
+                    all.checked_add(edges.checked_mul(all.max(MAX_SOURCE_STEPS as i128))?)
+                }
+                _ => Some(all),
+            }
+        });
         self.rows.extend(rows.map(|rows| (def.r#ref.clone(), rows)));
         let mut selected = Vec::new();
         for ((out, key), shape) in def.exports.iter().zip(&body.columns).zip(shapes) {
@@ -5346,22 +5564,21 @@ impl<'a> Builder<'a> {
                 }
                 early = Some(filter);
             } else if !tests.is_empty() {
-                let column = self.hold(id, &tests, from)?;
+                let column = self.hold(id, &tests, from, std::slice::from_ref(&l.port))?;
                 from = id;
                 if let Some(column) = column {
                     code = self.where_held(id, &column, code);
                 }
             }
             value = Some((l.port.clone(), code, shape));
-        } else if projection
-            && self.keep.is_some()
-            && !matches!(place, Place::Inside(_))
-            && self.projects_failing(b)?
-        {
-            let tests = self.late_tests(b, def)?;
-            if !tests.is_empty() {
-                held = self.hold(id, &tests, from)?;
-                from = id;
+        } else if projection && self.keep.is_some() && !matches!(place, Place::Inside(_)) {
+            let failing = self.failing_outputs(b)?;
+            if !failing.is_empty() {
+                let tests = self.late_tests(b, def)?;
+                if !tests.is_empty() {
+                    held = self.hold(id, &tests, from, &failing)?;
+                    from = id;
+                }
             }
         }
         match place {
@@ -5603,6 +5820,14 @@ impl<'a> Builder<'a> {
         }
         Some(())
     }
+    /// What `write` gives, inside a CASE or a SELECT if `cased`.
+    fn in_case<T>(&mut self, cased: bool, write: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.cased;
+        self.cased |= cased;
+        let written = write(self);
+        self.cased = outer;
+        written
+    }
     /// The SQL of a value, which stands nowhere yet.
     fn apart(&mut self, id: &IdRef) -> Option<Vec<Fragment>> {
         let start = self.statement.code.len();
@@ -5612,14 +5837,77 @@ impl<'a> Builder<'a> {
     /// A condition. DuckDB tests one that reads another relation after one that can fail, whose value it
     /// then computes for a row that the first removes. So the first stands in a CASE around it, beside
     /// those that only compare fields, which can still come first.
-    fn condition(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
+    ///
+    /// DuckDB finds no row by a test in a CASE, and joins a relation that one reads before it asks the
+    /// CASE. So where it has rows to find (`finds`) or a test reads a relation, `all_of` writes the tests,
+    /// first those that lead. Where none does, the CASE of `logical` stays, but not around a test that
+    /// `is_exposed` in it.
+    fn condition(&mut self, id: &IdRef, depth: usize, finds: bool) -> Option<Shape> {
         let tests = self.operands(id, "and");
-        if !self.is_ordered(&tests)? {
+        if self.is_ordered(&tests)? {
+            return self.ordered(id, &tests);
+        }
+        if self.probing || !tests.iter().skip(1).any(|test| self.needs_guard(test)) {
             return self.expression(id, depth);
         }
-        self.ordered(id, &tests)
+        let codes = self.probed(&tests)?;
+        if !finds && !codes.iter().any(|code| reads_query(code)) {
+            return self.row_test(id, depth);
+        }
+        let (first, others): (Vec<_>, Vec<_>) = (tests.iter().zip(&codes).enumerate())
+            .partition(|(i, (test, code))| self.leads(*i, test, code));
+        if first.is_empty() && !self.is_exposed(&tests, &codes) {
+            return self.expression(id, depth);
+        }
+        let tests = first.into_iter().chain(others);
+        let tests = tests.map(|(_, (test, _))| test.clone());
+        self.all_of(id, &tests.collect::<Vec<_>>())
     }
-    /// Whether DuckDB would test one of these that can fail before one that reads another relation.
+    /// A condition over rows of which DuckDB looks for none, such as those of a list.
+    fn row_test(&mut self, id: &IdRef, depth: usize) -> Option<Shape> {
+        let tests = self.operands(id, "and");
+        if self.probing || tests.len() < 2 {
+            return self.expression(id, depth);
+        }
+        let codes = self.probed(&tests)?;
+        if !self.is_exposed(&tests, &codes) {
+            return self.expression(id, depth);
+        }
+        self.in_order(id, &tests, None)?;
+        Some(Shape::new("Bool", true))
+    }
+    /// Whether the CASE of `logical` would run a test that can fail for a row that an earlier one leaves
+    /// out: with a None there it does, and DuckDB joins a relation before it asks the CASE.
+    fn is_exposed(&self, tests: &[IdRef], codes: &[Vec<Fragment>]) -> bool {
+        let v = self.values;
+        let has_none = |value: &E| value.value_type().nullability != EffectiveNullability::NonNull;
+        let is_nullable = |test: &IdRef| match v.expression(test) {
+            // The type of a `matches` does not tell whether one of its two texts can be None.
+            test if callee_name(test) == Some("matches") => {
+                (_operands(v.ast, test).iter()).any(|text| has_none(v.expression(text)))
+            }
+            test => has_none(test),
+        };
+        (codes.iter().enumerate().skip(1))
+            .filter(|(_, code)| fails(code))
+            .any(|(i, code)| reads_query(code) || tests.iter().take(i).any(is_nullable))
+    }
+    /// Whether a test can stand before the others in no CASE: it can run for any row, or it is an equality
+    /// of two relations and the first test, since no test keeps a row from that one.
+    fn leads(&self, i: usize, test: &IdRef, code: &[Fragment]) -> bool {
+        let is_key = || {
+            self.finds_few(self.values.expression(test)) && reads_two(code) && !reads_query(code)
+        };
+        is_sure(code) || i == 0 && is_key()
+    }
+    /// The SQL of each test, with the conditions in it as `expression` writes them.
+    fn probed(&mut self, tests: &[IdRef]) -> Option<Vec<Vec<Fragment>>> {
+        self.probing = true;
+        let codes = tests.iter().map(|test| self.apart(test)).collect();
+        self.probing = false;
+        codes
+    }
+    /// Whether DuckDB would run one of these that `is_guarded` before one that reads another relation.
     fn is_ordered(&mut self, tests: &[IdRef]) -> Option<bool> {
         if self.probing || tests.len() < 2 {
             return Some(false);
@@ -5630,7 +5918,7 @@ impl<'a> Builder<'a> {
             let code = self.apart(test);
             self.probing = false;
             let code = code?;
-            if reads && fails(&code) {
+            if reads && is_guarded(&code) {
                 return Some(true);
             }
             reads |= reads_query(&code);
@@ -5643,50 +5931,72 @@ impl<'a> Builder<'a> {
         tests.retain(|test| !self.early.contains(test));
         tests
     }
+    /// Tests that stand in one WHERE without the `and`s between them. DuckDB runs one that compares a
+    /// value with a constant after the others, so each that `is_guarded` has those before it in a CASE.
     fn all_of(&mut self, id: &IdRef, tests: &[IdRef]) -> Option<Shape> {
-        if self.is_ordered(tests)? {
-            return self.ordered(id, tests);
-        }
+        let start = self.statement.code.len();
         for (i, test) in tests.iter().enumerate() {
             if i > 0 {
                 self.syntax(id, " AND ");
             }
+            let own = self.statement.code.len();
             if self.expression(test, 1)?.tag != "Bool" {
                 return None;
+            }
+            if i > 0 && is_guarded(self.statement.code.get(own..)?) {
+                self.statement.code.truncate(start);
+                return self.ordered(id, tests);
             }
         }
         Some(Shape::new("Bool", true))
     }
     fn ordered(&mut self, id: &IdRef, tests: &[IdRef]) -> Option<Shape> {
-        for test in tests {
-            if self.is_plain(test) {
+        let codes = self.probed(tests)?;
+        // `in_order` writes those before the last one that has a CASE into it.
+        let last = (codes.iter()).rposition(|code| fails(code) && !reads_query(code));
+        let joined = (codes.iter()).position(|code| fails(code) && reads_query(code));
+        let mut is_late = false;
+        for (i, (test, code)) in tests.iter().zip(&codes).enumerate() {
+            let comes_first = self.is_plain(test) || Some(i) < last && self.leads(i, test, code);
+            // The CASE holds these too. A statement past a limit has each of them there alone.
+            if comes_first && self.values.early {
                 self.expression(test, 1)?;
                 self.syntax(id, " AND ");
+            } else {
+                is_late |= Some(i) < joined;
             }
         }
-        self.in_order(id, tests, false)?;
+        // There DuckDB would join the relation that one of them reads before it asks any other. So those
+        // before it stand in front of the CASE too.
+        if let Some(joined) = joined.filter(|joined| is_late && Some(*joined) < last) {
+            self.in_order(id, tests.get(..joined)?, None)?;
+            self.syntax(id, " AND ");
+        }
+        self.in_order(id, tests, None)?;
         Some(Shape::new("Bool", true))
     }
-    /// All of `tests`, each that can fail in a CASE of those before it. `tried`: in a TRY where that takes
-    /// it, for a row that an earlier condition removes: it is NULL for one that fails the test, but
-    /// reads no relation and has no error of Pietto's in it.
-    fn in_order(&mut self, owner: &IdRef, tests: &[IdRef], tried: bool) -> Option<()> {
+    /// All of `tests`, each that can fail in a CASE of those before it. One that reads a relation has none in
+    /// a WHERE: DuckDB joins the relation before it asks a CASE, and after the tests beside it that read none.
+    /// `tried`: in a SELECT, between these two texts where a TRY takes it, for a row that an earlier condition
+    /// removes: it reads no relation and has no error of Pietto's in it.
+    fn in_order(&mut self, owner: &IdRef, tests: &[IdRef], tried: Option<[&str; 2]>) -> Option<()> {
         let start = self.statement.code.len();
         for (i, test) in tests.iter().enumerate() {
-            let mut own = self.apart(test)?;
-            if tried && fails(&own) && takes_try(&own) {
+            let mut own = self.in_case(true, |s| s.apart(test))?;
+            if let Some([open, close]) = tried.filter(|_| fails(&own) && takes_try(&own)) {
                 let at = self.statement.code.len();
-                self.syntax(owner, "TRY(");
+                self.syntax(owner, open);
                 self.statement.code.extend(own);
-                self.syntax(owner, ")");
+                self.syntax(owner, close);
                 own = self.statement.code.split_off(at);
-            } else if i > 0 && fails(&own) {
+            } else if i > 0 && fails(&own) && (tried.is_some() || !reads_query(&own)) {
                 let before = self.statement.code.split_off(start);
                 self.syntax(owner, "CASE WHEN ");
                 self.statement.code.extend(before);
                 self.syntax(owner, " THEN ");
                 self.statement.code.extend(own);
                 self.syntax(owner, " END");
+                self.guard(test, tests.get(..i)?);
                 continue;
             }
             if i > 0 {
@@ -5695,6 +6005,22 @@ impl<'a> Builder<'a> {
             self.statement.code.extend(own);
         }
         Some(())
+    }
+    /// Notes that a test or a value stands in a CASE of `tests`.
+    fn guard(&mut self, id: &IdRef, tests: &[IdRef]) {
+        let guards = self.guards.entry(id.clone()).or_default();
+        guards.extend(tests.iter().cloned());
+    }
+    /// Whether the statement can need one of `values` for a row whose test fails: another condition reads the
+    /// value, by which it could remove the row first.
+    fn needs_values(&mut self, values: &[IdRef]) -> bool {
+        let plan = &self.values.plan;
+        let edges = self.edges.get_or_insert_with(|| edges(plan, None));
+        let filters = plan.filters.iter().map(|filter| &filter.predicate);
+        let joins = plan.joins.iter().filter_map(|join| join.on.as_ref());
+        let lists = plan.unnests.iter().map(|unnest| &unnest.source);
+        let read = edges.read(filters.chain(joins).chain(lists), |_| false);
+        values.iter().any(|value| read.contains(value))
     }
     /// Whether a test only compares fields of the row.
     fn is_plain(&self, test: &IdRef) -> bool {
@@ -5911,29 +6237,47 @@ impl<'a> Builder<'a> {
             found.extend(tests.map(|test| (test, place)));
         }
     }
-    /// Whether an output of the projection `b` holds an operation that can fail.
-    fn projects_failing(&mut self, b: &ProjectSQLSelectBlock) -> Option<bool> {
+    /// The outputs of the projection `b` that hold an operation that can fail.
+    fn failing_outputs(&mut self, b: &ProjectSQLSelectBlock) -> Option<Vec<IdRef>> {
+        let mut found = Vec::new();
+        let counts = self.statement.counts.len();
         for out in &b.exports {
             let start = self.statement.code.len();
             if self.selects(out) {
                 self.projection(out)?;
             }
             if fails(&self.statement.code.split_off(start)) {
-                return Some(true);
+                found.push(out.clone());
             }
         }
-        Some(false)
+        self.statement.counts.truncate(counts);
+        Some(found)
     }
     /// Writes a stage with the rows of `from` that the early conditions keep, under the ref `id`, and
-    /// gives its last column, which tells whether the others hold.
-    fn hold(&mut self, id: &IdRef, late: &Late, from: &IdRef) -> Option<Option<String>> {
+    /// gives its last column, which tells the rows that compute `values`: those that the others keep and,
+    /// where the statement can need a value of them, those that fail one of these.
+    fn hold(
+        &mut self,
+        id: &IdRef,
+        late: &Late,
+        from: &IdRef,
+        values: &[IdRef],
+    ) -> Option<Option<String>> {
         let [table, column] = ["h", "held"].map(|name| format!("\"{name}{}\"", id.position));
         self.cte(id, &table, vec![]);
         self.part(id, "syntax", "select", "SELECT ");
         self.syntax(id, "*");
         if !late.held.is_empty() {
             self.syntax(id, ", (");
-            self.in_order(id, &late.held, true)?;
+            // The TRY is None for a row that fails the test.
+            let tried = match self.needs_values(values) {
+                true => ["coalesce(TRY(", " IS TRUE), TRUE)"],
+                false => ["TRY(", ")"],
+            };
+            self.in_order(id, &late.held, Some(tried))?;
+            for value in values {
+                self.guard(value, &late.held);
+            }
             self.syntax(id, ") IS TRUE AS ");
             self.part(id, "identifier", "label", column.as_str());
         }
@@ -5959,16 +6303,34 @@ impl<'a> Builder<'a> {
         }
         self.passed.clear();
         self.syntax(id, ")");
-        // The later stage has those conditions no more.
-        self.early.extend(late.early.iter().cloned());
-        let filters = self.values.plan.filters.iter();
-        let moved = filters.filter(|f| self.rest(&f.predicate).is_empty());
-        let moved: Vec<_> = moved.map(|f| filter_block(f).clone()).collect();
-        self.filtered.extend(moved);
+        self.asked_early(&late.early);
         let rows = self.rows.get(from).copied();
         self.rows.extend(rows.map(|rows| (id.clone(), rows)));
         self.tables.insert(id.clone(), table);
         Some((!late.held.is_empty()).then_some(column))
+    }
+    /// Takes conditions that a stage has now from the later stages.
+    fn asked_early(&mut self, tests: &[IdRef]) {
+        self.early.extend(tests.iter().cloned());
+        let filters = self.values.plan.filters.iter();
+        let moved = filters.filter(|f| self.rest(&f.predicate).is_empty());
+        let moved: Vec<_> = moved.map(|f| filter_block(f).clone()).collect();
+        self.filtered.extend(moved);
+    }
+    /// Writes the tests for None of `none_tests` over the last JOIN of a query, in a stage that DuckDB stores.
+    fn none_first(&mut self, join: &IdRef, tests: &[IdRef]) -> Option<()> {
+        let table = format!("\"n{}\"", join.position);
+        self.cte(join, &table, vec![table.clone()]);
+        self.part(join, "syntax", "select", "SELECT ");
+        self.syntax(join, "* FROM ");
+        self.relation(join)?;
+        self.syntax(join, " AS \"r\"");
+        self.part(join, "syntax", "where", " WHERE ");
+        self.all_of(join, tests)?;
+        self.syntax(join, ")");
+        self.asked_early(tests);
+        self.tables.insert(join.clone(), table);
+        Some(())
     }
     /// A value that is computed only where the column of `hold` says so.
     fn where_held(&mut self, id: &IdRef, column: &str, value: Vec<Fragment>) -> Vec<Fragment> {
@@ -5979,6 +6341,24 @@ impl<'a> Builder<'a> {
         self.statement.code.extend(value);
         self.syntax(id, " END");
         self.statement.code.split_off(start)
+    }
+    /// Whether the rows of the stage `id` are those of one table, with no JOIN, group or window below it.
+    /// A captured let finds its rows by those that read it.
+    fn reads_one_table(&self, id: &IdRef) -> bool {
+        let p = &self.values.plan;
+        let captures = |inner: &IdRef| p.captures.iter().any(|capture| capture.inner == *inner);
+        let mut at = id;
+        while let Some(block) = p.blocks.iter().find(|block| block.r#ref == *at) {
+            if matches!(block.kind.value(), "aggregate" | "window") || captures(&block.definition) {
+                return false;
+            }
+            let read = (p.input_uses.iter()).find(|read| read.r#ref == block.predecessor);
+            at = read.map_or(&block.predecessor, |read| &read.producer);
+            // Of another query, the last stage.
+            let last = p.blocks.iter().rfind(|block| block.definition == *at);
+            at = last.map_or(at, |block| &block.r#ref);
+        }
+        p.sources.iter().any(|source| source.r#ref == *at)
     }
     /// The condition of the filter stage `id`.
     fn filter(&mut self, id: &IdRef) -> Option<()> {
@@ -6003,10 +6383,11 @@ impl<'a> Builder<'a> {
                     .is_some_and(|(_, slot)| !slot.name.starts_with("\"c")),
                 _ => false,
             });
+        let finds = !self.reads_one_table(id);
         self.within(8.0, &f.r#ref, filter_site_span(v.ast, f), |s| {
             let rest = s.rest(&f.predicate);
             let tested = if rest.len() == s.operands(&f.predicate, "and").len() {
-                s.condition(&f.predicate, 0)?
+                s.condition(&f.predicate, 0, finds)?
             } else {
                 s.all_of(&f.r#ref, &rest)?
             };
@@ -6540,7 +6921,7 @@ impl<'a> Builder<'a> {
                     _ => return None,
                 };
                 self.syntax(id, open);
-                if self.expression(args.last()?, 0)?.tag != "Bool" {
+                if self.row_test(args.last()?, 0)?.tag != "Bool" {
                     return None;
                 }
                 self.syntax(id, close);
@@ -6757,8 +7138,8 @@ fn can_fail(code: &[Fragment]) -> bool {
                 .any(|text| part.text.contains(text))
     })
 }
-/// The same with what DuckDB fails on by itself: a zero divisor, and a product of Decimals past its
-/// digits.
+/// The same with what DuckDB fails on by itself: a zero divisor, a product of Decimals past its digits,
+/// and each part that is `fallible`.
 fn fails(code: &[Fragment]) -> bool {
     let operators = [" // ", " % ", " * "];
     can_fail(code)
@@ -6768,15 +7149,47 @@ fn fails(code: &[Fragment]) -> bool {
                 let next = code.get(i + 1).filter(|part| part.kind == "literal");
                 next.is_some_and(|part| part.text.chars().any(|digit| ('1'..='9').contains(&digit)))
             };
-            part.kind == "syntax"
-                && !part.exact_product
-                && operators.iter().any(|text| part.text.contains(text))
-                && (part.text.contains(" * ") || !is_written())
+            part.fallible
+                || part.kind == "syntax"
+                    && !part.exact_product
+                    && operators.iter().any(|text| part.text.contains(text))
+                    && (part.text.contains(" * ") || !is_written())
         })
 }
-/// Whether SQL can stand in a TRY: DuckDB takes there no relation and no `error`.
+/// Whether a CASE keeps rows from a test that can fail. DuckDB joins a relation that the test reads, and
+/// computes what it compares with it, before it asks the CASE.
+fn is_guarded(code: &[Fragment]) -> bool {
+    fails(code) && !reads_query(code)
+}
+/// Whether a test can run for any row of its relation: it cannot fail and reads no other relation.
+fn is_sure(code: &[Fragment]) -> bool {
+    !fails(code) && !reads_query(code)
+}
+/// Whether SQL can stand in a TRY: DuckDB takes there no relation and no `error`, and still fails on the
+/// pattern of a `like` that it cannot read.
 fn takes_try(code: &[Fragment]) -> bool {
-    !reads_query(code) && !code.iter().any(|part| part.text.contains("error("))
+    let fails_there = |part: &Fragment| {
+        part.text.contains("error(") || part.fallible && part.text.contains(" ESCAPE ")
+    };
+    !reads_query(code) && !code.iter().any(fails_there)
+}
+/// Whether SQL reads columns of two relations, by the names before the columns: `"l"."c0"` and `"r"."c5"`,
+/// or `"c3"` and `"r"."c1"`.
+fn reads_two(code: &[Fragment]) -> bool {
+    let text: String = code.iter().map(|part| &*part.text).collect();
+    let names: Vec<_> = (text.match_indices("\".\""))
+        .filter_map(|(at, _)| text[..at].rsplit('"').next())
+        .collect();
+    let columns = code.iter().filter(|part| part.role == "column").count();
+    !names.is_empty() && (names.len() < columns || names.iter().any(|name| *name != names[0]))
+}
+/// Whether the conditional `value` reads the column `field`, and no row that has an alias.
+fn chooses_by(value: &[Fragment], field: &[Fragment]) -> bool {
+    let holds = |text: &str| value.iter().any(|part| part.text.contains(text));
+    let reads = |field: &Fragment| value.iter().any(|part| part.text == field.text);
+    matches!(field, [field] if field.role == "column" && reads(field))
+        && (holds("CASE WHEN ") || holds("coalesce(") || holds("nullif("))
+        && !value.iter().any(|part| part.text.ends_with('.'))
 }
 /// Whether SQL reads a relation.
 fn reads_query(code: &[Fragment]) -> bool {
@@ -6831,6 +7244,11 @@ fn decimal_branches<'s>(
 fn apart(rules: &sql::DecimalRules, l: &Shape, r: &Shape) -> Option<i64> {
     let (_, scale) = decimal_branches(rules, [l, r])?;
     (!comparable(&l.kind(), &r.kind(), &mut (0, 0))).then_some(scale)
+}
+/// Whether a Decimal of this precision holds every value in `units`; None are any.
+fn holds(precision: i64, units: Option<(i128, i128)>) -> bool {
+    let most = decimal_most(precision);
+    units.is_some_and(|(low, high)| low >= -most && high <= most)
 }
 /// The units that hold every one of these Decimals of one type.
 fn hull<'s>(values: impl IntoIterator<Item = &'s Shape>) -> Option<(i128, i128)> {
@@ -7004,6 +7422,313 @@ fn covered(p: &ProjectSQLPlan) -> bool {
     }
     true
 }
+/// Whether a value reads a field of a row.
+fn reads_field(plan: &ProjectSQLPlan, id: &IdRef) -> bool {
+    let value = plan.expressions.get(id.position as usize);
+    let mut operands = plan.operands.iter().filter(|o| o.parent == *id);
+    value.is_some_and(|value| value.port().is_some())
+        || operands.any(|o| reads_field(plan, &o.child))
+}
+/// Whether a test asks for None alone: `x is None`, or `same_value` with a value that DuckDB can know to be
+/// None before it reads a row, as a constant, a parameter, `n + p` or `n if p > 1 else None`. One of
+/// `a == b or a is None and b is None` of two values of the row does not: DuckDB takes all three for one
+/// equality, by which it finds the rows of a JOIN.
+fn asks_none<'p>(ast: &Ast, plan: &'p ProjectSQLPlan, edges: &Edges<'p>, test: &E) -> bool {
+    let value = |id: &IdRef| {
+        let value = plan.expressions.get(id.position as usize);
+        value.filter(|value| value.r#ref() == id)
+    };
+    let above = |id: &IdRef| Some(&plan.operands.iter().find(|o| o.child == *id)?.parent);
+    let is_none = |id: &IdRef| match value(id) {
+        // A test of the row that chooses a None leaves the value open.
+        Some(E::ProjectSQLLiteral(l)) => {
+            matches!(ast.get(l.expression).value, LiteralValue::None)
+                && !matches!(above(id).and_then(value), Some(E::ProjectSQLConditional(c))
+                    if reads_field(plan, &c.condition))
+        }
+        Some(E::ProjectSQLParameterRead(p)) => {
+            p.value_type.nullability != EffectiveNullability::NonNull
+        }
+        _ => false,
+    };
+    let reads_row = |side: &IdRef| {
+        let side = value(side).map(|value| value.r#ref());
+        let read = edges.read(side, |read| read.kind.value() == "definition");
+        side.is_some_and(|side| reads_field(plan, side)) && !read.iter().any(is_none)
+    };
+    let E::ProjectSQLIsNull(n) = test else {
+        return callee_name(test) == Some("same_value")
+            && !_operands(ast, test).iter().all(reads_row);
+    };
+    if ast.get(n.expression).negated {
+        return false;
+    }
+    let is_equality = |id: &IdRef| match value(id) {
+        Some(E::ProjectSQLComparison(c)) if ast.get(c.expression).operator == "==" => {
+            reads_row(&c.left) && reads_row(&c.right)
+        }
+        _ => false,
+    };
+    let is_paired = match above(&n.r#ref).and_then(above).and_then(value) {
+        Some(E::ProjectSQLBinary(b)) if ast.get(b.expression).operator == "or" => {
+            is_equality(&b.left) || is_equality(&b.right)
+        }
+        _ => false,
+    };
+    !is_paired
+}
+/// The queries around whose rows an `any(...)` or a collected list stands, and whether it stands in one of their
+/// JOINs. An asof JOIN has none in its SQL.
+fn queries_with_any<'p>(ast: &Ast, plan: &'p ProjectSQLPlan) -> HashSet<(&'p IdRef, bool)> {
+    let joins = plan.joins.iter().filter(|j| MEMBERSHIP(j.kind).is_some());
+    let lists = plan.collects.iter().filter_map(|list| {
+        let block = plan.blocks.iter().find(|b| b.r#ref == list.block)?;
+        Some((&block.definition, false))
+    });
+    let anys = plan.expressions.iter().filter_map(|value| {
+        let E::ProjectSQLAny(any) = value else {
+            return None;
+        };
+        let used = (plan.expression_block_uses.iter()).find(|u| u.r#ref == any.r#use)?;
+        let join = (plan.joins.iter()).find(|j| j.r#ref == *any.site.block());
+        let is_asof = join.is_some_and(|j| ast.get(j.source.source.r#use.clause).asof);
+        (!is_asof).then_some((&used.consumer, join.is_some()))
+    });
+    let joins = joins.map(|j| (&j.definition, true));
+    joins.chain(anys).chain(lists).collect()
+}
+/// Whether each test for None has another form, and by the last JOIN of a query those that a stage of their own
+/// asks (`none_first`).
+pub(super) type NoneTests = (bool, HashMap<IdRef, Vec<IdRef>>);
+/// The tests that stand in the CASE around a test or a value, as the SQL has it (`Builder::guard`).
+pub(super) type Guards = HashMap<IdRef, Vec<IdRef>>;
+/// How a statement asks for the rows that an outer JOIN leaves without a partner. DuckDB 2.0.1 makes an anti JOIN
+/// of a plain test for None, which has no fields of the partner. It misses that a test of another JOIN reads
+/// one, but where the test compares the relations of that JOIN, and then ends in an internal error.
+///
+/// DuckDB makes such a test itself where it reads rows twice: it joins what each read asks of them by OR. A
+/// query that is read twice is stored, so this test has only what is asked of its columns. DuckDB reads the rows
+/// around an `any(...)` or a list twice too, back to the last JOIN or stored stage. So a stage that it stores asks
+/// for None below it, and nothing else may ask for a field of the partner.
+///
+/// DuckDB takes a test and those in the CASE around it for one, once it has simplified away what made the test
+/// one that can fail, as in `x * 1`. So the tests of `guards` count with each test and value.
+pub(super) fn none_tests(ast: &Ast, plan: &ProjectSQLPlan, guards: &Guards) -> NoneTests {
+    let other_form = || (true, HashMap::new());
+    let mut first = HashMap::<_, Vec<_>>::new();
+    let ports = (plan.join_ports.iter()).map(|port| (&port.r#ref, &port.nulling));
+    let nulled: HashMap<_, _> = ports.filter(|(_, joins)| !joins.is_empty()).collect();
+    let joins_once = plan.joins.len() < 2;
+    let is_alone = plan.expression_block_uses.is_empty() && plan.collects.is_empty();
+    if nulled.is_empty() || joins_once && is_alone {
+        return (false, first);
+    }
+    let mut edges = edges(plan, None);
+    // Of a query that a value names, the column that it reads, and not what decides which rows there are.
+    let is_query = |read: &IdRef| read.kind.value() == "definition";
+    // The JOINs whose rows without a partner a test asks for, and the fields that these can leave empty.
+    let tests = (plan.expressions.iter()).filter(|test| asks_none(ast, plan, &edges, test));
+    let asked = tests.flat_map(|test| edges.read([test.r#ref()], is_query));
+    let asked = asked.filter_map(|port| nulled.get(&port).copied());
+    let asked: HashSet<_> = asked.flatten().collect();
+    let outer = (nulled.iter()).filter(|(_, joins)| joins.iter().any(|join| asked.contains(join)));
+    let outer: HashSet<_> = outer.map(|(port, _)| *port).collect();
+    if outer.is_empty() {
+        return (false, first);
+    }
+    for (value, tests) in guards {
+        tests.iter().for_each(|test| edges.value(value, test));
+    }
+    let read = |value: &IdRef| edges.read([value], is_query);
+    let is_lost = |value: &IdRef| read(value).iter().any(|port| outer.contains(port));
+    // The query whose `where` a filter is.
+    let query_of = |filter: &ProjectSQLFilter| {
+        let mut blocks = plan.blocks.iter().filter(|b| b.kind.value() == "where");
+        let block = blocks.find(|b| b.r#ref == *filter_block(filter));
+        block.map(|block| &block.definition)
+    };
+    // DuckDB joins the rows that an `any(...)` or a list reads, too.
+    let anys = plan.expressions.iter().filter_map(|value| match value {
+        E::ProjectSQLAny(any) => Some(&any.predicate),
+        _ => None,
+    });
+    let is_listed = |query: &IdRef| plan.collects.iter().any(|list| list.producer == *query);
+    let lists = (plan.filters.iter()).filter(|f| query_of(f).is_some_and(is_listed));
+    if (anys.chain(lists.map(|filter| &filter.predicate))).any(is_lost) {
+        return other_form();
+    }
+    if joins_once {
+        return (false, first);
+    }
+    if !plan.unnests.is_empty() {
+        return other_form();
+    }
+    let doubled = queries_with_any(ast, plan);
+    // Whether an `any(...)` or a list stands above the JOINs of a query.
+    let is_below = |query: &IdRef| {
+        doubled.iter().any(|(reader, in_join)| {
+            if *reader == query {
+                !in_join
+            } else {
+                edges.read([*reader], |_| false).contains(query)
+            }
+        })
+    };
+    let mut readers: HashMap<&IdRef, usize> = HashMap::new();
+    let named = plan.expression_block_uses.iter().map(|read| &read.producer);
+    for query in (plan.input_uses.iter().map(|read| &read.producer)).chain(named) {
+        *readers.entry(query).or_default() += 1;
+    }
+    let shared: HashSet<_> = (plan.bindings.definitions.iter())
+        .filter(|query| readers.get(&query.r#ref) > Some(&1))
+        .flat_map(|query| query.exports.iter().map(|export| &export.r#ref))
+        .collect();
+    let is_shared = |test: &E| {
+        let read = read(test.r#ref());
+        let mut columns = read.iter().filter(|port| shared.contains(port));
+        columns.any(is_lost)
+    };
+    let inputs = plan.join_inputs.iter().filter(|i| i.producer.is_some());
+    let inputs: HashMap<_, _> = inputs
+        .flat_map(|input| input.ports.iter().map(move |port| (port, &input.r#ref)))
+        .collect();
+    let fields = |value: &IdRef| {
+        let mut read = read(value);
+        read.retain(|port| inputs.contains_key(port));
+        read
+    };
+    // Whether a value has fields of two relations: of one with JOINs of its own, those that it joins.
+    let mixes = |value: &IdRef| {
+        let read = fields(value);
+        let first = read.iter().filter(|port| fields(port).len() == 1);
+        let relations: HashSet<_> = first.filter_map(|port| inputs.get(port)).collect();
+        relations.len() > 1
+    };
+    let compared = |test: &E| {
+        let compares = match test {
+            E::ProjectSQLComparison(c) => !ast.get(c.expression).operator.ends_with("like"),
+            _ => callee_name(test) == Some("same_value"),
+        };
+        (compares && !guards.contains_key(test.r#ref())).then(|| _operands(ast, test))
+    };
+    let is_mixed = |test: &E| match compared(test) {
+        Some(sides) => sides.iter().any(mixes),
+        None => mixes(test.r#ref()),
+    };
+    // Whether a test names a query, which is another relation for DuckDB.
+    let names_query = |test: &E| {
+        read(test.r#ref()).iter().any(|id| {
+            let value = plan.expressions.get(id.position as usize);
+            matches!(
+                value.filter(|value| value.r#ref() == id),
+                Some(
+                    E::ProjectSQLAny(_)
+                        | E::ProjectSQLRelationExists(_)
+                        | E::ProjectSQLRelationMembership(_)
+                        | E::ProjectSQLRelationScalar(_)
+                )
+            )
+        })
+    };
+    let loses = |test: &E| is_mixed(test) || is_shared(test) || names_query(test);
+    // Whether a test compares a field of the relation with these ports with one of the rows before it.
+    let is_key = |test: &E, ports: &[IdRef]| {
+        let value = |id: &IdRef| plan.expressions.get(id.position as usize);
+        let sides = compared(test).unwrap_or_default();
+        let sides = sides
+            .iter()
+            .filter_map(|side| Some(ports.contains(value(side)?.port()?)));
+        matches!(sides.collect::<Vec<_>>()[..], [true, false] | [false, true])
+    };
+    // Whether a test for None reads its field from the last JOIN below it, and no value of a `let`.
+    let is_first = |test: &E| {
+        let read = edges.read([test.r#ref()], |port| outer.contains(port));
+        let own = _operands(ast, test);
+        let mut values = (read.iter()).filter(|value| value.kind.value() != "stage_port");
+        asks_none(ast, plan, &edges, test) && values.all(|v| v == test.r#ref() || own.contains(v))
+    };
+    let tests = |id| {
+        let tests = conjuncts(ast, plan, id).unwrap_or_default().into_iter();
+        tests.filter(|test| is_lost(test.r#ref()))
+    };
+    let joins = plan.joins.iter().map(|join| (&join.definition, join));
+    let last: HashMap<_, _> = joins.collect();
+    for filter in &plan.filters {
+        let join = query_of(filter).and_then(|query| last.get(query));
+        for test in tests(&filter.predicate) {
+            if loses(test) {
+                return other_form();
+            }
+            if doubled.is_empty() {
+                continue;
+            }
+            let Some(join) = join.filter(|_| is_first(test)) else {
+                return other_form();
+            };
+            if is_below(&join.definition) {
+                let tests = first.entry(join.r#ref.clone()).or_default();
+                tests.push(test.r#ref().clone());
+            }
+        }
+    }
+    let in_joins = plan.joins.iter().any(|join| {
+        let joined = plan.join_inputs.iter().find(|i| i.r#ref == join.inputs.1);
+        let (Some(on), Some(joined)) = (&join.on, joined) else {
+            return false;
+        };
+        // An outer JOIN holds a test of the rows before it alone too, and DuckDB can make it an inner one.
+        tests(on).any(|test| match join.kind {
+            _ if !doubled.is_empty() => true,
+            AuthoredJoinKind::Inner => loses(test),
+            _ => !is_key(test, &joined.ports) || is_shared(test),
+        })
+    });
+    match in_joins {
+        true => other_form(),
+        false => (false, first),
+    }
+}
+/// Whether a `like` or a `matches` takes its pattern from a row. DuckDB fails on one that it cannot read,
+/// such as a `like` that ends in a lone `!`.
+fn reads_pattern(ast: &Ast, plan: &ProjectSQLPlan, test: &E) -> bool {
+    let searches = match test {
+        E::ProjectSQLComparison(c) => {
+            matches!(&*ast.get(c.expression).operator, "like" | "not like")
+        }
+        _ => callee_name(test) == Some("matches"),
+    };
+    let is_constant = |id: &IdRef| {
+        matches!(
+            plan.expressions.get(id.position as usize),
+            Some(
+                E::ProjectSQLLiteral(_)
+                    | E::ProjectSQLBoundLiteral(_)
+                    | E::ProjectSQLParameterRead(_)
+            )
+        )
+    };
+    searches && !_operands(ast, test).get(1).is_some_and(is_constant)
+}
+/// Whether a pattern of a row stands after another test, in a CASE that only a stage writes.
+fn guards_pattern(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
+    let value = |id: &IdRef| plan.expressions.get(id.position as usize);
+    let filters = plan.filters.iter();
+    let mut pending: Vec<_> = (filters.filter_map(|filter| value(&filter.predicate)))
+        .map(|test| (test, false))
+        .collect();
+    while let Some((test, is_later)) = pending.pop() {
+        if is_later && reads_pattern(ast, plan, test) {
+            return true;
+        }
+        let is_logical = matches!(test, E::ProjectSQLBinary(b)
+            if matches!(&*ast.get(b.expression).operator, "and" | "or"));
+        let parts = _operands(ast, test).into_iter().enumerate();
+        pending.extend(
+            parts.filter_map(|(i, part)| Some((value(&part)?, is_later || is_logical && i > 0))),
+        );
+    }
+    false
+}
 pub(super) fn staged_inputs(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
     !plan.windows.is_empty()
         || plan
@@ -7027,6 +7752,7 @@ pub(super) fn staged_inputs(ast: &Ast, plan: &ProjectSQLPlan) -> bool {
             a.value_type.resolved_type.name == "Decimal"
                 && (aggregate_name(ast, a) == "avg" || plan.expressions.iter().any(computed))
         })
+        || guards_pattern(ast, plan)
 }
 
 // Keep the flat emitter's SQL for single-operation projections. Nested
@@ -7226,10 +7952,10 @@ pub(super) fn build(
     let mut built = builder.definitions(contract, &defs, Some(selected));
     let wider = builder.wider;
     if built.is_some() && builder.statement.columns.len() == plan.exports.len() {
-        (builder, defs, built) = second_pass(values, contract, defs, selected);
+        (builder, defs, built) = second_pass(values, contract, defs, selected, values.loses_fields);
         // A pass more writes the lists with the fields that this one read.
         if built.is_some() && !plan.collects.is_empty() {
-            builder = Builder::new(values, Some(read_values_of_lists(plan, &builder.used)));
+            builder = builder.of_lists();
             built = builder.definitions(contract, &defs, Some(selected));
         }
     }
@@ -7237,10 +7963,13 @@ pub(super) fn build(
         Some(()) if builder.statement.columns.len() == plan.exports.len() => {
             builder.fence();
             // One stage keeps its SQL for a statement with parameters.
-            let settled = defs.len() > 1 || (first && !wider && plan.parameters.is_empty());
+            let settled = defs.len() > 1
+                || guards_pattern(values.ast, plan)
+                || (first && !wider && plan.parameters.is_empty());
             if builder.placeholders().is_none() {
                 return (Err(None), settled, named);
             }
+            let settled = settled || values.loses_fields && values.staged;
             (Ok(Arc::new(builder.statement)), settled, named)
         }
         _ => (
@@ -7265,15 +7994,18 @@ type Definitions<'a> = Vec<&'a Arc<ProjectSQLDefinition>>;
 
 /// The pass that writes only what the statement reads, with the order of its definitions: `defs`, but
 /// for the relations that a later condition reads, which stand before a value that it keeps from
-/// failing.
+/// failing. Only the written SQL tells which tests stand in a CASE of others, so `none_tests` can ask
+/// for the pass again, where the statement then `loses_fields`.
 fn second_pass<'a>(
     values: &'a _Values<'a>,
     contract: &DuckDBContract,
     mut defs: Definitions<'a>,
     selected: &IdRef,
+    loses_fields: bool,
 ) -> (Builder<'a>, Definitions<'a>, Option<()>) {
     let pass = |defs: &[_]| {
         let mut builder = Builder::new(values, Some(read_values(&values.plan)));
+        builder.loses_fields = loses_fields;
         let built = builder.definitions(contract, defs, Some(selected));
         (builder, built)
     };
@@ -7289,6 +8021,9 @@ fn second_pass<'a>(
             break;
         }
         (defs, (builder, built)) = (order, next);
+    }
+    if !loses_fields && none_tests(values.ast, &values.plan, &builder.guards).0 {
+        return second_pass(values, contract, defs, selected, true);
     }
     (builder, defs, built)
 }
@@ -7340,9 +8075,10 @@ pub(super) fn list_sizes(
     let defs =
         Vec::from_iter((plan.bindings.definitions.iter()).filter(|d| !is_source_definition(d)));
     let selected = &plan.exports.first()?.owner;
-    let (mut builder, defs, built) = second_pass(values, contract, defs, selected);
+    let (mut builder, defs, built) =
+        second_pass(values, contract, defs, selected, values.loses_fields);
     built?;
-    builder = Builder::new(values, Some(read_values_of_lists(plan, &builder.used)));
+    builder = builder.of_lists();
     builder.sizes = Some(Vec::new());
     builder.definitions(contract, &defs, None)?;
     builder.sizes
@@ -7444,6 +8180,12 @@ impl Builder<'_> {
                 let site = Some(values.ast.get(join.source.source.r#use.clause).span.clone());
                 builder.within(5.0, &join.r#ref, site, |s| s.join(join))?;
                 predecessor = Some(&join.r#ref);
+            }
+            if let Some((join, tests)) = predecessor
+                .filter(|_| !builder.loses_fields)
+                .and_then(|join| values.none_first.get_key_value(join))
+            {
+                builder.none_first(join, tests)?;
             }
             loop {
                 let block = remaining.next_if(|b| b.definition == def.r#ref)?;

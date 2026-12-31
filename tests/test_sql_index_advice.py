@@ -207,6 +207,112 @@ def test_order_keys_follow_the_physical_column_and_null_placement(
     ]
 
 
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize(
+    ("where", "order", "columns"),
+    [
+        ("shop == 7", "day desc, id", ["shop_id ASC", "day DESC", "id ASC"]),
+        ("7 == shop and n > 2", "day, id", ["shop_id ASC", "day ASC", "id ASC"]),
+        ('day == "2025-06-15" and n == -3', "id", ["day ASC", "n ASC", "id ASC"]),
+        # One value needs no order of its own.
+        ("shop == 7", "shop desc, id", ["shop_id ASC", "id ASC"]),
+        # These leave rows of more than one value, or the index has another order.
+        ("shop == 7 or day is None", "day, id", ["day ASC", "id ASC"]),
+        ("shop in (7, 8)", "day, id", ["day ASC", "id ASC"]),
+        ("shop == n", "day, id", ["day ASC", "id ASC"]),
+        ("shop + 1 == 7", "day, id", ["day ASC", "id ASC"]),
+        ('code == "a"', "day, id", ["code ASC", "day ASC", "id ASC"]),
+        ('code == "b"', "day, id", ["day ASC", "id ASC"]),
+        # Any value that reads no row is one value. A Decimal can stand beside a whole number.
+        ("price == 7", "id", ["price ASC", "id ASC"]),
+        (
+            "price == RATE and shop == abs(-7)",
+            "id",
+            ["price ASC", "shop_id ASC", "id ASC"],
+        ),
+        ("-RATE * 2 == price", "day, id", ["price ASC", "day ASC", "id ASC"]),
+        ('code == lower("A")', "day, id", ["code ASC", "day ASC", "id ASC"]),
+        # Both servers compare the column in a form that no index serves.
+        ("shop == 7.5", "day, id", ["day ASC", "id ASC"]),
+        ('code == lower("b")', "day, id", ["day ASC", "id ASC"]),
+    ],
+)
+def test_order_keys_stand_behind_the_columns_that_hold_one_value(
+    tmp_path, dialect, where, order, columns
+):
+    fields = {"id": "Int", "shop": "Int", "n": "Int?", "day": "Date", "code": "Text"}
+    fields["price"] = "Decimal"
+    narrowed = {}
+    if '"b"' in where:
+        other = "utf8mb4_0900_ai_ci" if dialect == "mysql" else "en_US.utf8"
+        narrowed = {"code": {"collation": other}}
+    if where == 'code == "b"' and dialect == "postgres":
+        # MySQL compares the bytes of a text by no index of another collation, PostgreSQL does.
+        columns = ["code ASC", *columns]
+    source = project.source(dialect, "main.pietto", "payments", fields, narrowed)
+    source["fields"][1]["column"] = "shop_id"
+    declared = "".join(
+        f"    {name}: {kind.replace('?', ' | None')}\n" for name, kind in fields.items()
+    ).replace("Decimal", "Decimal(6, 2)")
+    read = "RATE: Decimal(6, 2) = 7.25\n\n"
+    read += f"shape Payment:\n{declared}    primary = unique(id)\n\n"
+    read += f'source payments: Payment = {dialect}.table("app.payments")\n\n'
+    page = f"    select id, shop, day\n    order by {order}\n    limit 10\n"
+    mark = "`" if dialect == "mysql" else '"'
+    expected = [
+        f"{mark}{column}{mark} {direction}"
+        for column, direction in map(str.split, columns)
+    ]
+    # The filter can stand in the query or in a table that it reads.
+    for code in (
+        f"query report:\n    from payments\n    where {where}\n{page}",
+        f"table chosen:\n    from payments\n    where {where}\n    select id, shop, day\n\n"
+        f"query report:\n    from chosen\n{page}",
+    ):
+        root = project.write(
+            tmp_path, {"main.pietto": read + code}, project.contract(dialect, source)
+        )
+        (item,) = emit(root, dialect=dialect, index_advice=True)["index_advice"][
+            "candidates"
+        ]
+        assert item["keys"] == expected
+
+
+def test_order_keys_leave_a_year_out_that_the_sql_casts(tmp_path):
+    """MySQL reads 24 beside a YEAR as 2024, so only a written year stands beside the bare column."""
+    fields = {"id": "Int", "made": "Int"}
+    years = {"made": {"min": "0", "max": "2155"}}
+    cars = project.source("mysql", "main.pietto", "cars", fields, years)
+    cars["fields"][1]["representation"]["storage"] = {"kind": "my_year"}
+    contract = project.contract("mysql", cars)
+    protocol = {"key": "parameter_protocol", "value": "mysql_prepared"}
+    contract["environment"].append(protocol | {"scope": "statement"})
+    code = """shape Car:
+    id: Int
+    made: Int
+    primary = unique(id)
+
+source cars: Car = mysql.table("app.cars")
+
+query report(wanted: Int):
+    from cars
+    where made == {} and id < wanted
+    select id
+    order by id
+    limit 10
+"""
+    for value, keys in [
+        ("2007", ["`made` ASC", "`id` ASC"]),
+        ("wanted", ["`id` ASC"]),
+        ("24", ["`id` ASC"]),
+    ]:
+        root = project.write(tmp_path, {"main.pietto": code.format(value)}, contract)
+        doc = emit(root, index_advice=True)
+        (item,) = doc["index_advice"]["candidates"]
+        assert item["keys"] == keys
+        assert ("CAST(`s0`.`made` AS SIGNED)" in doc["sql"]) == (len(keys) == 1)
+
+
 def test_asof_counts_can_skip_the_extra_group_without_changing_access(tmp_path):
     root = asof_project(tmp_path)
     session = ProjectSession(root)
@@ -279,6 +385,24 @@ def test_asof_counts_never_supply_a_page_proof_or_select_a_text_lookup(tmp_path)
         assert report == ordinary
 
 
+def test_asof_counts_leave_a_query_of_columns_alone(tmp_path):
+    """It has no JOIN for which the counts could choose a window."""
+    root = asof_project(tmp_path)
+    module = root / "main.pietto"
+    source = module.read_text(encoding="utf-8")
+    module.write_text(
+        source.partition("query report:")[0]
+        + "query report:\n    from orders\n    select id\n",
+        encoding="utf-8",
+    )
+    session = ProjectSession(root)
+    ordinary = emit(session)
+    data = json.dumps(asof_counts(ordinary))
+    assert emit(session, statistics=data) == ordinary
+    advised = emit(session, statistics=data, index_advice=True)["index_advice"]
+    assert (advised["plan"], advised["reason"]) == ("baseline", "unsupported_statement")
+
+
 def test_asof_estimates_reject_ambiguous_or_untyped_counts(tmp_path):
     session = ProjectSession(asof_project(tmp_path))
     ordinary = emit(session)
@@ -326,6 +450,9 @@ def test_statistics_choose_an_additional_native_equality_and_keep_the_original(
         and candidate["right"]["relation"] == "events"
     )
     assert "96000" in candidate["counterexample"]
+    # The statement whose digest the report shows gains nothing from this index alone.
+    assert "default SQL cannot look this index up" in candidate["applies_when"]
+    assert "--statistics" in candidate["applies_when"]
     stats = json.dumps(snapshot(doc))
     made = compile_sql(session, **OPTIONS, index_advice=True, statistics=stats)
     cmd = command(root, "--index-advice", "--statistics", stats, "--format", "json")
@@ -870,6 +997,26 @@ def test_ordered_table_advice_is_all_or_nothing_and_keeps_release_checks(
     refusal = json.loads(blocked.document)
     assert "sql" not in refusal and "index_advice" not in refusal
     assert refusal["blockers"][0]["subject"]["detail"] == "target_release_mismatch"
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_an_order_above_a_relation_that_the_sql_keeps_apart_has_no_candidate(
+    tmp_path, dialect
+):
+    """Five steps that each read the one before twice stand in a relation of their own."""
+    code, contract = payments(dialect, "query", "asc")
+    for steps in (3, 5):
+        lets = "    let s0 = id\n" + "".join(
+            f"    let s{n} = s{n - 1} * s{n - 1} % 1000 + s{n - 1}\n"
+            for n in range(1, steps + 1)
+        )
+        text = code.replace("    from payments\n", f"    from payments\n{lets}")
+        text = text.replace("price = n\n", f"price = n, last = s{steps}\n")
+        root = project.write(tmp_path / str(steps), {"main.pietto": text}, contract)
+        candidates = emit(root, dialect=dialect, index_advice=True)["index_advice"][
+            "candidates"
+        ]
+        assert bool(candidates) is (steps == 3), steps
 
 
 def test_example_follows_the_scan_even_when_other_contract_sources_exist(tmp_path):

@@ -1,6 +1,6 @@
 //! Mirror of `pietto.sql.postgres` (`src/pietto/sql/postgres.py`, 118 lines; Pietto 191f0eed).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -13,7 +13,7 @@ use pietto_semantic::semantic::window_stages::is_window_stage;
 use crate::sql::branch_guards::for_reader;
 use crate::sql::early_tests::{Certain, for_statement, simple};
 use crate::sql::failures::{MYSQL_FLOAT_UNDERFLOW, mysql_raise};
-use crate::sql::filter_guards::for_postgres;
+use crate::sql::filter_guards::{Valued, for_postgres};
 use crate::sql::latest_rows::limit_first;
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::mysql_ctes::declared;
@@ -190,23 +190,7 @@ pub fn emit_postgres_file_within(
                 render_file_relation(relation, &sources, all, true, blocks, None)
             })
         };
-        // A statement that is too large with its guards has none.
-        let render = |relation: &Arc<RelationIR>, all: &Relations| {
-            let filters = |all: &Relations| {
-                for_postgres(relation, all, &declared.valued)
-                    .map(|(own, all, fenced)| write(&own, &all, fenced))
-            };
-            let guarded = for_reader(relation, all, fails_on_postgres).map(|guarded| {
-                filters(&guarded).unwrap_or_else(|| write(relation, &guarded, BTreeSet::new()))
-            });
-            guarded
-                .filter(fits)
-                .or_else(|| filters(all).filter(fits))
-                .unwrap_or_else(|| write(relation, all, BTreeSet::new()))
-        };
-        let early =
-            for_statement(relation, &certain, |_| true).map(|(own, all)| render(&own, &all));
-        let sql = (early.filter(fits)).unwrap_or_else(|| render(relation, &relations));
+        let sql = guarded(relation, &certain, &declared.valued, true, fits, write);
         match sql.and_then(|sql| refuse_time_types(relation, &relations, &timed).map(|()| sql)) {
             Ok(sql) => {
                 emitted = emitted.saturating_add(sql.len());
@@ -237,6 +221,50 @@ pub fn emit_postgres_file_within(
         artifacts,
         diagnostics,
     }
+}
+
+/// What `write` makes of `relation` and those that it reads, with the tests that go before an asof JOIN
+/// (`for_statement`) and the guards of their values. With `fences` relations other than set operations
+/// can end in an `OFFSET 0` too. A statement that does not fit with such tests or guards has none, and
+/// without `fences` nor has one that `stores_more` with these guards.
+pub(super) fn guarded(
+    relation: &Arc<RelationIR>,
+    certain: &Certain,
+    declared: &HashMap<Arc<SymbolId>, Valued>,
+    fences: bool,
+    fits: impl Fn(&SqlResultOf<String>) -> bool,
+    write: impl Fn(&Arc<RelationIR>, &Relations, BTreeSet<String>) -> SqlResultOf<String>,
+) -> SqlResultOf<String> {
+    let render = |relation: &Arc<RelationIR>, all: &Relations| {
+        let filters = |all: &Relations| {
+            for_postgres(relation, all, declared, fences)
+                .map(|(own, all, fenced)| write(&own, &all, fenced))
+        };
+        let guarded = for_reader(relation, all, fails_on_postgres, |_| true).map(|guarded| {
+            filters(&guarded).unwrap_or_else(|| write(relation, &guarded, BTreeSet::new()))
+        });
+        let plain = || write(relation, all, BTreeSet::new());
+        let merges = |sql: &SqlResultOf<String>| fences || !stores_more(sql, plain);
+        (guarded.filter(&fits).filter(merges))
+            .or_else(|| filters(all).filter(&fits).filter(merges))
+            .unwrap_or_else(plain)
+    };
+    let early = for_statement(relation, certain, |_| true).map(|(own, all)| render(&own, &all));
+    (early.filter(&fits)).unwrap_or_else(|| render(relation, certain.relations))
+}
+
+/// Whether the guards in `sql` make a table so large that PostgreSQL is to store it (`keep_apart`), and
+/// not in the `plain` statement. It then computes each row of the table before the WHERE of a reader.
+fn stores_more(sql: &SqlResultOf<String>, plain: impl Fn() -> SqlResultOf<String>) -> bool {
+    fn stored(sql: &SqlResultOf<String>) -> BTreeSet<&str> {
+        let lines = sql.iter().flat_map(|sql| sql.lines());
+        let tables = lines.filter_map(|line| line.strip_suffix(" AS MATERIALIZED ("));
+        tables
+            .map(|name| name.trim_start_matches("WITH "))
+            .collect()
+    }
+    let own = stored(sql);
+    !own.is_empty() && !own.is_subset(&stored(&plain()))
 }
 
 /// py: `sql/postgres.py:88`: one unsupported PostgreSQL emission target at its IR span.

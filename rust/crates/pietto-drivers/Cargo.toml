@@ -14,7 +14,7 @@ default = ["postgres", "postgres_adbc", "mysql", "sqlite"]
 # postgres_rows: a synchronous libpq-shaped client (psycopg 3.3.9 + libpq 18.6 semantics)
 # mysql_rows: mysql-connector-python 26.10.0 semantics (pure MySQLConnection)
 mysql = ["dep:rustls", "dep:aws-lc-rs"]
-# sqlite_file: CPython 3.13 sqlite3 semantics over the bundled SQLite 3.53.1
+# sqlite_file: CPython 3.13 sqlite3 semantics over the bundled SQLite 3.53.2
 sqlite = ["dep:rusqlite"]
 # duckdb_arrow: duckdb 2.0.1 Python package semantics over the bundled engine (off by default: a cold
 # C++ build of the engine takes minutes and gigabytes; the routes that run it enable it). The engine

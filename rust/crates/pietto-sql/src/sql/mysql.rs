@@ -16,7 +16,7 @@ use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::mysql_ctes::{declared, equalities_of_any};
 use crate::sql::mysql_durations::read_as_held;
 use crate::sql::mysql_expressions::{
-    enum_labels, fails_itself, file_facts, test_outputs, with_facts,
+    enum_labels, fails_itself, file_facts, test_outputs, walk_steps, with_facts,
 };
 use crate::sql::mysql_nulls::Nulls;
 use crate::sql::mysql_relations::{
@@ -97,7 +97,8 @@ fn emit(
         }
     }
     hold_values(&mut sources, &relations, blocks);
-    mysql_operands(&mut sources, &mut relations);
+    let declared = Arc::new(declared(script_ir, references));
+    mysql_operands(&mut sources, &mut relations, &declared);
     read_as_held(&mut relations);
     Nulls::read_in(&mut relations);
     equalities_of_any(&mut relations);
@@ -126,13 +127,14 @@ fn emit(
     });
     let mut facts = file_facts(&relations, digits.or(integers.as_ref()));
     facts.enums = enum_labels(script_ir);
+    facts.steps = walk_steps(&relations, blocks);
     with_facts(&mut facts, || {
         (relations.values_mut().chain(unsplit.values_mut())).for_each(test_outputs);
     });
     let certain = Certain::new(&relations, simple);
     let mut texts = TextReader::default();
     let mut emission = MySqlEmission::new(asof_beside_full);
-    emission.facts.declared = Arc::new(declared(script_ir, references));
+    emission.facts.declared = declared;
     let mut artifacts = Vec::new();
     let mut diagnostics = Vec::new();
     let mut emitted = 0_usize;
@@ -170,7 +172,7 @@ fn emit(
             let (own, all) = early
                 .as_ref()
                 .map_or((relation, &relations), |(own, all)| (own, all));
-            let guarded = with_facts(&mut facts, || for_reader(own, all, fails_itself));
+            let guarded = with_facts(&mut facts, || for_reader(own, all, fails_itself, |_| true));
             if early.is_some() || guarded.is_some() {
                 // Cached CTEs keep the guards of their own statement.
                 let mut apart = MySqlEmission::new(asof_beside_full);

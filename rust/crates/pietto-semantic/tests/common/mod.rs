@@ -203,6 +203,24 @@ pub fn proves_def_bodies(script: &str) -> bool {
     .any(|known| script.starts_with(known))
 }
 
+/// `text` with the oracle's words for the test of a value beside an operator, which now names the
+/// value too: the error stands at the operator.
+pub fn in_old_condition_words(text: &str) -> String {
+    let start = "a condition is a test: write `";
+    let mut parts = text.split(start);
+    let mut old = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        old.push_str(start);
+        match part.splitn(4, '`').collect::<Vec<_>>()[..] {
+            [test, " for ", value, rest] if test.starts_with(value) => {
+                old.push_str(&format!("{test}`{rest}"));
+            }
+            _ => old.push_str(part),
+        }
+    }
+    old
+}
+
 /// `text` with the oracle's words for a refused argument of `count`, which now says what it takes
 /// and names a way.
 fn in_old_count_words(text: &str) -> String {

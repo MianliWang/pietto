@@ -171,6 +171,27 @@ def test_other_distinct_forms_name_the_project_that_completes_them() -> None:
     ]
 
 
+def test_distinct_over_a_name_that_is_no_field_names_no_project() -> None:
+    """A single file takes this DISTINCT once the name is right, and no project takes it before."""
+    source = (
+        'shape Row:\n    id: Int\n    kind: Text\nsource rows: Row = postgres.table("rows")\n'
+        "query d:\n    from rows\n    select distinct {}\n"
+    )
+
+    assert [
+        (d.code, d.location.column, d.message)
+        for d in diagnostics(source.format("kidn"))
+    ] == [
+        (
+            "PIE-S2334",
+            12,
+            "SELECT DISTINCT in a single file reads fields of its source, and `kidn` is none.",
+        ),
+        ("PIE-S2102", 21, "Unknown field: kidn; did you mean `kind`?"),
+    ]
+    assert diagnostics(source.format("kind")) == ()
+
+
 _READS = (
     'shape Row:\n    id: UUID\nsource rows: Row = postgres.table("rows")\n'
     "table kept:\n    from rows\n    select id\n"

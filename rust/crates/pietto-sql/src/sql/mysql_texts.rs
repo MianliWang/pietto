@@ -61,6 +61,54 @@ impl Texts {
     }
 }
 
+/// Where a test stands in a condition once MySQL has moved each NOT into the tests.
+///
+/// MySQL puts the constant of `s = 'A'` in the place of `s` in each test of the same AND, also of an OR
+/// in it. An `s = 'a'` in an AND of that OR has lost its COLLATE by then, so the two constants compare by
+/// the collation of the column, which can hold them for equal.
+// server fault: constants-compared-by-the-collation-of-a-column
+#[derive(Clone, Copy)]
+pub struct Standing {
+    negated: bool,
+    /// Below an OR.
+    either: bool,
+    /// In an AND there.
+    arm: bool,
+}
+
+impl Standing {
+    pub const TOP: Self = Self {
+        negated: false,
+        either: false,
+        arm: false,
+    };
+
+    /// That of the parts of an expression with this operator, which stands here.
+    pub fn within(self, operator: &str) -> Self {
+        let negated = self.negated;
+        match operator {
+            "not" => Self {
+                negated: !negated,
+                ..self
+            },
+            "and" | "or" if (operator == "or") != negated => Self {
+                either: true,
+                arm: false,
+                negated,
+            },
+            "and" | "or" => Self {
+                arm: self.either,
+                ..self
+            },
+            _ => self,
+        }
+    }
+
+    pub fn in_arm(self) -> bool {
+        self.arm
+    }
+}
+
 /// Reads the relations of a file, each of them once. Two expressions that MySQL may take for one,
 /// their literals aside, have one number.
 #[derive(Default)]
@@ -470,6 +518,22 @@ fn alike_texts(lists: HashSet<&Vec<Arc<str>>>, folds: &HashMap<Arc<str>, Fold>) 
         .filter(|(_, alike)| *alike)
         .flat_map(|(texts, _)| texts)
         .collect()
+}
+
+/// Those of `texts` that a collation may hold equal to another one of them.
+pub fn alike_among(texts: HashSet<Arc<str>>) -> HashSet<Arc<str>> {
+    let folds = (texts.iter().map(|text| (text.clone(), fold(text)))).collect();
+    let lists: Vec<_> = texts.into_iter().map(|text| vec![text]).collect();
+    alike_texts(lists.iter().collect(), &folds)
+        .into_iter()
+        .collect()
+}
+
+/// Whether a collation may hold two of `texts` for equal.
+pub fn holds_alike_texts(texts: &[String]) -> bool {
+    let mut read = HashSet::new();
+    let mut folds = texts.iter().map(|text| fold(text));
+    texts.len() > 1 && folds.any(|(fold, all)| !all || !read.insert(fold))
 }
 
 /// What `fold` reads of a text.

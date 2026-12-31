@@ -34,6 +34,7 @@ use crate::_project::config::{
     _entry_probe_positions, _insert_header_probes, _mapping_probe_positions, _remove_entry_probes,
     _remove_mapping_probes, HeaderMatch, HeaderPattern, RecursionError,
 };
+use crate::_project::discovery::PROJECT_CONFIG_FILENAME;
 
 type Checked<T> = Result<T, RecursionError>;
 
@@ -852,7 +853,8 @@ pub fn _normalize_package_manifest_at_path(
 }
 
 /// py: `_project/package_manifest.py:655`: validate root package declarations after structural
-/// normalization.
+/// normalization. An error lies at the file that holds the refused value, and one about two
+/// values that differ at the manifest.
 #[must_use]
 pub fn _validate_root_package_manifest(
     root_package: &ProjectRootPackageActivation,
@@ -869,34 +871,46 @@ pub fn _validate_root_package_manifest(
     };
 
     let mut errors = Vec::new();
-    let mut add_error = |message: &str| {
+    let mut add_error = |path: &str, message: &str| {
         errors.push(discovery_error((
             ProjectDiscoveryErrorKind::ConfigSchema,
             message.to_owned(),
-            Some(normalized.manifest_path.clone()),
+            Some(path.to_owned()),
         )));
     };
+    let manifest_path = normalized.manifest_path.as_str();
     if root_package.namespace != manifest.namespace {
         add_error(
+            manifest_path,
             "Project package activation namespace must exactly match package manifest namespace.",
         );
     }
     if root_package.name != manifest.name {
-        add_error("Project package activation name must exactly match package manifest name.");
+        add_error(
+            manifest_path,
+            "Project package activation name must exactly match package manifest name.",
+        );
     }
     let activation_version_is_valid = _is_strict_semver(&root_package.version);
     let manifest_version_is_valid = _is_strict_semver(&manifest.version);
     if !activation_version_is_valid {
-        add_error("Project package activation version must be strict SemVer 2.0.0.");
+        add_error(
+            PROJECT_CONFIG_FILENAME,
+            "Project package activation version must be strict SemVer 2.0.0.",
+        );
     }
     if !manifest_version_is_valid {
-        add_error("Package manifest version must be strict SemVer 2.0.0.");
+        add_error(
+            manifest_path,
+            "Package manifest version must be strict SemVer 2.0.0.",
+        );
     }
     if activation_version_is_valid
         && manifest_version_is_valid
         && root_package.version != manifest.version
     {
         add_error(
+            manifest_path,
             "Project package activation version must exactly match package manifest version.",
         );
     }
@@ -906,6 +920,7 @@ pub fn _validate_root_package_manifest(
         .is_some_and(|pin| !_is_valid_content_digest_pin(pin))
     {
         add_error(
+            PROJECT_CONFIG_FILENAME,
             "Project package activation sha256 must be exactly 64 lowercase hexadecimal characters.",
         );
     }

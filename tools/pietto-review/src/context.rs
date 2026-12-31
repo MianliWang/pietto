@@ -179,6 +179,11 @@ fn code(value: &Value) -> Option<&str> {
 
 fn location(value: &Value) -> Value {
     let mut result = json!({});
+    // The caller wrote the text of a request, and its client never sees it: a place there tells
+    // only how long a hidden path is.
+    if value["path"] == "-" {
+        return result;
+    }
     for name in ["line", "column", "end_line", "end_column"] {
         if let Some(n) = value[name]
             .as_u64()

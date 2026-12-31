@@ -25,6 +25,7 @@ import _pietto_sql_check_oracle as oracle
 import _pietto_sql_check_project as checked
 import _pietto_sql_instants as instants
 import _pietto_sql_time as time_forms
+from _pietto_execution_duckdb import restated
 from pietto import execution
 from pietto.compiler import ProjectSession
 
@@ -338,6 +339,13 @@ def test_a_count_asks_for_the_columns_of_its_rule_only(tmp_path: Path) -> None:
         _run(full, ids, samples=1)
     failure = refused.value.failure
     assert (failure.detail, failure.field) == ("source_column_missing", "price")
+    # Damaged data has no value to count: no rule of it runs.
+    damaged = restated(pa, ids.table, 9)
+    with pytest.raises(execution.RequestRejected) as refused:
+        _run(unique, execution.DuckDBArrowInput("items", damaged))
+    failure = refused.value.failure
+    assert (failure.detail, failure.field) == ("source_value_out_of_range", "id")
+    assert failure.rule == "items.item_id"
 
 
 def _refusal(checks: Any, **arguments: Any) -> tuple[str, str | None]:
@@ -721,7 +729,9 @@ def test_a_server_samples_a_column_of_each_storage(
 def test_a_premise_that_does_not_cover_a_source_is_refused_before_connecting(
     tmp_path: Path, target: str
 ) -> None:
-    """Only the last rule reads the source in the schema that the premise leaves out."""
+    """Only the last rule reads the source in the schema that the premise leaves out.
+
+    A PostgreSQL premise without `pg_catalog` is refused too."""
     field = {"id": "Int"}
     text = "shape One:\n    id: Int\n\n" + "".join(
         f"source {name}: One = {checked.CONNECTORS[target].format(name)}\n\n"
@@ -741,18 +751,20 @@ def test_a_premise_that_does_not_cover_a_source_is_refused_before_connecting(
         )
         premise: Any = execution.PostgresDeploymentPremise
         routes = ["postgres_rows", "postgres_adbc"]
-        scope: tuple[str, ...] = ("app", "pg_catalog")
+        scopes: list[tuple[str, ...]] = [("app", "pg_catalog"), ("app", "other")]
     else:
         access = execution.MySQLAccess(
             "127.0.0.1", 1, "app", "reader", "word", "/ca.pem", "reader@%"
         )
         premise = execution.MySQLDeploymentPremise
-        routes, scope = ["mysql_rows"], ("app",)
+        routes, scopes = ["mysql_rows"], [("app",)]
     checks = _checks(root, target)
     assert [name for _, name, _ in checks.rules][-1].startswith("outside.")
     for route in routes:
-        given = {"route": route, "access": access, "premise": premise(schemas=scope)}
-        assert _refusal(checks, **given) == ("PIE-R1002", "premise_scope_mismatch")
+        for scope in scopes:
+            given = {"route": route, "access": access, "premise": premise(scope)}
+            refused = _refusal(checks, **given)
+            assert refused == ("PIE-R1002", "premise_scope_mismatch"), (route, scope)
 
 
 def test_both_postgresql_routes_admit_a_rule_over_a_collection(
@@ -928,11 +940,15 @@ def test_the_counts_and_samples_are_the_oracles_on_sqlite(
     assert unproven
 
 
+@pytest.mark.parametrize("mode", ["distinct", "distinct as distances"])
+@pytest.mark.parametrize("copies", [3, 1], ids=["column", "rowid"])
 def test_sqlite_counts_and_samples_a_walk_beside_an_ordinary_check(
-    tmp_path: Path, sqlite_rules: list[execution.CompiledChecks]
+    tmp_path: Path, sqlite_rules: list[execution.CompiledChecks], copies: int, mode: str
 ) -> None:
-    """The walk visits each vertex once. The next check reads every copy of the seed."""
-    graph = """shape Seed:
+    """The walk visits each vertex once. The next check reads every copy of the seed. Only a seed
+    without a copy can be the rowid."""
+    key = "INTEGER PRIMARY KEY" if copies == 1 else "INTEGER NOT NULL"
+    graph = f"""shape Seed:
     node: Int
 
 shape Edge:
@@ -944,7 +960,7 @@ source edges: Edge = sqlite.table("edges")
 
 query reached:
     let walk:
-        recursive union distinct:
+        recursive union {mode}:
             anchor seeds.node
             step edges.src, edges.dst
     from walk
@@ -978,11 +994,11 @@ check small_seeds:
         path = tmp_path / f"walk-{seed}.db"
         with contextlib.closing(sqlite3.connect(path)) as database:
             database.executescript(
-                "CREATE TABLE seeds(node INTEGER NOT NULL);"
+                f"CREATE TABLE seeds(node {key});"
                 "CREATE TABLE edges(src INTEGER NOT NULL, dst INTEGER NOT NULL);"
                 "INSERT INTO edges VALUES (1, 2), (1, 2), (2, 3), (3, 1);"
             )
-            database.executemany("INSERT INTO seeds VALUES (?)", [(seed,)] * 3)
+            database.executemany("INSERT INTO seeds VALUES (?)", [(seed,)] * copies)
             database.commit()
         access = execution.SQLiteFileInput(path)
         report = _run(checks, access, "sqlite_file", samples=2)
@@ -995,12 +1011,12 @@ check small_seeds:
         if seed == 1:
             assert (seeds.status, seeds.violations, seeds.samples) == ("PASSED", 0, ())
         else:
-            assert (seeds.status, seeds.violations) == ("FAILED", 3)
+            assert (seeds.status, seeds.violations) == ("FAILED", copies)
             assert seeds.sample_columns == ("node",)
-            assert seeds.samples == ((2,), (2,))
+            assert seeds.samples == ((2,), (2,))[:copies]
             # A count-only attempt never prepares either sample statement.
             counts = _run(checks, access, "sqlite_file", samples=0)
-            assert [r.violations for r in counts.results] == [2, 3]
+            assert [r.violations for r in counts.results] == [2, copies]
             assert all(r.failure is None and r.samples == () for r in counts.results)
 
 
@@ -1197,6 +1213,73 @@ def test_the_domain_rule_of_an_ordinary_table_counts_values_of_another_type(
                 "source_value_out_of_range",
                 ("main", "items"),
             )
+
+
+def test_all_rules_of_a_project_count_over_a_view_as_over_its_table(
+    tmp_path: Path, sqlite_rules: list[execution.CompiledChecks]
+) -> None:
+    """The declaration of a field and a check of the project each name its column, in ways of their
+    own. The attempt reads each column of a view once for all of them."""
+    fields = {"id": "Int", "word": "Text"}
+    text = f"""shape Item:
+    id: Int
+    word: Text
+    word_key = unique(word)
+
+source items: Item = {checked.CONNECTORS["sqlite"].format("items")}
+
+shape Word:
+    word: Text
+
+source words: Word = {checked.CONNECTORS["sqlite"].format("words")}
+
+check few:
+    from items
+    ensure id < 2
+
+check known:
+    from items
+    ensure id < 9 or word == "a"
+
+check listed:
+    from items
+    ensure any(w.word == items.word for w in words)
+"""
+    entries = [
+        checked.source("sqlite", "main.pietto", "items", fields),
+        checked.source("sqlite", "main.pietto", "words", {"word": "Text"}),
+    ]
+    root = checked.write(
+        tmp_path / "p", {"main.pietto": text}, checked.contract("sqlite", *entries)
+    )
+    path = tmp_path / "items.db"
+    for made in (
+        "ALTER TABLE stored RENAME TO items; ALTER TABLE kept RENAME TO words",
+        "CREATE VIEW items AS SELECT word, id FROM stored;"
+        "CREATE VIEW words AS SELECT word FROM kept",
+    ):
+        path.unlink(missing_ok=True)
+        with contextlib.closing(sqlite3.connect(path)) as database:
+            database.executescript(
+                "CREATE TABLE stored (id INTEGER PRIMARY KEY, word TEXT, more INT);"
+                "INSERT INTO stored VALUES (1, 'a', 0), (2, 'a', 0), (3, 'b', 0);"
+                f"CREATE TABLE kept (word TEXT); INSERT INTO kept VALUES ('b'), ('c'); {made}"
+            )
+        report = _run(
+            _checks(root, "sqlite"), execution.SQLiteFileInput(path), "sqlite_file"
+        )
+        assert {r.name: (r.violations, r.failure) for r in report.results} == {
+            "items.id.not_null": (0, None),
+            "items.id.domain": (0, None),
+            "items.word.not_null": (0, None),
+            "items.word.domain": (0, None),
+            "items.word_key": (1, None),
+            "words.word.not_null": (0, None),
+            "words.word.domain": (0, None),
+            "few": (2, None),
+            "known": (0, None),
+            "listed": (2, None),
+        }, made
 
 
 @pytest.mark.parametrize(

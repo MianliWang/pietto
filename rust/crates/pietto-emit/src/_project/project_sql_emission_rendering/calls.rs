@@ -231,8 +231,9 @@ impl<'a> _Writer<'a> {
         let unit = (name == "date_trunc" && operands.len() == 2)
             .then(|| rows::_static_literal_value(self.ast, &operands[0]))
             .flatten();
-        // An operand that holds a placeholder has the order of `written_operand_order`.
-        let placed = operands.iter().any(rows::holds_placeholder);
+        // An operand that holds a placeholder has the order of `written_operand_order`. The bare form of
+        // a guard holds none (`slot`).
+        let placed = !self.bare && operands.iter().any(rows::holds_placeholder);
         // A second read of the value stands without the guard, as any other unit's call does.
         let unguarded = self.unguarded && !placed;
         let guarded_week = !unguarded && !self.bare && rows::week_unit(&unit);

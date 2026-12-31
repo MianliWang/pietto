@@ -54,6 +54,13 @@ fn _failed(ended: &Ended<'_>) -> Option<Failure> {
         ended.error,
         Some(JobError::Raised(_) | JobError::Driver { .. })
     );
+    // The seconds of a run can end its acceptance or cancel its owner before the runtime notices.
+    let over = ended.deadline
+        || !ended.cancelled
+            && matches!(
+                ended.error.and_then(JobError::category),
+                Some("ACCEPTANCE_EXPIRED" | "CONTINUATION_CANCELED")
+            );
     Some(match (ended.error.map(Raised::from), ended.owner) {
         // The sink's refusal is the cause also when the deadline ends the wait for it.
         (Some(caught), _) if !raised && caught.text.starts_with("SINK_") => sink_failure(&caught),
@@ -72,7 +79,7 @@ fn _failed(ended: &Ended<'_>) -> Option<Failure> {
                 || server_premise(owner, &caught),
             )
         }
-        _ if ended.deadline => failure("PIE-R3001", Some("EXECUTION_DEADLINE"), None, None, None),
+        _ if over => failure("PIE-R3001", Some("EXECUTION_DEADLINE"), None, None, None),
         _ if ended.cancelled => failure("PIE-R3009", None, None, None, None),
         (Some(caught), _) if raised => request_failure(&caught, true),
         (Some(caught), _) => workspace_failure(&caught),
@@ -711,10 +718,15 @@ mod tests {
             classified(Some(&JobError::store("SINK_BUSY")), true),
             r#"["PIE-R1002","sink_in_use_conflict",null,null,"JobStoreError",null,null]"#
         );
-        assert_eq!(
-            classified(Some(&JobError::store("ACCEPTANCE_EXPIRED")), true),
-            classified(None, true)
-        );
+        // The end of the seconds is one reason, whether the runtime or the run notices it first.
+        for label in ["ACCEPTANCE_EXPIRED", "CONTINUATION_CANCELED"] {
+            for noticed in [true, false] {
+                assert_eq!(
+                    classified(Some(&JobError::store(label)), noticed),
+                    classified(None, true)
+                );
+            }
+        }
         assert_eq!(
             classified(None, true),
             r#"["PIE-R3001","deadline_limit_exceeded",null,null,null,null,null]"#

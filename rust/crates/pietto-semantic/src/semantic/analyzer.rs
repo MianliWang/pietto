@@ -482,6 +482,13 @@ pub fn _analyze_script(
     expanded: &Cell<i64>,
 ) -> Arc<SemanticResult> {
     let mode = mode_override.unwrap_or(CheckMode::Checked);
+    // What stops a single file early comes in source order too.
+    let refused = |mode: CheckMode, mut diagnostics: Diags, script: Id<Script>| {
+        if single_file {
+            diagnostics.sort_by_cached_key(_diagnostic_order);
+        }
+        refused(mode, diagnostics, script)
+    };
     // A check block is analysed apart, as the queries that hold it (`check_rule_diagnostics`).
     let script = data_rules::without_checks(ast, script);
     // A SELECT item's `any(... for o in group)` is the test of a group.
@@ -618,8 +625,8 @@ pub fn _analyze_script(
     let mut plans = Plans::new();
     let mut planned = Arc::clone(&result);
     loop {
-        let failed = |item: &Arc<Diagnostic>| item.severity == Severity::Error;
-        if planned.diagnostics.iter().any(failed) || planned.model.model_reads.apart.is_empty() {
+        let failed = planned.diagnostics.iter().any(data_rules::written_error);
+        if failed || planned.model.model_reads.apart.is_empty() {
             break;
         }
         match next_plans(ast, &planned, &plans) {
@@ -767,11 +774,7 @@ fn analyze_written(
     // Only an otherwise valid file: a limit, window frame or window
     // count out of range keeps its own error alone. A warning is no
     // error, so an lpad width beyond it is PIE-S2385 and PIE-S2364.
-    if single_file
-        && !diagnostics
-            .iter()
-            .any(|item| item.severity == Severity::Error)
-    {
+    if single_file && !diagnostics.iter().any(data_rules::written_error) {
         // Check raw magnitudes first. Inlining must not make a positive
         // 2^63 argument legal by placing a minus in front of it.
         let (decimals, mut errors) =
@@ -811,10 +814,13 @@ fn analyze_written(
         });
         diagnostics = merge(&diagnostics, &errors);
     }
-    for (owner, refusals) in &read.refused {
-        // It was typed with the names of members in it.
+    // Each was typed with the names of members in it. The queries of a check have one place, so all
+    // lose what was found there before any gets its refusals.
+    for (owner, _) in &read.refused {
         let query = py::span(ast, *owner).clone();
         diagnostics.retain(|item| !_within(ast, &item.location, query.clone()));
+    }
+    for (_, refusals) in &read.refused {
         diagnostics = merge(&diagnostics, refusals);
     }
     let mut errors: Diags = read
@@ -1653,15 +1659,7 @@ pub fn _analyze(
             distinct.is_some(),
             true,
         ));
-        if let Some(Err(expr)) = distinct {
-            diagnostics.push(Arc::new(py::diagnostic(
-                py::span(ast, expr.raw()),
-                "PIE-S2340",
-                Severity::Error,
-                "DISTINCT ORDER value is not proved determined by the complete visible row; selecting a hidden representative is unsupported.",
-                None,
-            )));
-        }
+        diagnostics.extend(distinct.and_then(Result::err));
     }
     let mut diagnostics = match checks {
         Some(checks) => {

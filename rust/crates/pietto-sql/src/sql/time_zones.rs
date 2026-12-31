@@ -305,7 +305,8 @@ pub(crate) fn mysql(asked: Zoned) -> String {
 
 /// The text of DuckDB, whose times are microseconds since 1970 here, without another `<` than that
 /// of a read. DuckDB computes an expression once that the text holds twice. It knows no range of what
-/// `timezone()` gives, so it drops no test of one, as `Guard::Nested` of `pietto_emit` hides others.
+/// `timezone()` gives for a column, so it drops no test of one, as `Guard::Nested` of `pietto_emit` hides
+/// others. `pietto_emit` puts one more test around the `instant` of a time that DuckDB knows.
 #[must_use]
 pub fn duckdb(asked: Zoned) -> String {
     let zone = asked.zone;

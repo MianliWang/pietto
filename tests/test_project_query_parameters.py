@@ -509,6 +509,20 @@ def test_a_header_name_never_shadows_another_name(
     assert _check(_project(tmp_path, body)) == (1, expected)
 
 
+@pytest.mark.parametrize("name", ("start", "edge_key", "distance"))
+def test_a_header_name_meets_only_the_columns_that_a_walk_shows(
+    tmp_path: Path, name: str
+) -> None:
+    body = (
+        f"query q({name}: Int):\n    let walk:\n"
+        "        recursive union distinct as distances:\n"
+        "            anchor rows.id\n            step rows.id, rows.plain\n"
+        f"    from walk\n    where vertex > {name}\n    select vertex\n"
+    )
+    shown = (1, [(COLLISION, 1, 9)]) if name == "distance" else (0, [])
+    assert _check(_project(tmp_path, body)) == shown
+
+
 def test_an_output_taints_only_the_clauses_that_read_outputs(tmp_path: Path) -> None:
     # Outside ORDER BY, QUALIFY, SATISFYING and LIMIT `label` reads the input
     # field that the output alias shadows.

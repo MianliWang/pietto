@@ -129,7 +129,7 @@ pub(super) fn tests_copied(ast: &Ast, family: &str, units: &[Unit], partitions: 
         let mut moved = false;
         for value in parts(ast, &predicate.value, "and") {
             if partitions {
-                let candidates = necessary(ast, stage, value);
+                let candidates = necessary(ast, &stage.scan, value);
                 if let Some((place, copy)) =
                     candidates.into_iter().find_map(|(below, scope, value)| {
                         landed(&reads, &below, &Test { value, scope }, route, &place)
@@ -302,7 +302,7 @@ fn when_required(ast: &Ast, test: &SQLOperation) -> Option<RowValue> {
 /// become a condition of the CTE shared by all its readers.
 pub(super) fn necessary(
     ast: &Ast,
-    stage: &RowBody,
+    scan: &Scan,
     value: &RowValue,
 ) -> Vec<(Unit, Arc<SQLSymbol>, RowValue)> {
     let mut tests = Vec::new();
@@ -350,7 +350,7 @@ pub(super) fn necessary(
                     })));
                 }
             }
-            (scanned(&stage.scan), stage.scan.symbol())
+            (scanned(scan), scan.symbol())
         }
     };
     let Producer::Unit(below) = relation else {
@@ -670,7 +670,7 @@ fn chain(
 }
 
 /// How often the statement names each relation.
-fn readers(units: &[Unit]) -> HashMap<Unit, usize> {
+pub(super) fn readers(units: &[Unit]) -> HashMap<Unit, usize> {
     let mut found = HashMap::new();
     let mut name = |producer: &Producer| {
         if let Producer::Unit(unit) = producer {

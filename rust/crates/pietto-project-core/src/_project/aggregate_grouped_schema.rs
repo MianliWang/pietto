@@ -2309,7 +2309,7 @@ pub fn _build_project_aggregate_selected_result_attempt(
             }
         }
     }
-    if agg::is_semantic_aggregate_call(ast, expression) {
+    if agg::aggregates_rows(ast, expression) {
         let analysis = Arc::clone(&analyses[0]);
         let AnalysisFact::ProjectAggregateResultFact(fact) = &analysis.fact else {
             unreachable!("a selected call is a result fact")

@@ -1,7 +1,8 @@
 //! `tests/_pietto_jobs_store_verification.py` (base `c32efdd`): independent complete-relation
 //! checks over raw job-store rows. The checker replays the operation history from raw rows and
 //! S10's own scalar and content codecs; it calls none of the store's mutation or query
-//! functions, so a coordinated re-encoding must still satisfy the fencing and identity laws.
+//! functions, so a coordinated re-encoding must still satisfy the fencing and identity laws. Of
+//! the store's own figures it reads one, what the budget counts for files, and computes it again.
 //!
 //! Every feature through v7 is ported (l5fx-jobs): the base history, S12 captures, S13 saved
 //! reads, v4 extraction continuations, S15 delivery, S16 publication and S17 runtime rows. A
@@ -20,7 +21,7 @@ use rusqlite::types::ValueRef;
 
 use super::super::jobs::_project::project_job_capture::frontier;
 use super::super::jobs::_project::project_job_workspace::{
-    JobError, JobResult, Workspace, read, supports, valid_identity,
+    CHUNKS, JobError, JobResult, STAGING, Workspace, claimed_bytes, read, supports, valid_identity,
 };
 
 const KINDS: &[&str] = &[
@@ -326,6 +327,8 @@ struct Data {
     attempt: IndexMap<String, Row>,
     terminal: IndexMap<String, Row>,
     operation: Vec<Row>,
+    /// `claimed_bytes` of the same transaction, from v7 on.
+    claimed: i64,
 }
 
 struct State {
@@ -405,6 +408,10 @@ pub fn verify_store(workspace: &Workspace) -> JobResult<BTreeMap<&'static str, i
             attempt: by_identity(&rows(c, "SELECT * FROM attempt")?),
             terminal: by_identity(&rows(c, "SELECT * FROM attempt_terminal")?),
             operation: rows(c, "SELECT * FROM operation ORDER BY sequence")?,
+            claimed: match supports(workspace, "bounded-job-runtime") {
+                true => claimed_bytes(c)?,
+                false => 0,
+            },
         })
     })?;
     if !(data.integrity.len() == 1 && eqs(&data.integrity[0], &[s("ok")]))
@@ -2813,6 +2820,31 @@ impl<'a> Replay<'a> {
         for (chunk, row) in &removals {
             if int(&row[1]) < int(&collections[text(&tombstones[chunk][1])][3]) {
                 return fail("REMOVAL_ROWS");
+            }
+        }
+        // The budget counts each claim until its file is removed, and what an open admission may
+        // still claim.
+        let kept = (self.claims.iter())
+            .filter(|(chunk, _)| !removals.contains_key(*chunk))
+            .map(|(_, row)| int(&row[5]));
+        let open = (self.admissions.iter())
+            .filter(|(identity, _)| !settlements.contains_key(*identity))
+            .map(|(i, row)| (int(&row[5]) - claimed.get(i).copied().unwrap_or(0)).max(0));
+        if data.claimed != kept.chain(open).sum::<i64>() {
+            return fail("CLAIMED_BYTES");
+        }
+        // No file holds more than its claim, so none escapes the budget.
+        for directory in [CHUNKS, STAGING] {
+            let path = std::path::Path::new(&self.workspace.root).join(directory);
+            for file in std::fs::read_dir(path)? {
+                let file = file?;
+                let name = file.file_name().to_string_lossy().into_owned();
+                let claim = (name.split('.').next()).and_then(|chunk| self.claims.get(chunk));
+                if let (Some(claim), Ok(state)) = (claim, file.metadata())
+                    && state.len() as i64 > int(&claim[5])
+                {
+                    return fail("CLAIMED_FILE");
+                }
             }
         }
         let len = |t: &Table| t.len() as i64;

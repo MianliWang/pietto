@@ -341,8 +341,8 @@ pub struct AggregateValueColumn {
     pub order_by: Vec<Arc<AggregateOrderItem>>,
     pub result_cast: Option<String>,
     pub extra_arguments: Vec<rows::RowValue>,
-    /// The argument and the test of each further SUM or COUNT of a Float total or a Decimal average,
-    /// where they hold a placeholder: each writing binds its own.
+    /// The argument and the test, or the value and the fraction, of each further writing that
+    /// `sum_repeats` counts, where they hold a placeholder: each writing binds its own.
     pub repeats: Vec<SumOperands>,
     /// The keys of the stage that a flag reads, by position; none for another aggregate.
     pub flags: Vec<usize>,
@@ -353,7 +353,8 @@ pub struct AggregateValueColumn {
     pub or_zero: bool,
 }
 
-/// What one writing of a sum reads: its argument and, of a conditional sum, its test.
+/// What one writing of a sum reads: its argument and, of a conditional sum, its test. That of a
+/// quantile reads its value and, of a `quantile`, the fraction.
 pub type SumOperands = (rows::RowValue, Option<rows::RowValue>);
 
 impl AggregateValueColumn {
@@ -2156,11 +2157,20 @@ pub fn operand_repeats(
 }
 
 /// How often a Float total or the SUM and the COUNT of a Decimal or `Duration` average write the operands of a
-/// sum or a mean again (`tag`: the argument's type), and MySQL's COUNT that stands before a
-/// COUNT(DISTINCT ..) those of a `count_distinct`.
+/// sum or a mean again (`tag`: the argument's type), MySQL's COUNT that stands before a
+/// COUNT(DISTINCT ..) those of a `count_distinct`, and PostgreSQL's quantile of a Float its value.
+/// No other quantile can hold a placeholder: the value of a Decimal is a field, an Int stands once,
+/// and MySQL ranks its rows by the value (`argument_problem`).
 pub fn sum_repeats(family: &str, function: &str, tag: Option<&str>) -> usize {
     if function == "count_distinct" {
         usize::from(family == "mysql")
+    } else if QUANTILE_FUNCTIONS.contains(&function) {
+        if family != "postgres" || tag != Some("Float") {
+            return 0;
+        }
+        let value = "\u{e000}";
+        let recipe = quantiles::postgres(Between::Mean, value, "", ONE_ZERO);
+        recipe.matches(value).count() - 1
     } else if matches!(function, "sum" | "avg") && tag == Some("Float") {
         (float_total(family, function).iter())
             .filter(|part| !matches!(part, TotalPart::Syntax(..)))

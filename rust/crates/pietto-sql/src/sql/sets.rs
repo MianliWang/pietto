@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use pietto_ast::syntax_admission::EDGE_KEY;
 use pietto_ir::ir::model::{
     CastIR, ExpressionIR, FieldId, FieldRefIR, LiteralIR, NullabilityIR, ProjectionIR, RelationIR,
     RelationSourceIR, RowFieldIR, RowSchemaIR, SetIR, SetKindIR, SetOperandIR, SourceIR,
@@ -13,6 +14,8 @@ use pietto_ir::ir::model::{
 };
 
 use crate::sql::mysql_ctes::called;
+use crate::sql::mysql_expressions::render_mysql_expression;
+use crate::sql::mysql_lookups::Declared;
 use crate::sql::mysql_render::{mysql_error, quote};
 use crate::sql::relations::{
     _relation_input_name, _render_input, Relations, Sources, casefold, generated, int_type,
@@ -143,6 +146,7 @@ pub(crate) fn render_sqlite_set(
     relation: &RelationIR,
     set: &SetIR,
     tables: &[String],
+    stored: bool,
     casts: &dyn Fn(&str) -> bool,
 ) -> SqlResultOf<String> {
     let columns = &relation.row_schema.fields;
@@ -159,8 +163,9 @@ pub(crate) fn render_sqlite_set(
     let quote = |name: &str| sqlite_render::quote_identifier(name, "output identifier");
     let mut names = Vec::new();
     for column in columns {
-        // SQLite hands Bytes on, and `check` lets no other set have them.
-        if column.type_ref.canonical_name != "Bytes" {
+        // SQLite hands Bytes on, and `check` lets no other set have them. A `stored` column it hands
+        // on too, where the set does not compare it.
+        if column.type_ref.canonical_name != "Bytes" && (!stored || set.compares()) {
             _value_type(&column.type_ref, &format!("field {}", column.name))?;
         }
         names.push(quote(&column.name)?);
@@ -196,6 +201,9 @@ pub(crate) fn render_sqlite_set(
             return recursive::render(recursive::Target::Sqlite, relation, set, &selects, "");
         }
         return Ok(selects.join(&format!("\n{}{all}\n", keyword(set))));
+    }
+    for column in columns {
+        sqlite_render::check_derived_name(&column.name)?;
     }
     let mut used: BTreeSet<String> = columns
         .iter()
@@ -245,9 +253,49 @@ const OPERANDS: &str = "\0";
 /// How the names of the relations begin that `mysql_operands` makes. No file can write one.
 const OPERAND: &str = "$operand";
 
+/// How those of an `indexed_walk` begin.
+const INDEXED: &str = "$operand$indexed";
+
 /// Whether a relation is an operand's SELECT, which MySQL runs apart from its reader.
 pub(crate) fn is_operand(relation: &SymbolId) -> bool {
     relation.name.starts_with(OPERAND)
+}
+
+/// Whether a relation is an operand of an `indexed_walk`.
+pub(crate) fn is_indexed(relation: &SymbolId) -> bool {
+    relation.name.starts_with(INDEXED)
+}
+
+/// Whether MySQL finds the edges of each step of a recursive walk in their table: a key or an index
+/// that its shape declares begins with the fields of the edge key. MySQL stores the edges of any
+/// other walk with a key, for which it reads the whole table once.
+fn indexed_walk(
+    relation: &RelationIR,
+    relations: &Relations,
+    declared: &Declared<Arc<SymbolId>>,
+) -> bool {
+    let walk = (relation.set.as_ref()).filter(|set| set.kind == SetKindIR::RecursiveUnion);
+    let edges = walk.and_then(|set| relations.get(&set.operands.get(1)?.source.target));
+    let Some(edges) = edges else { return false };
+    let key: Option<BTreeSet<&str>> = (edges.projections.iter())
+        .filter(|item| (item.name.as_deref()).is_some_and(|name| name.starts_with(EDGE_KEY)))
+        .map(|item| match &item.expression {
+            ExpressionIR::FieldRefIR(field) => Some(field.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return false;
+    };
+    let table = &edges.source.target;
+    [&declared.unique, &declared.indexes]
+        .into_iter()
+        .filter_map(|keys| keys.get(table))
+        .flatten()
+        .any(|fields| {
+            let first = fields.get(..key.len()).unwrap_or_default();
+            !first.is_empty() && first.iter().all(|field| key.contains(field.as_str()))
+        })
 }
 
 /// The names of the two columns that the rows of a comparing set have beside its own: the operand of
@@ -266,8 +314,16 @@ fn mysql_names(relation: &RelationIR) -> [String; 2] {
 /// described and written as any other. MySQL writes a set that compares rows as the GROUP BY of the
 /// UNION ALL of these, in one form for all types: its own INTERSECT and EXCEPT lose copies, read a
 /// NULL as 0 and cannot be read twice (`scripts/server_faults.toml`), and tell -0.0 from 0.0.
-pub(crate) fn mysql_operands(sources: &mut Sources, relations: &mut Relations) {
+pub(crate) fn mysql_operands(
+    sources: &mut Sources,
+    relations: &mut Relations,
+    declared: &Declared<Arc<SymbolId>>,
+) {
     let mut used = taken(sources, relations);
+    let indexed: BTreeSet<_> = (relations.values())
+        .filter(|relation| indexed_walk(relation, relations, declared))
+        .map(|relation| relation.name.clone())
+        .collect();
     let mut count = 0_usize;
     let mut all = Relations::new();
     for (symbol, relation) in std::mem::take(relations) {
@@ -290,11 +346,16 @@ pub(crate) fn mysql_operands(sources: &mut Sources, relations: &mut Relations) {
                 };
                 sources.insert(source.symbol.clone(), Arc::new(source));
             }
-            all.extend(select_each(rest, &mut count));
+            all.extend(select_each(rest, &mut count, OPERAND));
         }
         let mut relation = (*relation).clone();
         relation.set = Some(Arc::new(set));
-        all.extend(select_each(relation, &mut count));
+        let begin = if indexed.contains(&relation.name) {
+            INDEXED
+        } else {
+            OPERAND
+        };
+        all.extend(select_each(relation, &mut count, begin));
     }
     *relations = all;
 }
@@ -341,10 +402,11 @@ fn rest_of(relation: &RelationIR, set: &mut SetIR, name: String) -> RelationIR {
     }
 }
 
-/// The operands of a set as relations, and the set over these.
+/// The operands of a set as relations whose names begin with `begin`, and the set over these.
 fn select_each(
     mut relation: RelationIR,
     count: &mut usize,
+    begin: &str,
 ) -> Vec<(Arc<SymbolId>, Arc<RelationIR>)> {
     let Some(set) = relation.set.take() else {
         return vec![(relation.symbol.clone(), Arc::new(relation))];
@@ -394,7 +456,7 @@ fn select_each(
             projections.push(output(&number, row_number(keys, &span)));
         }
         *count += 1;
-        let name = format!("{OPERAND}{count}");
+        let name = format!("{begin}{count}");
         let symbol = Arc::new(SymbolId {
             name: name.clone(),
             ..(*relation.symbol).clone()
@@ -657,7 +719,19 @@ pub(crate) fn in_place(
             let tail = body
                 .strip_prefix(OPERANDS)
                 .ok_or_else(|| mysql_error("A recursive set requires its own statement"))?;
-            let rows = recursive::render(recursive::Target::MySql, relation, set, &selects, "")?;
+            // As `row_marker`: what a guard of a reader asks of the walk stands after its columns.
+            let asked = relation.projections.iter();
+            let asked = asked.skip(relation.row_schema.fields.len()).map(|item| {
+                let name = quote(
+                    item.name.as_deref().unwrap_or_default(),
+                    "column identifier",
+                )?;
+                let value = render_mysql_expression(&item.expression)?;
+                Ok(format!(", {value} AS {name}"))
+            });
+            let marker = asked.collect::<SqlResultOf<String>>()?;
+            let rows =
+                recursive::render(recursive::Target::MySql, relation, set, &selects, &marker)?;
             *body = format!("{rows}{tail}");
             continue;
         }

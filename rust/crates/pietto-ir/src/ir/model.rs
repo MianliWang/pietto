@@ -28,6 +28,8 @@ pub struct FileRelationsIR {
     /// The queries that read a measure of a model whose value needs a SELECT of its own: the measure
     /// as it is written, and where.
     pub apart: std::collections::BTreeMap<String, (String, SourceSpan)>,
+    /// For a warehouse, where the windows stand that take rows that tie.
+    pub tied: std::collections::BTreeSet<SourceSpan>,
 }
 
 /// py: `ir/model.py:11`: `str | int | float | bool | date | None` (`date` includes `datetime`).

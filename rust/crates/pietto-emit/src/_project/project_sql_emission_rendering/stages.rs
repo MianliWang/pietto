@@ -123,6 +123,11 @@ pub fn _row_select(w: &mut _Writer<'_>, body: &Arc<RowBody>) -> Raises<()> {
                 _window_value(w, c, alias, scan, &names)?;
             }
         }
+        // MySQL finds the edges of a step by a key of the collation that the step compares by.
+        let width = body.columns.len() / 2;
+        let key = w.edges.contains(&unit) && (width..2 * width).contains(&position);
+        let own = column.column().realization.as_deref();
+        w.collate(key && own.is_some_and(rows::own_collation), &export)?;
         w.syntax(" AS ", "alias", &export)?;
         w.identifier(column_label(column)?, "label", &export)?;
     }
@@ -313,6 +318,7 @@ pub fn _grouping_tail(
         group_by(w, stage, alias)?;
         let reference = Subject::from(&stage.aggregation.r#ref());
         kept_keys(w, &Unit::Row(body.clone()), alias, &reference)?;
+        counted_groups(w, body, &reference)?;
     }
     for column in body.window.iter().flat_map(|stage| &stage.columns) {
         if resulting::settled_window(body, &column.specification) {
@@ -333,6 +339,14 @@ pub fn _grouping_tail(
             &Subject::from(&predicate.original.r#ref()),
         )?;
         w.condition(&predicate.value, alias, where_place(body))?;
+    }
+    Ok(())
+}
+
+/// To count the rows of a group MySQL must read them (`misread_keys`).
+fn counted_groups(w: &mut _Writer<'_>, body: &RowBody, reference: &Subject) -> Raises<()> {
+    if misread_keys(w.ast, w.family(), body) {
+        w.syntax(" HAVING COUNT(*) > 0", "group_having", reference)?;
     }
     Ok(())
 }
@@ -652,7 +666,10 @@ fn set_select(
         set_items(w, &unit, own, alias, same, ("group_separator", &reference))?;
     }
     if rolls {
+        // MySQL takes the groups of a rollup from its rows.
         w.syntax(" WITH ROLLUP", "with_rollup", &reference)?;
+    } else {
+        counted_groups(w, body, &reference)?;
     }
     if let Some(numbers) = select.numbers().filter(|_| rolls) {
         w.syntax(" HAVING ", "grouping_set_having", &block)?;

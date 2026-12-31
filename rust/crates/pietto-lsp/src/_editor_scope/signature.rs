@@ -151,9 +151,12 @@ pub(crate) fn help(chars: &[char], offset: usize, module: &dyn Fn(&str) -> Optio
             builtin.forms.iter().filter_map(|form| signature((*form).to_owned(), Some(builtin.gives))).collect()
         }
     };
+    // A last parameter `...` stands for every further argument.
+    let more = |form: &Signature| form.parameters.last().is_some_and(|last| last == "...");
     let form = forms
         .iter()
-        .position(|form| argument < form.parameters.len())
+        .position(|form| argument < form.parameters.len() || more(form))
         .or_else(|| forms.iter().position(|form| argument == 0 && form.parameters.is_empty()))?;
-    Some(Help { forms, form, argument })
+    let last = forms.get(form)?.parameters.len().saturating_sub(1);
+    Some(Help { forms, form, argument: argument.min(last) })
 }

@@ -29,64 +29,131 @@ pub(super) fn in_groups(unit: &SetBody) -> bool {
 }
 
 impl RowBytes<'_> {
-    /// A count over fewer than all edges can truncate the shortest path.
+    /// A walk with a limit runs from 0 to the limit of the query. For another one the number of the
+    /// vertices that the same seeds and edges reach bounds the steps, as a shortest walk visits no
+    /// vertex twice. A count of anything else could end it too early.
     fn distance_inputs(
+        ast: &Ast,
         seed: &SetOperandBody,
         edge: &SetOperandBody,
         distance: &SetColumn,
     ) -> Check<()> {
+        use pietto_plan::_project::project_sql_emission_parameters::SQLAnchor;
         use pietto_plan::py::SQLLiteralOrSQLParameter::SQLLiteral;
         let start = seed.columns.last().ok_or("recursive seed")?;
         let limit = edge.columns.last().ok_or("recursive bound")?;
-        // A slot whose initial value is zero would let a later binding change the traversal.
-        let zero = |column: &StageColumn| {
-            if let Some(origin) = &column.literal
-                && let Chain::SQLAnchor(anchor) = &origin.value
-                && let SQLLiteral(leaf) = &anchor.operand
-                && let PyValue::Int(n) = &leaf.value
-            {
-                *n == PyInt::from(0)
-            } else {
-                false
-            }
-        };
         let required_int = |r: &Realization| r.tag == "Int" && r.nullable == BoolOrStr::Bool(false);
+        // A slot would let a later binding change the traversal.
+        let written = |anchor: &SQLAnchor| match &anchor.operand {
+            SQLLiteral(leaf) => match &leaf.value {
+                PyValue::Int(number) => Some(number.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let literal = |column: &StageColumn| match &column.literal.as_ref()?.value {
+            Chain::SQLAnchor(anchor) => written(anchor),
+            _ => None,
+        };
+        let zero = PyInt::from(0);
         if !required_int(&distance.realization)
             || !start.realization.as_deref().is_some_and(required_int)
             || !limit.realization.as_deref().is_some_and(required_int)
-            || !zero(start)
         {
             return Err("recursive distance");
         }
-        let Producer::Unit(Unit::Row(projection)) = &edge.producer else {
-            return Err("recursive edge projection");
+        match (literal(start), literal(limit)) {
+            (Some(first), Some(last)) if first == zero && last >= zero => return Ok(()),
+            (None, Some(last)) if last == zero => {}
+            _ => return Err("recursive distance"),
+        }
+        // The seeds start at 1 less the number of rows of the walk without distances.
+        let (seeds, _) = (Self::whole_rows(seed)?, Self::whole_rows(edge)?);
+        let Scan::Join(beside) = &seeds.scan else {
+            return Err("recursive start");
         };
-        let Scan::Stage(stage) = &projection.scan else {
-            return Err("recursive edge window");
+        let beside = &beside.body;
+        let Producer::Unit(Unit::Row(total)) = &beside.inputs.1.producer else {
+            return Err("recursive start");
         };
-        let stage = stage.body.window.as_ref().ok_or("recursive edge count")?;
-        let [count] = stage.columns.as_slice() else {
-            return Err("recursive edge count");
+        let ([RowColumn::Value(first)], Scan::Stage(counted)) =
+            (total.columns.as_slice(), &total.scan)
+        else {
+            return Err("recursive start");
         };
-        let spec = &count.specification;
-        if count.function != "count"
-            || !count.arguments.is_empty()
-            || !matches!((&limit.window, &count.column.window), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-            || !matches!(spec.partitions.as_slice(), [(_, bucket)] if zero(bucket))
-            || !spec.orders.is_empty()
-            || spec.frame.as_ref().is_some_and(|frame| {
-                frame.unit != "range"
-                    || frame.start.0 != "unbounded_preceding"
-                    || frame.end.0 != "current_row"
-                    || frame
-                        .exclusion
-                        .and_then(windowing::EXCLUSION_SPELLING)
-                        .is_some()
-            })
+        let RowValue::SQLOperation(minus) = &first.value else {
+            return Err("recursive start");
+        };
+        let [RowValue::SQLAnchor(one), RowValue::SQLStageReference(count)] =
+            minus.operands.as_slice()
+        else {
+            return Err("recursive start");
+        };
+        let read = seeds.columns.last().and_then(RowColumn::copied);
+        if !beside.equalities.is_empty()
+            || beside.predicate.is_some()
+            || beside.latest.is_some()
+            || !read.is_some_and(|read| read.field.is_none())
+            || minus.kind != "arithmetic"
+            || minus.original.operator(ast) != Some("-")
+            || written(one) != Some(PyInt::from(1))
+            || total.predicate.is_some()
         {
-            return Err("recursive edge count");
+            return Err("recursive start");
+        }
+        let counted = &counted.body;
+        let groups = counted.aggregation.as_ref().ok_or("recursive count")?;
+        let ([number], Scan::Named(reached)) = (groups.values.as_slice(), &counted.scan) else {
+            return Err("recursive count");
+        };
+        let Unit::Set(reached) = &reached.body else {
+            return Err("recursive count");
+        };
+        if number.function != "count"
+            || number.argument.is_some()
+            || !groups.keys.is_empty()
+            || !groups.sets.is_empty()
+            || counted.predicate.is_some()
+            || number.column.terminal != count.column.terminal
+            || reached.kind != SetOperationKind::RecursiveUnion
+            || reached.columns.len() + 1 != seed.columns.len()
+        {
+            return Err("recursive count");
+        }
+        let [from, by] = reached.operands.as_slice() else {
+            return Err("recursive count");
+        };
+        for (own, other) in [(seed, from), (edge, by)] {
+            Self::whole_rows(other)?;
+            let same = own.columns.iter().zip(&other.columns).all(|(own, other)| {
+                match (&own.field, &other.field) {
+                    (Some(own), Some(other)) => Arc::ptr_eq(own, other),
+                    (None, None) => [own, other]
+                        .iter()
+                        .all(|column| column.realization.as_deref().is_some_and(is_none)),
+                    _ => false,
+                }
+            });
+            if !same {
+                return Err("recursive count of another walk");
+            }
         }
         Ok(())
+    }
+
+    /// The relation of an operand that gives every row of what it reads.
+    fn whole_rows(operand: &SetOperandBody) -> Check<&RowBody> {
+        match &operand.producer {
+            Producer::Unit(Unit::Row(rows))
+                if rows.predicate.is_none()
+                    && rows.aggregation.is_none()
+                    && rows.window.is_none()
+                    && rows.laterals.is_empty() =>
+            {
+                Ok(rows)
+            }
+            _ => Err("recursive input"),
+        }
     }
 
     fn walk_column(
@@ -169,7 +236,11 @@ impl RowBytes<'_> {
                         " AS SIGNED)".to_owned()
                     };
                     self.syn("set_cast_close", &subject, &close)?;
-                    self.collate(text, &subject)?;
+                    if text && self.pg() {
+                        self.syn("walk_collate", &subject, " COLLATE \"default\"")?;
+                    } else {
+                        self.collate(text, &subject)?;
+                    }
                 }
             }
             // MySQL's groups have the zero instead of its operands.
@@ -237,14 +308,14 @@ impl RowBytes<'_> {
                     self.syn("walk_and", &reference, " AND ")?;
                 }
                 if i == width {
-                    // Only the final distance column is bounded by the edge count.
+                    // The final distance column alone has an end.
                     let distance = unit.columns.last().ok_or("recursive distance")?;
                     self.walk_column(unit, distance, &reference, "walk_distance")?;
                     self.syn("walk_bound", &reference, " < ")?;
                 } else {
                     let vertex = unit.columns.get(i).ok_or("recursive vertex")?;
                     self.walk_column(unit, vertex, &reference, "walk_vertex")?;
-                    self.collate(vertex.realization.tag == "Text", &reference)?;
+                    self.collate(!self.pg() && vertex.realization.tag == "Text", &reference)?;
                     self.syn("walk_equal", &reference, " = ")?;
                 }
                 self.ident("set_input_scope", &reference, alias)?;
@@ -323,8 +394,10 @@ impl RowBytes<'_> {
         let removes = unit.kind != SetOperationKind::Union
             || unit.quantifier == SetOperationQuantifier::Distinct;
         let target = if self.pg() { "C" } else { "utf8mb4_0900_bin" };
-        let takes = removes && self.collated_key(column.realization.as_deref())
-            || differs && name.is_some_and(|name| name != target);
+        let walk = self.pg() && unit.kind == SetOperationKind::RecursiveUnion;
+        let takes = !walk
+            && (removes && self.collated_key(column.realization.as_deref())
+                || differs && name.is_some_and(|name| name != target));
         self.collate(takes, subject)?;
         if let Some(close) = close {
             self.syn("set_cast_close", subject, &close)?;
@@ -557,7 +630,7 @@ impl RowBytes<'_> {
             let width = pietto_ast::syntax_admission::recursive_width(unit.columns.len())
                 .ok_or("recursive width")?;
             if let Some(distance) = unit.columns.get(2 * width) {
-                Self::distance_inputs(seed, edge, distance)?;
+                Self::distance_inputs(self.ast, seed, edge, distance)?;
             }
             for (i, (vertex, key)) in unit
                 .columns

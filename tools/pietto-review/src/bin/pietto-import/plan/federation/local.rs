@@ -7,6 +7,7 @@ mod join;
 
 use super::{CONTRACT, Proposal, R, digest, input, prepare, read_text, shape, verified_digest};
 use crate::{files, hex_digest};
+use pietto_import::parse::unmarked;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -146,7 +147,7 @@ pub(crate) fn run(
         }
         sources.push(next);
     }
-    let operation = join::compile(&proposal.sql, &sources)?;
+    let operation = join::compile(unmarked(&proposal.sql), &sources)?;
     // Pin every byte string before opening any in memory. No path goes
     // to SQLite. A grant cannot redirect a read or supply its own SQL.
     let images = paths

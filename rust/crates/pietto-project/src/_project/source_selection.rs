@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use pietto_package::_project::discovery::PROJECT_CONFIG_FILENAME;
 use pietto_project_base::_project::path_trust::_lstat_state;
@@ -66,6 +67,25 @@ pub fn select_project_sources(
     config_result: &ProjectConfigLoadResult,
     exclude: &BTreeSet<PyStr>,
 ) -> Arc<ProjectDiscoveryResult> {
+    select(config_result, exclude, false)
+}
+
+/// [`select_project_sources`] for partial analysis. A project of explicit modules keeps the sources
+/// that it can use beside the errors of the names that it cannot. A directory that another program
+/// changes while it is listed is listed again: the editor asks for no other selection until the next
+/// edit.
+pub fn select_usable_sources(
+    config_result: &ProjectConfigLoadResult,
+    exclude: &BTreeSet<PyStr>,
+) -> Arc<ProjectDiscoveryResult> {
+    select(config_result, exclude, true)
+}
+
+fn select(
+    config_result: &ProjectConfigLoadResult,
+    exclude: &BTreeSet<PyStr>,
+    partial: bool,
+) -> Arc<ProjectDiscoveryResult> {
     let (true, Some(config)) = (config_result.ok(), config_result.config.as_ref()) else {
         return Arc::new(ProjectDiscoveryResult {
             root: config_result.root.clone(),
@@ -102,7 +122,7 @@ pub fn select_project_sources(
                 }
             )));
         }
-        let selected = _select_from_config(pinned_root, config, exclude)?;
+        let selected = _select_from_config(pinned_root, config, exclude, partial)?;
         _verify_pinned_root(pinned_root)?;
         Ok(Ok(selected))
     });
@@ -133,7 +153,10 @@ pub fn select_project_sources(
             );
         }
     };
-    let selected_input_index = errors.is_empty().then(|| {
+    let usable = partial
+        && config.compilation_mode == ProjectCompilationMode::ExplicitModules
+        && !inputs.is_empty();
+    let selected_input_index = (errors.is_empty() || usable).then(|| {
         Arc::new(
             ProjectSelectedInputIndex::new(Arc::clone(pinned_root), entries)
                 .expect("selection builds contiguous, unique entries inside the root"),
@@ -173,13 +196,14 @@ pub fn _select_from_config(
     pinned_root: &ProjectPinnedRoot,
     config: &ProjectConfig,
     exclude: &BTreeSet<PyStr>,
+    partial: bool,
 ) -> Result<Selection, PathTrustError> {
     let sources = config
         .sources
         .as_ref()
         .expect("Project source selection requires source configuration.");
     let reach = _SelectionReach::new(&sources.include_patterns, &sources.exclude_patterns);
-    let (discovered, traversal_errors) = _discover_candidate_paths(pinned_root, &reach)?;
+    let (discovered, traversal_errors) = _discover_candidate_paths(pinned_root, &reach, partial)?;
     let selected_paths: BTreeMap<&PyStr, &PathBuf> = discovered
         .iter()
         .filter(|(relative_path, _)| {
@@ -190,6 +214,8 @@ pub fn _select_from_config(
         })
         .collect();
     let mut errors = traversal_errors;
+    // A path that is left out reports nothing, also where the walk cannot read it.
+    errors.retain(|error| (error.path.as_ref()).is_none_or(|path| !exclude.contains(path)));
     let (mut inputs, mut entries) = (Vec::new(), Vec::new());
     let mut identities: HashMap<ProjectPhysicalIdentity, PyStr> = HashMap::new();
     for (relative_path, path) in selected_paths {
@@ -244,13 +270,16 @@ fn name_of(path: &Path) -> PyStr {
 }
 
 type Discovered = (BTreeMap<PyStr, PathBuf>, Vec<Arc<ProjectDiscoveryError>>);
+/// What a directory holds, last name first, each with its no-follow state.
+type Children = Vec<(Result<ProjectFilesystemState, PathTrustError>, PathBuf)>;
 
 /// py: `_project/source_selection.py:196`: walk the directories that can hold a selected path; a
 /// directory no include pattern reaches, or an exclude pattern covers, is never listed, so it need
-/// not be readable.
+/// not be readable. `partial` is [`select_usable_sources`]'s.
 pub fn _discover_candidate_paths(
     pinned_root: &ProjectPinnedRoot,
     reach: &_SelectionReach,
+    partial: bool,
 ) -> Result<Discovered, PathTrustError> {
     let mut discovered = BTreeMap::new();
     let mut errors = Vec::new();
@@ -268,8 +297,10 @@ pub fn _discover_candidate_paths(
         ProjectFilesystemState,
         _PatternPositions,
     )> = vec![(root.clone(), Vec::new(), root_state, reach.start.clone())];
+    // How long one walk waits for a program that changes the directories: 127 ms in all.
+    let mut pauses = if partial { 0..7 } else { 0..0 };
     while let Some((directory, prefix, inspected_state, positions)) = stack.pop() {
-        let listed = (|| -> Result<Vec<PathBuf>, PathTrustError> {
+        let list = |inspected_state: ProjectFilesystemState| -> Result<Children, PathTrustError> {
             _verify_pinned_root(pinned_root)?;
             let current_state = _lstat_state(&directory)?;
             if current_state != inspected_state || !s_isdir(current_state.file_type) {
@@ -290,29 +321,52 @@ pub fn _discover_candidate_paths(
                     "Project source directory changed during selection.",
                 ));
             }
-            Ok(children)
-        })();
+            let children = children.into_iter().rev();
+            Ok(children
+                .map(|child| (_lstat_state(&child), child))
+                .collect())
+        };
+        // A file that is gone since the listing is a change too, as the temporary one of a save.
+        let changed = |listed: &Result<Children, PathTrustError>| match listed {
+            Ok(children) => (children.iter())
+                .any(|(state, _)| state.as_ref().is_err_and(PathTrustError::is_file_not_found)),
+            Err(error) => matches!(error, PathTrustError::Message(_)),
+        };
+        let mut listed = list(inspected_state);
+        while changed(&listed)
+            && let Some(pause) = pauses.next()
+        {
+            std::thread::sleep(Duration::from_millis(1 << pause));
+            listed = match _lstat_state(&directory) {
+                Ok(now) if now.physical_identity == inspected_state.physical_identity => list(now),
+                _ => break,
+            };
+        }
         let children = match listed {
             Ok(children) => children,
             Err(error @ (PathTrustError::RootChanged | PathTrustError::IdentityUnavailable)) => {
                 return Err(error);
             }
-            Err(_) => {
+            Err(error) => {
                 _verify_pinned_root(pinned_root)?;
+                let message = match error {
+                    PathTrustError::Message(changed) => changed,
+                    _ => "Project source directory is not accessible.",
+                };
                 errors.push(self::error(
                     ProjectDiscoveryErrorKind::ProjectGlob,
-                    "Project source directory is not accessible.",
+                    message,
                     _optional_relative_path(&prefix).as_ref(),
                 ));
                 continue;
             }
         };
-        for child in children.into_iter().rev() {
+        for (child_state, child) in children {
             let name = name_of(&child);
             let mut relative_parts = prefix.clone();
             relative_parts.push(name.clone());
             let relative_path = _relative_path(&relative_parts);
-            let child_state = match _lstat_state(&child) {
+            let child_state = match child_state {
                 Ok(state) => state,
                 Err(PathTrustError::IdentityUnavailable) => {
                     return Err(PathTrustError::IdentityUnavailable);

@@ -1,7 +1,7 @@
 //! A backward ASOF join uses one interval per distinct right-hand date.
 //! Joining the actual table on that date retains every tied latest row.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
-use super::{Dialect, Expr, Input, Join, JoinKind, Kind, Result, Term, check_size};
+use super::{ALIAS, Dialect, Expr, Input, Join, JoinKind, Kind, Result, Term, check_size};
 
 impl Join {
     pub(super) fn asof(&self, sql: &mut String, d: Dialect, pairs: &[(Expr, Expr)]) -> Result<()> {
@@ -21,7 +21,7 @@ impl Join {
             })
         {
             return Err(
-                "Use direct equality keys and two Date columns for an ASOF join to a table.",
+                "Use 1 to 32 direct equality keys and two Date columns for an ASOF join to a table.",
             );
         }
         let table = self.input.render(d, 0)?;
@@ -45,7 +45,7 @@ impl Join {
         // The extra read sees only the keys and the date already used by ON.
         let by = partition.join(", ");
         sql.push_str(&format!(
-            "{keyword}(SELECT {by}, d0, LEAD(d0) OVER (PARTITION BY {by} ORDER BY d0 ASC) AS d1\nFROM (SELECT DISTINCT {} FROM {table} AS t1 WHERE {day} IS NOT NULL) AS dates) AS a ON {}{keyword}{table} AS t1 ON {}",
+            "{keyword}(SELECT {by}, d0, LEAD(d0) OVER (PARTITION BY {by} ORDER BY d0 ASC) AS d1\nFROM (SELECT DISTINCT {} FROM {table} AS {ALIAS}1 WHERE {day} IS NOT NULL) AS dates) AS a ON {}{keyword}{table} AS {ALIAS}1 ON {}",
             fields.join(", "),
             first.join(" AND "),
             last.join(" AND "),

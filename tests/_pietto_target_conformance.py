@@ -158,8 +158,8 @@ def load_pins(path: Path) -> tuple[dict[str, Any], str]:
     ):
         raise ValueError("invalid pins envelope")
     if value["drivers"] != {
-        "psycopg": "3.3.10",
-        "psycopg-binary": "3.3.10",
+        "psycopg": "3.3.11",
+        "psycopg-binary": "3.3.11",
         "mysql-connector-python": "26.10.0",
     } or set(value["targets"]) != set(cases.TARGETS):
         raise ValueError("invalid driver or target denominator")

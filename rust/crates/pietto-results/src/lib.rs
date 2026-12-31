@@ -7,4 +7,3 @@ pub mod arrow_ipc_cpp;
 pub mod arrow_ipc_schema;
 pub mod compare;
 pub mod ports;
-pub mod py;

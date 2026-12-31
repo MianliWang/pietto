@@ -168,11 +168,13 @@ struct Input {
     many: bool,
     /// What the rows have of the relation's model: those of an `any(...)` have fields alone.
     reads: Reads,
+    /// Whether the body captures the row, whose names it reads behind the row's alone.
+    captured: bool,
 }
 
 impl Input {
     fn of(name: &str, relation: Arc<EditorRelation>, optional: bool) -> Self {
-        Self { name: name.to_owned(), relation, optional, many: false, reads: Reads::All }
+        Self { name: name.to_owned(), relation, optional, many: false, reads: Reads::All, captured: false }
     }
 
     /// Rows that have fields alone.
@@ -613,7 +615,10 @@ impl Reader<'_> {
             let words: Vec<&str> = line.tokens.iter().map(|token| token.text.as_str()).collect();
             match words.as_slice() {
                 ["let", _, "=", _] => {}
-                ["capture", name, ..] => inputs.extend(outer.iter().find(|input| input.name == *name).cloned()),
+                ["capture", name, ..] => {
+                    let row = outer.iter().find(|input| input.name == *name).cloned();
+                    inputs.extend(row.map(|row| Input { captured: true, ..row }));
+                }
                 ["let", name, "=", "unnest", "(", row, ".", field, ")"] => {
                     let list = inputs.iter().find(|input| input.name == *row);
                     let list = list.and_then(|list| list.relation.columns.iter().find(|column| column.name == *field));
@@ -745,7 +750,12 @@ impl Reader<'_> {
         let mut depth = 1;
         let mut at = 3;
         while depth > 0 && at < header.tokens.len() {
-            let name = header.word(at).to_owned();
+            let mut names = vec![header.word(at).to_owned()];
+            // `a, b: Order` gives both rows one shape.
+            while header.word(at + 1) == "," {
+                at += 2;
+                names.push(header.word(at).to_owned());
+            }
             if header.word(at + 1) != ":" {
                 break;
             }
@@ -769,7 +779,7 @@ impl Reader<'_> {
                     type_text.push(' ');
                 }
             }
-            found.push((name, type_text));
+            found.extend(names.into_iter().map(|name| (name, type_text.clone())));
         }
         found
     }
@@ -779,6 +789,15 @@ impl Reader<'_> {
         let Some(line) = self.lines.get(index) else { return Vec::new() };
         let header = if line.indent == 0 { Some(line) } else { self.declaration(index) };
         let body = bodies(self.lines, index, line.indent).first().copied();
+        // `scalar totals.n`, and the lines of a walk, read a column of a relation itself.
+        let clause = body.and_then(|body| clause(self.lines, body, (index, line.indent), Some(line)));
+        if let [owner] = owners
+            && (clause == Some("recursive") || before.last().is_some_and(|token| token.text == "scalar"))
+        {
+            let named = body.map(|body| self.named(body)).unwrap_or_default();
+            let relation = self.read(header, &named, owner).map(|relation| Input::bare(owner, relation));
+            return relation.map(|input| columns(&input, |name| name.to_owned())).unwrap_or_default();
+        }
         let fields = body.map(|body| self.inputs(body)).unwrap_or_default();
         let mut inputs = self.rows(header, line, body, &fields);
         inputs.extend(fields);
@@ -883,6 +902,9 @@ impl Reader<'_> {
                     }
                 }
             }
+            if let Some((opened, line)) = bodies.first().zip(line).filter(|_| last == "join") {
+                found.extend(self.lists(*opened, line));
+            }
             found.extend(locals.iter().filter(|local| local.kind == STRUCT).map(|local| offer(local, &local.name)));
             found.extend(self.module(|name| name.kind == STRUCT && name.name != own));
             return once(found);
@@ -895,7 +917,7 @@ impl Reader<'_> {
         let reached = line.filter(|_| reads == Reads::Fields).and_then(|line| self.reached(header, line));
         let fields: Vec<Input> = fields.into_iter().chain(reached).collect();
         let mut seen: HashMap<&str, usize> = HashMap::new();
-        for input in &fields {
+        for input in fields.iter().filter(|input| !input.captured) {
             let members = self.readable(input, reads).map(|member| member.name.as_str());
             for name in input.relation.columns.iter().map(|column| column.name.as_str()).chain(members) {
                 *seen.entry(name).or_default() += 1;
@@ -970,6 +992,29 @@ impl Reader<'_> {
         }
     }
 
+    /// The rows of each list that a JOIN in `line` of the body under `header` can read: a `let` above it
+    /// unnests the list, and no other JOIN reads the rows.
+    fn lists(&self, header: usize, line: &Line) -> Vec<Offer> {
+        let own = body(self.lines, header);
+        let read = |name: &str| {
+            let mut others = own.iter().filter(|other| other.start != line.start);
+            others.any(|other| other.join().is_some_and(|join| other.word(join + 1) == name))
+        };
+        let above = own.iter().take_while(|own| own.start < line.start);
+        let lists = above.filter_map(|own| match own.tokens.as_slice() {
+            [form, name, _, call, _, _, _, list, _] if form.text == "let" && call.text == "unnest" => {
+                (!read(&name.text)).then_some((name, list))
+            }
+            _ => None,
+        });
+        let offer = |(name, list): (&Token, &Token)| Offer {
+            label: name.text.clone(),
+            kind: VARIABLE,
+            detail: format!("row of list {}", list.text),
+        };
+        lists.map(offer).collect()
+    }
+
     fn row(&self, owner: Option<&Line>, name: &str, relation: &str, found: &mut Vec<Offer>) {
         if let Some(relation) = self.relation(owner, relation) {
             let detail = format!("row of {}", relation.title);
@@ -1001,9 +1046,9 @@ impl Reader<'_> {
     }
 }
 
-/// `name`, behind the name of `input` where it is `shared`.
+/// `name`, behind the name of `input` where it is `shared` or the row is captured.
 fn labelled(input: &Input, name: &str, shared: bool) -> String {
-    if shared { format!("{}.{name}", input.name) } else { name.to_owned() }
+    if shared || input.captured { format!("{}.{name}", input.name) } else { name.to_owned() }
 }
 
 fn offered_member(input: &Input, member: &EditorMember, label: String) -> Offer {
@@ -1172,6 +1217,64 @@ query paid:
         assert_eq!(found, ORDER);
         let (found, _) = offered("source more: Order = postgres.§\n");
         assert_eq!(found, ["table: postgres.table(name: Text)"]);
+    }
+
+    /// A dot after `scalar`, and after a relation in `anchor` and `step`, leads to a relation that is
+    /// no input; two rows of a relationship can share a shape.
+    #[test]
+    fn a_dot_leads_to_a_relation_that_is_no_input() {
+        let walk = "query q:\n    let walk:\n        recursive union distinct:\n            ";
+        let joined = "query q:\n    let c = customers\n    from orders\n    left join c on c.id == buyer\n    ";
+        let paid = ["id: Int", "net: Decimal(9, 2)"];
+        let customer = ["id: Int | None", "name: Text | None"];
+        for (text, expected) in [
+            ("query q:\n    from orders\n    where amount > scalar paid.§\n".to_owned(), paid.to_vec()),
+            (format!("{walk}anchor paid.§\n"), paid.to_vec()),
+            (format!("{walk}anchor paid.id\n            step (orders.id, 1), (orders.§\n"), ORDER.to_vec()),
+            ("relationship Same(l, r: Order):\n    l.§\n".to_owned(), ORDER.to_vec()),
+            ("relationship Same(l, r: Order):\n    r.§\n".to_owned(), ORDER.to_vec()),
+            // An output and a column can have the name of such a word.
+            ("query q:\n    from orders\n    select:\n        step = paid.§\n".to_owned(), Vec::new()),
+            (format!("{joined}where:\n        step > c.§\n"), customer.to_vec()),
+        ] {
+            assert_eq!(offered(&text), (expected.into_iter().map(str::to_owned).collect(), Rest::Nothing), "{text}");
+        }
+    }
+
+    /// A body reads the names of a captured row behind the row alone, and those of its own rows as if
+    /// the row were not there.
+    #[test]
+    fn a_captured_row_is_read_behind_its_name() {
+        let body =
+            "query q:\n    let mine:\n        capture customers\n        from orders\n        §\n    from customers\n";
+        let captured = ["customers.id: Int", "customers.name: Text"];
+        let expected = [&captured[..], ORDER, &["customers: row of source customers", "orders: row of source orders"]];
+        let (found, _) = offered(&body.replace('§', "where §"));
+        assert_eq!(found[..8], expected.concat());
+        assert_eq!(offered(&body.replace('§', "where customers.§")).0, ["id: Int", "name: Text"]);
+        // Two rows of its own still share a name.
+        let (found, _) = offered(&body.replace('§', "inner join paid on §"));
+        assert!(["orders.id: Int", "paid.id: Int"].iter().all(|name| found.contains(&(*name).to_owned())));
+    }
+
+    /// The rows of a list stand after `join`, by the name that a `let` gives them: for one JOIN below
+    /// the `let`, in the same body.
+    #[test]
+    fn a_join_can_read_the_rows_of_a_list() {
+        let (from, line) = ("query q:\n    from orders\n    ", "let line = unnest(orders.lines)\n    ");
+        let read = "left join line on True\n    ";
+        for (text, takes) in [
+            (format!("{from}{line}left join §\n"), true),
+            (format!("{from}{line}left join l§ on True\n"), true),
+            (format!("{from}{line}where any(p.id for p in §\n"), false),
+            (format!("{from}left join §\n    {line}"), false),
+            (format!("{from}{line}{read}left join §\n"), false),
+            (format!("{from}{line}left join §\n    {read}"), false),
+            (format!("{from}{line}let few:\n        from paid\n        inner join §\n"), false),
+        ] {
+            let found = offered(&text).0;
+            assert_eq!(found.contains(&"line: row of list lines".to_owned()), takes, "{text}");
+        }
     }
 
     /// A shape can have the name of a relation, and so can a `let` of a value: neither hides it, here

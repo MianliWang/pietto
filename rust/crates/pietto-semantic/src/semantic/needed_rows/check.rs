@@ -4,14 +4,16 @@
 use std::collections::HashSet;
 
 use pietto_ast::ast_nodes::{
-    Ast, AuthoredJoinKind, Definition, Expr, Id, NameOrDotted, Node, NodeId, Script, WindowExpr,
+    Ast, AuthoredJoinKind, Definition, Expr, Id, LiteralValue, NameOrDotted, Node, NodeId, Script,
+    WindowExpr,
 };
 
 use super::edit::declared;
 use super::shared::{Grouped, Shared, adds_up, argument, hands_on, repeats};
 use super::{
-    Added, At, Block, Change, Declarations, Field, Form, Graph, Join, Program, Scope, Test, Value,
-    adds_floats_above, conjuncts, is_constant, is_part, operands, partition, stage, table,
+    Added, At, Block, Change, Declarations, Field, Form, Graph, Join, Program, Scope, Server, Test,
+    Value, adds_floats_above, carries_over, compares_ends, conjuncts, is_constant, is_part,
+    operands, partition, stage, table,
 };
 use crate::py::NameExprOrDottedNameExpr;
 use crate::semantic::aggregates::{contains_semantic_aggregate, is_semantic_aggregate_call};
@@ -27,9 +29,10 @@ pub fn check_needed_rows<P: Program>(
     program: &mut P,
     root: &P::Id,
     change: &Change<P::Id>,
+    server: Server,
 ) -> bool {
     match change {
-        Change::Keys(added) => holds(ast, program, root, added),
+        Change::Keys(added) => holds(ast, program, root, added, server),
         Change::Shared(shared) => shares(ast, program, root, shared),
     }
     .is_some()
@@ -146,7 +149,13 @@ fn shares<P: Program>(
 /// equal keys, or on the row itself. The condition keeps or drops all rows of a key together, and
 /// each group and each partition has one key. So what is left has the same rows as before, and
 /// what goes, the reader drops. A test beside the condition reads keys alone, so it does the same.
-fn holds<P: Program>(ast: &Ast, program: &mut P, root: &P::Id, added: &Added<P::Id>) -> Option<()> {
+fn holds<P: Program>(
+    ast: &Ast,
+    program: &mut P,
+    root: &P::Id,
+    added: &Added<P::Id>,
+    server: Server,
+) -> Option<()> {
     let sure = |holds: bool| holds.then_some(());
     // Each relation of the chain has one reader, the one before it, and reads one relation.
     let graph = Graph::of(ast, program, root, &mut Declarations::default())?;
@@ -200,6 +209,8 @@ fn holds<P: Program>(ast: &Ast, program: &mut P, root: &P::Id, added: &Added<P::
         };
         linked(&test.by) && says(&block, test.written, scope, &test.value, &name)
     };
+    let mut tests = added.tests.iter().chain(&added.beside);
+    sure(tests.all(|test| carries_over(program, server, &block, test)))?;
     let mut beside = HashSet::new();
     for test in &added.beside {
         sure(stands(test, added.place, &shown))?;
@@ -213,6 +224,7 @@ fn holds<P: Program>(ast: &Ast, program: &mut P, root: &P::Id, added: &Added<P::
             // The fields are equal from the output that shows the field to the table's key.
             let (first, last) = (path.first()?, path.last()?);
             sure(first.0 == added.place && keys.contains(&first.1) && linked(path))?;
+            sure(compares_ends(ast, program, server, &block, path))?;
             sure(last.0 != added.place && last.1 == added.key)?;
             sure(block.input(last.0) == Some(&read))?;
             let same = |name: &str| Some(name.to_owned());
@@ -227,7 +239,9 @@ fn holds<P: Program>(ast: &Ast, program: &mut P, root: &P::Id, added: &Added<P::
                 sure(copy.by.iter().eq(path.iter().rev()))?;
             }
         }
-        Form::Own { .. } => {
+        Form::Own { none } => {
+            // Every column of the type takes the constant.
+            sure(!matches!(none, LiteralValue::Str(_)) || !program.mixes("Text", server))?;
             sure(own.input(0) == Some(&read) && added.key == added.field)?;
             let filters = own.filters();
             let same = |(place, name): Field| (place == 0).then_some(name);
@@ -434,19 +448,19 @@ fn drops_filled<R: Clone + Eq + std::hash::Hash>(
     written_values(block.ast, test, &mut leaf).is_ok_and(|values| never_true(&values))
 }
 
-/// Whether `test` reads fields, and none of the input at `place`.
-fn apart<R: Clone + Eq + std::hash::Hash>(
+/// Whether each name that `test` reads is known, and none is a field of which `own` says true.
+pub(super) fn apart<R: Clone + Eq + std::hash::Hash>(
     block: &Block<'_, R>,
     test: Expr,
     scope: Scope,
-    place: usize,
+    own: &dyn Fn(&Field) -> bool,
 ) -> bool {
     let mut pending = vec![(test, scope)];
     let mut lets = HashSet::new();
     while let Some((part, scope)) = pending.pop() {
         for name in names(block.ast, part.raw(), true) {
             match meaning(block, name, scope) {
-                Some(Meaning::Field((at, _))) if at != place => {}
+                Some(Meaning::Field(field)) if !own(&field) => {}
                 Some(Meaning::Let(value)) => {
                     if lets.insert(value) {
                         pending.push((value, Scope::Row));
@@ -593,7 +607,8 @@ fn taken<R: Clone + Eq + std::hash::Hash>(
     if let Some((_, scope)) = filters.find(|(filter, _)| *filter == test) {
         // A filter sees the row that a LEFT JOIN fills too, which fewer matches can make.
         let kept = joined(block, place, &mut HashSet::new());
-        return (kept || apart(block, test, scope, place)).then_some(scope);
+        let reads = |(at, _): &Field| *at == place;
+        return (kept || apart(block, test, scope, &reads)).then_some(scope);
     }
     let holds = |join: &Join| (join.on).is_some_and(|on| conjuncts(ast, on).contains(&test));
     let join = joins.iter().find(|join| holds(join))?;

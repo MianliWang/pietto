@@ -417,6 +417,13 @@ _PLACES = {
         (1.5, -0.1),
         _TARGETS[:1],
     ),
+    "quantile argument": (
+        "n: Int",
+        "    select c = median(Float(id + n))\n",
+        (0, -5),
+        (None,),
+        _TARGETS[:1],
+    ),
     "delimiter": (
         "w: Text",
         "    select c = string_agg(text, w, order by id)\n",
@@ -1167,6 +1174,71 @@ def test_a_walk_bundle_loads(tmp_path, target, policy, mode, walk, columns):
     (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
     query, _ = _assert_replays(tmp_path, "query", "result", policy, target)
     assert query.slots == ()
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("kind", ("inner", "left"))
+@pytest.mark.parametrize("groups", ("", "    group by lhs.key\n"))
+def test_a_count_of_pairs_beside_a_values_table_loads(tmp_path, target, kind, groups):
+    """No key orders the rows of such a JOIN, and a repeated row changes no count of distinct pairs."""
+    import _pietto_sql_emission as probe
+
+    body = (
+        "table codes:\n    values(code: Int, label: Int | None):\n        1, 5\n        2, None\n"
+        f"query result:\n    from lhs\n    {kind} join codes on codes.code == lhs.id\n{groups}"
+        "    select n = count_distinct(codes.code, codes.label)\n"
+    )
+    item = probe.join_witness(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _assert_replays(tmp_path, "query", "result", "preserve", target)
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize("policy", ("preserve", "bind-safe"))
+@pytest.mark.parametrize(
+    "test", ('min(day) in ("2024-02-29", None)', '"2024-02-29" <= min(day) <= None')
+)
+def test_a_having_over_an_output_that_tests_none_loads(tmp_path, target, policy, test):
+    """The SQL writes the test twice, each beside a read of its own, and both hold the one None."""
+    import _pietto_sql_emission as probe
+
+    probe.temporal_project(
+        tmp_path,
+        target,
+        f"    from rows\n    group by id\n    select id, due = {test}\n    having due\n",
+        entry="query result:",
+        fields=(("id", "Int", False), ("day", "Date", True)),
+    )
+    query, _ = _assert_replays(tmp_path, "query", "result", policy, target)
+    assert json.loads(query.emission or b"")["sql"].count("NULL)") == 2
+
+
+@pytest.mark.parametrize("target", ("postgres", "mysql"))
+@pytest.mark.parametrize(
+    "mode,rest",
+    (
+        ("limit 0", "select depth"),
+        ("limit 1", "select n = count()"),
+        ("limit 1", "where depth == 1\n    select vertex"),
+        ("limit 1 as paths", "select path_0"),
+    ),
+)
+def test_a_walk_of_one_step_that_nothing_reads_the_end_of_loads(
+    tmp_path, target, mode, rest
+):
+    """What the destination holds decides no row, so the statement relies on no value of it."""
+    import _pietto_sql_emission as probe
+
+    body = (
+        f"query result:\n    let walk:\n        recursive union all {mode}:\n"
+        "            anchor lhs.id\n            step rhs.key, rhs.id\n"
+        f"    from walk\n    {rest}\n"
+    )
+    item = probe.join_witness(target, body)
+    probe.write_case(tmp_path, item["source"])
+    (tmp_path / "contract.json").write_text(item["contract"], encoding="utf-8")
+    _assert_replays(tmp_path, "query", "result", "preserve", target)
 
 
 @pytest.mark.parametrize("target", ("postgres", "mysql"))

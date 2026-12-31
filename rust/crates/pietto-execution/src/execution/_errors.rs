@@ -49,7 +49,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R1005",
         &[
             "CODE_IDENTITY",
-            "the installed Pietto or ANTLR runtime code is not the code the query was compiled or accepted for, or its identity cannot be established",
+            "the installed Pietto code is not the code the query was compiled or accepted for, or its identity cannot be established",
         ],
     ),
     (
@@ -77,7 +77,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R1009",
         &[
             "WORKSPACE_REFUSED",
-            "the saved-result workspace is absent, invalid, unqualified or not v7 or v8",
+            "the saved-result workspace is absent, invalid, unqualified or not v7 or v8, or the system did not open, read or write a file of the workspace or of the reference sink, as without permission or with too many open files, or did not start a thread",
         ],
     ),
     (
@@ -105,7 +105,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R2002",
         &[
             "DRIVER_PROFILE",
-            "the importable driver or PyArrow is not the route's pinned distribution, version and selected binary implementation, or is a copy from another location; or the driver or PyArrow cannot be loaded",
+            "the importable driver or PyArrow is not the route's pinned distribution, version and selected binary implementation, or is a copy from another location; or the driver or PyArrow cannot be loaded; or this process loaded another PyArrow or ADBC driver before the pinned one was installed: restart it",
         ],
     ),
     (
@@ -238,7 +238,7 @@ pub const CODES: &[(&str, &[&str])] = &[
         "PIE-R4004",
         &[
             "SCHEMA_EXPORT",
-            "the result schema cannot be exported: PyArrow is missing, is not the pinned distribution or cannot be loaded, or the schema cannot be built; the attempt is unchanged",
+            "the result schema cannot be exported: PyArrow is missing, is not the pinned distribution or cannot be loaded, or this process loaded another PyArrow before the pinned one was installed and must be restarted, or the schema cannot be built; the attempt is unchanged",
         ],
     ),
     ("PIE-R5001", &["CLEANUP_FAILED", "a cleanup step failed"]),
@@ -814,6 +814,7 @@ pub const _PUBLIC_WORDS: &[(&str, &str)] = &[
         "refinement_resource_limit_exceeded",
     ),
     ("REFINEMENT_WINDOW_FUNCTION", "refinement_sql_not_admitted"),
+    ("RUNTIME_ALLOWANCE", "saved_size_limit_exceeded"),
     ("SINK_BUDGET", "sink_budget_limit_exceeded"),
     ("SINK_BUDGET_BOUND", "sink_budget_out_of_range"),
     ("SINK_BUSY", "sink_in_use_conflict"),
@@ -1365,11 +1366,32 @@ impl Failure {
     pub fn __str__(&self) -> Option<String> {
         let explanation = code_entry(&self.code)?[1];
         let own = match (&*self.code, self.detail.as_deref()) {
+            ("PIE-R1009", Some("batch_limit_exceeded")) => Some(
+                "the rows asked for make a batch of more than 8 MiB, and a saved read joins the saved \
+                 batches to no larger one: ask next() for fewer rows"
+                    .to_owned(),
+            ),
             ("PIE-R2002", Some("engine_build_mismatch")) => Some(sqlite_build_explanation()),
             ("PIE-R1002", Some(detail)) if input_explanation(detail).is_some() => {
                 input_explanation(detail).map(str::to_owned)
             }
             ("PIE-R2004", Some(detail)) => sqlite_open_explanation(detail).map(str::to_owned),
+            // A saved or relayed run checks the packages of its route before it begins.
+            ("PIE-R1009", Some("dependency_missing")) => {
+                code_entry("PIE-R2001").map(|entry| entry[1].to_owned())
+            }
+            (
+                "PIE-R1009",
+                Some(
+                    "driver_library_mismatch"
+                    | "driver_profile_mismatch"
+                    | "pyarrow_version_mismatch",
+                ),
+            ) => code_entry("PIE-R2002").map(|entry| entry[1].to_owned()),
+            // `postgres_adbc` and `mysql_rows` have the code of an unknown reason; the word names it.
+            ("PIE-R3999", Some("server_version_mismatch")) => {
+                code_entry("PIE-R2005").map(|entry| entry[1].to_owned())
+            }
             ("PIE-R2007", Some("source_value_out_of_range")) if self.in_sqlite() => {
                 Some(self.sqlite_value_explanation().to_owned())
             }
@@ -1524,6 +1546,11 @@ fn input_explanation(detail: &str) -> Option<&'static str> {
             "the query reads no relation of this name, two inputs have it, or two columns of the \
              table have the name of this field"
         }
+        "source_value_out_of_range" => {
+            "the column holds a value that the contract does not admit, or the table's Arrow data is \
+             not valid, which table.validate(full=True) shows: correct the data, or the contract's \
+             domain or length"
+        }
         _ => return None,
     })
 }
@@ -1599,9 +1626,12 @@ fn premise_explanation(detail: &str) -> Option<&'static str> {
         }
         "source_resource_limit_exceeded" => {
             "the relations that the query reads, with those below their views, pass a bound of the \
-             check: 128 relations, 64 levels, 262,144 values in the stored query of a view that nest \
-             256 deep, or 8 MiB of catalog rows and limits.max_bytes: read smaller views, or the \
-             tables themselves"
+             check: 128 relations, each partition included, 1,024 columns of one relation, 262,144 \
+             values in the stored query of a view that nest 256 deep, 8 MiB of catalog rows, or 128 \
+             roles in 64 levels, which are the reader, each owner and every role that one of them \
+             belongs to: read smaller views, or the tables themselves; for the columns, store those \
+             that the query reads in a table or a materialized view; for the roles, let another login \
+             read, or give the table to a role that belongs to few"
         }
         "source_view_rows_missing" => {
             "a materialized view that the query reads holds no rows yet: run REFRESH MATERIALIZED VIEW \
@@ -1676,22 +1706,142 @@ fn premise_explanation(detail: &str) -> Option<&'static str> {
 /// would lay on the workspace or on an argument.
 fn workspace_explanation(detail: &str) -> Option<&'static str> {
     Some(match detail {
+        "batch_rows_out_of_range" => "batch_rows is not a whole number from 1 to 4096",
         "checkpoint_mismatch" => {
             "the checkpoint is not the latest one of the generation, which recover() goes on from: \
              pass the checkpoint of the last reply, or the one that inspect_job() shows"
+        }
+        "internal_acceptance_expired" => {
+            "the seconds that you gave have passed: open the saved read or the export again, or repeat \
+             the call with a new operation and more seconds"
+        }
+        "internal_acceptance_foreign_process"
+        | "internal_publisher_foreign_process"
+        | "internal_replay_foreign_process"
+        | "internal_workspace_foreign_process" => {
+            "another process opened this reader, and only that one can use and close it: open one in this \
+             process"
+        }
+        "internal_acceptance_route" | "internal_runtime_route" => {
+            "the generation was saved over another route, and keeps it: pass the route of the generation, \
+             which inspect_job() shows"
+        }
+        "internal_attempt_open" | "internal_publication_attempt_open" => {
+            "an attempt of the job has no recorded end, because its process died or its end could not be \
+             written, and the job takes no other: start a new job in the same workspace"
+        }
+        "internal_capture_unknown" => {
+            "no run of the generation has saved a row: pass a generation for which inspect_job() shows a \
+             checkpoint"
+        }
+        "internal_consumer_released" | "internal_retention_released" => {
+            "the consumer has released the saved result with release_saved_read(), which ends its reads: \
+             read it as a new consumer, with new_consumer_identity()"
+        }
+        "internal_extraction_specification" => {
+            "source_requirements is not the declaration that the generation was saved with: pass the same \
+             values in each R2SourceInput"
+        }
+        "internal_generation_published" => {
+            "the generation is published already, by an earlier call: it takes no other publication, no \
+             retirement and no more rows"
+        }
+        "internal_generation_retired" => {
+            "the generation was retired by retire_generation(), for good: it takes no publication, no new \
+             consumer and no more rows"
+        }
+        "internal_job_revision" => {
+            "the job changed while inspect_job() read it, as it does during a save: call it again"
         }
         "internal_generation_unknown" | "internal_job_unknown" => {
             "the workspace holds no such generation of such a job: pass the job and the generation \
              of the reply"
         }
+        "internal_acceptance_isolation" => {
+            "the generation was saved with another isolation, and keeps it: pass the isolation of the \
+             generation, which inspect_job() shows"
+        }
+        "internal_publication_cleanup"
+        | "internal_publication_delivery"
+        | "internal_publication_primary"
+        | "internal_publication_source"
+        | "internal_publication_transaction" => {
+            "the attempt that closing names did not end COMPLETED, so it proves no whole result: pass the \
+             closing of one that did, or go on with recover() or a new save"
+        }
+        "internal_publisher_busy" => {
+            "another call uses the job, such as a SavedRead that is still open: call again when it has \
+             ended or is closed"
+        }
+        "internal_retention_expired" | "internal_sink_retention_expired" => {
+            "the retention of the reference sink has ended, and it takes no more rows: relay into a new \
+             sink"
+        }
+        "internal_runtime_busy" => {
+            "another save, recovery, relay or retirement runs in the workspace, which takes one at a \
+             time, or has ended without a close() of its reply's cleanup: call again with a new operation \
+             when it has ended and is closed"
+        }
         "internal_runtime_close_unjoined" => {
             "a step of the call has not ended, such as the wait for a cleanup or for a sink: where the \
              reply has a cleanup, call its close() again"
+        }
+        "internal_runtime_unit_bound" => {
+            "seconds in ExecutionLimits is more than 86400, the most that a saved or relayed run takes"
+        }
+        "internal_sink_commit_unknown" => {
+            "the disk did not confirm the commit of a row, which the reference sink may hold or not, so \
+             the relay cannot go on: relay again with a new operation, which delivers every row under a \
+             new generation"
+        }
+        "internal_sink_effect" => {
+            "a row has more than 8 MiB as the reference sink keeps it, where Bytes count twice: leave \
+             the value out, or use save()"
+        }
+        "internal_sink_exists" | "internal_workspace_exists" => {
+            "the root exists already, and the create call makes a new directory: name another one, or go \
+             on with what is there, a workspace with open_workspace() or a sink with its descriptor"
+        }
+        "internal_store_busy" => {
+            "another connection held the workspace's write lock for longer than the call waits: let it \
+             finish, and open store.sqlite in no other program while a call runs"
+        }
+        "internal_store_commit_unknown" => {
+            "the disk did not confirm a commit, so the workspace holds the step or not: \
+             operation_result() and inspect_job() say what it holds"
+        }
+        "internal_stream_batch_limit" => {
+            "a batch has more than 16 MiB as the reference sink keeps it: relay with a smaller \
+             batch_rows"
+        }
+        "internal_workspace_object" => {
+            "the root of the workspace or the reference sink is not as its create call made it: it or a \
+             file in it is missing or was changed, or was deleted or replaced during the call, or this \
+             process has too many open files. The root and its files belong to you, are no links and are \
+             closed to everyone else, with the modes 0700 and 0600"
+        }
+        "internal_workspace_parent" | "internal_workspace_path" => {
+            "a workspace or a reference sink needs Linux and a root that is an absolute path without \
+             links, `.`, `..` or a doubled or trailing `/`, in an existing directory that belongs to you \
+             and that nobody else can write to"
+        }
+        "internal_workspace_profile_filesystem" => {
+            "a workspace or a reference sink needs a root on an ext4 file system that is mounted \
+             read-write, without nobarrier or barrier=0"
+        }
+        "internal_workspace_retired" => {
+            "an earlier call of this reader could not finish its write into the workspace: close the \
+             reader and open it again"
+        }
+        "job_code_mismatch" => {
+            "another Pietto saved the job, and this one only shows it with inspect_job(): use the Pietto \
+             that saved it, or save the query again"
         }
         "local_disk_limit_exceeded" => {
             "the disk that holds the workspace or the reference sink has no room left: free some, or \
              use another disk"
         }
+        "purpose_not_admitted" => "purpose is not a printable text of 1 to 256 UTF-8 bytes",
         "recovery_source_mismatch" => {
             "the source no longer gives the rows that the generation holds: start a new job with \
              save_recoverable()"
@@ -1703,11 +1853,25 @@ fn workspace_explanation(detail: &str) -> Option<&'static str> {
             "the result has more batches than the 256 that one generation can hold: start again with \
              a larger batch_rows in ExecutionLimits, up to 4096"
         }
+        "saved_binding_limit_exceeded" => {
+            "the values and parameters have more than the 4 MiB that a saved job records: pass shorter \
+             ones, or execute() the query"
+        }
+        "saved_binding_mismatch" => {
+            "the values or parameters are not the ones that the job was saved with: pass exactly those"
+        }
         "saved_page_missing" => {
             "the generation has no saved page to go on from: save() made it, or its \
              save_recoverable() failed before the first page. Repair what that failure names and \
              call save_recoverable() again"
         }
+        "saved_size_limit_exceeded" => {
+            "the result has more bytes than one call can store: 64 MiB, or half of what budget_bytes \
+             leaves beyond 4 MiB where that is less. After save_recoverable(), recover() goes on if the \
+             workspace has as much room again. Else take a new workspace whose budget_bytes holds the \
+             whole result, its records and 72 MiB more, and save more than 64 MiB in parts"
+        }
+        "seconds_out_of_range" => "seconds is not a whole number from 1 to 86400",
         "sink_budget_limit_exceeded" => {
             "the reference sink has no room left, and keeps every row: relay into a new sink with a \
              larger budget"
@@ -1716,15 +1880,41 @@ fn workspace_explanation(detail: &str) -> Option<&'static str> {
             "another connection held the reference sink's write lock for longer than the call waits: \
              let it finish, or raise sink_busy_seconds"
         }
+        "sink_settings_mismatch" => {
+            "SQLite did not make the database of the reference sink with the settings that it needs, as \
+             where this process has too many open files: no sink was created"
+        }
         sink if sink == "sink_open_conflict" || sink.starts_with("internal_sink_") => {
             "the reference sink, not the workspace, is the cause: it could not be opened, read or \
              written as the call asks"
         }
+        // The workspace is sound: an argument, or the order of the calls, does not fit its records.
+        call if [
+            "internal_acceptance_",
+            "internal_checkpoint_unknown",
+            "internal_consumer_",
+            "internal_delivery_",
+            "internal_job_trust_input",
+            "internal_publication_",
+            "internal_replay_",
+            "internal_workspace_identity",
+        ]
+        .iter()
+        .any(|word| call.starts_with(word)) =>
+        {
+            "the call does not fit what the workspace holds, and the detail names where: check the \
+             identities, the trust records and the other arguments, and the order of the calls"
+        }
         "workspace_budget_limit_exceeded" => {
-            "the workspace has no room left: use a new workspace with a larger budget"
+            "the workspace has too little room left within its budget_bytes, of which a run needs 68 MiB \
+             to begin, or half and 2 MiB where that is less: use a new workspace with a larger budget"
         }
         "workspace_budget_out_of_range" => {
             "budget_bytes is not from 8 MiB to 4 GiB; no workspace was created"
+        }
+        "workspace_open_conflict" => {
+            "another copy of SQLite in this process, such as Python's sqlite3, may hold store.sqlite open: \
+             close it there, or open the workspace in another process"
         }
         "workspace_record_limit_exceeded" => {
             "the workspace holds as many jobs, operations or other records as it can: use a new one"
@@ -1737,8 +1927,9 @@ fn workspace_explanation(detail: &str) -> Option<&'static str> {
 fn sqlite_open_explanation(detail: &str) -> Option<&'static str> {
     Some(match detail {
         "file_type_mismatch" => {
-            "the path that SQLiteFileInput names is no regular file with content, or a file beside it \
-             (-wal, -journal, -shm) is no regular file of its own: give the path of the database file"
+            "the path that SQLiteFileInput names is no regular file of more than one byte, or a file \
+             beside it (-wal, -journal, -shm) is no regular file of its own: give the path of the \
+             database file"
         }
         "file_open_conflict" => {
             "another copy of SQLite in this process, such as Python's sqlite3, may hold the file that \
@@ -2151,6 +2342,7 @@ pub const _SERVER_LIMITS: &[(&str, &str)] = &[
     ("54001", "stack_depth_limit_exceeded"),
     ("3699", "matches_time_limit_exceeded"),
     ("3698", "matches_stack_limit_exceeded"),
+    ("3636", "recursion_depth_limit_exceeded"),
 ];
 
 /// The numbers and SQLSTATEs by which a server says that it ends the session: a shutdown, an

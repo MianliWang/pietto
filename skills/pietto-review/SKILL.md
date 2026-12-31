@@ -72,7 +72,7 @@ identify it and say which result is unknown. Do not switch dialects as a fix.
 - Check duplicates and missing rows separately. One customer with two matching
   orders and another with none yield three left-joined rows. Per customer,
   `count(orders.id)` gives 2 and 0 for non-null order IDs. Counting rows gives
-  2 and 1. An empty sum is NULL. A second one-to-many join can multiply both
+  2 and 1. An empty sum is 0. A second one-to-many join can multiply both
   counts and sums. Keep expansion explicit.
 - Compare output labels, order, types, nullability and any promised ordering.
   A check result does not establish SQL availability. A project `VERIFIED`

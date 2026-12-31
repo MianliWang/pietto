@@ -200,14 +200,9 @@ impl CallerTable for FileTable {
     fn type_name(&self, index: usize) -> String {
         arrow_name(self.schema.field(index).data_type())
     }
-    fn nbytes(&self, index: usize) -> i64 {
-        self.nbytes[index]
-    }
-    fn chunks(&self, index: usize) -> Vec<ArrayRef> {
-        self.batches
-            .iter()
-            .map(|b| b.column(index).clone())
-            .collect()
+    fn column(&self, index: usize) -> Option<(Vec<ArrayRef>, i64)> {
+        let chunks = self.batches.iter().map(|b| b.column(index).clone());
+        Some((chunks.collect(), self.nbytes[index]))
     }
 }
 

@@ -28,7 +28,7 @@ cells = []
 match = { count = 0 }
 approved = { by = "lead", record = "R-W9-35 (b), 2026-12-03T09:25:21Z; R-W9-39, 2026-12-04T00:55Z (owner U12); R-W9-43 (3), 2026-12-04T03:20Z; PL.138 (1)" }
 reproducer = "rust/crates/pietto-drivers/src/in_process.rs::a_descriptor_of_this_process_refuses_the_first_open"
-reason = "Two SQLite copies in one process (the native build's own SQLite 3.53.1 and CPython's): POSIX advisory locks are per process, so neither copy sees the other's locks and a close in either drops both copies' locks, a documented corruption case. Python has one copy: an exclusive lock its own sqlite3 connection holds is waited on (sqlite_file: PIE-R3001 at the deadline) and the file is never unlocked behind it. The native build refuses, before it opens a sqlite_file input, store.sqlite or sink.sqlite that no native connection holds, when another descriptor of the process has the file open (PIE-R2004 SQLITE_FILE_IN_PROCESS, PIE-R1009 WORKSPACE_IN_PROCESS / SINK_IN_PROCESS; Linux /proc/self/fd, the only platform where these routes open files). Not detected: a foreign open after the native open, or while another native connection holds the file; these remain the documented limit. A lock held by another process is seen by both builds (corpus cell exec.session::sqlite::sqlite/file/lock-deadline::E0, byte-equal). Option (c), unsafe FFI to CPython's libsqlite3, rejected."
+reason = "Two SQLite copies in one process (the native build's own SQLite and CPython's): POSIX advisory locks are per process, so neither copy sees the other's locks and a close in either drops both copies' locks, a documented corruption case. Python has one copy: an exclusive lock its own sqlite3 connection holds is waited on (sqlite_file: PIE-R3001 at the deadline) and the file is never unlocked behind it. The native build refuses, before it opens a sqlite_file input, store.sqlite or sink.sqlite that no native connection holds, when another descriptor of the process has the file open (PIE-R2004 SQLITE_FILE_IN_PROCESS, PIE-R1009 WORKSPACE_IN_PROCESS / SINK_IN_PROCESS; Linux /proc/self/fd, the only platform where these routes open files). Not detected: a foreign open after the native open, or while another native connection holds the file; these remain the documented limit. A lock held by another process is seen by both builds (corpus cell exec.session::sqlite::sqlite/file/lock-deadline::E0, byte-equal). Option (c), unsafe FFI to CPython's libsqlite3, rejected."
 
 [[row]]
 id = "RD-R-W9-42"
@@ -988,9 +988,9 @@ category = "KNOWN_DIFFERENCE"
 between = "anchor~current"
 cells = ["exec.session::surface::surface/module/pietto.execution::E0"]
 match = { count = 1, ids_sha256 = "c911f846457c6440642ed3a4e337b86ab6e553f3bef88b20191161cedbd25aea" }
-approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: engines SPEC EN-5 (Q10 steps 4 and 5, 6.4), first version on the c2 trunk 2026-12-22" }
+approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: engines SPEC EN-5 (Q10 steps 4 and 5, 6.4), first version on the c2 trunk 2026-12-22; the differences of 0.2.10: lead review 2026-12-31, prepared by the lane probes-qcell-check" }
 reproducer = "tests/test_execution_api_duckdb_arrow.py::test_the_caller_sets_what_the_attempt_may_use"
-reason = "The cell prints the public names, signatures and docstrings of `pietto.execution`, which has grown since 0.2.3. New names: `DuckDBArrowResources` with the argument `resources` of `execute` and the field `resources` of `Outcome` (the three limits of a `duckdb_arrow` attempt, None on another route); `compile_checks`, `check`, `CompiledChecks`, `CheckReport` and `CheckResult`, which run the data rules of a project, with the fields `rule` and `rule_kind` of `Failure`; the arguments `rewrite_rules` and `constants` of `compile_query`; the field `failure` of `SaveReply` and `RelayReply`; and `RowSecurity` with the field `row_security` of `Outcome` and of `GenerationObservation`, their field `notes`, the field `function` of `Failure` and the limit `second_run` of `ExecutionLimits`. The docstrings of `export_bundle` and `load_bundle` describe the bundle of RG-0001, and those of the workspace functions the store's version 8. The further fields of `Failure` are those of RG-P87-1, RG-PREM-VERIFY, RG-GP3-7 and RG-N13-2, and the other changes of the cell those of RG-PREM-LOCAL and RG-Q12-2. Nothing that 0.2.3 exported is gone."
+reason = "The cell prints the public names, signatures and docstrings of `pietto.execution`, which has grown since 0.2.3. New names: `DuckDBArrowResources` with the argument `resources` of `execute` and the field `resources` of `Outcome` (the three limits of a `duckdb_arrow` attempt, None on another route); `compile_checks`, `check`, `CompiledChecks`, `CheckReport` and `CheckResult`, which run the data rules of a project, with the fields `rule` and `rule_kind` of `Failure`; the arguments `rewrite_rules` and `constants` of `compile_query`; the field `failure` of `SaveReply` and `RelayReply`; and `RowSecurity` with the field `row_security` of `Outcome` and of `GenerationObservation`, their field `notes`, the field `function` of `Failure` and the limit `second_run` of `ExecutionLimits`. The docstrings of `export_bundle` and `load_bundle` describe the bundle of RG-0001, that of `QueryBundle` names Pietto's code alone, and those of the workspace functions the store's version 8. The further fields of `Failure` are those of RG-P87-1, RG-PREM-VERIFY, RG-GP3-7 and RG-N13-2, and the other changes of the cell those of RG-PREM-LOCAL and RG-Q12-2. Nothing that 0.2.3 exported is gone."
 
 [[row]]
 id = "RG-EN52-1"
@@ -4657,9 +4657,9 @@ category = "KNOWN_DIFFERENCE"
 between = "anchor~current"
 cells = []
 match = { count = 0 }
-approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: GP-26, the row that the engine-cell ledger names for these texts; Codex review of keyed inputs and interop 2026-12-27T02:57Z" }
+approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: GP-26, the row that the engine-cell ledger names for these texts; Codex review of keyed inputs and interop 2026-12-27T02:57Z; the texts of 0.2.10: lead review 2026-12-31, prepared by the lane engine-ledger" }
 reproducer = "tests/test_execution_api_errors.py::test_the_text_of_a_failure_names_its_place_and_its_repr_does_not"
-reason = "What pietto.execution says of a refusal, seen only in the engine cells of sessions, bundles, interop, saved results, relay and R2. A `SaveReply` and a `RelayReply` have the field `failure`, None where nothing failed (P2-R). The text of PIE-R1009 says that a workspace is not v7 or v8, where 0.2.3 knew v7 alone (P2-R); it says so no longer of a wrong `budget_bytes`, of a job or generation that the workspace does not hold or of a checkpoint that is not the latest one, which each have a text with the way that works (P2-R, GP-18). The text of PIE-R2007 for a relation that the server does not have, or that the user may not see, says so, where 0.2.3 said that a source relation does not qualify (C5). The text of a failure names its place: `relation=` for a source relation and `field=` for a value outside its column (GP-3). Codes, categories, phases, causes, exit statuses, rows and the replies' other fields are 0.2.3's; the detail words are RG-Q12-2's, `resources` in an `Outcome` is RG-EN5-3's and the text of PIE-R1008 is RG-Q17-1's. For a decimal256 column the to_polars refusal now lists Instant and Duration among the supported types. The precision limit stays 38. In five sessions of composed-retained and composed-grouped-p1, which specify no order, PostgreSQL returns the same rows in a different order after the harness adds the declared keys. The same keys give 0.2.3 this order too."
+reason = "What pietto.execution says of a refusal, seen only in the engine cells of sessions, bundles, interop, saved results, relay and R2. A `SaveReply` and a `RelayReply` have the field `failure`, None where nothing failed (P2-R). The text of PIE-R1009 says that a workspace is not v7 or v8, where 0.2.3 knew v7 alone (P2-R); it says so no longer of a wrong `budget_bytes`, of a job or generation that the workspace does not hold or of a checkpoint that is not the latest one, which each have a text with the way that works (P2-R, GP-18). Since 0.2.10 the text of PIE-R1009, and that of PIE-R1002 for the `purpose` and the `seconds` of recover, says what is wrong with the call: an argument outside its range, values, a route, an isolation or a source declaration that are not the generation's, a generation that is published or retired already, and a root that is not allowed, exists already or cannot be opened; of any other argument, and of a call out of its order, it says that the call does not fit what the workspace holds. 0.2.3 called each such workspace absent or invalid, or said that an input has the wrong type or an unsupported value (docs/release-notes.md, Saved, recovered and relayed runs). The text of PIE-R2007 for a relation that the server does not have, or that the user may not see, says so, where 0.2.3 said that a source relation does not qualify (C5). The text of a failure names its place: `relation=` for a source relation and `field=` for a value outside its column (GP-3). Codes, categories, phases, causes, exit statuses, rows and the replies' other fields are 0.2.3's; the detail words are RG-Q12-2's, `resources` in an `Outcome` is RG-EN5-3's and the text of PIE-R1008 is RG-Q17-1's. For a decimal256 column the to_polars refusal now lists Instant and Duration among the supported types. The precision limit stays 38. In five sessions of composed-retained and composed-grouped-p1, which specify no order, PostgreSQL returns the same rows in a different order after the harness adds the declared keys. The same keys give 0.2.3 this order too."
 
 [[row]]
 id = "RG-GP27-1"
@@ -7268,6 +7268,93 @@ reproducer = "tests/test_cli_project_explain.py::test_a_None_output_has_an_unkno
 reason = "Now listed: explain --project of a project with an output that is None in every row. 0.2.3 failed for the whole project with the CLI error project_resource, exit 2; the document lists every relation now, the column of that output with the type kind unknown, which the format v1 has had since 0.2.3 for a type that it cannot name, and the exit code is 0. The warning PIE-S2385 stands in it as before."
 
 [[row]]
+id = "RG-HAVING-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "project.check.check::json-tree::harvest-project/19fc542efa741a89::E0",
+    "project.check.check::text-tree::harvest-project/19fc542efa741a89::E0",
+    "project.explain::json-tree::harvest-project/19fc542efa741a89::E0",
+    "project.explain::text-tree::harvest-project/19fc542efa741a89::E0",
+]
+match = { count = 4, ids_sha256 = "2bc46a2e0c1e709f63f807efc1b429da368ef37c7da9a96118e4560fb02127c5" }
+approved = { by = "lead", record = "Review of the language pages 2026-12-31 (DL-16): the refusal names the clause by its keyword `having`; code, place and exit code are the same" }
+reproducer = "tests/test_project_relation_exists.py::test_a_read_outside_where_and_an_ungrouped_select_is_refused_at_the_read"
+reason = "The refusal of an `exists`, `scalar` or `in` read of a relation in the condition of the groups (PIE-S2348, PIE-S2349, PIE-S2350) names the clause `HAVING`, which is its keyword since `having` replaced `satisfying`; 0.2.3 said `SATISFYING`. The code, the place and the exit code are unchanged. Release note: docs/release-notes.md."
+
+[[row]]
+id = "RG-HINTS-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "file.check::json::harvest-file/02c168e620de0045.pietto::E0",
+    "file.check::json::harvest-file/19daf3b3658888af.pietto::E0",
+    "file.check::json::harvest-file/bbed7160f05f2025.pietto::E0",
+    "file.check::json::harvest-file/d2f79c871f6b6420.pietto::E0",
+    "file.check::json::inline/194443e9ed04aead.pietto::E0",
+    "file.check::json::inline/21bdb06269746863.pietto::E0",
+    "file.check::json::inline/35f7b4db6c56f85b.pietto::E0",
+    "file.check::json::inline/3cd15d4dcbf074dd.pietto::E0",
+    "file.check::json::inline/cfb059a7fcd665f6.pietto::E0",
+    "file.check::json::inline/d0f2eadda59064cd.pietto::E0",
+    "file.check::json::inline/d4d99a668215023c.pietto::E0",
+    "file.check::json::inline/ebbd7ba6df2684e4.pietto::E0",
+    "file.check::text::harvest-file/02c168e620de0045.pietto::E0",
+    "file.check::text::harvest-file/19daf3b3658888af.pietto::E0",
+    "file.check::text::harvest-file/bbed7160f05f2025.pietto::E0",
+    "file.check::text::harvest-file/d2f79c871f6b6420.pietto::E0",
+    "file.check::text::inline/194443e9ed04aead.pietto::E0",
+    "file.check::text::inline/21bdb06269746863.pietto::E0",
+    "file.check::text::inline/35f7b4db6c56f85b.pietto::E0",
+    "file.check::text::inline/3cd15d4dcbf074dd.pietto::E0",
+    "file.check::text::inline/cfb059a7fcd665f6.pietto::E0",
+    "file.check::text::inline/d0f2eadda59064cd.pietto::E0",
+    "file.check::text::inline/d4d99a668215023c.pietto::E0",
+    "file.check::text::inline/ebbd7ba6df2684e4.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/02c168e620de0045.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/19daf3b3658888af.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/bbed7160f05f2025.pietto::E0",
+    "file.emit-sql.mysql::json::harvest-file/d2f79c871f6b6420.pietto::E0",
+    "file.emit-sql.mysql::json::inline/194443e9ed04aead.pietto::E0",
+    "file.emit-sql.mysql::json::inline/21bdb06269746863.pietto::E0",
+    "file.emit-sql.mysql::json::inline/35f7b4db6c56f85b.pietto::E0",
+    "file.emit-sql.mysql::json::inline/3cd15d4dcbf074dd.pietto::E0",
+    "file.emit-sql.mysql::json::inline/cfb059a7fcd665f6.pietto::E0",
+    "file.emit-sql.mysql::json::inline/d0f2eadda59064cd.pietto::E0",
+    "file.emit-sql.mysql::json::inline/d4d99a668215023c.pietto::E0",
+    "file.emit-sql.mysql::json::inline/ebbd7ba6df2684e4.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/02c168e620de0045.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/19daf3b3658888af.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/bbed7160f05f2025.pietto::E0",
+    "file.emit-sql.postgres::json::harvest-file/d2f79c871f6b6420.pietto::E0",
+    "file.emit-sql.postgres::json::inline/194443e9ed04aead.pietto::E0",
+    "file.emit-sql.postgres::json::inline/21bdb06269746863.pietto::E0",
+    "file.emit-sql.postgres::json::inline/35f7b4db6c56f85b.pietto::E0",
+    "file.emit-sql.postgres::json::inline/3cd15d4dcbf074dd.pietto::E0",
+    "file.emit-sql.postgres::json::inline/cfb059a7fcd665f6.pietto::E0",
+    "file.emit-sql.postgres::json::inline/d0f2eadda59064cd.pietto::E0",
+    "file.emit-sql.postgres::json::inline/d4d99a668215023c.pietto::E0",
+    "file.emit-sql.postgres::json::inline/ebbd7ba6df2684e4.pietto::E0",
+    "project.check.check::json-tree::harvest-project/02b49f6035ebe76a::E0",
+    "project.check.check::json-tree::harvest-project/1a551cb29eb8b89a::E0",
+    "project.check.check::json-tree::harvest-project/99266a981f9746d1::E0",
+    "project.check.check::text-tree::harvest-project/02b49f6035ebe76a::E0",
+    "project.check.check::text-tree::harvest-project/1a551cb29eb8b89a::E0",
+    "project.check.check::text-tree::harvest-project/99266a981f9746d1::E0",
+    "project.explain::json-tree::harvest-project/02b49f6035ebe76a::E0",
+    "project.explain::json-tree::harvest-project/1a551cb29eb8b89a::E0",
+    "project.explain::json-tree::harvest-project/99266a981f9746d1::E0",
+    "project.explain::text-tree::harvest-project/02b49f6035ebe76a::E0",
+    "project.explain::text-tree::harvest-project/1a551cb29eb8b89a::E0",
+    "project.explain::text-tree::harvest-project/99266a981f9746d1::E0",
+]
+match = { count = 60, ids_sha256 = "8db16d0f2a65a1ebfb71a9c6fd16eeb55d59258baa40f42a08c60416091721e4" }
+approved = { by = "lead", record = "Claude integration review 2026-12-30T23:18Z: diagnostics that name what the author can write (findings ET-01 to ET-19)" }
+release = "next"
+reproducer = "tests/test_semantic_unknown_direct_field_diagnostics.py::test_a_misspelled_field_alone_names_the_field_that_it_may_mean"
+reason = "Text and order only: hints name what the author can write. A field that is misspelled alone in SELECT or GROUP BY gets its near name, a repeated JOIN name says to write a `let`, PIE-S2384 names the member `o.f` of a generator, a group test of JOIN rows is a `sum` over a conditional, and the hints for a subquery, FROM and VALUES no longer ask for a project where a single file takes the form. In one program two PIE-S2604 of a single file come in source order, as diagnostics.md says. Codes, severities, places and exit statuses are unchanged."
+
+[[row]]
 id = "RG-K2J-1"
 category = "KNOWN_DIFFERENCE"
 between = "anchor~current"
@@ -7460,6 +7547,37 @@ match = { count = 4, ids_sha256 = "b63ed71023a69c08c933150dbf15d9d1524c23c077bf6
 approved = { by = "lead", record = "c1 landing dispatch trainz1 2026-12-22: approved for the integration tree (lane lows, item 8 of LOWS.md, b-lows/register-rows.toml); c1 landing dispatch trainz2 2026-12-22: approved with the longer hint (lane sweep-c1z-1, finding 2, sweep-c1z-1/register-rows.toml)" }
 reproducer = "tests/test_semantic_aggregate_ordered_value.py::test_join_rows_and_a_query_input_are_refused"
 reason = "The hint of the PIE-S2334 for a `first` or `last` over JOIN rows names a route that works (`row_number()` over the group keys in an order that ends in fields unique in each group, then `where rn == 1`) in place of `join in one query, then group it in another that reads it with `from``, which PIE-S2104 then refuses, since a query has no `unique(...)` key: 178 more bytes in the message, and as many again in the JSON `suggestion`. Codes, places, order and exit codes are unchanged. Release note: docs/release-notes.md."
+
+[[row]]
+id = "RG-MIGRATE-1"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = [
+    "file.migrate::stdout::mutations/brace_block-1.pietto::E0",
+    "file.migrate::stdout::mutations/dedent_mismatch-4.pietto::E0",
+    "file.migrate::stdout::mutations/delete_token-3.pietto::E0",
+    "file.migrate::stdout::mutations/duplicate_token-1.pietto::E0",
+    "file.migrate::stdout::mutations/duplicate_token-2.pietto::E0",
+    "file.migrate::stdout::mutations/duplicate_token-3.pietto::E0",
+    "file.migrate::stdout::mutations/duplicate_token-4.pietto::E0",
+    "file.migrate::stdout::mutations/duplicate_token-5.pietto::E0",
+    "file.migrate::stdout::mutations/extra_indent-1.pietto::E0",
+    "file.migrate::stdout::mutations/extra_indent-4.pietto::E0",
+    "file.migrate::stdout::mutations/extra_indent-5.pietto::E0",
+    "file.migrate::stdout::mutations/swap_adjacent_tokens-3.pietto::E0",
+    "file.migrate::stdout::mutations/tab_indent-1.pietto::E0",
+    "file.migrate::stdout::mutations/tab_indent-2.pietto::E0",
+    "file.migrate::stdout::mutations/tab_indent-3.pietto::E0",
+    "file.migrate::stdout::mutations/tab_indent-5.pietto::E0",
+    "file.migrate::stdout::mutations/truncate-3.pietto::E0",
+    "file.migrate::stdout::mutations/unterminated_string-2.pietto::E0",
+    "file.migrate::stdout::mutations/unterminated_string-5.pietto::E0",
+    "file.migrate::stdout::probes/formfeed-indent.pietto::E0",
+]
+match = { count = 20, ids_sha256 = "14b68c78c19c6432e5c2f59d494ec65b275eaf7170b42219413dfd3503a1e631" }
+approved = { by = "lead", record = "Claude integration review 2026-12-30T23:18Z: diagnostics that name what the author can write (findings ET-01 to ET-19)" }
+reproducer = "tests/test_parser_source_migration.py::test_a_source_that_does_not_parse_has_the_errors_of_the_syntax_it_is_written_in"
+reason = "`migrate` reads a source with its reader of old source and with the modern one. Where neither takes it, it prints the errors of the one that gets further before each of them, which for a modern source are those of `check`. 0.2.3 always printed those of the reader of old source, to which `None`, `True`, `False`, `having`, `any` and `for` are names: `Unexpected 'None'; expected 'None'.` at the valid `None` of `Text | None`, in all 20 sources. The exit is still 1 and stdout is still empty. An old source with a field of such a name keeps the errors that it had."
 
 [[row]]
 id = "RG-MSGS-1"
@@ -9625,7 +9743,7 @@ cells = [
 match = { count = 84, ids_sha256 = "68fcdac58fdb2cca254836dc9090af44efa2be2ab54759c56028c31bdef8006d" }
 approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: numeric SPEC n07" }
 reproducer = "tests/test_semantic_decimal_scalar_expression_semantics.py::test_a_decimal_that_a_form_cannot_take_names_the_way"
-reason = "Exact number literals (docs/decisions.md#exact-number-literals-2026-12-21): message texts only. PIE-S2105 names the form with `Float(...)` in place of `there is no Decimal literal`; `Float` takes an Int or a Decimal, so the refusal of another cast says that; PIE-S2397 adds that a parameter may be a Decimal(p, s), PIE-S2315 that number literals may join the fields of an aggregate argument, PIE-S2361 that a VALUES column may be a Decimal(precision, scale), and PIE-P1000 on `CAST` names `Float(value)` and `Decimal(value, precision, scale)`. A call that takes no number names Decimal where it named Float. The refusal of a `lag` or `lead` value or default names Decimal among the literals that it takes. Codes, spans, order and exits are those of 0.2.3. In the two SQLite files (harvest/072f0410d1b230f7, harvest/51831ef4793fc34e) the refusal, PIE-B1000, now says that SQLite takes a number with a dot that stands alone as `Float(1.5)`."
+reason = "Exact number literals (docs/decisions.md#exact-number-literals-2026-12-21): message texts only. PIE-S2105 names the form with `Float(...)` in place of `there is no Decimal literal`; `Float` takes an Int or a Decimal, so the refusal of another cast says that; PIE-S2397 adds that a parameter may be a Decimal(p, s), PIE-S2315 that number literals may join the fields of an aggregate argument, PIE-S2361 that a VALUES column may be a Decimal(precision, scale), and PIE-P1000 on `CAST` names `Float(n)`, `Decimal(n, p, s)`, `Text(n)` and `date_of(ts)`, as the refusal of `x::type` does. A call that takes no number names Decimal where it named Float. The refusal of a `lag` or `lead` value or default names Decimal among the literals that it takes. Codes, spans, order and exits are those of 0.2.3. In the two SQLite files (harvest/072f0410d1b230f7, harvest/51831ef4793fc34e) the refusal, PIE-B1000, now says that SQLite takes a number with a dot that stands alone as `Float(1.5)`."
 
 [[row]]
 id = "RG-N08-1"
@@ -10666,9 +10784,9 @@ category = "R-OPEN"
 between = "anchor~current"
 cells = ["exec.session::surface::surface/module/pietto.interop::E0"]
 match = { count = 1, ids_sha256 = "95fbdabcdbd16ba7c16f9dfc9a2fb872514524e52d7a34d741f9b927ed1c5af0" }
-approved = { by = "lead", record = "PL.161 (4), P86-1 = A; lead 2026-12-13T04:53:50Z" }
+approved = { by = "lead", record = "PL.161 (4), P86-1 = A; lead 2026-12-13T04:53:50Z; the differences of 0.2.10: lead review 2026-12-31, prepared by the lane probes-qcell-check" }
 authority = "PL.161 (4), P86-1 = A; docs/interop.md#scipy"
-reason = "pietto.interop gains to_scipy_coo (PL.161 (4), P86-1 = A): the module surface's __all__ lists it between to_polars and to_scipy_csr, the module docstring's freeze sentence adds that its contract is frozen from 0.2.7, and the cell gains the new name's description (its signature and docstring). Nothing else changes: the six other names keep their descriptions and the import still loads no watched module. The reference release 0.2.3 has no to_scipy_coo."
+reason = "pietto.interop gains to_scipy_coo (PL.161 (4), P86-1 = A): the module surface's __all__ lists it between to_polars and to_scipy_csr, the module docstring's freeze sentence adds that its contract is frozen from 0.2.7, and the cell gains the new name's description (its signature and docstring). Since 0.2.10 the module docstring names the ImportError of a process that imported PyArrow before NumPy was installed, and those of to_pandas and to_polars name Instant and Duration, which both take. The other names keep their descriptions and the import still loads no watched module. The reference release 0.2.3 has no to_scipy_coo."
 
 [[row]]
 id = "RG-P87-1"
@@ -13799,9 +13917,9 @@ cells = [
     "project.emit.mysql::text::project/Z_aggregate_transport/outer_null/mysql::E0",
 ]
 match = { count = 2534, ids_sha256 = "4d6aee82f1e7deaa2a0f89ad236813844ae1e638a9dc7e03984beab9f51304ff" }
-approved = { by = "lead", record = "c1 landing dispatch EN-6 2026-12-22: approved for the landed tree (lane engines EN-6 rounds 1-2, b-en6 register-rows.toml and b-en6-check2; the same 2,452 cells on the landed tree, c1/land-en6); Codex integration review 2026-12-27T02:13Z: the 7 cells that RG-N03-1 holds too" }
+approved = { by = "lead", record = "c1 landing dispatch EN-6 2026-12-22: approved for the landed tree (lane engines EN-6 rounds 1-2, b-en6 register-rows.toml and b-en6-check2; the same 2,452 cells on the landed tree, c1/land-en6); Codex integration review 2026-12-27T02:13Z: the 7 cells that RG-N03-1 holds too; the differences of 0.2.10: lead review 2026-12-31, prepared by the lane probes-qcell-check" }
 authority = "Owner approval of 2026-12-21T00:36Z, all as recommended: Q19 of DECISIONS-v2.md, the switches that a MySQL statement pins for its correctness alone."
-reason = "Every MySQL statement that Pietto generates pins the two optimizer switches that its correctness needs, `SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */`, right after its own SELECT. On a server or session with either switch off, MySQL 8.4.12 returned wrong rows for some of them. Both are the server's defaults. In a cell that only this row holds, the outcome is that of 0.2.3 with that hint, its range (role statement_hint) and the positions after it, and for a bundle the four bundle.* frames, as in RG-0001. A cell that another row holds too also differs by that row's difference. The cell of harvest-file/046c9704265ed595 also holds a Float `x * y` of two values: single-file MySQL SQL writes it as CASE WHEN (x * y) = 0 AND x <> 0 AND y <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE x * y END, so a product that rounds to zero raises error 1690 where it gave 0.0 (tests/test_sql_mysql_expressions.py). In the cells of RG-P49-1 whose statement holds an INTERSECT or EXCEPT the hint has a third switch, hash_set_operations=off, for the reason given there. Where the conditions on some table can make MySQL plan it again for each row, the hint also has index_merge_intersection=off: at default settings MySQL 8.4.12 and 8.4.13 returned wrong rows for such statements, without an error (docs/release-notes.md). Some programs differ in one more place each: generated/broad-22 reads the argument of its extremes as COALESCE(f0), which is that column, so that MySQL tests every row of a group (docs/release-notes.md); harvest-file/852c5230f7f71d4b and 00fdad362ca38a64 write a None that stands for a Text as CAST(NULL AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin; a relation of harvest-file/da23f5379a763ef2 ends in LIMIT 18446744073709551615, which keeps every row and stops MySQL from merging it into its reader; and the refusal in docs/2d21d55fa081efb9 names the way to write its conditional sum. A program that is refused now has no hint and is not in this row. In the MySQL cells of generated/narrow-21, whose conditions on one table hold a comparison with another one, an OR and a test for NULL, the hint also has batched_key_access=off: with that switch on, which is not the default, MySQL 8.4.12 and 8.4.13 paired a NULL with a row (f02, 90-w02). A sum over no values uses zero, including in statements that also carry these hints. See docs/language.md#a-sum-over-no-rows."
+reason = "Every MySQL statement that Pietto generates pins the two optimizer switches that its correctness needs, `SELECT /*+ SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */`, right after its own SELECT. On a server or session with either switch off, MySQL 8.4.12 returned wrong rows for some of them. Both are the server's defaults. In a cell that only this row holds, the outcome is that of 0.2.3 with that hint, its range (role statement_hint) and the positions after it, and for a bundle the four bundle.* frames, as in RG-0001. A cell that another row holds too also differs by that row's difference. The cell of harvest-file/046c9704265ed595 also holds a Float `x * y` of two values: single-file MySQL SQL writes it as CASE WHEN (x * y) = 0 AND x <> 0 AND y <> 0 THEN CAST(9223372036854775807 AS SIGNED) + CAST(1 AS SIGNED) ELSE x * y END, so a product that rounds to zero raises error 1690 where it gave 0.0 (tests/test_sql_mysql_expressions.py). In the cells of RG-P49-1 whose statement holds an INTERSECT or EXCEPT the hint has a third switch, hash_set_operations=off, for the reason given there. Where the conditions on some table can make MySQL plan it again for each row, the hint also has index_merge_intersection=off: at default settings MySQL 8.4.12 and 8.4.13 returned wrong rows for such statements, without an error (docs/release-notes.md). Some programs differ in one more place each: generated/broad-22 reads the argument of its extremes as COALESCE(f0), which is that column, so that MySQL tests every row of a group (docs/release-notes.md); since 0.2.10 the fixtures mysql_min_max_aggregate and mysql_decimal_aggregate and their harvest copies do the same for each `min` and `max`, because their rows are those in which a Text equals a written text; harvest-file/852c5230f7f71d4b and 00fdad362ca38a64 write a None that stands for a Text as CAST(NULL AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_bin; a relation of harvest-file/da23f5379a763ef2 ends in LIMIT 18446744073709551615, which keeps every row and stops MySQL from merging it into its reader; and the refusal in docs/2d21d55fa081efb9 names the way to write its conditional sum. A program that is refused now has no hint and is not in this row. In the MySQL cells of generated/narrow-21, whose conditions on one table hold a comparison with another one, an OR and a test for NULL, the hint also has batched_key_access=off: with that switch on, which is not the default, MySQL 8.4.12 and 8.4.13 paired a NULL with a row (f02, 90-w02). A sum over no values uses zero, including in statements that also carry these hints. See docs/language.md#a-sum-over-no-rows."
 
 [[row]]
 id = "RG-PARAMS-1"
@@ -20057,9 +20175,19 @@ cells = [
     "project.explain::text::project/L_retained_collection/unnest/postgres::E0",
 ]
 match = { count = 842, ids_sha256 = "194fc0ac4bc95a1dfab42a627c1cabd95794995456b6433736bcd45b32b6fbc2" }
-approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: premises SPEC P7; owner sheet v2 Q6 option B, 2026-12-21T00:36Z" }
+approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: premises SPEC P7; owner sheet v2 Q6 option B, 2026-12-21T00:36Z; the differences of 0.2.10: lead review 2026-12-31, prepared by the lane probes-qcell-check" }
 reproducer = "tests/test_project_nested_relation_unnest.py::test_a_collect_needs_an_order_whose_ties_change_no_list"
-reason = "Q6 of the second decision sheet, option B (2026-12-21): `collect` reads a relation let whose `order by` leads to one row, by a unique key or by every column that the let selects, or PIE-S2804 refuses it. 0.2.3 asked for an `order by` and took any, so the list held tied rows in the order that the database chose. In some cells the message stands beside another error that the program had already. The windows and limits of the same rule are in RG-PREM-Q6. In a pietto lsp session the diagnostic is published, and the hovers, definitions and symbols of the refused file are empty. In harvest-project/93a24f4f1322fb20, the check now reports PIE-S2308 at the aggregate inside the order as well as PIE-S2805 on its nested field and PIE-S2804 on the collected relation. The command still fails."
+reason = "Q6 of the second decision sheet, option B (2026-12-21): `collect` reads a relation let whose `order by` leads to one row, by a unique key or by every column that the let selects, or PIE-S2804 refuses it. 0.2.3 asked for an `order by` and took any, so the list held tied rows in the order that the database chose. In some cells the message stands beside another error that the program had already. In harvest/14f21a69a135c7cf, harvest-project/20acd49184c38a54 and harvest-project/8fb69e2fdf5e5fc3 that error is the PIE-S2335 of a relation that is joined under the FROM input's name, whose text since 0.2.10 says what to write, as RG-HINTS-1 has it. The windows and limits of the same rule are in RG-PREM-Q6. In a pietto lsp session the diagnostic is published, and the hovers, definitions and symbols of the refused file are empty. In harvest-project/93a24f4f1322fb20, the check now reports PIE-S2308 at the aggregate inside the order as well as PIE-S2805 on its nested field and PIE-S2804 on the collected relation. The command still fails."
+
+[[row]]
+id = "RG-PREM-SCOPE"
+category = "KNOWN_DIFFERENCE"
+between = "anchor~current"
+cells = []
+match = { count = 0 }
+approved = { by = "lead", record = "lead review 2026-12-31, prepared by the lane engine-ledger: finding PGV-4 of the group pg-routes" }
+reproducer = "tests/test_execution_api_postgres_adbc.py::test_adbc_refuses_a_premise_without_pg_catalog_before_it_connects"
+reason = "On postgres_adbc, execute() and check() refuse a premise whose schemas leave out pg_catalog with PIE-R1002, before they connect, as postgres_rows always did: RequestRejected with the detail premise_scope_mismatch, and no handle. So do save, save_recoverable, recover and relay_live, which gave a FAILED reply. 0.2.3 returned a handle, connected and ended the attempt with AttemptFailed PIE-R2007 in the phase admission (POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE). Right, because docs/execution.md asks for pg_catalog in every PostgresDeploymentPremise, and no such call ever gave a row. Release note: docs/release-notes.md, What is refused now, and errors with another code. No pack cell; the engine cell exec/postgres_adbc/refuse-premise-no-catalog shows it, with the bytes of exec/postgres_rows/refuse-premise-no-catalog."
 
 [[row]]
 id = "RG-PREM-VERIFY"
@@ -20411,9 +20539,9 @@ cells = [
     "project.emit.sqlite::json-h-b0d84114d36b::harvest/c8f717a5393b6ad7::E0",
 ]
 match = { count = 283, ids_sha256 = "7c76d3d4d140d99f71215a1fc586185de6426747be5a2de876bc9413a37e38a7" }
-approved = { by = "lead", record = "c1 landing dispatch N1 2026-12-22: approved for the landed tree (lane N1 rounds 1-2, b-n1 draft RG-Q12-1.toml and b-n1-check2; the same 621 cells on the landed tree, c1/land-n1); Codex integration review 2026-12-27T02:13Z: the text and the cells that the move of the rows gave it" }
+approved = { by = "lead", record = "c1 landing dispatch N1 2026-12-22: approved for the landed tree (lane N1 rounds 1-2, b-n1 draft RG-Q12-1.toml and b-n1-check2; the same 621 cells on the landed tree, c1/land-n1); Codex integration review 2026-12-27T02:13Z: the text and the cells that the move of the rows gave it; the differences of 0.2.10: lead review 2026-12-31, prepared by the lane probes-qcell-check" }
 authority = "DECISIONS-v2 Q12 = C; owner 2026-12-21T00:36Z"
-reason = "Q12 names every public detail word by one scheme, <subject>_<problem> or internal_<label>. In these cells the only difference from the previous build is that word: subject.detail in the JSON of a BLOCKED project emission, the word after the reason in the text output, and the same word in the text and the emission of a compile error (compile_sql, compile_all_sql, compile_query and their bundles). Codes, reasons, order, locations, exits and every emitted SQL statement are unchanged, and so are the suggestions but for those that other rows name (RG-C2-1, RG-K2W-1) and that of C23 T-separator-forward and bad-date-forward, which since GP-1 names more conditions that a DuckDB `where` takes. docs/spec/diagnostics.md#detail-words lists the words, and the release note One scheme for the detail words of project SQL emission maps each old one."
+reason = "Q12 names every public detail word by one scheme, <subject>_<problem> or internal_<label>. In these cells the only difference from the previous build is that word: subject.detail in the JSON of a BLOCKED project emission, the word after the reason in the text output, and the same word in the text and the emission of a compile error (compile_sql, compile_all_sql, compile_query and their bundles). Codes, reasons, order, locations, exits and every emitted SQL statement are unchanged, and so are the suggestions but for those that other rows name (RG-C2-1, RG-K2W-1), that of C23 T-separator-forward and bad-date-forward, which since GP-1 names more conditions that a DuckDB `where` takes, and that of contract_fields_mismatch in harvest/2b9a53ab49150bdc and harvest/a6f8ad84f892fa49, which since 0.2.10 says that `related` lists each field that is not at its place there. docs/spec/diagnostics.md#detail-words lists the words, and the release note One scheme for the detail words of project SQL emission maps each old one."
 
 [[row]]
 id = "RG-Q12-2"
@@ -20675,9 +20803,9 @@ cells = [
     "exec.session::surface::surface/probe/query::E0",
 ]
 match = { count = 250, ids_sha256 = "c6d74234d2e85ece0230f00bf109d0b25e57319156c5504bd6a30eb4b2f5c369" }
-approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: naming SPEC N3 on the c2 trunk (approved on c1, traina6 2026-12-22, for 268 cells; here 18 of them stand in EN-4's and EN-5's rows, and 17 that other rows name stay); the sentence on RG-Q12-3: lead 2026-12-22T19:50Z; the three cells of the exec baseline: lead 2026-12-23T11:01Z / Codex integration review 2026-12-27T04:25Z verified the three full-baseline requests against the 0.2.3 bytes and the W25 and MySQL recovery rules." }
+approved = { by = "lead", record = "Codex integration review 2026-12-27T02:13Z: naming SPEC N3 on the c2 trunk (approved on c1, traina6 2026-12-22, for 268 cells; here 18 of them stand in EN-4's and EN-5's rows, and 17 that other rows name stay); the sentence on RG-Q12-3: lead 2026-12-22T19:50Z; the three cells of the exec baseline: lead 2026-12-23T11:01Z / Codex integration review 2026-12-27T04:25Z verified the three full-baseline requests against the 0.2.3 bytes and the W25 and MySQL recovery rules.; the differences of 0.2.10: lead review 2026-12-31, prepared by the lane probes-qcell-check" }
 authority = "DECISIONS-v2 Q12 = C; owner 2026-12-21T00:36Z"
-reason = "Each run-time detail word follows the scheme of docs/spec/diagnostics.md, Detail words: a former private label is now a word <subject>_<problem> or internal_<label>, chosen by one table when the failure is made, and the DuckDB Arrow source check gives a NULL and a value outside its domain words of their own. In the portable cells that no other row names, the detail words, and the frame lengths that count them, are the only difference from 0.2.3, and codes, categories, phases, outcomes and rows are unchanged. The other cells stand in further rows, which give the rest of their differences, among them other codes, outcomes and rows. RG-Q12-3 holds the one outcome that the same change alters, in a cell that this pack does not have. The reasons of other rows may give a former label, as 0.2.3 printed it; the release note docs/release-notes.md, Run-time detail words follow one scheme, maps each. Three requests in the full 0.2.3 execution baseline are absent from the portable pack. All three (requests/r2/control, s09 and selected) also print second_run=True in ExecutionLimits at step 3 (RG-F21-1). In control the workspace refusal at steps 5, 6 and 8 says v7 or v8 (RG-GP26-1). In selected the query selects its Timestamp parameter since. At steps 5 and 6 the value binds and its output is now admitted (W25). The MySQL form check of save_recoverable and recover then refuses it as docs/execution.md specifies. PIE-R1004 therefore carries recovery_form_not_admitted with ValueError in place of MEANING_OUTPUT with ScalarMeaningError. All 20 requests that were refused still have the same code, category and phase."
+reason = "Each run-time detail word follows the scheme of docs/spec/diagnostics.md, Detail words: a former private label is now a word <subject>_<problem> or internal_<label>, chosen by one table when the failure is made, and the DuckDB Arrow source check gives a NULL and a value outside its domain words of their own. In the portable cells that no other row names, the detail words, and the frame lengths that count them, are the only difference from 0.2.3, but for three: the text of PIE-R2004 on sqlite_file says what is wrong with the file, the field of a `sum` is not nullable in the five cells sqlite/join/past-stop-grouped, past-stop-ordered and past-stop-one-source and sqlite/result/overflow-grouped and overflow-window (RG-F14-1), and `CompileRejected` in surface/probe/query can be copied and pickled since 0.2.10. Codes, categories, phases, outcomes and rows are unchanged. The other cells stand in further rows, which give the rest of their differences, among them other codes, outcomes and rows. RG-Q12-3 holds the one outcome that the same change alters, in a cell that this pack does not have. The reasons of other rows may give a former label, as 0.2.3 printed it; the release note docs/release-notes.md, Run-time detail words follow one scheme, maps each. Three requests in the full 0.2.3 execution baseline are absent from the portable pack. All three (requests/r2/control, s09 and selected) also print second_run=True in ExecutionLimits at step 3 (RG-F21-1). In control the workspace refusal at steps 5, 6 and 8 says which root a workspace takes (RG-GP26-1). In selected the query selects its Timestamp parameter since. At steps 5 and 6 the value binds and its output is now admitted (W25). The MySQL form check of save_recoverable and recover then refuses it as docs/execution.md specifies. PIE-R1004 therefore carries recovery_form_not_admitted with ValueError in place of MEANING_OUTPUT with ScalarMeaningError. All 20 requests that were refused still have the same code, category and phase."
 
 [[row]]
 id = "RG-Q12-3"
@@ -20701,10 +20829,10 @@ cells = [
     "exec.session::bundle::bundle/load/load-other::E0",
 ]
 match = { count = 4, ids_sha256 = "1b6b79d27c3469bf7dc11b5871cedab8a770b315f2c099b78f8240006bc3302e" }
-approved = { by = "lead", record = "c1 landing dispatch traina2 2026-12-22: approved for the integration tree (lane contracts B2, Q17 option E, b-b2/register-rows.toml); the text of PIE-R1008 and the two engine cells: lead 2026-12-22T19:50Z" }
+approved = { by = "lead", record = "c1 landing dispatch traina2 2026-12-22: approved for the integration tree (lane contracts B2, Q17 option E, b-b2/register-rows.toml); the text of PIE-R1008 and the two engine cells: lead 2026-12-22T19:50Z; the differences of 0.2.10: lead review 2026-12-31, prepared by the lane probes-qcell-check" }
 release = "next"
 reproducer = "tests/test_execution_compiled_families.py::test_a_changed_bundle_has_another_producer"
-reason = "Loading a query bundle (Q17, option E, slice B2): these cells print the refusals of load_bundle, and each word is a word of the new checks: bundle_pin_mismatch for COMPILED_CONTENT_PIN, accepted_compatibility_mismatch for PUBLIC_BUNDLE_CODE_IDENTITY, bundle_size_out_of_range for PUBLIC_BUNDLE_SIZE, bundle_producer_mismatch for COMPILED_COMPATIBILITY and bundle_format_mismatch for COMPILED_JSON; the codes are the reference's but for load-bytes' step 5. The text of PIE-R1008 names what a load checks now, also in the refusals of recover that no pack cell shows. In step 5 a ] follows the payload: the reference read the text before it compared the pin (PIE-R1008 COMPILED_JSON), and the pin is compared first now (PIE-R1007). Step 4 of load-bytes replaces a text that only the reference's records hold (\"1\"]), so it changes no byte of this bundle and the bundle loads. The engine cells bundle/engine/mysql-forged and bundle/engine/postgres-forged, which this pack does not have, make the same replacement and then run the bundle, so their rows differ too: with no value given they show the rows of the query's own default 1 (none on MySQL, 4 on PostgreSQL), where 0.2.3 ran the default written into the compiled record (0: 2 rows on MySQL and 5 on PostgreSQL; 7: none on PostgreSQL). A bundle whose default is changed in the source that it holds is refused with PIE-R1008 bundle_producer_mismatch, or loads as the query of that source under the producer which that source gives (rust/crates/pietto-execution/tests/forge_l5fp_exec1/test_execution_api_queries.rs::test_a_bundle_never_vouches_for_itself). In 7 of the r2 engine cells the text of PIE-R1008 is the only difference that is no detail word: recover refuses a pin, producer or compatibility that is not the one of the query's bundle, as 0.2.3 did, and the text names that reason too."
+reason = "Loading a query bundle (Q17, option E, slice B2): these cells print the refusals of load_bundle, and each word is a word of the new checks: bundle_pin_mismatch for COMPILED_CONTENT_PIN, accepted_compatibility_mismatch for PUBLIC_BUNDLE_CODE_IDENTITY, bundle_size_out_of_range for PUBLIC_BUNDLE_SIZE, bundle_producer_mismatch for COMPILED_COMPATIBILITY and bundle_format_mismatch for COMPILED_JSON; the codes are the reference's but for load-bytes' step 5. The text of PIE-R1008 names what a load checks now, also in the refusals of recover that no pack cell shows. That of PIE-R1005 names Pietto's code alone, since a wheel holds no ANTLR runtime. In step 5 a ] follows the payload: the reference read the text before it compared the pin (PIE-R1008 COMPILED_JSON), and the pin is compared first now (PIE-R1007). Step 4 of load-bytes replaces a text that only the reference's records hold (\"1\"]), so it changes no byte of this bundle and the bundle loads. The engine cells bundle/engine/mysql-forged and bundle/engine/postgres-forged, which this pack does not have, make the same replacement and then run the bundle, so their rows differ too: with no value given they show the rows of the query's own default 1 (none on MySQL, 4 on PostgreSQL), where 0.2.3 ran the default written into the compiled record (0: 2 rows on MySQL and 5 on PostgreSQL; 7: none on PostgreSQL). A bundle whose default is changed in the source that it holds is refused with PIE-R1008 bundle_producer_mismatch, or loads as the query of that source under the producer which that source gives (rust/crates/pietto-execution/tests/forge_l5fp_exec1/test_execution_api_queries.rs::test_a_bundle_never_vouches_for_itself). In 7 of the r2 engine cells the text of PIE-R1008 is the only difference that is no detail word: recover refuses a pin, producer or compatibility that is not the one of the query's bundle, as 0.2.3 did, and the text names that reason too."
 
 [[row]]
 id = "RG-Q17-2"

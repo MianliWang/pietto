@@ -1,10 +1,10 @@
 # maturin, the build tool of the native wheel ([tool.maturin] in pyproject.toml), pinned by hash:
 #   python -m pip install --require-hashes --no-deps --only-binary :all: -r ci/maturin-requirements.txt
-# maturin 1.17.0 (PyPI upload 2026-12-22). One hash per runner platform's wheel, as PyPI listed
+# maturin 1.17.1 (PyPI upload 2026-12-25). One hash per runner platform's wheel, as PyPI listed
 # them: manylinux x86_64, manylinux aarch64, macOS universal2, Windows amd64. maturin has no
 # runtime dependency on Python >= 3.11.
-maturin==1.17.0 \
-    --hash=sha256:cb2693312e57dd97d291f8c6bad9527959ae887aeb121432367be487d45c0f07 \
-    --hash=sha256:54b649f4dcbf0f4b2ba25bf675ab526eb63a68fc89c787581efea3dfb1f0d19e \
-    --hash=sha256:8101679a7f16c5e465f0e12d8016d075248c9677a1f7d385fb8d1ee582d819b2 \
-    --hash=sha256:3754a0494425e8e7e028c7b6d218dcbc4f2b6f0a2e43591753dcf00736fc794c
+maturin==1.17.1 \
+    --hash=sha256:74eaa23a15afa1d59c19f47edddc0717dea240ce64b0db1af039fa55df4232bc \
+    --hash=sha256:af99870a7276ffb7c6b67a20f176aec7935b157e6c52267663e9524adfdf88ec \
+    --hash=sha256:6438596b57d6a4a8e7e3e3953ae4772cc6a37aea2270dfe7558b63549a1ad6e3 \
+    --hash=sha256:cae9e61ab8807248e2dcf3194d160e4dfda31e4485bacfb8ab2361f4db6088bb

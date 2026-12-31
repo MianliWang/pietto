@@ -17,7 +17,8 @@ use pietto_project::_editor_facts::{
     EditorDeclaration, EditorFacts, EditorLink, EditorUse, lower_file_relations, single_file_editor_facts,
 };
 use pietto_project::_project::check::{
-    ModuleParses, ProjectDiagnosticsReport, ProjectEditorDiagnostics, editor_diagnostics, selected_project_paths,
+    _PASS_FRAMES, ModuleParses, ProjectDiagnosticsReport, ProjectEditorDiagnostics, editor_diagnostics,
+    selected_project_paths,
 };
 use pietto_project::_project_explain::lineage::Leaf;
 use pietto_project::py::StrOrPath as ProjectStrOrPath;
@@ -299,11 +300,6 @@ pub fn _split_lines(text: &PyStr) -> Vec<PyStr> {
     lines
 }
 
-/// `text[:count]` for a non-negative code point count.
-fn prefix(text: &PyStr, count: usize) -> PyStr {
-    text.code_points().take(count).collect()
-}
-
 fn utf16(text: &PyStr) -> Result<i64, PyError> {
     Ok(i64::try_from(utf16_len(text)?).unwrap_or(i64::MAX))
 }
@@ -366,7 +362,12 @@ impl _Lines {
         } else {
             let index = usize::try_from(line.max(1) - 1).unwrap_or(0);
             let columns = usize::try_from(column.max(1) - 1).unwrap_or(0);
-            (index, utf16(&prefix(&self.lines[index], columns))?)
+            let line = &self.lines[index];
+            // One line can hold thousands of places: a column of ASCII text is a UTF-16 unit.
+            // shortcut: any other text is read again for each place behind it; keep the units of such
+            // a line once if one ever holds thousands of places.
+            let ascii = line.as_surrogatepass_bytes().get(..columns).is_some_and(<[u8]>::is_ascii);
+            (index, if ascii { column.max(1) - 1 } else { utf16(&line.code_points().take(columns).collect())? })
         };
         let index = i64::try_from(index).unwrap_or(i64::MAX);
         Ok(Position { line: index, character: character + if index == 0 { self.shift } else { 0 } })
@@ -869,10 +870,6 @@ pub const _CONFIG: &str = "pietto.toml";
 /// The document events for which a change of a document that is not open is kept: as many files as
 /// one edit can open and change at once.
 const _EARLY: usize = 100;
-/// The Python frames `selected_project_paths`'s `load_project_config` may still push: the
-/// console script, `main`, `_main`, `serve`, `_Server.run`, `_analyse`, `_check_root`, `_entries`
-/// and `selected_project_paths` are on the stack.
-const ENTRIES_FRAMES: u32 = 1000 - 9;
 /// The Python frames the server holds above `check`'s where `_check_text_with_editor_facts`
 /// analyses a buffer, measured on CPython 3.13.13 (`tools/aliasbound/lsp_threshold.py`): its
 /// alias chains are refused from 986 links, `check`'s from 988.
@@ -901,29 +898,17 @@ impl _Inbox for Queue {
     }
 }
 
-/// A frame standard output refused: the error that ended the session and the frame's length.
-#[derive(Debug)]
-pub struct Unsent {
-    /// The write or flush error.
-    pub error: io::Error,
-    /// The frame's bytes.
-    pub bytes: usize,
-}
-
-/// py: `serve`: serve one editor session and return the process exit code, with the frame whose
-/// write ended it, if one did (Python's buffered stdout may hold it for the CLI's last flush).
+/// py: `serve`: serve one editor session and return the process exit code.
 /// Reading on a thread lets the server see a newer change before it publishes; the thread is
 /// left blocked at exit, as Python's daemon thread.
-pub fn serve<R: Read + Send + 'static, W: Write>(stdin: R, stdout: W, version: &str) -> (i64, Option<Unsent>) {
+pub fn serve<R: Read + Send + 'static, W: Write>(stdin: R, stdout: W, version: &str) -> i64 {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         _read_frames(stdin, |item| {
             let _ = sender.send(item);
         });
     });
-    let mut server = _Server::new(Queue(receiver), stdout, io::stderr(), version);
-    let code = server.run();
-    (code, server.unsent)
+    _Server::new(Queue(receiver), stdout, io::stderr(), version).run()
 }
 
 /// py: `_Key`: a unit (`Root`, `File`) or another owner of a URI. The derived order is
@@ -970,6 +955,9 @@ impl _Document {
 }
 
 type Tables = HashMap<Option<PurePath>, Arc<_Lines>>;
+
+/// The paths that some of the roots select, each with the index of its root.
+type Selections = Vec<(usize, HashSet<PurePath>)>;
 
 /// py: `_EditorSnapshot`: facts for exactly one LSP unit and analysis epoch.
 #[derive(Clone, Debug)]
@@ -1055,8 +1043,6 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     pub stdout: W,
     /// Standard error, for `_report`.
     pub stderr: E,
-    /// The frame whose write ended the session, if one did.
-    pub unsent: Option<Unsent>,
     /// The [`_Raised`] that ended the session, if one did: py `run` raises it.
     pub raised: Option<io::Error>,
     version: String,
@@ -1091,6 +1077,9 @@ pub struct _Server<I: _Inbox, W: Write, E: Write> {
     snapshots: BTreeMap<_Key, _EditorSnapshot>,
     /// The last facts of each open document, by the unit that checked it and its path.
     earlier: HashMap<(_Key, Option<PurePath>), Earlier>,
+    /// The texts and the names of the modules of each root in its last analysis that ended. A change
+    /// drops the root's snapshot, and an editor asks for a signature right after it.
+    last: HashMap<_Key, (Arc<Tables>, Arc<Scopes>)>,
     held: Vec<Held>,
     selections: Vec<HashSet<PurePath>>,
     extras: Vec<HashSet<PurePath>>,
@@ -1215,7 +1204,6 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             inbox,
             stdout,
             stderr,
-            unsent: None,
             raised: None,
             version: version.to_owned(),
             state: State::New,
@@ -1239,6 +1227,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             epochs: HashMap::new(),
             snapshots: BTreeMap::new(),
             earlier: HashMap::new(),
+            last: HashMap::new(),
             held: Vec::new(),
             selections: Vec::new(),
             extras: Vec::new(),
@@ -1580,6 +1569,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                             _WHOLE_CHANGES
                         };
                         let diagnostics = vec![_editor_diagnostic(PyStr::from(reason))];
+                        let version = document.version.clone();
                         self._publish(uri, _Key::Refused(uri.clone()), path, diagnostics, version)?;
                     }
                 }
@@ -1730,6 +1720,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         self._internal_error(None)?;
         self.dirty.remove(unit);
         self.snapshots.remove(unit);
+        self.last.remove(unit);
         self.earlier.retain(|(key, _), _| key != unit);
         for (uri, (key, path)) in self.published.clone() {
             if key == *unit {
@@ -1762,8 +1753,9 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     /// spell it in another letter case where paths ignore case. A path open under two or more
     /// URIs has no one buffer: it is checked from the disk, and each URI gets only the alias
     /// error. A path that two entries name is checked from the disk too, and gets only the
-    /// names error.
-    fn _check_root(&mut self, index: usize) -> (Option<Arc<ProjectEditorDiagnostics>>, Vec<HashSet<PurePath>>) {
+    /// names error. The selections are those of the root and of each root above or below it: another
+    /// one selects none of its files, and its own analysis reads its selection.
+    fn _check_root(&mut self, index: usize) -> (Option<Arc<ProjectEditorDiagnostics>>, Selections) {
         let root = &self.roots[index];
         let overlays = self._overlays(index);
         // shortcut: Python's `except OSError` (no result) waits for lane pbase's signature of
@@ -1773,31 +1765,36 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
             let _step = seam::Step::enter("check_project_editor_diagnostics", &seam::overlays(&overlays));
             editor_diagnostics(&ProjectStrOrPath::Path(root), &overlays, self.parses.entry(index).or_default())
         });
-        let selections = self
-            .roots
-            .iter()
-            .enumerate()
-            .map(|(position, other)| match &checked {
-                Some(checked) if position == index => {
-                    checked.report.paths.iter().map(|path| _join(root, path)).collect()
+        let real = &self.real_roots;
+        let selections = (0..self.roots.len())
+            .filter(|&other| is_relative_to(&real[other], &real[index]) || is_relative_to(&real[index], &real[other]))
+            .map(|other| match &checked {
+                Some(checked) if other == index => {
+                    (other, checked.report.paths.iter().map(|path| _join(root, path)).collect())
                 }
-                _ => _entries(other).into_keys().collect(),
+                _ => (other, _entries(&self.roots[other]).into_keys().collect()),
             })
             .collect();
         (checked, selections)
     }
 
-    /// The open buffers that stand in for the selected files of one root.
+    /// The open buffers that stand in for the selected files of one root, by the names of its
+    /// entries. The check lists the root again and may find a file that this listing misses, as while
+    /// another program changes the directory: such a buffer goes by its own path.
     fn _overlays(&self, index: usize) -> IndexMap<PyStr, String> {
-        let entries = _entries(&self.roots[index]);
+        let root = &self.roots[index];
+        let entries = _entries(root);
         let mut overlays: IndexMap<PyStr, String> = IndexMap::new();
         for document in self.documents.values() {
-            if let Some(path) = &document.path
-                && !document.refused
-                && let Some(Some(entry)) = entries.get(path)
+            let Some(path) = document.source_path().filter(|_| !document.refused) else { continue };
+            let entry = match entries.get(path) {
+                Some(entry) => entry.clone(),
+                None => is_relative_to(path, root).then(|| relative_to(path, root).as_posix()),
+            };
+            if let Some(entry) = entry
                 && self._uris(path).len() == 1
             {
-                overlays.insert(entry.clone(), document.text.clone());
+                overlays.insert(entry, document.text.clone());
             }
         }
         overlays
@@ -1812,6 +1809,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
     ) {
         let Some(checked) = checked else {
             self.snapshots.remove(unit);
+            self.last.remove(unit);
             return;
         };
         let root = &self.roots[index];
@@ -1868,6 +1866,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         self.earlier.retain(|(key, path), _| {
             key != unit || path.as_ref().is_some_and(|path| path_counts.get(path) == Some(&1))
         });
+        self.last.insert(unit.clone(), (Arc::clone(&tables), scopes));
         // `_publish_root` adds the quick fixes with the ranges of the diagnostics that it shows.
         self.snapshots.insert(
             unit.clone(),
@@ -1886,11 +1885,21 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         &mut self,
         index: usize,
         report: Option<&ProjectDiagnosticsReport>,
-        selections: Vec<HashSet<PurePath>>,
+        selections: Selections,
     ) -> Done {
         let root = self.roots[index].clone();
         let config = _join(&root, &PyStr::from(_CONFIG));
-        self.selections = selections;
+        let documents: Vec<_> = self.documents.values().map(|item| (item.uri.clone(), item.path.clone())).collect();
+        let owners: Vec<_> =
+            documents.iter().map(|(uri, path)| self._owner(uri, path.as_ref())).collect::<Result<_, _>>()?;
+        for (other, selection) in selections {
+            // The other root has not checked its new files. Or this listing met a change that another
+            // program was making: then that root's own analysis gives it its files back.
+            if other != index && self.selections[other] != selection {
+                self.dirty.insert(_Key::Root(other));
+            }
+            self.selections[other] = selection;
+        }
         let mut found: IndexMap<PurePath, Vec<Value>> =
             report.iter().flat_map(|report| &report.paths).map(|path| (_join(&root, path), Vec::new())).collect();
         let mut root_errors: Vec<String> = Vec::new();
@@ -2014,7 +2023,23 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 }
             }
         }
-        self._sweep()
+        self._sweep()?;
+        // `_sweep` hands on what shows a diagnostic; an open document that shows none can have a new
+        // owner too, which has not checked it.
+        for (before, (uri, path)) in owners.into_iter().zip(documents) {
+            let now = self._owner(&uri, path.as_ref())?;
+            if now == before || now == Some(_Key::Root(index)) {
+                continue;
+            }
+            match now {
+                Some(owner @ (_Key::Root(_) | _Key::File(_))) => {
+                    self.dirty.insert(owner);
+                }
+                Some(owner @ (_Key::Roots(_) | _Key::Uris(_))) => self._publish_alert(&uri, owner, path)?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// py: `_sweep`: clear each published URI whose owner changed and hand it to its new owner,
@@ -2428,7 +2453,8 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
 
     /// Each place of `owner`'s snapshot that reads one of `fields`, once: modules in snapshot
     /// order, each in source order. With `declaration`, the shape fields that declare one come
-    /// before their module's reads. A module shown under no URI of its own lists none.
+    /// before their module's reads. A module shown under no URI of its own lists none. The read of
+    /// a member of a model stands in the module of the model, whichever module reads the member.
     fn _references(
         &self,
         fields: &HashSet<&Leaf>,
@@ -2436,6 +2462,16 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         owner: &_Key,
         snapshot: &_EditorSnapshot,
     ) -> Result<Value, PyError> {
+        let mut readers: HashMap<_, BTreeSet<&Arc<SourceLocation>>> = HashMap::new();
+        for (path, facts) in &snapshot.facts {
+            for item in facts.readers.iter().filter(|item| fields.contains(&*item.field)) {
+                let module = match (owner, &item.location.path) {
+                    (_Key::Root(index), Some(module)) => Some(_join(&self.roots[*index], module)),
+                    _ => path.clone(),
+                };
+                readers.entry(module).or_default().insert(&item.location);
+            }
+        }
         let mut found = Vec::new();
         for (path, facts) in &snapshot.facts {
             let declared = facts
@@ -2444,7 +2480,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 .filter(|item| declaration && item.declaration)
                 .filter(|item| item.fields.iter().any(|field| fields.contains(&**field)))
                 .map(|item| &item.location);
-            let readers = facts.readers.iter().filter(|item| fields.contains(&*item.field)).map(|item| &item.location);
+            let readers = readers.remove(path).unwrap_or_default();
             let locations: IndexSet<&Arc<SourceLocation>> = declared.chain(readers).collect();
             if locations.is_empty() {
                 continue;
@@ -2534,8 +2570,13 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         {
             // A client may take another URI of this path for the same file, so a set that no
             // unit owns there (never an open one) is cleared first, never after.
-            for (other, (key, other_path)) in self.published.clone() {
-                if other != *uri && other_path.as_ref() == Some(path) && self._owner(&other, Some(path))?.is_none() {
+            let others = self
+                .published
+                .iter()
+                .filter(|(other, (_, other_path))| *other != uri && other_path.as_ref() == Some(path));
+            let others: Vec<_> = others.map(|(other, (key, _))| (other.clone(), key.clone())).collect();
+            for (other, key) in others {
+                if self._owner(&other, Some(path))?.is_none() {
                     self._publish(&other, key, Some(path.clone()), Vec::new(), None)?;
                 }
             }
@@ -2603,10 +2644,7 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         match self.stdout.write_all(&bytes).and_then(|()| self.stdout.flush()) {
             Ok(()) => Ok(()),
             Err(error) if error.get_ref().is_some_and(|error| error.is::<_Raised>()) => Err(Fault::Raised(error)),
-            Err(error) => {
-                self.unsent = Some(Unsent { error, bytes: bytes.len() });
-                Err(Fault::Closed)
-            }
+            Err(_) => Err(Fault::Closed),
         }
     }
 }
@@ -2820,7 +2858,8 @@ fn _entries(root: &PurePath) -> IndexMap<PurePath, Option<PyStr>> {
     let paths = {
         #[cfg(test)]
         let _step = seam::Step::enter("selected_project_paths", "");
-        selected_project_paths(&PackageStrOrPath::Path(os_root), ENTRIES_FRAMES)
+        // As deep as the check of the root, which must select the same paths.
+        selected_project_paths(&PackageStrOrPath::Path(os_root), _PASS_FRAMES)
     };
     let mut entries = IndexMap::new();
     for path in paths {
@@ -3090,6 +3129,9 @@ mod tests {
         assert_eq!(at("a\r\nb\rc\nd", 4, 1, true), (3, 0));
         assert_eq!(at("ab", 1, 99, true), (0, 2));
         assert_eq!(at("ab\ncd", 9, 1, true), (1, 2));
+        // The text before a place decides, not the rest of its line.
+        assert_eq!([3, 4, 5, 9].map(|column| at("ab\u{1f600}c", 1, column, true).1), [2, 4, 5, 5]);
+        assert_eq!(at("\u{e9}\u{4e2d}b", 1, 3, true), (0, 2));
         let full = SourceLocation { path: None, line: 1, column: 1, end_line: Some(1), end_column: Some(3) };
         let range = _Lines::new(Some(&PyStr::from("ab")), true).range(&full).unwrap();
         assert_eq!(
@@ -3160,7 +3202,7 @@ mod tests {
             let mut server = _Server::new(Queue(receiver), Raising(exception), Vec::new(), "0");
             assert_eq!(server.run(), 1);
             assert_eq!(server.stderr, stderr);
-            assert!(server.raised.is_some() && server.unsent.is_none());
+            assert!(server.raised.is_some());
         }
     }
 

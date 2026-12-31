@@ -536,6 +536,9 @@ impl RowBytes<'_> {
     /// exact type, where the place keeps a row for its `answer`: IN of the value and NULL. A test of a
     /// DATETIME column has that of `rows::time_test`.
     fn listed(&self, answer: Kept, value: &SQLOperation) -> Check<ZeroTest> {
+        if let Some(test) = text_test(self.ast, &self.listed, value, answer) {
+            return Ok(test);
+        }
         let test = rows::time_test(self.ast, value, answer);
         let apart = self.pushed.contains_key(value) || self.single.contains_key(value);
         if test != ZeroTest::Plain && !(apart && test == ZeroTest::Twice) {
@@ -1110,15 +1113,24 @@ impl RowBytes<'_> {
                 let negated = value.original.negated(ast);
                 let by_row = self.guards.nulls.contains(&value_id(at(0)?));
                 let turned = by_row && negated;
-                self.syn(
-                    "is_null_open",
-                    &reference,
-                    if turned { "(NOT (" } else { "(" },
-                )?;
+                let tested = at(0)?;
+                let length = by_row
+                    && matches!(
+                        &*rows::realization_of(ast, tested, self.family).tag,
+                        "Text" | "Enum"
+                    );
+                let open = match (turned, length) {
+                    (true, true) => "(NOT (LENGTH(",
+                    (true, false) => "(NOT (",
+                    (false, true) => "(LENGTH(",
+                    (false, false) => "(",
+                };
+                self.syn("is_null_open", &reference, open)?;
                 self.whole = rows::whole_time(ast, value, 0, false);
                 self.scalar(at(0)?, alias)?;
                 self.whole = false;
                 let test = match (by_row, negated) {
+                    (true, _) if length => ") <=> NULL",
                     (true, _) => " <=> NULL",
                     (false, true) => " IS NOT NULL",
                     (false, false) => " IS NULL",

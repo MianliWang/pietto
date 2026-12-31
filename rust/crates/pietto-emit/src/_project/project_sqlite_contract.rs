@@ -22,7 +22,7 @@ use crate::py::SQLiteContractOrList;
 /// py: `_project/project_sqlite_contract.py:44`
 pub const FAMILY: &str = "sqlite";
 /// py: `_project/project_sqlite_contract.py:45`
-pub const RELEASE: &str = "3.53.1";
+pub const RELEASE: &str = pietto_sql::sql::sqlite::QUALIFIED_SQLITE_BUILD.release;
 /// py: `_project/project_sqlite_contract.py:46`
 pub const SCAN: &str = "relation_rows";
 /// py: `_project/project_sqlite_contract.py:47`

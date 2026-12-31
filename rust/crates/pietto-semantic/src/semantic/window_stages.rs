@@ -21,6 +21,7 @@ pub mod rows;
 pub mod sets;
 pub mod totals;
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -64,7 +65,7 @@ use crate::semantic::let_bindings::{
     Measured, measure,
 };
 use crate::semantic::measure_plans::{PlanRules, Plans, split_measures};
-use crate::semantic::member_reads::{CallKey, ModelReads, call_key, with_reads};
+use crate::semantic::member_reads::{CallKey, ModelReads, call_key, show_let_names, with_reads};
 use crate::semantic::model::CheckMode;
 use crate::semantic::relation_schemas::{_projection_output_name, _unnamed_projection_diagnostic};
 use crate::semantic::relations::_HIDING_KINDS;
@@ -130,6 +131,12 @@ pub(super) fn is_total_stage(name: &str) -> bool {
 #[must_use]
 pub fn is_window_stage(name: &str) -> bool {
     stage_over(name).is_some()
+}
+
+/// Whether the relation `name` holds the groups that a test of `having`, or of the `ensure` of a
+/// check, reads.
+pub(super) fn holds_groups(name: &str) -> bool {
+    name.starts_with(GROUPS) || crate::semantic::data_rules::is_check_body(name)
 }
 
 /// Whether the relation `name` is a part of a query that several SELECTs over its rows compute: its
@@ -215,7 +222,7 @@ pub fn split_windows(
         return Staged::Refused(conflicts);
     }
     if let Err(refusal) = (query.expand_lets(ast)).and_then(|()| query.find_columns(ast)) {
-        return Staged::Refused(vec![refusal]);
+        return refused(refusal);
     }
     if query.sets {
         // The query over the groups of the sets is one over rows, and is split as such.
@@ -223,19 +230,22 @@ pub fn split_windows(
         query.used_windows.clone_from(&body.named_windows);
     }
     below = below || nested && !one_row && query.reads_no_column(ast, &body);
-    let names = (body.group_by_clause.is_some()
-        && query
-            .outputs
-            .iter()
-            .any(|item| item.role == Role::Mixed && has_mean(ast, item.value)))
-    .then(|| totals::TotalNames {
-        known: known(ast, &body),
-        ..totals::TotalNames::default()
-    });
+    let names =
+        (body.group_by_clause.is_some() && query.mixes_means(ast)).then(|| totals::TotalNames {
+            known: known(ast, &body),
+            ..totals::TotalNames::default()
+        });
     match query.split(ast, owner, &body, nested, below, names.as_ref()) {
         Ok(staged) => staged,
-        Err(refusal) => Staged::Refused(vec![refusal]),
+        Err(refusal) => refused(refusal),
     }
+}
+
+/// The refusal of a query by the names that its author gave each `let`.
+fn refused(refusal: Arc<Diagnostic>) -> Staged {
+    let mut refusals = vec![refusal];
+    show_let_names(&mut refusals);
+    Staged::Refused(refusals)
 }
 
 /// `owner`, a table or a query, with each `any(...)` that its WHERE takes as a test written as
@@ -475,6 +485,8 @@ pub(crate) struct Query<'a> {
     grouped: bool,
     joined: bool,
     lets: IndexMap<String, Expr>,
+    /// Their names, in lower case.
+    let_names: BTreeSet<String>,
     /// Each `let` with the ones that it reads written in place, once a split needs them.
     let_values: BTreeMap<String, Expr>,
     /// How many nodes each of those has.
@@ -809,6 +821,7 @@ impl<'a> Query<'a> {
                     .iter()
                     .any(|item| has_aggregate(ast, item.raw())),
             joined: !body.join_clauses.is_empty(),
+            let_names: lets.keys().map(|name| casefold(name)).collect(),
             lets,
             let_values: BTreeMap::new(),
             let_sizes: BTreeMap::new(),
@@ -1574,6 +1587,12 @@ fn has_mean(ast: &Ast, value: Expr) -> bool {
         .any(|leaf| matches!(leaf, Expr::CallExpr(id) if simple_callee(ast, id) == Some("avg")))
 }
 
+/// Whether `value` is a `round` that reads a group average.
+pub(crate) fn rounds_mean(ast: &Ast, value: Expr) -> bool {
+    matches!(value, Expr::CallExpr(id) if simple_callee(ast, id) == Some("round"))
+        && has_mean(ast, value)
+}
+
 /// Whether `value` reads aggregates and nothing else of the groups: no key and no flag.
 fn reads_aggregates(ast: &Ast, value: Expr) -> bool {
     let mut leaves = leaves(ast, value).peekable();
@@ -1603,7 +1622,7 @@ pub(super) fn reads_row(ast: &Ast, value: Expr, lets: &IndexMap<String, Expr>) -
     false
 }
 
-fn leaves(ast: &Ast, value: Expr) -> impl Iterator<Item = Expr> + use<> {
+pub(crate) fn leaves(ast: &Ast, value: Expr) -> impl Iterator<Item = Expr> + use<> {
     let (mut found, mut pending) = (Vec::new(), vec![value.raw()]);
     while let Some(node) = pending.pop() {
         match Expr::of(ast, node) {
@@ -2070,14 +2089,35 @@ impl Query<'_> {
         }
         let key = self.key(ast, value, Clause::Select)?;
         let value = match &mut stages.base {
-            Some(base) => base.column(ast, value, key.clone(), read, name, &stages.outputs),
+            Some(base) => {
+                let taken = self.taken(ast, value, &stages.outputs);
+                base.column(ast, value, key.clone(), read, name, &taken)
+            }
             None => value,
         };
         Ok(if computed {
-            (stages.windows).column(ast, value, key, read, name, &stages.outputs)
+            let taken = self.taken(ast, value, &stages.outputs);
+            (stages.windows).column(ast, value, key, read, name, &taken)
         } else {
             value
         })
+    }
+
+    /// The names that a column of `value` may not take: `outputs`, and each `let` that begins with its
+    /// readable name. The query that keeps the `let`s refuses the name of one for another value.
+    fn taken<'n>(
+        &self,
+        ast: &Ast,
+        value: Expr,
+        outputs: &'n BTreeSet<String>,
+    ) -> Cow<'n, BTreeSet<String>> {
+        let name = casefold(&readable_name(ast, value));
+        let lets = self.let_names.range(name.clone()..);
+        let mut lets = lets.take_while(|own| own.starts_with(&name)).peekable();
+        if matches!(value, Expr::NameExpr(_)) || lets.peek().is_none() {
+            return Cow::Borrowed(outputs);
+        }
+        Cow::Owned(outputs.iter().chain(lets).cloned().collect())
     }
 
     /// Keep a calculation over aggregates intact. A round over an average
@@ -2265,9 +2305,7 @@ impl Query<'_> {
         let mut together = HashSet::new();
         let value = self.rewrite_columns(ast, value, &mut |ast, value| {
             if let Some(names) = names
-                && let Expr::CallExpr(id) = value
-                && simple_callee(ast, id) == Some("round")
-                && has_mean(ast, value)
+                && rounds_mean(ast, value)
             {
                 let exact = self.protect(ast, value, Clause::Select, names, &mut rounds);
                 if exact && self.sets && self.rules.project {
@@ -2316,7 +2354,8 @@ impl Query<'_> {
                 Some(_) => shape(ast, window),
                 None => self.key(ast, window, Clause::Window)?,
             };
-            let column = (stages.windows).column(ast, window, key, read, name, &stages.outputs);
+            let taken = self.taken(ast, window, &stages.outputs);
+            let column = (stages.windows).column(ast, window, key, read, name, &taken);
             return Ok(Some(column));
         }
         if let Some(key) = self.key_of(ast, value, clause)? {
@@ -2362,6 +2401,10 @@ impl Query<'_> {
             }
             leaf => Ok(is_leaf(ast, leaf).then_some(leaf)),
         })?;
+        // In a total over this key, what other keys give still has a value.
+        if self.sets && self.reads_keys(ast, read, self.lets.len()) {
+            return Ok(None);
+        }
         let expanded = self.expanded(ast, read)?;
         let written = shape(ast, expanded);
         // Grouping sets compare even aliases for duplicate keys. Only a computation
@@ -2430,6 +2473,12 @@ impl Query<'_> {
             pending.extend(children.map(|child| (child, outputs)));
         }
         Ok(sizes().any(|key| *key == size))
+    }
+
+    /// Whether an output computes with a window and a group average: a `round` of the outputs then
+    /// takes the exact average, also over several grouping sets.
+    pub(crate) fn mixes_means(&self, ast: &Ast) -> bool {
+        (self.outputs.iter()).any(|item| item.role == Role::Mixed && has_mean(ast, item.value))
     }
 
     /// The GROUP BY key that is the field that `value` names.
@@ -3031,6 +3080,9 @@ pub fn split_script(
     let (mut refused, mut errors) = (Vec::new(), Vec::new());
     let mut copies = Vec::new();
     let calls = RefCell::default();
+    let known = |ast: &mut Ast, body: &SelectBody| {
+        crate::semantic::member_reads::totals::file_names(ast, script, body)
+    };
     let mut split = false;
     let occurrences = Cell::new(1 + _last_occurrence(ast, script.raw()));
     let keys = script_keys(ast, script);
@@ -3081,7 +3133,7 @@ pub fn split_script(
                 query: &reads.queries[*place],
                 plan,
             };
-            match split_measures(ast, body, &rules) {
+            match split_measures(ast, body, &rules, known) {
                 Ok(found) => {
                     split = true;
                     reads.split(*place, &found, plan.proofs());
@@ -3120,9 +3172,6 @@ pub fn split_script(
                     &inputs
                 },
                 ..rules
-            };
-            let known = |ast: &mut Ast, body: &SelectBody| {
-                crate::semantic::member_reads::totals::file_names(ast, script, body)
             };
             let (below, over) = match split_windows(ast, owner, &rules, known) {
                 Staged::Whole => break,

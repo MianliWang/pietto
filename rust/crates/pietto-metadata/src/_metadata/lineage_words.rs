@@ -60,6 +60,8 @@ pub enum Names {
     Let {
         introduced: At,
         value: NodeId,
+        /// Whether it is a key that some set of its GROUP BY leaves out.
+        totalled: bool,
     },
     /// A parameter of the query's header.
     Parameter(String),

@@ -61,7 +61,7 @@ TARGET = {
 IDENTIFIER_CASE = {"postgres": "quoted_exact", "mysql": "lower_case_table_names=0"}
 RELEASE = {
     "duckdb": "2.0.1",
-    "sqlite": "3.53.1",
+    "sqlite": "3.53.2",
 }  # what a contract for them says; PostgreSQL's and MySQL's come from the pins
 
 # The indexes beside the keys. A design "" has both, "keys" the declared keys alone, "bare" none.

@@ -459,6 +459,21 @@ pub fn load(oid: u32, data: &[u8], tz: &Tz) -> Result<Value, PgError> {
     })
 }
 
+/// [`load`], with the server's text for a value that Python's type does not hold, such as an
+/// infinite date: the check of the result refuses it and names its column.
+///
+/// # Errors
+/// As [`load`]'s, but for such a value.
+pub fn load_stored(oid: u32, data: &[u8], tz: &Tz) -> Result<Value, PgError> {
+    match load(oid, data, tz) {
+        Err(error) if error.class == "DataError" => {
+            let text = std::str::from_utf8(data).map_err(|_| error)?;
+            Ok(Value::Str(text.into()))
+        }
+        loaded => loaded,
+    }
+}
+
 /// Oids psycopg loads with `TextLoader`: its registered text types and every
 /// oid it has no loader for (the `INVALID_OID` fallback).
 fn text_loaded(oid: u32) -> bool {
@@ -514,8 +529,8 @@ fn unescaped(inner: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The elements of an array of one dimension, each loaded when it is asked for: a whole list of
-/// values takes many times the room of its text.
+/// The elements of an array of one dimension, each loaded as [`load_stored`] does when it is asked
+/// for: a whole list of values takes many times the room of its text.
 #[derive(Debug)]
 pub struct Elements<'a> {
     /// What is left: a separator, or the brace that ends the array, comes first.
@@ -573,12 +588,12 @@ impl Elements<'_> {
             return Ok(Some(if token == b"NULL" {
                 Value::None
             } else {
-                load(self.element, token, self.tz)?
+                load_stored(self.element, token, self.tz)?
             }));
         }
         let inner = &token[1..end - 1];
         if !inner.contains(&b'\\') {
-            return load(self.element, inner, self.tz).map(Some);
+            return load_stored(self.element, inner, self.tz).map(Some);
         }
         let inner = unescaped(inner);
         if text_loaded(self.element) {
@@ -586,7 +601,7 @@ impl Elements<'_> {
             let text = String::from_utf8(inner).map_err(|_| data_error("invalid UTF-8"))?;
             return Ok(Some(Value::Str(PyStr::from(text))));
         }
-        load(self.element, &inner, self.tz).map(Some)
+        load_stored(self.element, &inner, self.tz).map(Some)
     }
 }
 
@@ -791,7 +806,6 @@ mod tests {
             "{\"1\\\"}",
             "{1\"}",
             "{1\\}",
-            "{x}",
             "{}{}",
         ] {
             let failed = elements(1016, text.as_bytes(), &Tz::Utc)
@@ -799,5 +813,36 @@ mod tests {
             assert!(failed, "{text}");
         }
         assert!(elements(20, b"{1}", &Tz::Utc).is_err());
+    }
+
+    /// A value that Python's type does not hold keeps the server's text, alone and in a list; one
+    /// that it holds is the value.
+    #[test]
+    fn a_date_outside_pythons_range_keeps_its_text() {
+        let text = |text: &str| Value::Str(PyStr::from(text));
+        for (oid, list, stored) in [
+            (1082, 1182, "infinity"),
+            (1082, 1182, "-infinity"),
+            (1082, 1182, "0044-03-15 BC"),
+            (1082, 1182, "10000-01-01"),
+            (1114, 1115, "infinity"),
+            (1114, 1115, "10000-01-01 00:00:00"),
+            (1184, 1185, "-infinity"),
+            (1184, 1185, "10000-01-01 00:00:00+00"),
+        ] {
+            assert!(load(oid, stored.as_bytes(), &Tz::Utc).is_err(), "{stored}");
+            let found = load_stored(oid, stored.as_bytes(), &Tz::Utc).unwrap();
+            assert_eq!(found, text(stored));
+            let array = format!("{{\"{stored}\"}}");
+            let found: Vec<_> = elements(list, array.as_bytes(), &Tz::Utc)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert_eq!(found, [text(stored)]);
+        }
+        let last = load(1082, b"9999-12-31", &Tz::Utc);
+        assert!(matches!(last, Ok(Value::Date(_))));
+        assert_eq!(load_stored(1082, b"9999-12-31", &Tz::Utc), last);
+        assert!(load_stored(25, b"\xff", &Tz::Utc).is_err());
     }
 }

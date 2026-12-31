@@ -240,7 +240,7 @@ crate::forge_copy!(
     ProjectIRExpressionBlockUse { r#use, consumer, producer, output, column },
     ProjectConcreteCompletedSemanticResult {
         roots, single_match_requests, single_matches, semantic_result, verification,
-        completion, effective_outputs, diagnostics, ok,
+        completion, effective_outputs, diagnostics, listed, ok,
     },
     ProjectCompletion { verification, plan, owners, dependencies, schedule, entries, topology, reads },
     ProjectCompletionTopology {

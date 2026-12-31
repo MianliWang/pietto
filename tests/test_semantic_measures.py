@@ -908,10 +908,32 @@ RULES: dict[str, tuple[str, str, str, str]] = {
         "    from orders\n    group by lines.l_shipmode\n    ensure @count() > 1\n",
         "PIE-S2381",
         "PIE-S2333",
-        "read orders.order_count",
+        "select orders.order_count, a measure that counts each orders row once, and test that"
+        " output, or join",
+    ),
+    "a count over repeated rows that no measure has": (
+        "    from orders\n    group by lines.l_shipmode\n"
+        "    ensure @count(1 if o_totalprice > 60 else None) > 1\n",
+        "PIE-S2381",
+        "PIE-S2333",
+        "define a measure with this aggregate in a model of orders, select it and test that"
+        " output, or join",
+    ),
+    "a selected count over repeated rows": (
+        "    from orders\n    group by lines.l_shipmode\n    select n = @count()\n"
+        "    ensure n > 1\n",
+        "PIE-S2381",
+        "PIE-S2333",
+        "read orders.order_count, a measure that counts each orders row once, or join",
     ),
     "a path as a value": (
         "    from orders\n    ensure @customer is not None\n",
+        "PIE-S2909",
+        "PIE-S2909",
+        "orders.customer is a path",
+    ),
+    "a path as an output": (
+        "    from orders\n    select c = @customer\n    ensure o_custkey > 0\n",
         "PIE-S2909",
         "PIE-S2909",
         "orders.customer is a path",
@@ -983,6 +1005,162 @@ def test_a_data_rule_reads_members_as_a_query_does(
         [(found, at, start, message)] = run(tmp_path, capsys, rule, before)
         assert (found, at, start) == (code, line, column)
         assert part in message
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        "order.customer.c_mktsegment",
+        "lineitem.order.customer.c_mktsegment",
+        "c_mktsegment",
+    ],
+)
+@pytest.mark.parametrize("before", ["", "lineitem."])
+def test_a_data_rule_reads_a_key_over_paths_by_each_of_its_names(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], before: str, read: str
+) -> None:
+    key = f"{before}order.customer.c_mktsegment"
+    head = f"    from lineitem\n    group by {key}\n"
+    for body in (
+        f'    ensure {read} != "AUTO"\n',
+        f'    select {key}, line_count\n    ensure {read} != "AUTO"\n',
+        f'    ensure max({read}, "B") != "BUILD"\n',
+        f'    select {key}, line_count\n    ensure max({read}, "B") != "BUILD"\n',
+    ):
+        for run in (_file, _project):
+            rules = BASE + MODELS + "check c1:\n"
+            assert run(tmp_path, capsys, head + body, rules) == [], (body, run)
+
+
+@pytest.mark.parametrize(
+    ("value", "refused"),
+    [
+        ("order.customer.c_mktsegment", False),
+        ("lineitem.order.customer.c_mktsegment", False),
+        ("concat(order.customer.c_mktsegment, l_shipmode)", True),
+        ("l_shipmode", True),
+        ('"AUTO"', True),
+    ],
+)
+@pytest.mark.parametrize("select", ["", "    select line_count\n"])
+@pytest.mark.parametrize(
+    "test",
+    [
+        '@c_mktsegment != "AUTO"',
+        # The row has a field of that name.
+        "any(c.c_mktsegment == @c_mktsegment for c in customer)",
+    ],
+)
+def test_a_let_of_another_value_hides_the_last_name_of_a_key(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    value: str,
+    refused: bool,
+    select: str,
+    test: str,
+) -> None:
+    """In a `having` the name is the value of the `let`, which a condition over groups does not read."""
+    marked = (
+        f"    from lineitem\n    let c_mktsegment = {value}\n"
+        f"    group by order.customer.c_mktsegment\n{select}"
+        f"    ensure {test}\n"
+    )
+    rule, place = _marked(marked)
+    for run in (_file, _project):
+        found = run(tmp_path, capsys, rule, BASE + MODELS + "check c1:\n")
+        assert [(code, *at) for code, *at, _ in found] == (
+            [("PIE-S2808", *place)] if refused else []
+        )
+
+
+ONE_PATH = "    from customer\n    inner join lineitem on l_linenumber == c_custkey\n"
+TWO_PATHS = (
+    "    from lineitem\n    let l2 = lineitem\n"
+    "    inner join l2 on l2.l_orderkey == lineitem.l_orderkey\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("inputs", "value", "key", "refused"),
+    [
+        (ONE_PATH, "order.o_custkey", "lineitem.order.o_custkey", False),
+        (ONE_PATH, "lineitem.order.o_custkey", "order.o_custkey", False),
+        (TWO_PATHS, "l2.order.o_custkey", "l2.order.o_custkey", False),
+        (TWO_PATHS, "l2.order.o_custkey", "lineitem.order.o_custkey", True),
+        (TWO_PATHS, "lineitem.order.o_custkey", "l2.order.o_custkey", True),
+    ],
+)
+@pytest.mark.parametrize(
+    "test", ["@o_custkey > 1", "any(o.o_custkey == @o_custkey for o in orders)"]
+)
+def test_a_let_of_a_path_is_the_key_over_that_path_of_the_same_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    inputs: str,
+    value: str,
+    key: str,
+    refused: bool,
+    test: str,
+) -> None:
+    """The name of the input can stand before one of the two alone, where no other input has the path."""
+    marked = (
+        f"{inputs}    let o_custkey = {value}\n    group by {key}\n    ensure {test}\n"
+    )
+    rule, place = _marked(marked)
+    for run in (_file, _project):
+        found = run(tmp_path, capsys, rule, BASE + MODELS + "check c1:\n")
+        assert [(code, *at) for code, *at, _ in found] == (
+            [("PIE-S2808", *place)] if refused else []
+        )
+
+
+@pytest.mark.parametrize("clause", ["where o_orderkey > 1", "select o_custkey"])
+def test_another_rule_hides_no_measure_without_a_plan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clause: str
+) -> None:
+    """Such a clause of a rule adds a query to the analysis, whose errors are no errors of a text."""
+
+    models = (BASE + MODELS).replace("    order_key = unique(o_orderkey)\n", "")
+    other = f"check c2:\n    from orders\n    {clause}\n    ensure o_custkey > 1\n\n"
+    for body in (
+        "    select l_shipmode, t = @order.order_total\n    ensure t > 0\n",
+        "    ensure max(@order.order_total, 1) > 0\n",
+    ):
+        rule, place = _marked("    from lineitem\n    group by l_shipmode\n" + body)
+        moved = models.count("\n") + 1 - BEFORE.count("\n")
+        for before, after in (("", ""), (other, ""), ("", "\n" + other)):
+            line = place[0] + moved + before.count("\n")
+            for run in (_file, _project):
+                found = run(
+                    tmp_path, capsys, rule + after, models + before + "check c1:\n"
+                )
+                [(code, at, column, message)] = found
+                assert (code, at, column) == ("PIE-S2907", line, place[1])
+                assert message.startswith(
+                    "Measure order.order_total needs a unique key"
+                )
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        (
+            "    let a = o_orderkey\n    @let a = o_custkey\n    ensure a > 1\n",
+            "PIE-S2604",
+        ),
+        ("    select a = @customer\n    ensure 1 > 0\n", "PIE-S2909"),
+    ],
+)
+def test_an_error_of_a_rule_is_none_of_a_query_over_a_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], body: str, code: str
+) -> None:
+    query = (
+        "    from orders\n    select o_orderkey, customer.c_mktsegment\n\ncheck c1:\n"
+    )
+    rule, (line, column) = _marked("    from orders\n" + body)
+    for run in (_file, _project):
+        [(found, *place, _)] = run(tmp_path, capsys, query + rule)
+        assert (found, *place) == (code, line + query.count("\n"), column)
 
 
 @pytest.mark.parametrize("source", ["lines", "orders.lines"])

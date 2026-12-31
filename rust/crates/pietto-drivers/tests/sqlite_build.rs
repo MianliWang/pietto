@@ -1,7 +1,5 @@
-//! The bundled SQLite is the Rust implementation's qualified engine identity
-//! (lead ruling 2026-12-02 ~19:40Z from the owner's answer): release 3.53.1,
-//! the same source id, and the compile options of `QUALIFIED_SQLITE_BUILD`
-//! except `COMPILER=`, which names the compiler that really built it. That
+//! The bundled SQLite must match the qualified release, source id and
+//! compile options except `COMPILER=`, which names the actual compiler. That
 //! identity is a Linux x86-64 fact: elsewhere `qualified_build` refuses
 //! `sqlite_file` (PIE-R2002 SQLITE_BUILD; pietto-execution's sqlite_oracle),
 //! and an MSVC build has its own atomics and mutex options.
@@ -77,9 +75,9 @@ fn bundled_build_is_the_qualified_identity() {
     assert_eq!(
         version,
         vec![vec![
-            Value::Str("3.53.1".into()),
+            Value::Str("3.53.2".into()),
             Value::Str(
-                "2026-05-05 10:34:17 c88b22011a54b4f6fbd149e9f8e4de77658ce58143a1af0e3785e4e6475127e9"
+                "2026-06-03 19:12:13 d6e03d8c777cfa2d35e3b60d8ec3e0187f3e9f99d8e2ee9cac695fd6fcdf1a24"
                     .into()
             ),
         ]]

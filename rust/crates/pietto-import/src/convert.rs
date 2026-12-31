@@ -5,8 +5,11 @@ use std::collections::BTreeSet;
 use pietto_contract::draft::field_name;
 use pietto_contract::snapshot::Column;
 use pietto_contract::types::shape_type;
-use pietto_emit::_project::project_catalog_storage::{ColumnType, open_numeric};
-use sqlparser::ast::{DataType, Expr, Ident, Query, Select, SelectFlavor, TableFactor};
+use pietto_emit::_project::project_catalog_storage::{ColumnType, Logical, open_numeric};
+use sqlparser::ast::{
+    DataType, Expr, Ident, Query, Select, SelectFlavor, SelectItem, TableFactor, UnaryOperator,
+    Value,
+};
 
 use crate::R;
 use crate::map::Key;
@@ -21,6 +24,15 @@ pub struct Source {
     pub fields: Vec<Field>,
     /// The other columns of the table; None where nobody lists them.
     pub left_out: Option<Vec<LeftOut>>,
+}
+
+impl Source {
+    /// Whether the table has a column of this name in any letters.
+    pub(crate) fn has_column(&self, name: &str) -> bool {
+        let fields = self.fields.iter().map(|f| &f.column);
+        let left_out = self.left_out.iter().flatten().map(|(column, _)| column);
+        (fields.chain(left_out)).any(|column| column.eq_ignore_ascii_case(name))
+    }
 }
 
 /// A column that has no field, and why.
@@ -38,9 +50,17 @@ pub enum WhyLeftOut {
     Name,
     /// The contract could have a field for it.
     Open,
+    /// The same of a JSON column.
+    Json,
 }
 
 impl WhyLeftOut {
+    /// Whether DuckDB can read `o.x` as a part of a column `o` that is left out so. JSON has
+    /// parts, and a type that Pietto does not have can have them; that of a `Name` is not kept.
+    pub(crate) fn may_have_parts(&self) -> bool {
+        matches!(self, Self::Type(_) | Self::Name | Self::Json)
+    }
+
     /// A column of the server without a field.
     pub(crate) fn of(column: &Column) -> LeftOut {
         let why = match shape_type(column) {
@@ -54,6 +74,7 @@ impl WhyLeftOut {
                 }
             }
             Some(_) if !field_name(&column.name) => Self::Name,
+            Some(Logical::Json) => Self::Json,
             Some(_) => Self::Open,
         };
         (column.name.clone(), why)
@@ -172,31 +193,39 @@ pub(crate) fn logical(field: &Field, dialect: &str) -> Option<&'static str> {
     })
 }
 
-/// The name of the shape of the contract's source `index`.
-pub fn shape_name(index: usize) -> String {
-    format!("ImportedRow{}", index + 1)
+/// `word1`, `word2` and so on, but for the names of the sources and of the query.
+fn free<'a>(
+    word: &'a str,
+    sources: &'a [Source],
+    query: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    let taken = move |name: &str| name == query || sources.iter().any(|s| s.name == name);
+    let names = (1..).map(move |n: usize| format!("{word}{n}"));
+    names.filter(move |name| !taken(name))
 }
 
-/// One name for each ordered list of labels, clear of all sources and the query.
+/// The names of the shapes of the contract's sources.
+pub fn shapes(sources: &[Source], query: &str) -> Vec<String> {
+    let names = free("ImportedRow", sources, query);
+    names.take(sources.len()).collect()
+}
+
+/// One name for each ordered list of labels.
 pub(crate) fn enums<'a>(sources: &'a [Source], query: &str) -> Vec<(&'a [String], String)> {
-    let mut taken: BTreeSet<_> = sources.iter().map(|source| source.name.as_str()).collect();
-    taken.insert(query);
-    let mut lists: Vec<(&[String], String)> = Vec::new();
-    let mut next = 1;
+    let mut lists: Vec<&[String]> = Vec::new();
     for field in sources.iter().flat_map(|source| &source.fields) {
-        if field.labels.is_empty() || lists.iter().any(|(labels, _)| *labels == field.labels) {
-            continue;
-        }
-        loop {
-            let name = format!("ImportedEnum{next}");
-            next += 1;
-            if !taken.contains(name.as_str()) {
-                lists.push((&field.labels, name));
-                break;
-            }
+        if !field.labels.is_empty() && !lists.contains(&field.labels.as_slice()) {
+            lists.push(&field.labels);
         }
     }
-    lists
+    (lists.into_iter().zip(free("ImportedEnum", sources, query))).collect()
+}
+
+/// The names of the unique keys that the importer adds to a shape with these fields.
+pub fn key_names(fields: &[Field]) -> impl Iterator<Item = String> {
+    let more = (2..).map(|n: usize| format!("imported_key_{n}"));
+    let names = std::iter::once("imported_key".to_owned()).chain(more);
+    names.filter(move |name| fields.iter().all(|field| field.name != *name))
 }
 
 /// The enums, shapes and sources, with the keys of each. A refusal names the part of the contract.
@@ -212,16 +241,13 @@ pub(crate) fn declare(
     for (labels, name) in &enums {
         text.extend(["enum ", name, ": ", &labels.join(", "), "\n\n"]);
     }
-    for (i, source) in sources.iter().enumerate() {
+    for (source, shape) in sources.iter().zip(shapes(sources, query)) {
         if source.name == query {
             return Err("query_taken".into());
         }
         let refused = |word: &'static str| Refusal::from(word).of("source", &source.name);
         let ours = |name: Result<_, _>| name.map_err(|_| refused("contract_name"));
-        let shape = shape_name(i);
-        if !names.insert(ours(relation_name(&source.name))?.to_owned())
-            || !names.insert(shape.clone())
-            || source.fields.is_empty()
+        if !names.insert(ours(relation_name(&source.name))?.to_owned()) || source.fields.is_empty()
         {
             return Err(refused("contract_binding"));
         }
@@ -249,14 +275,8 @@ pub(crate) fn declare(
             let optional = if field.nullable { " | None" } else { "" };
             text.extend(["    ", &field.name, ": ", &ty, optional, "\n"]);
         }
-        for (n, (_, fields)) in keys.iter().filter(|(s, _)| *s == source.name).enumerate() {
-            let name = match n {
-                0 => "imported_key".to_owned(),
-                n => format!("imported_key_{}", n + 1),
-            };
-            if logical.contains(name.as_str()) {
-                return Err(refused("contract_column"));
-            }
+        let own = keys.iter().filter(|(s, _)| *s == source.name);
+        for ((_, fields), name) in own.zip(key_names(&source.fields)) {
             text.extend(["    ", &name, " = unique(", &fields.join(", "), ")\n"]);
         }
         let relation = ours(name(&source.relation))?;
@@ -379,6 +399,50 @@ pub(crate) fn unnamed(expr: &Expr) -> bool {
         _ => None,
     };
     name.is_some_and(|id| id.value.starts_with(UNNAMED))
+}
+
+/// Whether the name is `true` or `false` in any letters. SQLite gives an output of the name, `AS TRUE`,
+/// only a number for the queries that read it from a derived table or a CTE: `column2`.
+pub(crate) fn sqlite_number(name: &str) -> bool {
+    name.eq_ignore_ascii_case("true") || name.eq_ignore_ascii_case("false")
+}
+
+/// Whether SQLite reads the constant `true` or `false` as a label of the SELECT. It does in every
+/// clause but the SELECT list, also in a query within the clause.
+pub(crate) fn sqlite_labels(select: &Select, constant: bool) -> bool {
+    let word = constant.to_string();
+    select.projection.iter().any(|item| {
+        matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&word))
+    })
+}
+
+/// The name that MySQL gives an output without a label that is a constant: `n` for `'n'`, and for
+/// `' n'` too, since it leaves out the spaces and control characters before the text.
+pub(crate) fn mysql_constant(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Nested(expr) => mysql_constant(expr),
+        Expr::Value(v) => Some(match &v.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
+                (text.trim_start_matches(|c| c <= ' ' || c == '\u{7f}')).to_owned()
+            }
+            value => value.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// [`mysql_constant`], or the name of a column behind a `+`, which MySQL leaves out.
+pub(crate) fn mysql_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Nested(expr)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => mysql_name(expr),
+        Expr::Identifier(id) => Some(id.value.clone()),
+        Expr::CompoundIdentifier(path) => path.last().map(|id| id.value.clone()),
+        expr => mysql_constant(expr),
+    }
 }
 
 /// The name that PostgreSQL gives the value of a cast whose argument has none: the last word of

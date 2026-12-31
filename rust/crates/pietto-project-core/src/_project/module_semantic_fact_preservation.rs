@@ -24,7 +24,7 @@ use std::sync::{Arc, LazyLock};
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, AuthoredJoinKind, BlockRelationDef, CapturedFieldExpr, CollectRelationExpr, Definition,
-    Expr, Id, JoinClause, NodeId, QueryLetDeclaration, ShapeDef,
+    Expr, Id, JoinClause, NameOrDotted, NodeId, QueryLetDeclaration, ShapeDef,
 };
 use pietto_ast::syntax_admission::{
     Body, UNNEST_JOIN_KINDS, UnnestInput, unnest_lets, unnest_source_inputs,
@@ -32,6 +32,7 @@ use pietto_ast::syntax_admission::{
 use pietto_ast::window_identity::WindowFunctionIdentity;
 use pietto_diag::errors::{Diagnostic, Severity};
 use pietto_semantic::semantic::generic_compatibility::GenericSignature;
+use pietto_semantic::semantic::grouping_sets::totalled;
 use pietto_semantic::semantic::model::{
     EffectiveNullability, ResolvedType, TypeKind, ValueType, ValueTypeKind,
 };
@@ -3988,6 +3989,18 @@ fn _output_field(
         {
             return OutputField::Unknown;
         }
+        // A total over a key shows None for it.
+        extended |= body.group_by_clause.is_some_and(|clause| {
+            let is_shown = |key| match key {
+                NameOrDotted::NameExpr(id) => ast.get(id).name == field,
+                NameOrDotted::DottedNameExpr(id) => match ast.get(id).parts.as_slice() {
+                    [of, name] => *name == field && binding.is_none_or(|binding| binding == of),
+                    _ => false,
+                },
+            };
+            (ast.get(clause).items.iter())
+                .any(|item| is_shown(ast.get(*item).key) && totalled(ast, clause, *item))
+        });
         let mut inputs = vec![(
             relation_qualifier(ast, &definition),
             (environment.find_from_clause(ast, body.from_clause).iter())

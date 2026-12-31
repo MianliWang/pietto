@@ -95,9 +95,13 @@ pub(super) fn holds_collation(
             inner.0.push(token);
         }
     }
+    let (is, counted) = match family {
+        "postgres" => ("OPERATOR(pg_catalog.=)", "pg_catalog.COUNT(*) AS"),
+        _ => ("=", "COUNT(*) AS"),
+    };
     let test = |name: &str, value: &str| {
         let own = Tokens::default().name("c").text(".").name(name);
-        own.text("=").then(&written(value))
+        own.text(is).then(&written(value))
     };
     let tail = Tokens::of("FROM (SELECT 1 AS")
         .name("one")
@@ -112,7 +116,7 @@ pub(super) fn holds_collation(
         .text("AND")
         .then(&test(by, declared))
         .text(")");
-    let count = Tokens::of("COUNT(*) AS").name("violations").then(&tail);
+    let count = Tokens::of(counted).name("violations").then(&tail);
     let rows = written(&column.column)
         .text("AS")
         .name("column")
@@ -269,6 +273,7 @@ impl Reader<'_> {
         let subject = self.tables.first()?;
         let field = |name: &str| self.column("s", 0, name);
         let absent = |name: &str| Some(field(name)?.text("IS NOT NULL"));
+        let mut join = Tokens::default();
         let test = match rule.kind {
             RuleKind::NotNull => match rule.fields.as_slice() {
                 [name] => {
@@ -308,14 +313,16 @@ impl Reader<'_> {
                     .text("HAVING COUNT(*) > 1");
                 let mut outputs = Tokens::default();
                 for (key, name) in keys.iter().zip(&rule.fields) {
-                    outputs = outputs.then(key);
                     // PostgreSQL and SQLite group the two zeros and show the one they met.
-                    if matches!(self.family, "postgres" | "sqlite")
-                        && self.domain(0, name)? == "finite_float"
-                    {
-                        outputs = outputs.text("+ 0e0");
-                    }
-                    outputs = outputs.text("AS").name(name).text(",");
+                    let shown = match (self.family, self.domain(0, name)?) {
+                        ("postgres", "finite_float") => key.clone().text("+ 0e0"),
+                        ("sqlite", "finite_float") => one_zero(key),
+                        _ if self.stored(0, name)? == "pg_char" => Tokens::of("ANY_VALUE(")
+                            .then(&self.value("s", 0, name)?)
+                            .text(")"),
+                        _ => key.clone(),
+                    };
+                    outputs = outputs.then(&shown).text("AS").name(name).text(",");
                 }
                 let select = match self.family {
                     "mysql" => "SELECT SQL_BIG_RESULT",
@@ -347,13 +354,47 @@ impl Reader<'_> {
                 let mut tests: Vec<_> = (coverage.guarded.iter())
                     .map(|name| absent(name))
                     .collect::<Option<_>>()?;
-                tests.push(
+                let table = self.relation("q", parent)?;
+                let columns: Vec<_> = (coverage.fields.iter())
+                    .map(|(_, name)| self.column("q", parent, name))
+                    .collect::<Option<_>>()?;
+                let joined = coverage.keyed && columns.len() > 1;
+                tests.push(if self.family == "sqlite" && joined {
+                    // A row of the subject that no row of the parent joins has NULL in its columns.
+                    let on: Vec<_> = (equal.iter())
+                        .flat_map(|equal| {
+                            let bare = equal.own.0.first() != Some(&Token::Sign('+'));
+                            let same = equal.of.clone().text(if bare { "= +" } else { "=" });
+                            std::iter::once(same.then(&equal.own)).chain(equal.whole.clone())
+                        })
+                        .collect();
+                    join = Tokens::of("LEFT JOIN").then(&table).text("ON");
+                    join = join.then(&Tokens::join(&on, "AND"));
+                    columns.first()?.clone().text("IS NULL")
+                } else if self.family == "sqlite" {
+                    // The values of the subject's row stand among those of the parent's columns.
+                    let values: Vec<_> = equal.iter().map(|equal| equal.own.clone()).collect();
+                    let mut among = Tokens::of("CASE WHEN (")
+                        .then(&Tokens::join(&values, ","))
+                        .text(") IN (SELECT")
+                        .then(&Tokens::join(&columns, ","))
+                        .text("FROM")
+                        .then(&table)
+                        .text(")");
+                    for whole in equal.iter().filter_map(|equal| equal.whole.as_ref()) {
+                        among = among.text("AND").then(whole);
+                    }
+                    among.text("THEN 0 ELSE 1 END")
+                } else {
+                    let equal: Vec<_> = (equal.iter())
+                        .map(|equal| equal.of.clone().text("=").then(&equal.own))
+                        .collect();
                     Tokens::of("NOT EXISTS (SELECT 1 FROM")
-                        .then(&self.relation("q", parent)?)
+                        .then(&table)
                         .text("WHERE")
                         .then(&Tokens::join(&equal, "AND"))
-                        .text(")"),
-                );
+                        .text(")")
+                });
                 Tokens::join(&tests, "AND")
             }
             RuleKind::Enum => {
@@ -379,10 +420,14 @@ impl Reader<'_> {
             RuleKind::ShapeCheck | RuleKind::TypeEnsure => return None,
         };
         let outputs: Vec<_> = (subject.columns.iter())
-            .map(|column| Some(field(&column.name)?.text("AS").name(&column.name)))
+            .map(|column| {
+                let shown = self.value("s", 0, &column.name)?;
+                Some(shown.text("AS").name(&column.name))
+            })
             .collect::<Option<_>>()?;
         let tail = Tokens::of("FROM")
             .then(&self.relation("s", 0)?)
+            .then(&join)
             .text("WHERE")
             .then(&test);
         Some((
@@ -438,6 +483,16 @@ impl Reader<'_> {
         None
     }
 
+    /// The column as a statement shows it, or compares it with a column of another storage: a
+    /// `char(n)` of PostgreSQL without the spaces that fill it.
+    fn value(&self, alias: &str, at: usize, name: &str) -> Option<Tokens> {
+        let column = self.column(alias, at, name)?;
+        Some(match self.stored(at, name)? {
+            "pg_char" => (Tokens::of("CAST(").then(&column)).text("AS pg_catalog.text)"),
+            _ => column,
+        })
+    }
+
     /// The kind of the values that a column admits.
     fn domain(&self, at: usize, name: &str) -> Option<&str> {
         let columns = &self.tables.get(at)?.columns;
@@ -452,9 +507,11 @@ impl Reader<'_> {
     /// columns as a third type, which has to hold each value of both. A SQLite file keeps one
     /// number, or one `Instant`, as one value only in one storage at one scale; a column of another is
     /// read as what the last table keeps for its value.
-    fn equal(&self, (parent, name): (usize, &str), child: &str) -> Option<Tokens> {
+    fn equal(&self, (parent, name): (usize, &str), child: &str) -> Option<Equal> {
         let (of, own) = (self.key("q", parent, name)?, self.key("s", 0, child)?);
+        let mut whole = None;
         let digits = |at, name| self.digits(at, name);
+        let padded = |at, name| self.stored(at, name) == Some("pg_char");
         let [of, own] = match (digits(parent, name), digits(0, child)) {
             (Some(left), Some(right)) if self.family == "mysql" => {
                 let casts = quiet_casts(&[left, right].map(|held| Operand::Decimal(Some(held))))?;
@@ -475,6 +532,10 @@ impl Reader<'_> {
                     None => [of, own],
                 }
             }
+            _ if padded(parent, name) != padded(0, child) => {
+                [self.value("q", parent, name)?, self.value("s", 0, child)?]
+                    .map(|side| side.text("COLLATE").name("C"))
+            }
             _ if self.family == "sqlite"
                 && self.domain(parent, name)? == "instant"
                 && self.stored(parent, name) != self.stored(0, child) =>
@@ -490,10 +551,21 @@ impl Reader<'_> {
             }
             _ if self.family == "sqlite" && self.domain(parent, name)? == "decimal" => {
                 let (left, right) = (self.kept(parent, name)?, self.kept(0, child)?);
-                match left == right {
-                    true => [of, own],
-                    false => [of, Outside(vec![moved(right, left)?]).over(&own)],
-                }
+                // One text of a number is one value, of whatever collation the columns are.
+                let text = left.0 == "sqlite_decimal_text";
+                let value = match left == right {
+                    true if text => "? COLLATE BINARY".to_owned(),
+                    true => "?".to_owned(),
+                    false => {
+                        let (value, test) = moved(right, left)?;
+                        whole = test.map(|test| Outside(vec![test]).over(&own));
+                        match text {
+                            true => format!("({value}) COLLATE BINARY"),
+                            false => value,
+                        }
+                    }
+                };
+                [of, Outside(vec![value]).over(&own)]
             }
             _ if matches!(
                 self.stored(0, child),
@@ -504,7 +576,7 @@ impl Reader<'_> {
             }
             _ => [of, own],
         };
-        Some(of.text("=").then(&own))
+        Some(Equal { of, own, whole })
     }
 
     /// The storage and the scale of a `Decimal` column of a SQLite file.
@@ -558,11 +630,7 @@ impl Reader<'_> {
             ("sqlite", "instant") if self.stored(at, name)? == "sqlite_instant_text_us" => {
                 column.text("COLLATE BINARY")
             }
-            ("mysql", "finite_float") => Tokens::of("CASE WHEN")
-                .then(&column)
-                .text("= 0 THEN 0e0 ELSE")
-                .then(&column)
-                .text("END"),
+            ("mysql", "finite_float") => one_zero(&column),
             ("duckdb", "finite_float") => column.text("+ 0e0"),
             _ => column,
         };
@@ -570,9 +638,23 @@ impl Reader<'_> {
     }
 }
 
+/// A field of the parent and the value of the child's field that equals it.
+struct Equal {
+    of: Tokens,
+    own: Tokens,
+    /// The test that the parent's column has each decimal place of the child's.
+    whole: Option<Tokens>,
+}
+
+/// A Float key with one zero; a column of a SQLite file may hold a text beside its numbers.
+fn one_zero(column: &Tokens) -> Tokens {
+    let tokens = Tokens::of("CASE WHEN").then(column);
+    (tokens.text("= 0 THEN 0e0 ELSE").then(column)).text("END")
+}
+
 /// The canonical text of the `Instant` that a column of a SQLite file holds as its microseconds `?`.
-const TEXT_OF_MICROS: &str = "DATETIME((? + 1000000000000000000) / 1000000 - 1000000000000, 'unixepoch') \
-                              || '.' || SUBSTR(? + 1000000000000000000, -6)";
+const TEXT_OF_MICROS: &str = "(DATETIME((? + 1000000000000000000) / 1000000 - 1000000000000, 'unixepoch') \
+                              || '.' || SUBSTR(? + 1000000000000000000, -6)) COLLATE BINARY";
 /// The microseconds of the `Instant` that one holds as its canonical text `?`.
 const MICROS_OF_TEXT: &str =
     "UNIXEPOCH(SUBSTR(?, 1, 19)) * 1000000 + CAST(SUBSTR(?, 21, 6) AS INTEGER)";
@@ -605,23 +687,26 @@ fn decimal_stored(kind: &str, units: &str, one: i64) -> Option<String> {
 }
 
 /// What a column of the storage and scale `to` keeps for the number that one of `from` keeps as `?`,
-/// and the test that `to` has each decimal place of it.
-fn moved((from, places): (&str, u32), (to, scale): (&str, u32)) -> Option<String> {
+/// and the test that `to` has each decimal place of it, where it has fewer.
+fn moved(
+    (from, places): (&str, u32),
+    (to, scale): (&str, u32),
+) -> Option<(String, Option<String>)> {
     let power = |places| 10_i64.checked_pow(places);
     let units = decimal_units(from, power(places)?)?;
     let (more, fewer) = (scale.checked_sub(places), places.checked_sub(scale));
     let (at, test) = match (more, fewer) {
-        (Some(0), _) => (units, String::new()),
-        (Some(more), _) => (format!("({units} * {})", power(more)?), String::new()),
+        (Some(0), _) => (units, None),
+        (Some(more), _) => (format!("({units} * {})", power(more)?), None),
         (_, fewer) => {
             let by = power(fewer?)?;
             (
                 format!("({units} / {by})"),
-                format!(" AND {units} % {by} = 0"),
+                Some(format!("{units} % {by} = 0")),
             )
         }
     };
-    Some(decimal_stored(to, &at, power(scale)?)? + &test)
+    Some((decimal_stored(to, &at, power(scale)?)?, test))
 }
 
 /// The tests of a value outside a contract domain, joined by OR; `?` stands for the value.

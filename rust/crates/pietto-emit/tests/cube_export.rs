@@ -366,11 +366,12 @@ fn a_statement_refusal_keeps_all_other_cubes_off_stdout() {
         ],
     );
     check(
-        "query constructor:\n    from rows\n    select sql = id, sql_table = name, class = id\n",
+        "query constructor:\n    from rows\n    select sql = id, sql_table = name, extends = id, class = id\n",
         &[
             "cube_statement: query constructor in m.pietto has reserved cube name constructor.",
             "cube_statement: query constructor in m.pietto has reserved dimension name sql.",
             "cube_statement: query constructor in m.pietto has reserved dimension name sql_table.",
+            "cube_statement: query constructor in m.pietto has reserved dimension name extends.",
             "cube_statement: query constructor in m.pietto has reserved dimension name class.",
         ],
     );
@@ -791,7 +792,9 @@ fn a_selected_cube_is_joined_to_no_cube_outside_the_selection() {
         "{yaml}"
     );
     // A member of its own rows stays.
-    assert!(yaml.contains("      - name: 'order_count'\n        type: 'count'\n"));
+    let count =
+        "- name: 'order_count'\n        sql: '{CUBE}.\"o_orderkey\"'\n        type: 'count'\n";
+    assert!(yaml.contains(count), "{yaml}");
 }
 
 /// The outputs of `kept` have the names that the SQL gives to the columns at other places.
@@ -1335,7 +1338,7 @@ model readings:
         assert!(
             tail.lines()
                 .next()
-                .is_some_and(|sql| sql.ends_with(" + 0e0'")),
+                .is_some_and(|sql| sql.starts_with("        sql: '((") && sql.ends_with(" + 0e0)'")),
             "{yaml}"
         );
     }

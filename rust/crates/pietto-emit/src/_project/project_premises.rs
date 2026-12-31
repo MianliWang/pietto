@@ -11,9 +11,9 @@ use std::sync::Arc;
 use pietto_ast::ast_nodes::{
     Ast, CallExpr, CollectRelationExpr, Expr, Id, LimitClause, UniqueDef, WindowExpr,
 };
-use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPort};
+use pietto_plan::_project::project_sql_plan::{ProjectSQLPlan, ProjectSQLPlanRef, ProjectSQLPort};
 use pietto_plan::_project::project_sql_plan_aggregation::{GroupKey, aggregate_call};
-use pietto_plan::_project::project_sql_plan_reads::{collated_values, read_values};
+use pietto_plan::_project::project_sql_plan_reads::{collated_values, read_values, relied_values};
 use pietto_plan::_project::project_sql_plan_results::{KeyPlace, key_place};
 use pietto_plan::_project::project_sql_plan_verification::ProjectSQLPlanVerification;
 use pietto_plan::py::ProjectSQLPlanOrProjectSQLPlanUnavailable as PlanOr;
@@ -114,12 +114,14 @@ pub(super) fn outcome_premises<'a>(
             .map(|base| &base.request)
             .and_then(|request| plan_of(&request.verification).zip(request_premises(request))),
         Outcome::DuckDBEmission(found, _) => plan_of(&found.artifact.as_ref()?.checked)
-            .map(|plan| (plan, statement_premises(ast, plan, &[]))),
+            .map(|plan| (plan, statement_premises(ast, plan, &read_values(plan), &[]))),
         Outcome::Warehouse(_) => return None,
         Outcome::SQLiteEmission(found) => {
             let artifact = found.artifact.as_ref()?;
-            (artifact.plan().zip(sum_bound_keys(artifact)))
-                .map(|(plan, bounds)| (plan, statement_premises(ast, plan, &bounds)))
+            (artifact.plan().zip(sum_bound_keys(artifact))).map(|(plan, bounds)| {
+                let reads = read_values(plan);
+                (plan, statement_premises(ast, plan, &reads, &bounds))
+            })
         }
     };
     let lost = || value_error("The premises of a statement cannot be found.");
@@ -136,9 +138,10 @@ pub(super) fn outcome_premises<'a>(
 /// As [`statement_premises`].
 pub fn request_premises(request: &PreparedEmission) -> Option<Result<StatementPremises, PyError>> {
     let plan = plan_of(&request.verification)?;
+    let reads = relied_values(plan);
     Some(
-        statement_premises(&request.arena, plan, &[]).map(|mut premises| {
-            rely_on_collations(&request.arena, plan, &mut premises);
+        statement_premises(&request.arena, plan, &reads, &[]).map(|mut premises| {
+            rely_on_collations(&request.arena, plan, &reads, &mut premises);
             premises
         }),
     )
@@ -146,8 +149,13 @@ pub fn request_premises(request: &PreparedEmission) -> Option<Result<StatementPr
 
 /// Add the collations that a contract declares of the Text fields that the statement compares,
 /// sorts or groups. The contract alone says what they are, and a database may hold others.
-fn rely_on_collations(ast: &Ast, plan: &ProjectSQLPlan, premises: &mut StatementPremises) {
-    let used = collated_values(ast, plan, &read_values(plan));
+fn rely_on_collations(
+    ast: &Ast,
+    plan: &ProjectSQLPlan,
+    reads: &HashSet<Arc<ProjectSQLPlanRef>>,
+    premises: &mut StatementPremises,
+) {
+    let used = collated_values(ast, plan, reads);
     let roles = [PremiseRole::Compare, PremiseRole::Order, PremiseRole::Group];
     for (source, found) in plan.sources.iter().zip(premises) {
         for port in (plan.source_ports.iter())
@@ -187,17 +195,18 @@ pub fn relied_evidence(
         .collect()
 }
 
-/// The premises of the statement of `plan`, whose target bounds a sum by the keys `sum_bounds`.
+/// The premises of the statement of `plan`, which `reads` these values, and whose target bounds a sum
+/// by the keys `sum_bounds`.
 ///
 /// # Errors
 /// A `ValueError` for a proof that the plan does not hold.
 fn statement_premises(
     ast: &Ast,
     plan: &ProjectSQLPlan,
+    reads: &HashSet<Arc<ProjectSQLPlanRef>>,
     sum_bounds: &[SourceKey],
 ) -> Result<StatementPremises, PyError> {
     let missing = || value_error("A statement relies on no key of another plan.");
-    let reads = read_values(plan);
     let mut keys: Vec<Reliance<SourceKey>> = Vec::new();
     let mut relied = |found: &[SourceKey], role| {
         for key in found {
@@ -367,7 +376,7 @@ pub(super) fn relied_keys(
     plan: &ProjectSQLPlan,
     sum_bounds: &[SourceKey],
 ) -> Result<Vec<Vec<Vec<usize>>>, PyError> {
-    let premises = statement_premises(ast, plan, sum_bounds)?;
+    let premises = statement_premises(ast, plan, &read_values(plan), sum_bounds)?;
     let mut relied = Vec::new();
     for source in &plan.sources {
         let ports: Vec<_> = (plan.source_ports.iter())

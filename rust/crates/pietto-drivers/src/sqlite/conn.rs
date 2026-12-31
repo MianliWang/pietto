@@ -1,5 +1,5 @@
 //! The `sqlite3.Connection` and `sqlite3.Cursor` surface (CPython 3.13
-//! `Modules/_sqlite`), over rusqlite's bundled SQLite 3.53.1.
+//! `Modules/_sqlite`), over rusqlite's bundled SQLite 3.53.2.
 
 use std::cell::RefCell;
 use std::time::Duration;

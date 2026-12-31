@@ -174,7 +174,7 @@ REFUSED = {
         "query q:\n" + T + "    from lhs\n    group by:\n        id\n    select:\n"
         "        id\n        n = count()\n    having:\n        n > scalar t.rid\n",
         [
-            _position("SATISFYING", 18, 13),
+            _position("HAVING", 18, 13),
         ],
     ),
     "window": (

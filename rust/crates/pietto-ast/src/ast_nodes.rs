@@ -640,9 +640,13 @@ impl DecimalLiteral {
         }
     }
 
-    /// The value with the other sign.
+    /// The value with the other sign. The digits of a zero have none, and its Float has one.
     #[must_use]
     pub fn negated(&self) -> Self {
+        let binary64 = match self.digits.is_zero() {
+            true => Some(self.binary64()),
+            false => self.binary64,
+        };
         Self {
             digits: self.digits.negated(),
             quotient: self.quotient().map(|quotient| {
@@ -651,7 +655,7 @@ impl DecimalLiteral {
                     divisor: quotient.divisor.clone(),
                 })
             }),
-            binary64: self.binary64.map(|value| -value),
+            binary64: binary64.map(|value| -value),
         }
     }
 
@@ -2022,6 +2026,9 @@ pub struct Ast {
     declared: Option<Arc<BTreeMap<NodeId, Arc<[Span]>>>>,
     // The names that the source does not write, and what it writes there.
     written: Option<Arc<BTreeMap<NodeId, NodeId>>>,
+    // The bare fields of a group's rows that a generator reads as members, and the members. The callee
+    // of a member's method, such as `o.f.lower`, stands for itself.
+    members: Option<Arc<BTreeMap<NodeId, NodeId>>>,
     // Whether the target takes the smallest Int as one literal and not as a minus and its digits.
     signs_least_int: bool,
 }
@@ -2265,10 +2272,27 @@ impl Ast {
         self.written.as_ref()?.get(&raw).copied()
     }
 
+    /// Note that the bare field or callee `raw`, and a copy of it, stands in a generator that writes
+    /// `member`.
+    pub fn note_member(&mut self, raw: NodeId, member: NodeId) {
+        Arc::make_mut(self.members.get_or_insert_with(Arc::default)).insert(raw, member);
+    }
+
+    /// What a generator writes for the bare field or callee `raw`, such as `o.f` or `o.f.lower`: its
+    /// first part is the binder. The bare name reads the field only outside the generator, as an
+    /// argument of an aggregate.
+    #[must_use]
+    pub fn member(&self, raw: NodeId) -> Option<NodeId> {
+        self.members.as_ref()?.get(&raw).copied()
+    }
+
     fn push_copy(&mut self, original: NodeId, node: Node) -> NodeId {
         let copy = self.push_node(node);
         if let Some(written) = self.written(original) {
             self.note_written(copy, written);
+        }
+        if let Some(member) = self.member(original) {
+            self.note_member(copy, member);
         }
         if let Some(origin) = self.literal_origin(original) {
             self.name_literal(copy, origin);
@@ -2375,6 +2399,9 @@ impl Ast {
         }
         for (raw, written) in other.written.iter().flat_map(|written| written.iter()) {
             self.note_written(raw.rebased(offset), written.rebased(offset));
+        }
+        for (raw, member) in other.members.iter().flat_map(|members| members.iter()) {
+            self.note_member(raw.rebased(offset), member.rebased(offset));
         }
         offset
     }

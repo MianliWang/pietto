@@ -30,7 +30,14 @@ fn child(dir: &File, name: &str, directory: bool) -> R<File> {
     {
         return Err("not_regular");
     }
-    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::NONBLOCK;
+    // A path needs the permission to search its directories, not the one to list them.
+    // DIRECTORY lets the system mount one that it mounts on first use.
+    let access = if directory {
+        OFlags::PATH | OFlags::DIRECTORY
+    } else {
+        OFlags::RDONLY | OFlags::NONBLOCK
+    };
+    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | access;
     let file = File::from(fs::openat(dir, name, flags, Mode::empty()).map_err(|_| "unreadable")?);
     let opened = file.metadata().map_err(|_| "unreadable")?;
     if opened.dev() != meta.st_dev
@@ -42,9 +49,11 @@ fn child(dir: &File, name: &str, directory: bool) -> R<File> {
     Ok(file)
 }
 
-pub(super) fn directory(path: &Path) -> R<File> {
-    let mut dir =
-        File::open(if path.is_absolute() { "/" } else { "." }).map_err(|_| "unreadable")?;
+/// The directory at `path`, opened to find names in it.
+fn searched(path: &Path) -> R<File> {
+    let start = if path.is_absolute() { "/" } else { "." };
+    let flags = OFlags::CLOEXEC | OFlags::PATH;
+    let mut dir = File::from(fs::open(start, flags, Mode::empty()).map_err(|_| "unreadable")?);
     for part in path.components() {
         match part {
             Component::CurDir | Component::RootDir => {}
@@ -55,6 +64,13 @@ pub(super) fn directory(path: &Path) -> R<File> {
         }
     }
     Ok(dir)
+}
+
+/// The directory at `path`, opened to be listed or synced as well.
+pub(super) fn directory(path: &Path) -> R<File> {
+    let flags = OFlags::CLOEXEC | OFlags::RDONLY;
+    let dir = fs::openat(searched(path)?, ".", flags, Mode::empty());
+    Ok(File::from(dir.map_err(|_| "unreadable")?))
 }
 
 pub(super) fn read(dir: &File, path: &str, limit: usize) -> R<String> {
@@ -93,7 +109,7 @@ pub(super) fn split(path: &Path) -> R<(File, &str)> {
                 .ends_with(name.as_bytes())
         })
         .ok_or("invalid_path")?;
-    Ok((directory(path.parent().ok_or("invalid_path")?)?, name))
+    Ok((searched(path.parent().ok_or("invalid_path")?)?, name))
 }
 
 pub(super) fn exists(dir: &File, name: &str) -> R<bool> {
@@ -125,8 +141,9 @@ pub(super) fn exact(dir: &File, known: impl Fn(&str) -> bool) -> R<()> {
 }
 
 pub(super) fn destination(out: &Path) -> R<(File, &str, PathBuf)> {
-    let (parent, leaf) = split(out).map_err(|_| "output_parent")?;
+    let (_, leaf) = split(out).map_err(|_| "output_parent")?;
     let parent_path = out.parent().ok_or("output_path")?;
+    let parent = directory(parent_path).map_err(|_| "output_parent")?;
     let parent_path = if parent_path.as_os_str().is_empty() {
         Path::new(".")
     } else {

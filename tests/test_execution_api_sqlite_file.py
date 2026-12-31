@@ -501,7 +501,7 @@ def test_compile_query_compiles_a_sqlite_query(
     filtered_query: execution.CompiledQuery, tmp_path: Path
 ) -> None:
     query = filtered_query
-    assert (query.dialect, query.release, query.origin) == ("sqlite", "3.53.1", "live")
+    assert (query.dialect, query.release, query.origin) == ("sqlite", "3.53.2", "live")
     assert (query.kind, query.name, query.literal_policy) == ("query", "q", "preserve")
     assert query.slots == ()
     assert query.parameters == (("low", "Int", False), ("word", "Text", True))
@@ -1119,6 +1119,29 @@ GROUPED_ONE = """query totals:
         note
         s = sum(amount)
 """
+SUBTOTALS_ONE = GROUPED_ONE.replace(
+    "        note\n    select", "        rollup(note)\n    select"
+)
+UNION_ONE = """query totals:
+    from both
+    select note, s
+
+table both:
+    union all groups, amounts
+
+query amounts:
+    from orders
+    select note, s = amount
+
+""" + GROUPED_ONE.replace("totals", "groups")
+WALK_ONE = """query totals:
+    let walk:
+        recursive union distinct:
+            anchor orders.id
+            step orders.id, orders.amount
+    from walk
+    select x = 100 / (vertex - 8)
+"""
 
 
 @NATIVE
@@ -1129,8 +1152,12 @@ GROUPED_ONE = """query totals:
         # row past the last it returns: the fourth group's overflow lies past
         # the stop, and the crossing batch ends the attempt.
         (GROUPED_JOIN, [1], "PIE-R3004"),
-        # Over one source the whole result is read when the attempt opens.
+        # Over one source the whole result is read when the attempt opens, unless the statement
+        # adds the rows of several SELECTs, which can be more than the source has.
         (GROUPED_ONE, [], "PIE-R3003"),
+        (SUBTOTALS_ONE, [1], "PIE-R3004"),
+        (UNION_ONE, [1], "PIE-R3004"),
+        (WALK_ONE, [1], "PIE-R3004"),
         # Ordered by the sum, every group is computed before the first row.
         (GROUPED_JOIN + "    order by:\n        s\n", [], "PIE-R3003"),
     ],
@@ -1408,10 +1435,38 @@ def test_a_path_that_names_no_database_is_answered_with_what_to_give(
 
 
 @NATIVE
+@pytest.mark.parametrize("size", [0, 1, 2])
+def test_a_file_that_sqlite_takes_for_empty_keeps_its_wal_file(
+    filtered_query: execution.CompiledQuery, tmp_path: Path, size: int
+) -> None:
+    """Beside a database of no byte, or of one, SQLite deletes the -wal file, which can hold every
+    row. Beside a longer one it reads the rows from there."""
+    _pyarrow()
+    setup = ("PRAGMA journal_mode = WAL", "PRAGMA wal_autocheckpoint = 0")
+    path = tmp_path / "orders.db"
+    with closing(sqlite3.connect(path)) as writer:
+        for statement in (*setup, SCHEMA):
+            writer.execute(statement)
+        writer.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", ROWS)
+        writer.commit()
+        wal = Path(f"{path}-wal").read_bytes()
+    path.write_bytes(b"S" * size)
+    beside = Path(f"{path}-wal")
+    beside.write_bytes(wal)
+    handle = _handle(filtered_query, path)
+    if size > 1:
+        _judged(handle, [FIRST])
+    else:
+        failure = _failed(handle).failure
+        assert (failure.code, failure.detail) == (R2004, "file_type_mismatch")
+    assert beside.read_bytes() == wal
+
+
+@NATIVE
 def test_a_lock_held_to_the_deadline_ends_at_the_deadline(
     filtered_query: execution.CompiledQuery, tmp_path: Path
 ) -> None:
-    """The busy timeout is the time left, so its error is the deadline's."""
+    """The attempt waits for the lock up to its deadline, so the lock's error is the deadline's."""
     _pyarrow()
     path = _database(tmp_path / "orders.db")
     limits = execution.ExecutionLimits(seconds=0.5)
@@ -1587,6 +1642,39 @@ def test_a_violated_check_constraint_is_no_premise(
             ("ok",)
         ]
     _judged(_handle(filtered_query, path), [FIRST])
+
+
+@NATIVE
+def test_a_check_constraint_is_no_premise_beside_a_view(tmp_path: Path) -> None:
+    """The rows of a view stand in a copy of the file in memory, where the integrity check of the
+    other table would run its CHECKs: one that a row breaks, and one that calls a function of the
+    program which wrote the file. What else it finds still ends the attempt."""
+    query = _joined(tmp_path / "p")
+    for at, (declared, sound) in enumerate(
+        (
+            ("price REAL NOT NULL, CHECK (amount > 6)", True),
+            ("price REAL NOT NULL, CHECK (is_known(amount))", True),
+            ("price TEXT NOT NULL", False),
+        )
+    ):
+        path = _joined_database(tmp_path / f"{at}.db")
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("ALTER TABLE customers RENAME TO kept")
+            connection.execute("CREATE VIEW customers AS SELECT * FROM kept")
+            connection.execute("PRAGMA writable_schema = ON")
+            connection.execute(
+                "UPDATE sqlite_schema SET sql = ? WHERE name = 'orders'",
+                (_swap("price REAL NOT NULL", declared),),
+            )
+            connection.commit()
+        handle = _handle(query, path, parameters={})
+        if sound:
+            rows = [(1, "a"), (2, None), (3, "b")]
+            _judged(handle, rows, JOINED_COLUMNS, ordered=False)
+        else:
+            failure = _failed(handle).failure
+            assert (failure.code, failure.detail) == INTEGRITY
+            assert failure.relation == ("main", "orders")
 
 
 # Files whose source is sound beside schema the route never reads.
@@ -2634,7 +2722,7 @@ def test_the_checks_and_a_statement_read_one_set_of_rows_of_a_view(
         "CREATE INDEX by_n ON lots(ok, n)",
         "CREATE INDEX by_cents ON lots(ok, cents)",
     )
-    if sqlite3.sqlite_version == "3.53.1":
+    if sqlite3.sqlite_version == files.QUALIFIED_SQLITE_BUILD.release:
         assert low.emission is not None and paired.emission is not None
         plain = json.loads(low.emission)["sql"], json.loads(paired.emission)["sql"]
         checked = "SELECT id FROM main.orders WHERE typeof(n) <> 'integer'"
@@ -2740,6 +2828,87 @@ def test_table_walk_runs_from_a_file(
         ordered=False,
     )
     assert path.read_bytes() == before
+
+
+# How a file can declare a key. Only the first two are the rowid of their table.
+WALK_KEYS = {
+    "Int": (
+        ("INTEGER PRIMARY KEY", ""),
+        ("INTEGER PRIMARY KEY", " STRICT"),
+        ("INTEGER PRIMARY KEY", " WITHOUT ROWID"),
+        ("INT PRIMARY KEY", ""),
+        ("INTEGER NOT NULL", ""),
+    ),
+    "Text": (
+        ("TEXT PRIMARY KEY", ""),
+        ("TEXT PRIMARY KEY", " WITHOUT ROWID"),
+        ("TEXT NOT NULL", " STRICT"),
+    ),
+}
+WALKS = {
+    "distinct": "",
+    "distinct as distances": ", distance",
+    "all limit 2": ", depth",
+    "all limit 2 as distances": ", distance",
+    "all limit 2 as paths": ", depth, path_0, path_1, path_2",
+}
+
+
+def _walked(mode: str, seeds: list[Any], edges: list[Any]) -> list[tuple[Any, ...]]:
+    """The rows of a walk, from every path of at most two edges, or of as many as there are."""
+    most = 2 if "limit" in mode else len(edges)
+    paths: list[tuple[Any, ...]] = [(seed,) for seed in seeds]
+    for path in paths:  # which grows, the shorter paths first
+        if len(path) <= most:
+            paths += [(*path, dst) for src, dst in edges if src == path[-1]]
+    if mode.endswith("as paths"):
+        return [(p[-1], len(p) - 1, *p, *[None] * (most + 1 - len(p))) for p in paths]
+    if mode == "all limit 2":
+        return [(path[-1], len(path) - 1) for path in paths]
+    nearest: dict[Any, int] = {}
+    for path in paths:
+        nearest.setdefault(path[-1], len(path) - 1)
+    return [*nearest.items()] if "distances" in mode else [(v,) for v in nearest]
+
+
+@NATIVE
+@pytest.mark.parametrize("kind", WALK_KEYS)
+@pytest.mark.parametrize("mode", WALKS)
+def test_a_table_walk_runs_over_each_declaration_of_its_keys(
+    tmp_path: Path, mode: str, kind: str
+) -> None:
+    """SQLite asks the authorizer for a table of which it reads only the rowid in another way, and
+    under the name of the recursion where that is the anchor, or both ends of the step."""
+    value = {"Int": int, "Text": str}[kind]
+    seeds = [value(1), value(4)]
+    edges = [(value(a), value(b)) for a, b in ((3, 1), (1, 2), (1, 3), (2, 4))]
+    stored = []
+    for number, (declared, tail) in enumerate(WALK_KEYS[kind]):
+        stored.append(tmp_path / f"{number}.db")
+        with closing(sqlite3.connect(stored[-1])) as db:
+            db.execute(f"CREATE TABLE seeds(id {declared}){tail}")
+            db.execute(f"CREATE TABLE edges(src {kind.upper()}, dst {declared}){tail}")
+            db.executemany("INSERT INTO seeds VALUES (?)", [(seed,) for seed in seeds])
+            db.executemany("INSERT INTO edges VALUES (?, ?)", edges)
+            db.commit()
+    keys = [dst for _, dst in edges]
+    for number, (anchor, start, found) in enumerate(
+        (
+            ("seeds.id", "edges.src", _walked(mode, seeds, edges)),
+            ("edges.dst", "edges.src", _walked(mode, keys, edges)),
+            ("seeds.id", "edges.dst", _walked(mode, seeds, [*zip(keys, keys)])),
+        )
+    ):
+        query = _views(
+            tmp_path / f"p{number}",
+            f"    let walk:\n        recursive union {mode}:\n"
+            f"            anchor {anchor}\n            step {start}, edges.dst\n"
+            f"    from walk\n    select vertex{WALKS[mode]}\n",
+            {"seeds": {"id": kind}, "edges": {"src": kind, "dst": kind}},
+        )
+        for path, declared in zip(stored, WALK_KEYS[kind], strict=True):
+            rows = _values(_handle(query, path, parameters={}))
+            assert sorted(rows, key=repr) == sorted(found, key=repr), declared
 
 
 @NATIVE
@@ -2870,7 +3039,7 @@ def test_views_that_read_one_view_see_one_choice_of_its_rows(
             rows = connection.execute(f"SELECT id, {column} FROM {name}").fetchall()
             kept[name] = {row[0] for row in rows}
         # The other forms agree by the plans of this SQLite, which may be others.
-        if sqlite3.sqlite_version == "3.53.1" and form in (
+        if sqlite3.sqlite_version == files.QUALIFIED_SQLITE_BUILD.release and form in (
             "a source below another",
             "below both",
         ):
@@ -3180,13 +3349,14 @@ def test_a_view_that_does_not_end_within_the_limits_is_refused(
 ) -> None:
     columns = ("id", "code") if "code" in view else ("id",)
     path = _view_database(tmp_path / "v.db", view)
-    limits = execution.ExecutionLimits(seconds=2.0)
+    ends = code != "PIE-R3001"  # by another limit, before any deadline
+    limits = execution.ExecutionLimits(seconds=60.0 if ends else 2.0)
     query = _reading(tmp_path / "p", *columns)
     started = time.monotonic()
     failure = _failed(_handle(query, path, parameters={}, limits=limits)).failure
     assert (failure.code, failure.detail) == (code, detail)
-    assert time.monotonic() - started < 4.5
-    if code != "PIE-R3001":
+    assert ends or time.monotonic() - started < 4.5
+    if ends:
         assert failure.relation == ("main", "orders")
 
 
@@ -3834,30 +4004,18 @@ def test_window_arithmetic_keys_and_bounded_moving_sum(tmp_path: Path) -> None:
 
 
 @NATIVE
-def test_a_batch_answers_for_its_schema_as_the_pyarrow_batch_it_holds(
+def test_a_batch_gives_its_schema_and_takes_a_requested_one(
     filtered_query: execution.CompiledQuery, tmp_path: Path
 ) -> None:
-    """D-L3R-1: `pyarrow.schema(batch)` asks the route's PyArrow RecordBatch for
-    `__arrow_c_schema__`, which PyArrow 26 does not define (PIE-R4003
-    BATCH_TRANSFER, cause AttributeError), while a requested schema is
-    PyArrow's cast; the same on either implementation."""
+    """`pyarrow.schema(batch)` is the schema of its handle, and a requested schema
+    is PyArrow's cast."""
     pa = _pyarrow()
     path = _database(tmp_path / "orders.db")
     handle = _handle(filtered_query, path)
     with handle as result:
         batch = next(result)
         schema = pa.schema(handle)
-        if hasattr(pa.RecordBatch, "__arrow_c_schema__"):
-            assert pa.schema(batch) == schema
-        else:
-            with pytest.raises(execution.HandleMisuse) as refused:
-                pa.schema(batch)
-            failure = refused.value.failure
-            assert (failure.code, failure.detail, failure.cause) == (
-                "PIE-R4003",
-                None,
-                "AttributeError",
-            )
+        assert pa.schema(batch).equals(schema, check_metadata=True)
         widened = schema.set(0, schema.field(0).with_type(pa.string()))
         assert pa.record_batch(batch, schema=widened).schema == widened
 

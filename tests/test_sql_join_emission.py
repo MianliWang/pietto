@@ -372,7 +372,9 @@ def test_swapped_asof_tests_keep_the_latest_matching_price(
             assert _for(dialect, _asof_form(_ASOF_KEYED[dialect], dialect, kind)) in sql
 
 
-def _asof_document(root: Path, dialect: str, *options: str) -> bytes:
+def _asof_document(
+    root: Path, dialect: str, *options: str, decoded: bool = True
+) -> bytes:
     """The emission document of the query `order_prices` of the project at `root`."""
 
     project = cli_public.run(
@@ -394,7 +396,8 @@ def _asof_document(root: Path, dialect: str, *options: str) -> bytes:
         *options,
     )
     assert project.code == 0, project.out
-    emission_public.decode_public(project.out)
+    if decoded:
+        emission_public.decode_public(project.out)
     return project.out
 
 
@@ -560,6 +563,11 @@ def test_a_mysql_project_takes_the_first_matching_orders_before_the_asof_window(
     sql = json.loads(text)["sql"]
     page, window = sql.split(" UNION ALL SELECT ")
     assert "MIN(`y`.`valid_from`)" in page
+    # A few orders need no group of each other product.
+    assert (
+        " FROM `shop`.`prices` AS `y` WHERE EXISTS (SELECT 1 FROM `shop`.`orders` AS `e`"
+        " WHERE `e`.`product_id` = `y`.`product_id`) GROUP BY `y`.`product_id`)" in page
+    )
     assert "`m0`.`ordered_at` >= `lb`.`lo`" in page
     keys = "`m0`.`product_id` ASC, " if "," in order else ""
     direction = "DESC" if order.endswith("desc") else "ASC"
@@ -568,6 +576,7 @@ def test_a_mysql_project_takes_the_first_matching_orders_before_the_asof_window(
     assert window.endswith(f" {direction} LIMIT {count}")
     for old, new in [
         (b"MIN(", b"MAX("),
+        (b"`e`.`product_id` = `y`", b"`e`.`product_id` < `y`"),
         (b" >= ", b" >  "),
         (f" LIMIT {count})".encode(), f" LIMIT {count + 1})".encode()),
     ]:
@@ -986,6 +995,86 @@ def test_an_asof_join_beside_two_reads_of_its_earlier_relations_has_a_statement(
         source.replace("postgres.table", f"{dialect}.table"), encoding="utf-8"
     )
     assert _asof_project(root, dialect).count(" OVER (") == 1
+
+
+# Programs whose last asof JOIN reads a LEFT JOIN of `best`, a table with a LATERAL `let`.
+_BESIDE_A_LET = {
+    "once": """
+query order_prices:
+    from orders
+    left join best on best.id == orders.product_id
+    let price = prices
+    asof KIND join price on best.found == price.product_id and orders.ordered_at >= price.valid_from
+    select id = orders.id, cents = price.amount_cents
+""",
+    "twice": """
+table first:
+    from orders
+    left join best on best.id == orders.product_id
+    let price = prices
+    asof KIND join price on best.found == price.product_id and orders.ordered_at >= price.valid_from
+    select ordered_at = orders.ordered_at, cents = price.amount_cents
+query order_prices:
+    from first
+    left join best on True
+    let price = prices
+    asof left join price on best.found == price.product_id and first.ordered_at >= price.valid_from
+    where best.id is not None
+    select cents = first.cents
+""",
+    "after two others": """
+table first:
+    from orders
+    let price = prices
+    asof KIND join price on orders.product_id == price.product_id and orders.ordered_at >= price.valid_from
+    left join best on best.id == orders.id
+    select id = orders.product_id, ordered_at = orders.ordered_at, cents = best.cents
+table second:
+    from first
+    let price = prices
+    asof inner join price on first.id == price.product_id and first.ordered_at >= price.valid_from
+    where first.cents < price.amount_cents
+    select id = first.id, ordered_at = first.ordered_at
+query order_prices:
+    from second
+    left join best on best.id == second.id
+    let price = prices
+    asof left join price on best.found == price.product_id and second.ordered_at >= price.valid_from
+    where best.product_id == 7
+    select cents = price.amount_cents
+""",
+}
+
+
+@pytest.mark.parametrize("program", _BESIDE_A_LET)
+@pytest.mark.parametrize("kind", ["inner", "left"])
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_an_asof_join_over_a_left_join_of_a_let_with_a_limit_has_a_statement(
+    tmp_path: Path, dialect: str, kind: str, program: str
+) -> None:
+    """MySQL keeps the LEFT JOIN apart from the LATERAL table, and the window reads copies of it. An
+    earlier relation with an asof JOIN of its own is stored, and read by its name."""
+
+    source = CANONICAL[: CANONICAL.index("query order_prices")].replace(
+        "    id: Int\n", "    id: Int\n    order_key = unique(id)\n"
+    )
+    source += (
+        "table best:\n    let top:\n        capture orders\n        from prices\n"
+        "        where prices.product_id == orders.id\n"
+        "        select found = prices.product_id, cents = prices.amount_cents\n"
+        "        order by prices.product_id, prices.valid_from\n        limit 2\n"
+        "    from orders\n    let t = top\n    inner join t on True\n    select:\n"
+        "        id = orders.id\n        product_id = orders.product_id\n"
+        "        found = t.found\n        cents = t.cents\n"
+    )
+    source += _BESIDE_A_LET[program].replace("KIND", kind)
+    root = cli_public.project(tmp_path, {"contract.json": project_contract(dialect)})
+    (root / "main.pietto").write_text(
+        source.replace("postgres.table", f"{dialect}.table"), encoding="utf-8"
+    )
+    # The decoder of the tests does not follow the copies that a window reads.
+    sql = json.loads(_asof_document(root, dialect, decoded=False))["sql"]
+    assert sql.count(" OVER (") == source.count("    asof ")
 
 
 def _asof_chain(
@@ -1584,6 +1673,34 @@ def test_the_test_of_a_later_query_stands_before_an_asof_join_below(
     before, _, after = sql.partition(" OVER (")
     moved = _BETWEEN[between][1]
     assert ("42" in before, "42" in after) == (moved, not moved)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_the_test_of_a_group_stands_before_an_asof_join_and_on_mysql_before_a_value(
+    dialect: str, tmp_path: Path
+) -> None:
+    """MySQL can compute a value of a group that the test leaves out, and fail in it, so there the
+    test has a copy before that value too."""
+
+    head, query = CANONICAL.split("query order_prices:")
+    head += (
+        "table daily:\n    from orders\n    group by product_id\n    select:\n"
+        "        product_id\n        id = count() * 2\n        ordered_at = max(ordered_at)\n\n"
+    )
+    query = query.replace("orders", "daily").replace(
+        "    select", "    where daily.product_id == 42\n    select"
+    )
+    root = cli_public.project(tmp_path, {"contract.json": project_contract(dialect)})
+    (root / "main.pietto").write_text(
+        f"{head}query order_prices:{query}".replace(
+            "postgres.table", f"{dialect}.table"
+        ),
+        encoding="utf-8",
+    )
+    # The decoder of the tests does not know a copy before a value of a group.
+    sql = json.loads(_asof_document(root, dialect, decoded=False))["sql"]
+    values, _, join = sql.partition(_for(dialect, '"f0" AS ('))
+    assert ("42" in values, "42" in join) == (dialect == "mysql", True)
 
 
 @pytest.mark.parametrize("dialect", [*DIALECTS, "sqlite"])
@@ -2640,6 +2757,67 @@ def test_mysql_leaves_out_bounds_where_it_would_parse_a_chain_too_often(
     assert ("`__pietto_reach`" in sql) == bound
 
 
+@pytest.mark.parametrize(
+    ("test", "coalesced"),
+    [
+        ('{0}region == "north"', True),
+        ("coalesce({0}product_id <= 5, False)", True),
+        ('{0}region != "north"', False),
+        ("{0}product_id <= 5", False),
+        (None, False),
+    ],
+)
+@pytest.mark.parametrize("place", ["where", "table"])
+def test_mysql_reads_the_latest_time_before_an_asof_join_from_the_rows(
+    place: str,
+    test: str | None,
+    coalesced: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The bound of the window is the MAX of each key, which MySQL can take from the wrong key of an
+    index, as that of `North` where the collation of the column takes it for `north`."""
+
+    source = asof_query(_ASOF, connector="mysql")
+    if test is not None and place == "where":
+        after = f"    where {test.format('orders.')}\n"
+        source = asof_query(_ASOF, connector="mysql", after=after)
+    elif test is not None:
+        fields = "id, product_id, region, ordered_at"
+        table = f"table few:\n    from orders\n    where {test.format('')}\n    select {fields}\n"
+        head, query = source.split("\nquery q:")
+        source = f"{head}\n{table}\nquery q:{query.replace('orders', 'few')}"
+    code, sql = _asof_sql(tmp_path, capsys, source, "mysql")
+    assert code == 0, sql
+    [latest] = re.findall(r"MAX\((\S+)\) AS `__pietto_reach_t`", sql)
+    assert latest.startswith("COALESCE(") == coalesced
+
+
+def test_mysql_reads_the_latest_time_of_all_rows_before_an_asof_join_by_its_type(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without a key MySQL looks the MAX up. A range up to `now()` gives none over a column that holds
+    whole seconds, and then no row would find a rate."""
+
+    join = "asof left join rate on orders.ordered_at >= rate.valid_from"
+    for test, coalesced in (
+        ('"2024-01-01 00:00:00" <= orders.ordered_at <= now()', True),
+        ('orders.ordered_at >= "2024-01-01 00:00:00"', False),
+        ('orders.region == "north"', False),
+    ):
+        source = asof_query(
+            join,
+            let="let rate = rates",
+            after=f"    where {test}\n",
+            select="select order_id = orders.id, c = rate.amount_cents",
+            connector="mysql",
+        )
+        code, sql = _asof_sql(tmp_path, capsys, source, "mysql")
+        assert code == 0, sql
+        [latest] = re.findall(r"MAX\((\S+)\) AS `__pietto_reach_t`", sql)
+        assert latest.startswith("COALESCE(") == coalesced
+
+
 @pytest.mark.parametrize("two", [False, True])
 def test_mysql_stores_a_table_that_gives_two_asof_keys_one_constant(
     two: bool, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -3020,6 +3198,25 @@ def test_an_any_of_the_earlier_rows_stands_before_the_window(
         assert sql.endswith(
             _latest_rows(dialect, "left", earlier, '"shop"."prices" AS "price"')
         )
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_window_test_behind_an_any_of_the_earlier_rows_stands_in_the_query_alone(
+    dialect: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The orders that pass the `any` are read before the JOIN, where no price could sort them."""
+    source = asof_query(
+        _ASOF,
+        after="    where any(p.id == orders.id for p in prices_id)\n",
+        connector=dialect,
+    )
+    source += (
+        "    qualify row_number() window(order by price.amount_cents, orders.id) == 1\n"
+    )
+    code, sql = _asof_sql(tmp_path, capsys, source, dialect)
+    assert code == 0, sql
+    assert sql.count("ROW_NUMBER() OVER (") == sql.count("EXISTS (") == 1
+    assert sql.startswith("WITH `__pietto_first` AS (") == (dialect == "mysql")
 
 
 @pytest.mark.parametrize("read", ["any", "from", "join", "all", "asof"])
@@ -3648,6 +3845,22 @@ def test_readme_quick_start_emits_the_guide_sql_and_detects_join_mistakes(
     assert capsys.readouterr() == ("OK: shop.pietto\n", "")
     assert cli.main(emit[1:]) == 0
     assert capsys.readouterr() == (sql, "")
+
+    # Another target takes its own connector, and SQLite a table without a schema.
+    for edited, dialect, refused in [
+        (source, "mysql", "PIE-B1000"),
+        (source.replace("postgres.table", "mysql.table"), "mysql", ""),
+        (source.replace("postgres.table", "sqlite.table"), "sqlite", "PIE-S2306"),
+        (source.replace('postgres.table("shop.', 'sqlite.table("'), "sqlite", ""),
+    ]:
+        Path("shop.pietto").write_text(edited, encoding="utf-8")
+        assert cli.main([*emit[1:-1], dialect]) == bool(refused)
+        out, err = capsys.readouterr()
+        assert out.startswith("-- customer_totals\n") != bool(refused)
+        assert refused in err
+    # DuckDB runs projects alone.
+    assert cli.main([*emit[1:-1], "duckdb"]) == 2
+    assert "invalid choice: 'duckdb'" in capsys.readouterr().err
 
     for edited, code, severity, status in [
         (

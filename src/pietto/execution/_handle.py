@@ -78,8 +78,8 @@ class Outcome:
     the rows should know of how the attempt went, and is empty else:
     ``second_run_with_big_tables``, of a ``mysql_rows`` attempt whose rows are
     those of the moment of its second run (``ExecutionLimits.second_run``).
-    ``row_security`` says whose rows a PostgreSQL attempt saw, with one
-    RowSecurity for each relation whose rows depend on the role.
+    ``row_security`` says whose rows a PostgreSQL attempt saw: one RowSecurity for
+    each relation whose rows depend on the role, and each role that reads it.
     Once the attempt is closed, its outcome no longer changes.
     """
 
@@ -117,23 +117,23 @@ class UnclosedHandleWarning(ResourceWarning):
     ResourceWarning by default (``-W default::ResourceWarning`` shows it)."""
 
     def __init__(self, outcome):
+        if not isinstance(outcome, Outcome):
+            # pytest-xdist builds a warning again from its args, which hold the text, and
+            # shows the text itself where that is a TypeError.
+            raise TypeError("an UnclosedHandleWarning is built from an Outcome")
         notice = failure("PIE-R5002")
         super().__init__(str(notice) + " (attempt=" + outcome.attempt + ")")
         self.code = notice.code
         self.outcome = outcome
 
+    def __reduce__(self) -> tuple[object, ...]:
+        return type(self), (self.outcome,), self.__dict__
 
-# The extension warns from _dropped's code: its file, line 177 and module globals
-# (pietto-native's Dropped); it never calls it, so _outcome is only its name.
+
+# The extension warns from _dropped's code: its file, the line of its warnings.warn and its
+# module globals (pietto-native's Dropped); it never calls it, so _outcome is only its name.
 # fmt: off
 def _outcome(*arguments, **keywords): ...
-
-
-
-
-
-
-
 
 
 

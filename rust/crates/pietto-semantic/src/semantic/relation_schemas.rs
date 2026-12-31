@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, CallExpr, DottedNameExpr, Expr, Id, JoinClause, NameExpr, Script, SelectItem, TypeExpr,
+    Ast, CallExpr, DottedNameExpr, Expr, Id, JoinClause, Script, SelectItem, TypeExpr,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
 
@@ -352,7 +352,7 @@ pub fn _project_schema(
     order_output_ports: bool,
 ) -> (Arc<RowSchema>, Vec<Arc<Diagnostic>>) {
     use crate::semantic::aggregates::contains_semantic_aggregate;
-    use crate::semantic::expressions::rejected_let_names;
+    use crate::semantic::expressions::{_unknown_field_near_diagnostic, rejected_let_names};
     use crate::semantic::group_by::{passes_unfit_field, project_grouped_schema};
     use crate::semantic::row_lookup::has_bare_field;
 
@@ -447,7 +447,12 @@ pub fn _project_schema(
                         continue;
                     }
                     if !rejected_lets.contains(name) {
-                        diagnostics.push(_unknown_field_diagnostic(ast, id));
+                        diagnostics.push(_unknown_field_near_diagnostic(
+                            ast,
+                            expression,
+                            input_schema,
+                            "",
+                        ));
                     }
                     has_unknown_field = true;
                 }
@@ -718,6 +723,7 @@ pub fn _aggregate_projection_diagnostics(
                         &_canonical_value_type(ast, authored_type, type_expansions, true),
                         let_expansions,
                         Some(input_schema),
+                        false,
                     ));
                 }
                 invalid_items.insert(item);
@@ -780,6 +786,7 @@ pub fn _aggregate_projection_diagnostics(
                     &argument_type,
                     let_expansions,
                     Some(input_schema),
+                    false,
                 ));
                 invalid_items.insert(item);
                 continue;
@@ -1009,19 +1016,6 @@ pub fn _unknown_schema() -> Arc<RowSchema> {
         is_unknown: true,
         ..RowSchema::default()
     })
-}
-
-/// py: `semantic/relation_schemas.py:760` — an unknown bare projection
-/// field at its expression span.
-pub fn _unknown_field_diagnostic(ast: &Ast, expression: Id<NameExpr>) -> Arc<Diagnostic> {
-    let node = ast.get(expression);
-    Arc::new(crate::py::diagnostic(
-        &node.span,
-        "PIE-S2102",
-        Severity::Error,
-        format!("Unknown field: {}", node.name),
-        None,
-    ))
 }
 
 /// py: `semantic/relation_schemas.py:778` — the mode-sensitive policy for

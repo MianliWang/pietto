@@ -19,13 +19,14 @@ fn readers(ast: &SQLiteSelect) -> (Vec<usize>, Vec<bool>) {
 }
 
 /// The relations that SQLite must compute once, before anything reads them. It otherwise writes a
-/// relation into its reader, or runs it again for each row that an `EXISTS` tests.
-pub(super) fn fences(ast: &SQLiteSelect) -> Vec<bool> {
+/// relation into its reader, or runs it again for each row that an `EXISTS` tests. And those that
+/// join one row more ([`keep_rows`]).
+pub(super) fn fences(ast: &SQLiteSelect) -> [Vec<bool>; 2] {
     let (readers, shared) = readers(ast);
     choose_fences(ast, &readers, shared)
 }
 
-fn choose_fences(ast: &SQLiteSelect, readers: &[usize], mut fenced: Vec<bool>) -> Vec<bool> {
+fn choose_fences(ast: &SQLiteSelect, readers: &[usize], mut fenced: Vec<bool>) -> [Vec<bool>; 2] {
     /// What a reader gets that takes the relation in.
     struct Inlined {
         columns: Vec<Cost>,
@@ -85,7 +86,9 @@ fn choose_fences(ast: &SQLiteSelect, readers: &[usize], mut fenced: Vec<bool>) -
                         Cost::COLUMN
                     })
             };
-            nodes.iter().map(|node| Cost::of(node, &column)).collect()
+            (nodes.iter())
+                .map(|node| Cost::of(node, &column, &|column| never_null(select, column)))
+                .collect()
         };
         if !select.grouping_sets.is_empty() {
             // Computed once, a relation that the grouping sets alone read would run its checks also
@@ -429,7 +432,247 @@ fn choose_fences(ast: &SQLiteSelect, readers: &[usize], mut fenced: Vec<bool>) -
         };
         below.push(inlined);
     }
-    fenced
+    let guarded = |at: usize| below[at].columns.iter().any(|column| column.checks);
+    let joined = keep_rows(ast, guarded, &mut fenced);
+    [fenced, joined]
+}
+
+/// Fences each relation for which SQLite up to 3.53.4 would lose rows. It writes a SELECT with several
+/// inputs into each operand of a UNION ALL that one of them is, and copies the others, also those that
+/// it computes once. In a copy the `on` of an INNER JOIN leaves out the rows that a later RIGHT or FULL
+/// JOIN keeps. 3.54.1 does not. A `guarded` relation has a column with a check, which it would run also
+/// for a row that the reader leaves out if SQLite computed it once. So the UNION ALL below it gets the
+/// fence, if that has no check.
+///
+/// SQLite up to 3.54.1 can also lose the `where` and the computed values of a relation of one input.
+/// Where it writes that into a JOIN before a RIGHT or FULL one, it marks them as parts of this JOIN. A
+/// test that needs a row of an input between the two makes the RIGHT or FULL JOIN a narrower one, but the
+/// marks stay. An outer JOIN in the relation below then takes them for its own ([`strays`]). It writes no
+/// relation of two inputs there, so such a relation joins one row more: those are what this gives. SQLite
+/// computes the relation by itself where the RIGHT or FULL JOIN stays, so a `guarded` one stays as it is,
+/// and the first one below it that is not gets the fence.
+fn keep_rows(
+    ast: &SQLiteSelect,
+    guarded: impl Fn(usize) -> bool,
+    fenced: &mut [bool],
+) -> Vec<bool> {
+    let selects: Vec<_> = ast.selects().collect();
+    // Whether a relation or one below it has such JOINs, and which to fence so that its reader gets no
+    // UNION ALL.
+    let (mut keeps, mut unions): (Vec<bool>, Vec<Vec<usize>>) = (Vec::new(), Vec::new());
+    let behind = |select: &&SQLiteSelect| select.joins.iter().skip(1).any(keeps_right);
+    let asked = match selects.iter().any(behind) {
+        true => asked(&selects, fenced),
+        false => BTreeSet::new(),
+    };
+    // The row counts as one of the tables that SQLite joins.
+    let mut tables: usize = (selects.iter())
+        .map(|select| select.inputs().len() + select.asof_rows())
+        .sum();
+    let mut joined = vec![false; fenced.len()];
+    for (at, select) in selects.iter().enumerate() {
+        let inputs = || select.reads.range(..=select.joins.len());
+        for (alias, n) in inputs() {
+            if narrowed(select, *alias, |input| asked.contains(&(at, input)))
+                && strays(&selects, fenced, *n, *alias == 0)
+            {
+                let mut chain = std::iter::successors(Some(*n), |at| only_input(selects[*at]));
+                let first = chain.find(|at| !guarded(*at)).unwrap_or(*n);
+                if first == *n && count(tables) < JOINED {
+                    joined[first] = true;
+                    tables += 1;
+                } else {
+                    fenced[first] = true;
+                }
+            }
+        }
+        let duplicated = duplicated(&selects, fenced, at);
+        for (alias, n) in inputs().filter(|_| duplicated) {
+            let mut others = inputs().filter(|(other, _)| *other != alias);
+            if merged(&selects[at..], *alias)
+                && (kept(&select.joins[..alias.saturating_sub(1)])
+                    || others.any(|(_, other)| keeps[*other]))
+            {
+                for n in &unions[*n] {
+                    fenced[*n] = true;
+                }
+            }
+        }
+        keeps.push(kept(&select.joins) || select.below().any(|n| keeps[*n]));
+        let below: Vec<_> = (inputs().filter(|_| select.row_wise()))
+            .flat_map(|(_, n)| unions[*n].iter().copied())
+            .filter(|n| !fenced[*n])
+            .collect();
+        let lower = guarded(at) && !below.iter().any(|n| guarded(*n));
+        unions.push(match fenced.get(at) {
+            Some(false) if select.union_all().is_some() || !below.is_empty() && !lower => vec![at],
+            Some(false) => below,
+            _ => Vec::new(),
+        });
+    }
+    let once = |(joined, fenced): (bool, &bool)| joined && !fenced;
+    joined.into_iter().zip(&*fenced).map(once).collect()
+}
+
+/// The inputs of each SELECT that tests of later ones read through its results. SQLite can run such a test
+/// there.
+fn asked(selects: &[&SQLiteSelect], fenced: &[bool]) -> BTreeSet<(usize, i64)> {
+    let (mut found, mut seen) = (BTreeSet::new(), BTreeSet::new());
+    let below = |select: &SQLiteSelect, (input, field): (i64, i64)| {
+        let at = select.reads.get(&usize::try_from(input).ok()?)?;
+        Some((*at, usize::try_from(field).ok()?))
+    };
+    let mut open: Vec<_> = (selects.iter())
+        .flat_map(|select| (select.tested().into_iter()).filter_map(|read| below(select, read)))
+        .collect();
+    while let Some((at, field)) = open.pop() {
+        let select = selects[at];
+        let total = |result: &Arc<SQLiteResult>| totals(&result.value);
+        let grouped = !select.group_by.is_empty() || select.results.iter().any(total);
+        if fenced[at] || grouped || select.limit.is_some() || !seen.insert((at, field)) {
+            continue;
+        }
+        let values = match &select.results[field].value {
+            E::SQLiteColumn(own) if select.set.is_some() => select.given(own),
+            value => vec![value],
+        };
+        for read in values.into_iter().flat_map(columns) {
+            found.insert((at, read.0));
+            open.extend(below(select, read));
+        }
+    }
+    found
+}
+
+/// Whether SQLite can take the next RIGHT or FULL JOIN behind the input `alias` for a narrower one, because
+/// a test needs a row of an input between the two: a test of `select`, or one of a later SELECT that has
+/// `asked` for it. It takes no relation into a SELECT that compares its rows and has such a JOIN.
+fn narrowed(select: &SQLiteSelect, alias: usize, asked: impl Fn(i64) -> bool) -> bool {
+    let next = (select.joins.iter().skip(alias).position(keeps_right)).unwrap_or(0);
+    let compares = select.distinct.is_some() && select.per_row();
+    let needs = |test: &SQLiteExpression, alias: i64| {
+        !matches!(test, E::SQLiteIsNull(n) if !n.negated)
+            && columns(test).iter().any(|(input, _)| *input == alias)
+    };
+    !compares
+        && (count(alias + 1)..=count(alias + next)).any(|alias| {
+            let mut own = select.r#where.iter().flat_map(conjuncts);
+            asked(alias) || own.any(|test| needs(test, alias))
+        })
+}
+
+fn keeps_right(join: &Arc<SQLiteJoin>) -> bool {
+    matches!(join.kind.as_str(), "RIGHT" | "FULL")
+}
+
+/// The relation that is the one input of `select`, if each row of that is one of its rows.
+fn only_input(select: &SQLiteSelect) -> Option<usize> {
+    let one = select.row_wise() && select.joins.is_empty();
+    select.reads.get(&0).filter(|_| one).copied()
+}
+
+/// Whether an outer JOIN below the relation `at` of one input takes its `where`, or a value that it
+/// computes, for its own ([`keep_rows`]): a RIGHT or FULL JOIN below the `first` input of the reader, and a
+/// LEFT JOIN below any if the `where` reads its right side.
+fn strays(selects: &[&SQLiteSelect], fenced: &[bool], at: usize, first: bool) -> bool {
+    let select = selects[at];
+    let Some(below) = only_input(select).filter(|_| !fenced[at]) else {
+        return false;
+    };
+    let passed =
+        |value: &SQLiteExpression| matches!(value, E::SQLiteColumn(own) if !own.converts());
+    let computes = !select.results.iter().all(|result| passed(&result.value));
+    first && (select.r#where.is_some() || computes) && leads(selects, fenced, below)
+        || (select.r#where.iter()).any(|test| filled(selects, fenced, select, test))
+        || strays(selects, fenced, below, first)
+}
+
+/// Whether SQLite can write the relation `at` into the first input of a reader with a RIGHT or FULL JOIN.
+fn leads(selects: &[&SQLiteSelect], fenced: &[bool], at: usize) -> bool {
+    let select = selects[at];
+    let below = |alias| (select.reads.get(&alias)).is_some_and(|at| leads(selects, fenced, *at));
+    !fenced[at]
+        && match select.union_all() {
+            Some(set) => (1..=set.operands.len()).any(below),
+            None => select.row_wise() && (select.joins.iter().any(keeps_right) || below(0)),
+        }
+}
+
+/// Whether `value`, which `select` reads, holds a column of the right side of a LEFT JOIN there, or of one
+/// in a relation that SQLite can write into any input of a reader. It writes none with a RIGHT or FULL JOIN
+/// into a later input.
+fn filled(
+    selects: &[&SQLiteSelect],
+    fenced: &[bool],
+    select: &SQLiteSelect,
+    value: &SQLiteExpression,
+) -> bool {
+    let E::SQLiteColumn(column) = value else {
+        return (_children(value).iter()).any(|value| filled(selects, fenced, select, value));
+    };
+    let mut joins = (1..).zip(&select.joins);
+    let joined = |_: &_| select.set.is_some() || column.input <= count(select.joins.len());
+    joins.any(|(alias, join)| alias == column.input && join.kind == "LEFT")
+        || (select.relation_column(column).filter(joined)).is_some_and(|(at, field)| {
+            let below = selects[at];
+            let value = &below.results[field].value;
+            let given = match value {
+                E::SQLiteColumn(own) if below.union_all().is_some() => below.given(own),
+                _ if below.row_wise() && !below.joins.iter().any(keeps_right) => vec![value],
+                _ => Vec::new(),
+            };
+            !fenced[at] && (given.into_iter()).any(|value| filled(selects, fenced, below, value))
+        })
+}
+
+/// Whether a RIGHT or FULL JOIN stands behind an INNER one with an `on`, and so keeps rows for which
+/// that is not true. The SQL of each asof JOIN is such an INNER one.
+fn kept(joins: &[Arc<SQLiteJoin>]) -> bool {
+    let last = (joins.iter()).rposition(|join| matches!(join.kind.as_str(), "RIGHT" | "FULL"));
+    let inner = |join: &Arc<SQLiteJoin>| join.asof() || join.kind == "INNER" && join.on.is_some();
+    joins.iter().take(last.unwrap_or(0)).any(inner)
+}
+
+/// Whether SQLite copies the SELECT `at` for the operands of a UNION ALL: it has several inputs, and
+/// neither it nor a reader that SQLite writes it into groups or compares its rows.
+fn duplicated(selects: &[&SQLiteSelect], fenced: &[bool], mut at: usize) -> bool {
+    if selects[at].joins.is_empty() {
+        return false;
+    }
+    // It is the one input of such a reader.
+    while fenced.get(at) == Some(&false)
+        && selects[at].row_wise()
+        && selects[at].order_by.is_empty()
+        && let Some(reader) = selects.iter().position(|reader| {
+            let alone = reader.joins.is_empty() && reader.set.is_none();
+            alone && reader.reads.get(&0) == Some(&at)
+        })
+    {
+        at = reader;
+    }
+    let last = selects[at];
+    // SQLite computes a window in a SELECT of its own, before it compares rows.
+    let compares = last.distinct.is_some() && last.per_row();
+    !compares && last.group_by.is_empty() && !last.roots().iter().any(totals)
+}
+
+/// Whether SQLite can write a UNION ALL into the first of `selects` as its input `alias`: no outer JOIN
+/// fills this input, or those before it, with NULL, or a test can leave out such rows. For a LEFT JOIN
+/// only a test that reads its input or a later one can. SQLite may run that of a later SELECT here.
+fn merged(selects: &[&SQLiteSelect], alias: usize) -> bool {
+    let select = selects[0];
+    let any = |from: usize, kinds: &[&str]| {
+        let mut joins = select.joins.iter().skip(from);
+        joins.any(|join| kinds.contains(&join.kind.as_str()))
+    };
+    let left = alias > 0 && select.joins[alias - 1].kind == "LEFT";
+    let outer = any(alias.saturating_sub(1), &["RIGHT", "FULL"]);
+    let reads = |test| (columns(test).iter()).any(|(input, _)| *input >= count(alias));
+    (select.r#where.iter()).any(|test| !left || outer || reads(test))
+        || (selects[1..].iter()).any(|select| {
+            select.r#where.is_some() || !select.joins.is_empty() || !select.nested.is_empty()
+        })
+        || !outer && (!left || any(alias, &["INNER"]))
 }
 
 /// Whether SQLite has a calculation in the place of `value`, which `select` reads, once it has
@@ -516,9 +759,10 @@ pub fn fence(ast: &mut SQLiteSelect) {
             }
         }
     }
-    let fences = choose_fences(ast, &readers, shared);
-    for (relation, &fenced) in ast.relations.iter_mut().zip(&fences) {
+    let [fences, joined] = choose_fences(ast, &readers, shared);
+    for ((relation, &fenced), joined) in ast.relations.iter_mut().zip(&fences).zip(joined) {
         relation.materialized = fenced;
+        relation.joins_one = joined;
     }
     let casts = casts(ast, &fences);
     for (relation, cast) in ast.relations.iter_mut().zip(casts) {
@@ -535,7 +779,7 @@ fn inner(select: &SQLiteSelect) -> BTreeSet<usize> {
 
 /// What `of` gives for the columns without which `test` is not true, or, for `null`, without which it
 /// is NULL. It gets each column with what the test asks of it: to be true, or not NULL.
-fn needed<T: Ord + Clone>(
+pub(super) fn needed<T: Ord + Clone>(
     test: &SQLiteExpression,
     null: bool,
     of: &mut dyn FnMut(&SQLiteColumn, bool) -> BTreeSet<T>,
@@ -613,7 +857,7 @@ pub(super) fn page_value(value: &SQLiteExpression) -> bool {
 /// Non-nullness at one expression occurrence. A coalesce needs any one
 /// argument, while a strict operation needs all operands. A parameter is
 /// not a literal, even when this compilation supplied its default.
-fn non_null(value: &SQLiteExpression, field: &impl Fn(&SQLiteColumn) -> Proof) -> Proof {
+pub(super) fn non_null(value: &SQLiteExpression, field: &impl Fn(&SQLiteColumn) -> Proof) -> Proof {
     let proof = |v| non_null(v, field);
     match value {
         E::SQLiteColumn(c) => field(c),
@@ -623,6 +867,10 @@ fn non_null(value: &SQLiteExpression, field: &impl Fn(&SQLiteColumn) -> Proof) -
             ("same_value", _) => Proof::EveryState,
             ("coalesce", args) => args.iter().map(proof).max().unwrap_or(Proof::Unknown),
             ("conditional", [_, yes, no]) => proof(yes).min(proof(no)),
+            // A result outside the range of its type is no NULL: the statement fails.
+            (name, args) if fails(name) || calendar_levels(name).is_some() => {
+                args.iter().map(proof).min().unwrap_or(Proof::Unknown)
+            }
             _ => Proof::Unknown,
         },
         E::SQLiteComparison(_)
@@ -641,11 +889,30 @@ fn non_null(value: &SQLiteExpression, field: &impl Fn(&SQLiteColumn) -> Proof) -
     }
 }
 
+/// Whether the first order key of the final page is that of a relation with a LIMIT, whose order keeps
+/// its NULLS words. SQLite takes the rows as they come only by the same words.
+fn comes_ordered(ast: &SQLiteSelect) -> bool {
+    let column = |select: &SQLiteSelect| match select.order_by.first().map(|key| select.key(key)) {
+        Some(E::SQLiteColumn(column)) => Some((column.input, column.field)),
+        _ => None,
+    };
+    let below = match ast.order_by.first().map(|key| ast.key(key)) {
+        Some(E::SQLiteColumn(column)) => ast.relation_column(column),
+        _ => None,
+    };
+    below.is_some_and(|(relation, field)| {
+        let select = &ast.relations[relation].select;
+        let own = select.results.get(field).map(|result| &result.value);
+        select.limit.is_some()
+            && matches!(own, Some(E::SQLiteColumn(own)) if column(select) == Some((own.input, own.field)))
+    })
+}
+
 /// Non-nullness of each order key on the final page. Keep the order and
 /// its tie proofs. A relation exports the facts of its own projection,
 /// including any null extension between that projection and the next.
 fn page_order(ast: &SQLiteSelect) -> Vec<Proof> {
-    if ast.limit.is_none() || ast.order_by.is_empty() {
+    if ast.limit.is_none() || ast.order_by.is_empty() || comes_ordered(ast) {
         return Vec::new();
     }
     let mut outputs: Vec<Vec<Proof>> = Vec::new();

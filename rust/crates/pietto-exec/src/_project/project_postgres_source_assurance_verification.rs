@@ -448,7 +448,7 @@ fn expected_types(kind: &str) -> Option<&'static [i64]> {
         "unique_indexes" => &[20, 25],
         "collations" => &[25, 25],
         "populated" | "row_security" => &[16],
-        "policies" => &[25, 25, 16],
+        "policies" => &[25, 25, 16, 16],
         "depends" => &[25, 20],
         "function_name" | "operator_name" | "type_name" | "relation_name" | "serial" => &[25],
         _ => return None,
@@ -663,7 +663,9 @@ pub fn verify_catalog(
             is_str(&r[1], &root.0) && is_str(&r[2], &root.1),
             "POSTGRES_SOURCE_ROOT",
         )?;
-        let role = sources.get(i).and_then(|s| s.row_security.as_deref());
+        // The registries follow the sources, one for each in the same order: its role reads both.
+        let source = sources.get(i.checked_sub(sources.len()).unwrap_or(i));
+        let role = source.and_then(|s| s.row_security.as_deref());
         let below = Below {
             holder: Holder::default(),
             oid: oid.clone(),
@@ -768,6 +770,10 @@ pub struct RootReads {
     pub later: Option<Unsteady>,
     /// Whether a relation of it has partitions or children.
     pub parted: bool,
+    /// Whether it reads a table with row security, for which the contract names the role.
+    pub secured: bool,
+    /// The OIDs of the tables whose policies ask for other relations.
+    pub asking: BTreeSet<String>,
 }
 
 /// One security path: `(path, oid, inherit, permission role, child role, session role)`, and the
@@ -1388,6 +1394,7 @@ impl Catalog<'_> {
             };
             return Err(self.refuse(Of::Word(String::new()), Reason::Secured));
         }
+        self.reads.secured = true;
         let both = [oid.clone(), role.clone()];
         let active = match &self.rows("row_security", &both)?[..] {
             [row] if matches!(row[..], [PyValue::Bool(_)]) => is_bool(&row[0], true),
@@ -1414,10 +1421,15 @@ impl Catalog<'_> {
                 PyValue::Str(name),
                 PyValue::Str(expression),
                 PyValue::Bool(_),
+                PyValue::Bool(checks),
             ] = &policy[..]
             else {
                 return Err(ExecutionError::new(NOT_QUALIFIED).into());
             };
+            // PostgreSQL counts a subquery of WITH CHECK too, whatever the statement does.
+            if *checks && let Some((.., queries)) = self.stack.last_mut() {
+                *queries = true;
+            }
             let tree = parse_native(expression.as_str().unwrap_or_default())?;
             let (tree, relations, read) = policy_reads(&tree);
             let holder = Holder {
@@ -1435,10 +1447,11 @@ impl Catalog<'_> {
         }
         self.splits = true;
         // PostgreSQL asks for the relation alone (`fireRIRrules`).
-        if let [open @ .., (_, _, true)] = &self.stack[..]
-            && open.iter().any(|(o, _, queries)| *queries && py_eq(o, oid))
-        {
-            return Err(self.cycle(relation));
+        if let [open @ .., (_, _, true)] = &self.stack[..] {
+            if open.iter().any(|(o, _, queries)| *queries && py_eq(o, oid)) {
+                return Err(self.cycle(relation));
+            }
+            self.reads.asking.insert(py_str(oid));
         }
         Ok(named)
     }
@@ -1513,6 +1526,8 @@ impl Catalog<'_> {
             self.choice(choice);
         }
         self.reads.parted |= reads.parted;
+        self.reads.secured |= reads.secured;
+        self.reads.asking.extend(reads.asking);
         if self.reads.later.is_none() {
             self.reads.later = reads.later;
         }
@@ -2068,11 +2083,13 @@ impl Catalog<'_> {
             oid, inherit, role, ..
         } = &below;
         let own = self.stack.is_empty();
-        let same = |((o, i, r, inherited, source), ..): &&(Judged, _, _)| {
+        let same = |((o, i, r, inherited, source), _, reads): &&(Judged, _, RootReads)| {
             py_eq(o, oid)
                 && py_eq(i, inherit)
                 && py_eq(r, role)
                 && (*inherited, *source) == (below.inherited, own)
+                // Each source needs the premise itself.
+                && (self.named_role || !reads.secured)
         };
         // The last verdict holds for the columns of each earlier one too.
         let known = self.judged.iter().rev().find(same);
@@ -2084,13 +2101,21 @@ impl Catalog<'_> {
             }
             if named == *known {
                 let reads = reads.clone();
+                // It may come from a place where the policies above were not open.
+                let again = |(o, _, queries): &&(PyValue, PyValue, bool)| {
+                    *queries && reads.asking.contains(&py_str(o))
+                };
+                if let Some((table, ..)) = self.stack.iter().find(again).cloned() {
+                    let r = self.one("relation", &table, 13)?;
+                    return Err(self.cycle(&(py_str(&r[1]), py_str(&r[2]))));
+                }
                 self.read(reads, &below);
                 return Ok(());
             }
         }
         need(
             self.stack.len() as i64 <= MAX_DEPTH,
-            "POSTGRES_SOURCE_RESOURCE_LIMIT",
+            "POSTGRES_SOURCE_CYCLE_OR_DEPTH",
         )?;
         // The policies of a partition or a child do not hold for a query of its parent.
         let open = |(o, r, _): &(PyValue, PyValue, bool)| py_eq(o, oid) && py_eq(r, role);

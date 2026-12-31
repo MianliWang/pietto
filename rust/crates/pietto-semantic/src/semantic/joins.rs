@@ -1,13 +1,14 @@
 //! Mirror of `pietto.semantic.joins` (`src/pietto/semantic/joins.py`, 1272 lines; Pietto 191f0eed).
 #![allow(clippy::too_many_arguments, clippy::type_complexity)] // Python signatures kept (RS-6)
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
     Ast, AuthoredJoinKind, Definition, DottedNameExpr, Expr, Id, JoinClause, NameOrDotted, NodeId,
-    Script, ShapeDef, ShapeItem, SourceDef, Span,
+    NodeKind, Script, ShapeDef, ShapeItem, SourceDef, Span,
 };
 use pietto_diag::errors::{Diagnostic, Severity, SourceLocation};
 
@@ -20,7 +21,7 @@ use crate::semantic::aggregates::{
 use crate::semantic::existence_generators::written_read;
 use crate::semantic::expressions::{
     _UNKNOWN_VALUE_TYPE, _canonical_resolved_type, Infer, TypeExpansions, TypeMap, ValueTypes,
-    infer_row_expression_in, is_unknown_function_call_in,
+    infer_row_expression_in, is_unknown_function_call_in, with_way,
 };
 use crate::semantic::model::{
     EffectiveNullability, JoinFieldRef, JoinInfo, JoinInputInfo, RelationJoinsInfo, RowField,
@@ -195,6 +196,7 @@ pub fn build_join_structures(
     let mut structures = IndexMap::new();
     let mut targets = IndexMap::new();
     let mut diagnostics = Vec::new();
+    let names = OnceCell::new();
     for &item in &ast.get(script).definitions {
         let Some(definition) = DerivedRelation::of(item) else {
             continue;
@@ -203,7 +205,14 @@ pub fn build_join_structures(
             continue;
         }
         let mut found: Vec<Arc<Diagnostic>> = Vec::new();
-        let structure = _structure(ast, definition, relation_symbols, &mut found, &mut targets);
+        let structure = _structure(
+            ast,
+            definition,
+            relation_symbols,
+            &mut found,
+            &mut targets,
+            &names,
+        );
         found.extend(_window_diagnostics(ast, definition));
         found.extend(_grouping_diagnostics(ast, definition));
         let clean = found.is_empty();
@@ -224,6 +233,7 @@ pub fn _structure(
     relation_symbols: &IndexMap<String, Definition>,
     found: &mut Vec<Arc<Diagnostic>>,
     targets: &mut IndexMap<Id<JoinClause>, RelationDefinition>,
+    names: &OnceCell<DeclaredNames>,
 ) -> Option<JoinStructure> {
     let rel = rel(ast, definition);
     let from = from_name(ast, definition);
@@ -284,7 +294,7 @@ pub fn _structure(
                 true
             }
         };
-        let named = _binding_name_diagnostic(ast, definition, ordinal);
+        let named = _binding_name_diagnostic(ast, definition, ordinal, names);
         let combined = _combination_diagnostic(ast, clause, &rel.join_clauses[..ordinal - 1]);
         found.extend(named.iter().chain(combined.iter()).cloned());
         if !resolved || opened.iter().any(Option::is_some) || combined.is_some() {
@@ -431,31 +441,146 @@ pub fn _reads(
     out
 }
 
+/// The names that the files of an arena declare, each with its places and whether only the query
+/// around that place sees it, for the name of a second read.
+pub type DeclaredNames = HashMap<String, Vec<(Span, bool)>>;
+
+/// Every declared name of `ast` that a `let` for a relation may not have, found in one pass: a file
+/// with many errors looks here once.
+#[must_use]
+pub fn declared_names(ast: &Ast) -> DeclaredNames {
+    let mut names = DeclaredNames::new();
+    for raw in ast.ids() {
+        let node = ast.node(raw);
+        let (name, of_query) = match node.kind() {
+            NodeKind::SourceDef
+            | NodeKind::TableDef
+            | NodeKind::QueryDef
+            | NodeKind::SetRelationDef
+            | NodeKind::BlockRelationDef
+            | NodeKind::LetRelationDef
+            | NodeKind::ConstantDef => (node.text_field("name"), false),
+            NodeKind::ImportItem => {
+                let local = (node.text_field("local_name")).filter(|name| !name.is_empty());
+                (local.or_else(|| node.text_field("exported_name")), false)
+            }
+            NodeKind::LetBinding
+            | NodeKind::NamedWindowDeclaration
+            | NodeKind::QueryLetDeclaration
+            | NodeKind::QueryParameter => (node.text_field("name"), true),
+            _ => continue,
+        };
+        if let (Some(name), Some(at)) = (name, node.span()) {
+            (names.entry(name.to_owned()).or_default()).push((at.clone(), of_query));
+        }
+    }
+    names
+}
+
 /// py: `semantic/joins.py:341`
 #[must_use]
 pub fn _binding_name_diagnostic(
     ast: &Ast,
     definition: DerivedRelation,
     ordinal: usize,
+    names: &OnceCell<DeclaredNames>,
 ) -> Option<Arc<Diagnostic>> {
-    let clauses = rel(ast, definition).join_clauses;
-    let clause = ast.get(clauses[ordinal - 1]);
+    binding_name_diagnostic(ast, definition, ordinal, true, names)
+}
+
+/// The error of the JOIN `ordinal` whose input has the name of an earlier one, `at_it` where the
+/// message stands at that JOIN.
+fn binding_name_diagnostic(
+    ast: &Ast,
+    definition: DerivedRelation,
+    ordinal: usize,
+    at_it: bool,
+    names: &OnceCell<DeclaredNames>,
+) -> Option<Arc<Diagnostic>> {
+    let rel = rel(ast, definition);
+    let clause = ast.get(rel.join_clauses[ordinal - 1]);
     let name = &clause.target_binding_name;
-    let message = if *name == from_name(ast, definition) {
-        format!("JOIN binding cannot have the FROM input's name: {name}")
-    } else if clauses[..ordinal - 1]
-        .iter()
-        .any(|&item| ast.get(item).target_binding_name == *name)
-    {
-        format!("Duplicate JOIN binding name: {name}")
-    } else {
+    let from = from_name(ast, definition);
+    let bindings = || (rel.join_clauses.iter()).map(|&item| &ast.get(item).target_binding_name);
+    // Every JOIN asks this, and few repeat a name.
+    if *name != from && bindings().take(ordinal - 1).all(|own| own != name) {
         return None;
+    }
+    let (message, place) = if *name == from {
+        (
+            format!("JOIN binding cannot have the FROM input's name: {name}"),
+            format!("the JOIN of `{name}`"),
+        )
+    } else {
+        (
+            format!("Duplicate JOIN binding name: {name}"),
+            format!("the second JOIN of `{name}`"),
+        )
     };
-    Some(_diagnostic(
+    let declared = names.get_or_init(|| declared_names(ast));
+    let taken = |other: &String| {
+        *other == from
+            || bindings().any(|own| own == other)
+            || (declared.get(other).into_iter().flatten()).any(|(at, of_query)| {
+                at.path == rel.span.path
+                    && (!of_query || crate::semantic::expressions::encloses(rel.span, at))
+            })
+    };
+    // Each repeated input of the query gets a name of its own.
+    let mut read = HashSet::from([&from]);
+    let earlier = (bindings().take(ordinal - 1))
+        .filter(|own| !read.insert(own))
+        .count();
+    let other = std::iter::once("other".to_owned())
+        .chain((2..).map(|number| format!("other{number}")))
+        .filter(|other| !taken(other))
+        .nth(earlier)?;
+    let relation = &clause.target_relation_name;
+    let diagnostic = _diagnostic(
         clause.target_binding_span.as_ref().unwrap_or(&clause.span),
         "PIE-S2335",
         &message,
-    ))
+    );
+    let join = if at_it {
+        format!("before that JOIN, join `{other}`")
+    } else {
+        format!("before {place}, join `{other}` there")
+    };
+    let way = format!(
+        "a second read of a relation needs its own name: write `let {other} = {relation}` {join} and \
+         read its fields as `{other}.x`"
+    );
+    Some(with_way(diagnostic, Some(way)))
+}
+
+/// The error of a name that two inputs of `definition` have, one of which is the FROM input or an
+/// input up to the JOIN `ordinal`: a project resolves neither, and stops at that JOIN. It is that
+/// JOIN's own name where it repeats one, else the first that is repeated.
+#[must_use]
+pub fn repeated_binding(
+    ast: &Ast,
+    definition: DerivedRelation,
+    ordinal: usize,
+    names: &OnceCell<DeclaredNames>,
+) -> Option<Arc<Diagnostic>> {
+    let own = _binding_name_diagnostic(ast, definition, ordinal, names);
+    own.or_else(|| {
+        let from = from_name(ast, definition);
+        let mut read = HashSet::from([&from]);
+        let clauses = rel(ast, definition).join_clauses.iter();
+        let mut bindings = clauses
+            .map(|&item| &ast.get(item).target_binding_name)
+            .enumerate();
+        // One behind that JOIN counts where it repeats a name up to it.
+        let (at, _) = bindings.find(|&(at, name)| {
+            if at < ordinal {
+                !read.insert(name)
+            } else {
+                read.contains(name)
+            }
+        })?;
+        binding_name_diagnostic(ast, definition, at + 1, false, names)
+    })
 }
 
 /// py: `semantic/joins.py:363`

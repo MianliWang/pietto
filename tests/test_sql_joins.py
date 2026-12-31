@@ -4530,6 +4530,35 @@ def test_a_form_stands_beside_an_asof_join_and_a_header_parameter(tmp_path, targ
     assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
 
 
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("condition", "from_rows"),
+    [
+        ("coalesce(qty <= 5, False)", True),
+        ("qty > id", True),
+        ('qty in (1, 2) and day > "2024-06-01"', True),
+        ('qty <= 5 and day > "2024-06-01"', False),
+        ("qty in (1, 2)", False),
+    ],
+)
+def test_mysql_reads_the_last_day_before_an_asof_join_from_the_rows(
+    tmp_path, target, condition, from_rows
+):
+    """The window leaves out the joined rows after the last earlier day of their key. MySQL can take
+    that day from one key of an index that fails the condition, and then finds none."""
+    doc, _ = _typed(
+        tmp_path,
+        target,
+        f"table some:\n    from lhs\n    where {condition}\n    select id, day\n"
+        "query result:\n    from some\n    let s = rhs\n"
+        "    asof left join s on some.id == s.id and some.day >= s.day\n"
+        "    select a = some.id, b = s.day\n",
+    )
+    assert doc["status"] == "VERIFIED", (doc["blockers"], doc["diagnostics"])
+    assert "INNER JOIN (SELECT " in doc["sql"] or target == "postgres"
+    assert ("MAX(COALESCE(" in doc["sql"]) == (target == "mysql" and from_rows)
+
+
 # What a FULL JOIN `on` matches, and the key that takes a test over one side.
 _FULL_FIELDS = {
     "postgres": (

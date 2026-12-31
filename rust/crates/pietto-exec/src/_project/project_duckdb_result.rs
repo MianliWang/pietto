@@ -153,17 +153,25 @@ pub struct Table {
     pub batches: Vec<RecordBatch>,
 }
 impl Table {
-    pub fn num_rows(&self) -> usize {
-        self.batches.iter().map(RecordBatch::num_rows).sum()
+    /// Makes one chunk of the chunks from `first` on.
+    ///
+    /// # Errors
+    /// arrow-rs's refusal of the copy.
+    pub fn merge(&mut self, first: usize) -> Result<(), Raise> {
+        let one = self.combined(first, 0, usize::MAX)?;
+        self.batches.truncate(first);
+        self.batches.push(one);
+        Ok(())
     }
 
-    /// `table.slice(offset, length)` with each column's `combine_chunks()`: one batch whose
-    /// arrays are fresh copies at offset 0, with a validity bitmap only when the slice holds a
-    /// NULL (Arrow C++ `Concatenate`; arrow-rs `concat` would keep a single input as it is).
-    fn combined(&self, offset: usize, length: usize) -> Result<RecordBatch, Raise> {
+    /// `table.slice(offset, most)`, counted from the chunk `first`, with each column's
+    /// `combine_chunks()`: one batch whose arrays are fresh copies at offset 0, with a validity
+    /// bitmap only when the slice holds a NULL (Arrow C++ `Concatenate`; arrow-rs `concat` would
+    /// keep a single input as it is).
+    fn combined(&self, first: usize, offset: usize, most: usize) -> Result<RecordBatch, Raise> {
         let mut parts: Vec<Vec<ArrayData>> = vec![Vec::new(); self.schema.fields().len()];
-        let (mut start, mut left) = (offset, length);
-        for batch in &self.batches {
+        let (mut start, mut left) = (offset, most);
+        for batch in self.batches.iter().skip(first) {
             if left == 0 {
                 break;
             }
@@ -178,6 +186,7 @@ impl Table {
             left -= take;
             start = 0;
         }
+        let length = most - left;
         let invalid =
             |error: ArrowError| Raise::Other(Raised::new("ArrowInvalid", &error.to_string()));
         let columns = (parts.iter())
@@ -317,6 +326,23 @@ pub fn appended(chunks: &[&ArrayData]) -> Result<ArrayData, ArrowError> {
     Ok(builder.build()?.slice(0, length))
 }
 
+/// `data` with a new array for each one without rows, itself or below it. PyArrow admits a list
+/// without rows whose offsets buffer is empty, where a copy or an export would read an offset.
+///
+/// # Errors
+/// arrow-rs's refusal of data that is not valid.
+pub fn renewed(data: ArrayData) -> Result<ArrayData, ArrowError> {
+    if data.is_empty() {
+        return Ok(ArrayData::new_empty(data.data_type()));
+    }
+    if data.child_data().is_empty() {
+        return Ok(data);
+    }
+    let children = data.child_data().iter().cloned().map(renewed);
+    let children = children.collect::<Result<_, _>>()?;
+    data.into_builder().child_data(children).build()
+}
+
 /// py: `_project/project_duckdb_result.py:55`
 /// One delivered record batch; the caller imports it through the Arrow C data interface (the
 /// PyCapsule methods are the native shell's export of [`DuckDBBatch::batch`]).
@@ -349,6 +375,8 @@ impl DuckDBBatch {
 pub struct DuckDBBatches {
     pub _table: Option<Table>,
     pub _limits: ExecutionLimits,
+    /// The next row: a chunk of the table, and how many rows after its start.
+    pub _chunk: usize,
     pub _offset: usize,
     pub rows: i64,
     pub batches: i64,
@@ -361,6 +389,7 @@ impl DuckDBBatches {
         Self {
             _table: table,
             _limits: limits,
+            _chunk: 0,
             _offset: 0,
             rows: 0,
             batches: 0,
@@ -379,13 +408,20 @@ impl DuckDBBatches {
                 "'NoneType' object has no attribute 'num_rows'",
             )));
         };
-        let total = table.num_rows();
-        if self._offset >= total {
+        // From the chunk of the last call on: from the first one, a table of many chunks would
+        // take a time that grows with the square of their number.
+        while let Some(chunk) = table.batches.get(self._chunk)
+            && self._offset >= chunk.num_rows()
+        {
+            self._chunk += 1;
+            self._offset -= chunk.num_rows();
+        }
+        if self._chunk == table.batches.len() {
             return Ok(None);
         }
         // `verify_execution_limits` admits only a positive `batch_rows`.
         let size = usize::try_from(self._limits.batch_rows).unwrap_or(0);
-        let batch = table.combined(self._offset, size.min(total - self._offset))?;
+        let batch = table.combined(self._chunk, self._offset, size)?;
         let rows = batch.num_rows();
         let delivered = self.deliver(batch)?;
         self._offset += rows;

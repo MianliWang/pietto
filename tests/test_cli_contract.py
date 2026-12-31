@@ -2,6 +2,7 @@
 members of its JSON documents."""
 
 from pathlib import Path
+import re
 
 import pytest
 
@@ -34,7 +35,8 @@ def test_the_group_is_a_command_with_three_subcommands():
     [
         (
             "postgres",
-            "n.nspname <> 'information_schema' AND pg_catalog.left(n.nspname, 3) <> 'pg_'",
+            "n.nspname OPERATOR(pg_catalog.<>) 'information_schema'"
+            " AND pg_catalog.left(n.nspname, 3) OPERATOR(pg_catalog.<>) 'pg_'",
         ),
         (
             "mysql",
@@ -51,17 +53,56 @@ def test_the_query_reads_every_schema_but_the_servers_own(dialect: str, own: str
     assert "'pietto.catalog-snapshot.v1'" in run.text and f"'{dialect}'" in run.text
     assert own in run.text
     # PostgreSQL lists a foreign key to a partitioned table once more for each partition.
-    assert ("w.oid = k.conparentid" in run.text) == (dialect == "postgres")
+    parent = "w.oid OPERATOR(pg_catalog.=) k.conparentid"
+    assert (parent in run.text) == (dialect == "postgres")
 
 
-def test_the_postgresql_query_names_no_column_that_postgresql_15_has_not():
+def test_the_postgresql_query_names_no_column_that_a_server_may_lack():
     """One text serves PostgreSQL 15 to 18: a newer column is read by its quoted name out of
-    `to_jsonb`, or by a bare name that is the NULL of `absent` where the server has none."""
+    `to_jsonb`, or by a bare name that is the NULL of `absent` where the server has none. Where
+    `d` has no column `x`, `d.x` calls a function `x` that any role may have made: PostgreSQL 14 has
+    no `datlocprovider`."""
     query = cli.run("contract", "snapshot-query", "--dialect", "postgres").text
-    locales = ("datlocale", "daticurules", "colllocale", "collicurules")
+    locales = (
+        "datlocprovider",
+        "datlocale",
+        "daticurules",
+        "colllocale",
+        "collicurules",
+    )
     for column in (*locales, "conenforced"):
         assert f".{column}" not in query, column
-    assert all(f"NULL::text AS {column}" in query for column in locales)
+    assert all(f"NULL::pg_catalog.text AS {column}" in query for column in locales)
+
+
+def test_the_postgresql_query_leaves_no_name_to_the_search_path():
+    """A superuser may run it in the database of another role, which decides its `search_path`."""
+    for options in ((), ("--schema", "app", "--schema", "o'k")):
+        query = cli.run(
+            "contract", "snapshot-query", "--dialect", "postgres", *options
+        ).text
+        assert contract.unqualified(query) == []
+        named = [m.span() for m in re.finditer(r"pg_catalog\.", query)]
+        assert named
+        for start, end in named:
+            assert contract.unqualified(query[:start] + query[end:]), query[start:][:60]
+    for bare in (
+        "SELECT CASE a.oid WHEN 100 THEN 1 END",
+        "SELECT k.contype IN ('p', 'u')",
+        "SELECT 1 FROM pg_catalog.pg_class JOIN pg_catalog.pg_type USING (oid)",
+        "SELECT a.x OPERATOR(public.=) a.y",
+    ):
+        assert contract.unqualified(bare), bare
+
+
+def test_a_table_whose_children_are_gone_has_none():
+    """`relhassubclass` stays true after the last child is dropped, until an ANALYZE."""
+    query = cli.run("contract", "snapshot-query", "--dialect", "postgres").text
+    assert (
+        "'has_children', c.relhassubclass AND EXISTS (\n"
+        "        SELECT 1 FROM pg_catalog.pg_inherits i"
+        " WHERE i.inhparent OPERATOR(pg_catalog.=) c.oid)," in query
+    )
 
 
 def test_the_postgresql_query_looks_up_one_column_of_each_descendant():
@@ -70,7 +111,15 @@ def test_the_postgresql_query_looks_up_one_column_of_each_descendant():
     query = cli.run("contract", "snapshot-query", "--dialect", "postgres").text
     assert "THEN c.relhassubclass AND EXISTS (" in query
     assert "JOIN pg_catalog.pg_attribute da" not in query
-    assert "WHERE da.attrelid = d.relid AND da.attname = a.attname" in query
+    assert "AND da.attname OPERATOR(pg_catalog.=) a.attname" in query
+
+
+def test_the_sqlite_query_marks_the_result_of_each_subquery_as_json():
+    """From 3.54.0 on SQLite takes the result of a subquery for a text, also a JSON function's."""
+    query = cli.run("contract", "snapshot-query", "--dialect", "sqlite").text
+    assert query.count("(SELECT json_group_array(") == 4
+    assert query.count("json((SELECT json_group_array(") == 4
+    assert "'relations', json(COALESCE((" in query
 
 
 def test_schema_names_are_each_targets_literals():
@@ -80,8 +129,9 @@ def test_schema_names_are_each_targets_literals():
             "contract", "snapshot-query", "--dialect", dialect, *options
         ).text
 
-    assert "n.nspname IN ('app', 'o''k')" in query("postgres", "o'k", "app", "app")
-    assert r"n.nspname IN (E'\141\134\142')" in query("postgres", "a\\b")
+    listed = "n.nspname OPERATOR(pg_catalog.=) ANY (ARRAY[{}]::pg_catalog.name[])"
+    assert listed.format("'app', 'o''k'") in query("postgres", "o'k", "app", "app")
+    assert listed.format(r"E'\141\134\142'") in query("postgres", "a\\b")
     assert "t.TABLE_SCHEMA IN (CAST(X'C3A9' AS CHAR CHARACTER SET utf8mb4))" in query(
         "mysql", "é"
     )

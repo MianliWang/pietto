@@ -1350,16 +1350,20 @@ def test_mysql_reads_the_argument_of_an_ordered_extremum_through_coalesce(tmp_pa
 def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
     tmp_path, condition, misread
 ):
-    """MySQL reads one key of each group from an index for MIN and MAX, for DISTINCT and for
-    COUNT(DISTINCT), and tests the conditions on that key alone. Where one is no range of a
-    column by itself, through each relation that MySQL merges, it reads the rows for a
-    COALESCE or for a GROUP BY that counts them. For MIN and MAX it does so too where one
+    """MySQL reads one key of each group from an index for MIN and MAX, for DISTINCT, for groups
+    without a value and for COUNT(DISTINCT), and tests the conditions on that key alone. Where one
+    is no range of a column by itself, through each relation that MySQL merges, it reads the rows
+    for a COALESCE or for a GROUP BY that counts them. For MIN and MAX it does so too where one
     column has a list and that of the MIN or MAX a condition."""
     kept = (
         "table kept:\n    from agg\n    let same = +value\n    where {0}\n    select:\n"
         "        key\n        value = same\n        amount\n        ratio\n"
-        "query result:\n    from kept\n"
-    ).format(condition)
+        "{1}query result:\n    from {2}\n"
+    )
+    groups = (
+        "table groups:\n    from kept\n    group by value, key\n"
+        "    select value, key, n = count(), most = max(amount)\n"
+    )
     group = "    group by key\n    select:\n        key\n"
     group += "        value = max(value)\n        amount = min(amount)\n        ratio = max(ratio)\n"
     counts = "        n = count_distinct(key)\n        m = count_distinct(key, value)\n"
@@ -1381,8 +1385,18 @@ def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
             r"GROUP BY `\w+`, `\w+` HAVING COUNT\(\*\) > 0 ORDER BY .+ LIMIT 5",
             1,
         ),
+        # Nothing reads a value of these groups.
+        (
+            "groups",
+            "    select value, key\n",
+            "group_having",
+            r"GROUP BY `\w+`, `\w+` HAVING COUNT\(\*\) > 0\)",
+            1,
+        ),
     ):
-        result = public(emit_source(tmp_path / f"mysql-{name}", "mysql", kept + body))
+        read = (groups, "groups") if name == "groups" else ("", "kept")
+        body = kept.format(condition, *read) + body
+        result = public(emit_source(tmp_path / f"mysql-{name}", "mysql", body))
         assert result["status"] == "VERIFIED", result
         roles = [item["role"] for item in result["ranges"]]
         rows = misread in (True, name)
@@ -1390,7 +1404,7 @@ def test_mysql_reads_a_group_from_the_rows_where_an_index_can_lose_it(
         assert roles.count("distinct") == (name == "distinct" and not rows)
         sql = re.sub(r"`\w+`\.", "", result["sql"])
         assert len(re.findall(form, sql)) == count * rows
-        postgres = emit_source(tmp_path / f"postgres-{name}", "postgres", kept + body)
+        postgres = emit_source(tmp_path / f"postgres-{name}", "postgres", body)
         roles = [item["role"] for item in public(postgres)["ranges"]]
         assert not {role, "distinct_group_by"} & set(roles)
 

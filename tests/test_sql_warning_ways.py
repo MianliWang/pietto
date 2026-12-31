@@ -497,58 +497,50 @@ def _left_joins(target: str, mode: str) -> dict[str, tuple[str, str, dict]]:
 
 
 def _counts(target: str, mode: str) -> dict[str, tuple[str, str, dict]]:
-    grouped = "    from orders\n    group by customer_id\n    select customer_id, "
-    true = "sum(1 for o in group if o.paid)"
-    totals = f"{grouped}c = {true}, most = max(n)\n"
-    joined = _JOINED.format(kind="inner", on="")
-    both = (
-        f"query both:\n{joined}    select k = customers.id, paid = o.paid\n"
-        f"query q:\n    from both\n    group by k\n    select k, c = {true}\n"
+    grouped = "    from orders\n    group by customer_id\n    select customer_id"
+    joined = (
+        f"{_JOINED.format(kind='inner', on='')}    group by customers.id\n"
+        "    select k = customers.id, c = {}\n"
     )
-    return {
-        "an output": (
-            "PIE-S2388",
-            f"query q:\n{grouped}c = count(paid)\n",
-            {f"write `{true}`": f"query q:\n{grouped}c = {true}\n"},
-        ),
+    true = "sum(1 for o in group if o.paid)"
+    places = {
+        "an output": ("paid", true, f"query q:\n{grouped}, c = {{}}\n"),
         "a let": (
-            "PIE-S2388",
+            "seen",
+            true,
             "query q:\n    from orders\n    let first = paid\n    let seen = first\n"
-            "    group by customer_id\n    select customer_id, c = count(seen)\n",
-            {f"write `{true}`": f"query q:\n{grouped}c = {true}\n"},
+            "    group by customer_id\n    select customer_id, c = {}\n",
         ),
         "beside another total": (
+            "paid",
+            "sum(1 if paid else 0)",
+            f"query q:\n{grouped}, r = {{}} + max(n)\n",
+        ),
+        "having": (
+            "paid",
+            "sum(1 if paid else 0)",
+            f"query q:\n{grouped}, k = max(n)\n    having {{}} > 1\n",
+        ),
+        "the order of a window": (
+            "paid",
+            "sum(1 if paid else 0)",
+            f"query q:\n{grouped}, r = rank() window(order by {{}}, customer_id)\n",
+        ),
+        "joined rows": ("o.paid", "sum(1 if o.paid else 0)", f"query q:\n{joined}"),
+    }
+    if mode == "project":
+        places["joined rows of a let"] = (
+            "o.paid",
+            "sum(1 if o.paid else 0)",
+            f"query q:\n    let w:\n{indent(joined, '    ')}    from w\n    select k, c\n",
+        )
+    return {
+        name: (
             "PIE-S2388",
-            f"query q:\n{grouped}r = count(paid) + max(n)\n",
-            {
-                f"select `{true}` by itself and compute with it in a query that reads this "
-                f"one": f"query totals:\n{totals}"
-                "query q:\n    from totals\n    select customer_id, r = c + most\n",
-            },
-        ),
-        "joined rows": (
-            "PIE-S2388",
-            f"query q:\n{joined}    group by customers.id\n"
-            "    select k = customers.id, c = count(o.paid)\n",
-            {
-                f"select paid in a query that only joins, and `{true}` by itself in one that "
-                f"reads it": both,
-            },
-        ),
-        **(
-            {}
-            if mode == "file"
-            else {
-                "joined rows of a let": (
-                    "PIE-S2388",
-                    f"query q:\n    let w:\n{indent(joined, '    ')}"
-                    "        group by customers.id\n"
-                    "        select k = customers.id, c = count(o.paid)\n"
-                    "    from w\n    select k, c\n",
-                    {"select paid in a query that only joins": both},
-                )
-            }
-        ),
+            body.format(f"count({field})"),
+            {f"write `{way}`": body.format(way)},
+        )
+        for name, (field, way, body) in places.items()
     }
 
 

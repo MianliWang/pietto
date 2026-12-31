@@ -60,6 +60,8 @@ pub struct ProjectOrderProof {
     /// The relation that it stands in.
     pub owner: Arc<ProjectDeclarationOccurrence>,
     pub keys: Result<Vec<SourceKey>, Arc<Diagnostic>>,
+    /// As of [`OrderProof`].
+    pub tied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +154,7 @@ pub fn project_order_proofs(
             site: ProjectOrderSite::Collect(call),
             owner: Arc::clone(&facts.owner),
             keys,
+            tied: false,
         });
     }
     proofs
@@ -428,11 +431,12 @@ impl Rows<'_> {
                     self.orders.insert(owner, Some(relation.collected()));
                 }
                 self.proofs
-                    .extend((proofs.into_iter()).map(|OrderProof { site, keys }| {
+                    .extend((proofs.into_iter()).map(|OrderProof { site, keys, tied }| {
                         ProjectOrderProof {
                             site: ProjectOrderSite::Relation(site),
                             owner: entry.owner(),
                             keys,
+                            tied,
                         }
                     }));
                 Some(rows)
@@ -586,6 +590,10 @@ pub(crate) fn body_of(ast: &Ast, entry: &Entry, captures: Captures) -> Body<Node
     let Entry::ProjectCompletedSetOutput(set) = entry else {
         return Body::Own;
     };
+    // Each visit of a walk is a row of its own, whatever rows its steps join.
+    if row_branches(&set.root).all(|(_, branch)| branch.owner().is_walk_layer()) {
+        return Body::Own;
+    }
     let branches = row_branches(&set.root).map(|(target, entry)| {
         let names = _entry_schema(entry).fields.keys().cloned().collect();
         (target, names)

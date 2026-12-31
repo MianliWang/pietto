@@ -454,7 +454,8 @@ pub fn calendar_form(
         ),
         // The difference of the two calendar months, less one where the first value moved to the
         // month of the second is after it. `floor` takes a day past the end of a month to its
-        // last day.
+        // last day. With the `||` the second one is no column, whose collation would compare them, and
+        // SQLite finds no rows by an `or` that names one.
         "months_between" => form(
             &[
                 ("CAST(SUBSTR(", 1),
@@ -466,7 +467,7 @@ pub fn calendar_form(
                 (", 9, 2), 'floor') || SUBSTR(", 0),
                 (", 11) > ", 1),
             ],
-            ")",
+            " || '')",
         ),
         "add_months" if guarded => form(
             &[

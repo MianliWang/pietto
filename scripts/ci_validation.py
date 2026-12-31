@@ -43,8 +43,7 @@ INPUT_ID = workloads.input_identity(ROOT)
 PARTITIONS = tuple(row["id"] for row in POLICY["shards"])
 # The managed group's independent cell manifest (workloads.managed_observations).
 MANIFEST_PROPERTIES = frozenset({"cell_manifest"})
-# The `Qualified 3.13` job's patch, the integration host's (PL.108); its
-# managed build links the measured SQLite. `--python 3.13` checks the minor.
+# The `Qualified 3.13` job's patch. ci_sqlite supplies the measured SQLite.
 QUALIFIED_PYTHON = "3.13.13"
 # The smallest project the `sqlite_file` route admits (SQLite project mode):
 # one table of one STRICT source with one Int column, and its contract.
@@ -57,7 +56,7 @@ QUALIFIED_PROBE = {
     "contract.json": json.dumps(
         {
             "format": "pietto.emission-contract.v1",
-            "target": {"family": "sqlite", "release": "3.53.1"},
+            "target": {"family": "sqlite", "release": "3.53.2"},
             "sources": [
                 {
                     "selector": {

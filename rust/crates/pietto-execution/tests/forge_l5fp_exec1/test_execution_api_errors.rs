@@ -231,6 +231,28 @@ fn test_a_mysql_source_reader_refusal_keeps_its_word() {
     }
 }
 
+/// A server of another version is named in the text of the failure on each server route, whatever
+/// its code; a session that is set another way has no text of its own.
+#[test]
+fn another_server_version_has_one_text_on_every_route() {
+    let version = "the server is not the selected route's pinned version";
+    let unknown = "the attempt failed for a reason this alpha does not classify yet";
+    for (label, code, text) in [
+        ("EXECUTION_TARGET_VERSION", "PIE-R2005", version),
+        ("POSTGRES_ADBC_SERVER_VERSION", "PIE-R3999", version),
+        ("MYSQL_SERVER_VERSION", "PIE-R3999", version),
+        ("POSTGRES_ADBC_NATIVE_CONTEXT", "PIE-R3999", unknown),
+    ] {
+        let class = ("pietto._project.project_execution", "ExecutionError");
+        let raised = Raised::new(class, label);
+        let refusal =
+            errors::attempt_failure(&raised, Some("admission"), false, true, false, false);
+        assert_eq!(refusal.code, code, "{label}");
+        let shown = refusal.__str__().expect("a text");
+        assert!(shown.contains(text), "{label}: {shown}");
+    }
+}
+
 /// Error 3024 of a `mysql_rows` premise scan (its own `MAX_EXECUTION_TIME`, or the read
 /// wait at that 10 s) is PIE-R3002 with the server's SQLSTATE and the driver's class, as
 /// PostgreSQL's 57014 is, and PIE-R3001 once the deadline has passed; the same error of any other
@@ -287,6 +309,7 @@ fn a_limit_of_the_server_is_named_by_its_number() {
         ("3024", "HY000", Some("statement_time_limit_exceeded")),
         ("3699", "HY000", Some("matches_time_limit_exceeded")),
         ("3698", "HY000", Some("matches_stack_limit_exceeded")),
+        ("3636", "HY000", Some("recursion_depth_limit_exceeded")),
         (
             "4081",
             "HY000",
@@ -341,20 +364,37 @@ fn a_limit_of_the_server_is_named_by_its_number() {
     }
 }
 
-/// What `recover` says of its own arguments is not laid on the workspace.
+/// What the store says of an argument of `recover`, of a root, of another call and of a sink is not
+/// laid on the workspace. A word that has no text of its own keeps the code's.
 #[test]
-fn a_refused_argument_of_recover_is_no_fault_of_the_workspace() {
-    for (label, argument) in [
+fn a_refusal_of_the_store_names_its_cause() {
+    const CODE: &str = "absent, invalid";
+    for (label, cause) in [
         ("CONTINUATION_PREDECESSOR", "checkpoint"),
         ("EXTRACTION_UNKNOWN", "saved page"),
         ("GENERATION_UNKNOWN", "generation"),
         ("JOB_UNKNOWN", "job"),
+        ("PUBLISHER_BUSY", "another call uses the job"),
+        ("RETENTION_EXPIRED", "retention of the reference sink"),
+        ("RUNTIME_BUSY", "takes one at a time"),
+        ("SINK_COMMIT_UNKNOWN", "confirm the commit of a row"),
+        ("SINK_EFFECT", "8 MiB"),
+        ("SINK_EXISTS", "exists already"),
+        ("SINK_OBJECT", "the reference sink, not the workspace"),
+        ("SINK_RETENTION_EXPIRED", "retention of the reference sink"),
+        ("STREAM_BATCH_LIMIT", "16 MiB"),
+        ("WORKSPACE_EXISTS", "exists already"),
+        ("WORKSPACE_FORMAT", CODE),
+        ("WORKSPACE_OBJECT", "too many open files"),
+        ("WORKSPACE_PARENT", "nobody else can write to"),
+        ("WORKSPACE_PATH", "or a doubled or trailing `/`"),
+        ("WORKSPACE_PROFILE_FILESYSTEM", "ext4"),
     ] {
         let raised = Raised::new(("pietto_jobs", "JobStoreError"), label);
         let shown = errors::workspace_failure(&raised).__str__().unwrap();
         assert!(shown.starts_with("PIE-R1009"), "{shown}");
         assert!(
-            shown.contains(argument) && !shown.contains("absent, invalid"),
+            shown.contains(cause) && shown.contains(CODE) == (cause == CODE),
             "{shown}"
         );
     }
@@ -1077,7 +1117,7 @@ access_type_mismatch PIE-R1002 PUBLIC_ACCESS_TYPE
 account_authentication_not_admitted PIE-R3999 MYSQL_AUTHENTICATION_PROFILE
 account_limit_exceeded PIE-R3003
 ambient_connection_profile_conflict PIE-R2003 EXECUTION_AMBIENT_CONNECTION_PROFILE
-batch_limit_exceeded PIE-R3004 LIMIT REFINEMENT_BATCH_LIMIT
+batch_limit_exceeded PIE-R1009 PIE-R3004 LIMIT REFINEMENT_BATCH_LIMIT
 batch_rows_out_of_range PIE-R1009 ACCEPTANCE_BATCH_ROWS
 bundle_compatibility_mismatch PIE-R1008 PIE-R1009
 bundle_format_mismatch PIE-R1008 PIE-R1009
@@ -1199,6 +1239,7 @@ recovery_statement_time_not_admitted PIE-R1004 PUBLIC_R2_STATEMENT_SNAPSHOT
 recovery_table_function_not_admitted PIE-R1004 PUBLIC_R2_TABLE_FUNCTION_COORDINATE_BASIS
 recovery_trust_mismatch PIE-R1008 PUBLIC_R2_TRUST
 recovery_values_not_admitted PIE-R1004 PUBLIC_R2_VALUES_COORDINATE_BASIS
+recursion_depth_limit_exceeded PIE-R3003
 refinement_comparison_not_admitted PIE-R1004 REFINEMENT_COMPARISON_DOMAIN
 refinement_lateral_join_not_admitted PIE-R1004 REFINEMENT_LATERAL_JOIN
 refinement_relation_read_not_admitted PIE-R1004 REFINEMENT_EXPRESSION_BLOCK_READ
@@ -1227,6 +1268,7 @@ saved_batch_mismatch PIE-R1002 PUBLIC_SAVED_BATCH
 saved_binding_limit_exceeded PIE-R1009 BINDING_VECTOR_SIZE
 saved_binding_mismatch PIE-R1009 BINDING_VECTOR
 saved_page_missing PIE-R1009 EXTRACTION_UNKNOWN
+saved_size_limit_exceeded PIE-R1009 RUNTIME_ALLOWANCE
 seconds_missing PIE-R1001 PUBLIC_SECONDS_REQUIRED
 seconds_out_of_range PIE-R1002 PIE-R1009 ACCEPTANCE_BOUND
 server_memory_limit_exceeded PIE-R3003
@@ -1454,6 +1496,7 @@ fn a_failure_names_what_it_is_about() {
         "SINK_IO",
         "SINK_RETIRED",
         "SINK_SCHEMA",
+        "SINK_SETTINGS",
     ] {
         let text = errors::sink_failure(&error(label)).__str__().expect("text");
         assert!(text.contains("the reference sink"), "{text}");
@@ -1466,11 +1509,158 @@ fn a_failure_names_what_it_is_about() {
     assert!(attempts.contains("a new save"), "{attempts}");
     let waits = text("RUNTIME_CLOSE_UNJOINED").expect("text");
     assert!(waits.contains("call its close() again"), "{waits}");
-    for text in [batches, attempts, waits] {
+    let size = text("RUNTIME_ALLOWANCE").expect("text");
+    assert!(size.contains("recover() goes on if"), "{size}");
+    assert!(size.contains("holds the whole result"), "{size}");
+    let budget = text("WORKSPACE_BUDGET").expect("text");
+    assert!(budget.contains("needs 68 MiB to begin"), "{budget}");
+    // Only the read of a saved result joins batches; another batch has limits to raise.
+    let result = ("pietto._project.project_result_contract", "ResultError");
+    let joined = errors::workspace_failure(&Raised::new(result, "LIMIT")).raised();
+    let joined = joined.__str__().expect("text");
+    assert!(joined.contains("ask next() for fewer rows"), "{joined}");
+    let own = errors::failure("PIE-R3004", Some("LIMIT"), None, None, None);
+    let own = own.__str__().expect("text");
+    assert!(!own.contains("next()"), "{own}");
+    for text in [batches, attempts, waits, size, joined] {
         assert!(
             !text.contains(blamed) && !text.contains("use a new"),
             "{text}"
         );
+    }
+}
+
+/// What an earlier call, another program, the time or a process that died has done to a saved result,
+/// and an argument that is not the generation's own, is no fault of the workspace: the text says what
+/// happened.
+#[test]
+fn an_ordinary_refusal_does_not_call_the_workspace_invalid() {
+    let said = |label: &str| {
+        let class = ("pietto._project.project_job_workspace", "JobStoreError");
+        let refusal = errors::workspace_failure(&Raised::new(class, label));
+        assert_eq!(refusal.code, "PIE-R1009", "{label}");
+        let word = format!("internal_{}", label.to_lowercase());
+        assert_eq!(refusal.detail.as_deref(), Some(&*word));
+        refusal.__str__().expect("text")
+    };
+    let blamed = "the saved-result workspace is absent";
+    for (label, happened) in [
+        ("ACCEPTANCE_EXPIRED", "a new operation and more seconds"),
+        ("ACCEPTANCE_FOREIGN_PROCESS", "another process opened"),
+        ("ACCEPTANCE_ROUTE", "pass the route of the generation"),
+        ("ATTEMPT_OPEN", "start a new job"),
+        ("CAPTURE_UNKNOWN", "has saved a row"),
+        ("CONSUMER_RELEASED", "has released the saved result"),
+        ("EXTRACTION_SPECIFICATION", "source_requirements is not"),
+        ("GENERATION_PUBLISHED", "is published already"),
+        ("GENERATION_RETIRED", "was retired by retire_generation()"),
+        ("JOB_REVISION", "changed while inspect_job() read it"),
+        ("PUBLICATION_ATTEMPT_OPEN", "start a new job"),
+        ("PUBLICATION_CLEANUP", "did not end COMPLETED"),
+        ("PUBLICATION_DELIVERY", "did not end COMPLETED"),
+        ("PUBLICATION_PRIMARY", "did not end COMPLETED"),
+        ("PUBLICATION_SOURCE", "did not end COMPLETED"),
+        ("PUBLICATION_TRANSACTION", "did not end COMPLETED"),
+        ("PUBLISHER_FOREIGN_PROCESS", "another process opened"),
+        ("REPLAY_FOREIGN_PROCESS", "another process opened"),
+        ("RETENTION_RELEASED", "has released the saved result"),
+        ("RUNTIME_ROUTE", "pass the route of the generation"),
+        ("RUNTIME_UNIT_BOUND", "is more than 86400"),
+        ("STORE_BUSY", "held the workspace's write lock"),
+        ("STORE_COMMIT_UNKNOWN", "did not confirm a commit"),
+        ("WORKSPACE_FOREIGN_PROCESS", "another process opened"),
+        ("WORKSPACE_RETIRED", "close the reader and open it again"),
+    ] {
+        let text = said(label);
+        assert!(text.contains(happened) && !text.contains(blamed), "{text}");
+    }
+    // Neither is an argument, or a call before its turn, that its records do not admit.
+    for label in [
+        "ACCEPTANCE_EXTENT",
+        "CHECKPOINT_UNKNOWN",
+        "CONSUMER_EXISTS",
+        "DELIVERY_PENDING",
+        "JOB_TRUST_INPUT",
+        "PUBLICATION_BASIS",
+        "REPLAY_CLOSED",
+        "WORKSPACE_IDENTITY",
+    ] {
+        let text = said(label);
+        assert!(
+            text.contains("does not fit what the workspace holds"),
+            "{text}"
+        );
+        assert!(!text.contains(blamed), "{text}");
+    }
+    // Of the public words only those of the workspace's own bytes, or of an engine or a platform
+    // that is not qualified, keep the text of the code.
+    let kept: Vec<_> = (pietto_diag::details::WORDS.iter())
+        .map(|entry| (entry.word, entry.run))
+        .filter(|(word, codes)| codes.contains(&"PIE-R1009") && !word.starts_with("bundle_"))
+        .filter(|(word, _)| {
+            let refusal = errors::failure("PIE-R1009", Some(word), None, None, None);
+            refusal.__str__().expect("text").contains(blamed)
+        })
+        .map(|(word, _)| word)
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "ipc_frame_mismatch",
+            "workspace_engine_mismatch",
+            "workspace_platform_mismatch"
+        ]
+    );
+    // A workspace whose own records are at fault still says so.
+    for label in ["CHECKPOINT_MEMBERS", "JOB_BUNDLE", "WORKSPACE_SCHEMA"] {
+        assert!(said(label).contains(blamed));
+    }
+}
+
+/// A file that the system does not open and a thread that it does not start have no word, and the
+/// workspace can be sound: the text names both beside the faults of a workspace, and the cause tells
+/// which it is.
+#[cfg(unix)]
+#[test]
+fn a_refusal_of_the_system_is_not_only_the_workspaces() {
+    use pietto_jobs::_project::project_job_workspace::JobError;
+    use pietto_plan::_project::project_sql_plan::Raised as PlanRaised;
+    use rustix::io::Errno;
+    let thread = PlanRaised::new("RuntimeError", "can't start new thread");
+    for (error, cause, named) in [
+        (
+            JobError::from(Errno::MFILE),
+            "OSError",
+            "too many open files",
+        ),
+        (
+            JobError::from(Errno::ACCESS),
+            "PermissionError",
+            "without permission",
+        ),
+        (
+            JobError::from(thread),
+            "RuntimeError",
+            "did not start a thread",
+        ),
+    ] {
+        let raised = Raised::from(&error);
+        for refusal in [
+            errors::workspace_failure(&raised),
+            errors::sink_failure(&raised),
+        ] {
+            let given = (
+                refusal.code.as_str(),
+                refusal.detail.as_deref(),
+                refusal.cause.as_deref(),
+            );
+            assert_eq!(given, ("PIE-R1009", None, Some(cause)));
+            let text = refusal.__str__().expect("text");
+            assert!(
+                text.contains(named) && text.contains("of the reference sink"),
+                "{text}"
+            );
+        }
     }
 }
 

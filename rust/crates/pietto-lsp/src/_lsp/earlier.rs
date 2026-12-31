@@ -363,7 +363,6 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
         if signature {
             let imported = |written: &str| {
                 let owner @ _Key::Root(index) = owner.as_ref()? else { return None };
-                let snapshot = self.snapshots.get(owner)?;
                 let target = match earlier {
                     Some(earlier) => self._imported(owner, earlier, written)?,
                     None => _join(&self.roots[*index], &PyStr::from(written)),
@@ -371,14 +370,15 @@ impl<I: _Inbox, W: Write, E: Write> _Server<I, W, E> {
                 // Even when the caller is incomplete, a checked sibling can
                 // supply a header. Never show it once its own buffer has changed.
                 let key = Some(target.clone());
-                let facts = snapshot.facts.get(&key)?;
                 let uri = self._uri(&target).ok()?;
-                if self._owner(&uri, Some(&target)).ok()?.as_ref() != Some(owner)
-                    || self._lines_now(owner, &uri, &target)?.lines != snapshot.tables.get(&key)?.lines
-                {
+                if self._owner(&uri, Some(&target)).ok()?.as_ref() != Some(owner) {
                     return None;
                 }
-                Some(Arc::clone(&facts.scope))
+                let (tables, scopes) = self.last.get(owner)?;
+                let table = tables.get(&key)?;
+                let open = self.documents.get(&uri).map(|open| PyStr::from(open.text.as_str()));
+                let stands = open.is_none_or(|text| _Lines::new(Some(&text), true).lines == table.lines);
+                scopes.get(&target).filter(|_| stands).cloned()
             };
             return Ok(text.and_then(|source| features::signature(source, at, &imported)).unwrap_or(Value::Null));
         }

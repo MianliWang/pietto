@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{Ast, Id, ImportItem, ImportStatement, ModuleStatement};
+use pietto_semantic::semantic::model_members::is_hidden_query;
 use pyvalue::{PyError, PyErrorKind};
 
 use crate::_project::model::{
@@ -318,9 +319,8 @@ impl ProjectModuleBindingIssue {
         let exact_kind = |ns: ProjectSymbolNamespace, kind: ProjectSymbolKind| {
             ns == id.namespace && kind == id.declaration_kind
         };
-        let unexported = |s: &ProjectModuleExportSurface| {
-            !s.entries.iter().any(|e| e.exposed_name == r.exported_name)
-        };
+        let unexported =
+            |s: &ProjectModuleExportSurface| !s.entries.iter().any(|e| _may_name(r, e));
         let valid = match self.status {
             S::UnresolvedTargetModule => no_target && none,
             S::UnknownExportedName => {
@@ -342,11 +342,8 @@ impl ProjectModuleBindingIssue {
             S::InconsistentTargetFacade => {
                 let inconsistent = match surface {
                     Some(s) => {
-                        let names: Vec<&Arc<ProjectModuleExportEntry>> = s
-                            .entries
-                            .iter()
-                            .filter(|e| e.exposed_name == r.exported_name)
-                            .collect();
+                        let names: Vec<&Arc<ProjectModuleExportEntry>> =
+                            s.entries.iter().filter(|e| _may_name(r, e)).collect();
                         let exact_entries = names
                             .iter()
                             .any(|e| exact_kind(e.namespace, e.declaration_kind));
@@ -374,8 +371,7 @@ impl ProjectModuleBindingIssue {
                         s.entries
                             .iter()
                             .filter(|e| {
-                                e.exposed_name == r.exported_name
-                                    && exact_kind(e.namespace, e.declaration_kind)
+                                _may_name(r, e) && exact_kind(e.namespace, e.declaration_kind)
                             })
                             .collect()
                     });
@@ -409,6 +405,13 @@ impl ProjectModuleBindingIssue {
             .collect();
         !found.contains(&identity.namespace) && found.contains(&namespace)
     }
+}
+
+/// Whether the import item of `request` names `entry`: what only a path of a model exports is still
+/// private for every item that a module writes.
+fn _may_name(request: &ProjectModuleImportRequest, entry: &ProjectModuleExportEntry) -> bool {
+    entry.exposed_name == request.exported_name
+        && (!entry.request.hidden || is_hidden_query(&request.identity.local_binding_name))
 }
 
 /// The import statements of a module's script, with their module-statement positions.
@@ -883,7 +886,7 @@ pub fn _resolve_binding_environments(
             let name_entries: Vec<_> = surface
                 .entries
                 .iter()
-                .filter(|e| e.exposed_name == request.exported_name)
+                .filter(|e| _may_name(request, e))
                 .cloned()
                 .collect();
             let exact_entries: Vec<_> = name_entries

@@ -41,8 +41,9 @@ directory. The process waits for messages on standard input.
 * Use project-relative module and contract paths, with forward slashes
   and no empty, `.`, `..` or option-like components. The project root
   can also be `.`, an ordinary relative directory or an absolute POSIX
-  directory. Use an identifier and one of `postgres`, `mysql`,
-  `duckdb`, `sqlite`, `snowflake`, `bigquery`, `trino` or `redshift`.
+  directory. Its components follow the same rule. So leave out a trailing
+  slash, and use no backslash or colon. Use an identifier and one of
+  `postgres`, `mysql`, `duckdb`, `sqlite`, `snowflake`, `bigquery`, `trino` or `redshift`.
   The last four use [offline compilation](../../docs/spec/warehouse-sql-v1.md)
   with an offline contract in both modes. Unsupported operations, including
   comparisons on unsupported literal types, cannot produce SQL.
@@ -172,6 +173,9 @@ each request.
   keeps all grants for that role. For example, when the full combination
   is blocked, try `{"dimensions":[],"measures":["order_total"]}` to check
   just the total. A `CHECKED` result covers only the requested combination.
+  With more than about a dozen fields the result can pass the
+  [1 MiB limit](#transport-and-limits) and answer `UNKNOWN`. Check such a
+  model in several calls.
   At least one measure is required. This tool accepts no filter or page
   options and never returns SQL, even with `--details`.
 * `compile_request` takes a nonempty list of measure labels and an optional
@@ -294,8 +298,10 @@ integer, a Boolean, text of up to 1024 Unicode characters without control
 characters or line and paragraph separators, or an exact decimal such as
 `{"decimal":"-12.50"}`. The decimal takes up to 65 digits, an optional
 leading minus and an optional fraction. Use text for a date, for example
-`"1995-01-05"`. JSON floating-point numbers are refused. The compiler
-checks the comparison against the field.
+`"1995-01-05"`, and for a timestamp, for example `"1995-01-05 10:11:12"`,
+with up to six more digits after a point and without `T` or a zone.
+JSON floating-point numbers are refused. The compiler checks the
+comparison against the field.
 
 To continue, keep the same project, bindings, data snapshot, filters,
 selection and order. Supply the last row's sort values without rounding.
@@ -417,7 +423,10 @@ produce `PIE-B1003`. Read the returned limitation and blocker together.
 The summary carries the CLI exit code, counts, recognized compiler
 diagnostic codes and severities, and numeric source positions. File
 names are withheld, so positions alone cannot identify which file to
-edit. Both model tools check the entire project. For example, a query
+edit. An empty `location` means that no project file holds the place. For
+`target_release_mismatch` check the release that the contract names. In
+model mode also check your arguments and the labels and paths granted at
+launch. Both model tools check the entire project. For example, a query
 elsewhere whose sort keys cannot determine which rows a limit keeps
 can block even a one-measure request with `PIE-S2389`. Recognized
 blockers may include a fixed compiler `detail`. If the
@@ -433,7 +442,7 @@ messages, paths and suggestions. Both `execution.limitation` and
 | `INPUT_REJECTED` | Check the project, selection and contract locally. |
 | `INVALID_ARGUMENTS` | Use `argument` and `hint` to correct the request. An extra property points to `arguments` as a whole. For an invalid `output`, omit it to see all positions. |
 | `RATE_LIMITED` | Wait at least `retry_after_seconds` before retrying. This is the earliest free slot, rounded up to whole seconds. |
-| `UNKNOWN` | Check with the local CLI. The adapter could not verify the result or fit it within its budget. |
+| `UNKNOWN` | Check with the local CLI, or select fewer fields of a model. The adapter could not verify the result or fit it within its [budget](#transport-and-limits). |
 
 These statuses set `isError` to true. An unknown method, unknown tool or
 malformed protocol request receives a JSON-RPC error. Error messages
@@ -467,8 +476,15 @@ projects. The service has no background tasks or mid-call interruption.
   after its response. Restart after 4,096 replies, including rejections.
   Notifications receive no reply and do not consume this budget. One process admits
   at most 60 tool calls per rolling minute across both versions.
-* The CLI's resource limits apply during compilation. After capture the
-  adapter accepts up to 1 MiB of CLI JSON. The summary shows the first
+* The CLI's resource limits apply during compilation. Time and memory
+  [grow with the project](../../docs/project-package.md#project-invocation-and-configuration).
+  For a project that you do not control, start the server under a memory
+  limit.
+* After capture the adapter accepts up to 1 MiB of CLI JSON. A larger
+  result gives `UNKNOWN`. Most of the JSON is source positions, which count
+  although a summary leaves them out. On PostgreSQL the example model
+  passes the limit at 12 or 13 fields in one call, and a query of plain
+  columns between 160 and 240 of them. The summary shows the first
   64 entries of each list of diagnostics, blockers and CLI errors.
   Diagnostics and blockers each retain up to eight related positions.
   `truncated` marks omitted entries. Counts cover the complete lists.

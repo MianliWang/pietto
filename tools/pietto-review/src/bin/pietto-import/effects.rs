@@ -1,12 +1,12 @@
 //! Offline statement review. A target is an authored name, never a binding.
 //! Keep the parser's order and refuse to publish a partial script.
 use super::{R, SQL, digest, evidence, files};
-use pietto_import::parse::{parser_error, with_parser};
+use pietto_import::parse::{parser_error, unmarked, with_parser};
 use serde_json::{Value, json};
 use sqlparser::{
     ast::{
         AlterTableOperation, AssignmentTarget, CopySource, CopyTarget, DropBehavior, Expr,
-        FromTable, Ident, MergeAction, ObjectName, OnConflictAction, OnInsert, Query,
+        FlushType, FromTable, Ident, MergeAction, ObjectName, OnConflictAction, OnInsert, Query,
         RenameTableNameKind, SetExpr, SqliteOnConflict, Statement, TableFactor, TableObject,
         TruncateIdentityOption,
     },
@@ -35,7 +35,7 @@ pub(super) fn review(file: &Path, dialect: &str) -> R<Value> {
         "binding":"unknown", "read_only":"unknown", "affected_rows":"unknown",
         "transaction_outcome":"unknown", "execution":"not_run"
     });
-    match with_parser(&sql, dialect, |parser| -> super::R<_> {
+    match with_parser(unmarked(&sql), dialect, |parser| -> super::R<_> {
         Ok(script(parser, dialect))
     }) {
         Ok(Ok(entries)) => {
@@ -85,6 +85,14 @@ fn script(parser: &mut Parser<'_>, dialect: &str) -> Result<Vec<Value>, Value> {
         let stmt = parser
             .parse_statement()
             .map_err(|err| problem(parser_error(err)))?;
+        // The parser takes the token behind FLUSH TABLES, which ends the statement.
+        if let Statement::Flush {
+            object_type: FlushType::Tables,
+            ..
+        } = stmt
+        {
+            parser.prev_token();
+        }
         if uses_stdin(&stmt) {
             return Err(problem("copy_stdin"));
         }
@@ -248,6 +256,15 @@ fn statement(stmt: &Statement, dialect: &str) -> Value {
                 },
                 _ => "unknown",
             });
+            let ignore = matches!(i.or, Some(SqliteOnConflict::Ignore));
+            let replace = matches!(i.or, Some(SqliteOnConflict::Replace));
+            let conflict = match i.or {
+                // Each acts on every key that an ON CONFLICT clause does not name.
+                Some(
+                    SqliteOnConflict::Abort | SqliteOnConflict::Fail | SqliteOnConflict::Rollback,
+                ) => Some("unknown"),
+                _ => conflict,
+            };
             let widths = i.source.as_ref().and_then(|q| match &*q.body {
                 SetExpr::Values(values) => {
                     Some(values.rows.iter().map(|r| r.len()).collect::<Vec<_>>())
@@ -267,8 +284,8 @@ fn statement(stmt: &Statement, dialect: &str) -> Value {
             json!({"kind":"insert","impact":"rows","target":target,
                 "columns":i.columns.iter().map(object_name).collect::<Vec<_>>(),
                 "by_name":i.by_name,"values_widths":widths,"width_mismatch_observed":mismatch,
-                "ignore":i.ignore,"returning":i.returning.is_some(),
-                "replace":i.replace_into || matches!(i.or,Some(SqliteOnConflict::Replace)),
+                "ignore":i.ignore || ignore,"returning":i.returning.is_some(),
+                "replace":i.replace_into || replace,
                 "overwrite":i.overwrite,"conflict":conflict,
                 "source":i.source.as_ref().map(|q|query(q,dialect))})
         }

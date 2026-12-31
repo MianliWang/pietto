@@ -1574,22 +1574,25 @@ fn source_view_with_a_refused_call_or_form_names_it() {
 
 /// MySQL reads an indexed generated column in place of its expression. One that does not hold the
 /// value ends an attempt that names what the expression reads, before any row is asked for; the
-/// failure names it, though the statement does not. The same holds for an index over an expression.
+/// failure names it, though the statement does not. The same holds for an index over an expression,
+/// and for an account from which the catalog hides the column.
 #[test]
 fn an_indexed_generated_column_that_rounds_what_the_statement_reads_is_refused() {
     let artifact = bag();
     let (column, index) = ("the generated column balance of ", "the index b of ");
-    for (balance, key, refused) in [
-        ("float", "`balance`", Some(column)),
-        ("bigint", "`balance`", None),
-        ("bigint", "(cast(`order.id` as float))", Some(index)),
-        ("bigint", "(cast(`order.id` as double))", None),
+    for (balance, key, shown, refused) in [
+        ("float", "`balance`", true, Some(column)),
+        ("float", "`balance`", false, Some(column)),
+        ("bigint", "`balance`", true, None),
+        ("bigint", "`balance`", false, None),
+        ("bigint", "(cast(`order.id` as float))", true, Some(index)),
+        ("bigint", "(cast(`order.id` as double))", true, None),
     ] {
         let mut w = world(&artifact);
         let source = w.relations.get_mut(&source_key()).expect("source");
         let mut column = col("balance", DOUBLE, 0, BINARY);
         column.extra = "STORED GENERATED";
-        source.columns.push(column);
+        source.columns.extend(shown.then_some(column));
         source.show = vec![format!(
             "CREATE TABLE `{}` (\n  `order.id` bigint NOT NULL,\n  `balance` {balance} \
              GENERATED ALWAYS AS (abs(`order.id`)) STORED,\n  KEY `b` ({key})\n) \
@@ -3544,8 +3547,8 @@ fn premises_verify_last_as_a_mysql_rows_attempt_opens() {
     let prepared = |c: &Cmd| matches!(c, Cmd::Prepare(sql) if *sql == statement);
     let (null_count, scan, count) = (
         format!("{HEAD}{NULL_COUNT}"),
-        format!("{HEAD} SQL_BIG_RESULT 1 {KEY_GROUPS} LIMIT 1"),
-        format!("{HEAD} COUNT(*) FROM (SELECT SQL_BIG_RESULT 1 AS `one` {KEY_GROUPS}) AS `d`"),
+        format!("{HEAD} SQL_BIG_RESULT 1 AS `` {KEY_GROUPS} LIMIT 1"),
+        format!("{HEAD} COUNT(*) FROM (SELECT SQL_BIG_RESULT 1 AS `` {KEY_GROUPS}) AS `d`"),
     );
     let (null_count, scan, count) = (null_count.as_str(), scan.as_str(), count.as_str());
 

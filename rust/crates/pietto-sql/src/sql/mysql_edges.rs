@@ -128,7 +128,8 @@ pub fn extreme(function: &str, nullable: bool, key: Option<FirstKey>, frame: Fra
         [Unbounded, Unbounded | At(0)] => true,
         // Whether it starts at the current row is not known.
         [Given, _] => true,
-        _ => false,
+        // Without the current row it holds none, as from 0 to 2 rows before it.
+        ends => frame.empty && ends.contains(&At(0)),
     };
     if as_it_is || !(coalesced || placed) {
         return call;
@@ -165,8 +166,11 @@ pub fn extreme(function: &str, nullable: bool, key: Option<FirstKey>, frame: Fra
         ]
     };
     if !nullable || start != nulls_first {
+        // The SQL has a parameter that ends the frame only in the window itself.
+        let given = frame.ends[1] == Given;
         return match edge(near) {
-            None if !frame.empty => vec![Whole],
+            None if !frame.empty && !given => vec![Whole],
+            Some(Value) if given => call,
             Some(Value) => own(),
             _ => vec![[First, Last][near]],
         };
@@ -297,7 +301,12 @@ mod tests {
             ("max", "asc", [Unbounded, At(0)], "MAX(COALESCE(x)) OVER w"),
             ("min", "asc", [Unbounded; 2], "MIN(COALESCE(x)) OVER w"),
             ("max", "asc", [At(-3), At(0)], "MAX(COALESCE(x)) OVER w"),
+            // It holds no row.
+            ("min", "asc", [At(0), At(-2)], "MIN(COALESCE(x)) OVER w"),
+            ("max", "asc", [At(2), At(0)], "MAX(COALESCE(x)) OVER w"),
             // A parameter stands once, and can be 0.
+            ("min", "asc", [At(0), Given], "MIN(COALESCE(x)) OVER w"),
+            ("min", "asc", [Unbounded, Given], "FIRST_VALUE(x) OVER w"),
             ("max", "asc", [Given, At(3)], "MAX(COALESCE(x)) OVER w"),
             ("max", "asc", [At(-3), Given], "MAX(COALESCE(x)) OVER w"),
             ("min", "asc", [At(-3), Given], "FIRST_VALUE(x) OVER w"),

@@ -327,18 +327,6 @@ pub fn refinement_state(query: &RefinedQuery) -> Result<RefinementState, Raised>
     })
 }
 
-/// py: `_project/project_refinement_enumeration.py:181`
-#[must_use]
-pub fn limits_state(limits: &ExecutionLimits) -> (i64, i64, i64, i64, f64) {
-    (
-        limits.batch_rows,
-        limits.batch_bytes,
-        limits.max_rows,
-        limits.max_bytes,
-        limits.seconds,
-    )
-}
-
 /// py: `_project/project_refinement_enumeration.py:191`: the bytes a native argument charges.
 ///
 /// # Errors

@@ -2,7 +2,8 @@
 model/ and job.json. It makes the tables, starts the server that the job names, compares both texts' rows, times them, and
 writes results.jsonl, node.txt and, for each slower pair, plans/. gate.py writes the job and reads the answer.
 
-Docker runs PostgreSQL and MySQL from images that are here already (--pull never); DuckDB and SQLite run in this process.
+Docker runs PostgreSQL and MySQL from images that are here already (--pull never); DuckDB and SQLite run in this process,
+whose libraries must have the releases that the job names.
 It needs Linux, duckdb, and for the two servers psycopg and mysql-connector-python."""
 
 import collections
@@ -339,6 +340,13 @@ class MySQL(Server):
 class InProcess(Engine):
     """DuckDB or SQLite: a file that each worker process opens for itself, and works on in the thread that asks."""
 
+    def accept(self, found, release):
+        """The job names the library's release as it names a server's image: another one chooses other plans."""
+        if found != release:
+            raise RuntimeError(
+                f"this Python has {type(self).__name__} {found}, and the contracts name {release}"
+            )
+
     def stop(self):
         pass
 
@@ -366,8 +374,10 @@ class InProcess(Engine):
 
 
 class DuckDB(InProcess):
-    def start(self, image, wanted):
-        pass  # stage() made its files
+    def start(self, release, wanted):
+        import duckdb
+
+        self.accept(duckdb.__version__, release)  # stage() made its files
 
     def session(self, db):
         import duckdb
@@ -396,9 +406,10 @@ class DuckDB(InProcess):
 
 
 class SQLite(InProcess):
-    def start(self, image, wanted):
+    def start(self, release, wanted):
         import duckdb
 
+        self.accept(sqlite3.sqlite_version, release)
         shown = {
             "Decimal": "CAST({} AS DOUBLE)",
             "Date": "CAST({} AS VARCHAR)",

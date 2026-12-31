@@ -82,12 +82,35 @@ fn release_version(release: &str) -> Result<(i64, i64), OwnerError> {
 /// The 19-value context row of the open transaction and its reply.
 ///
 /// # Errors
-/// `read_control`'s, `ValueError` for a release that is not `major.minor`,
-/// `POSTGRES_ADBC_SERVER_VERSION`, `POSTGRES_ADBC_NATIVE_CONTEXT`.
+/// [`context_row`]'s and [`check_context`]'s.
 pub fn native_context(
     owner: &PostgresADBCExecution,
 ) -> Result<(Vec<Native>, Arc<NativeReply>), OwnerError> {
-    let (_, rows, reply) = read_control(owner, CONTEXT_SQL, &[], &[], 1, false)?;
+    let (row, reply) = context_row(owner)?;
+    check_context(owner, &row)?;
+    Ok((row, reply))
+}
+
+/// The context row before its check: it names the transaction, also one that the check refuses.
+///
+/// # Errors
+/// `read_control`'s, `POSTGRES_ADBC_NATIVE_CONTEXT` for another shape.
+pub fn context_row(
+    owner: &PostgresADBCExecution,
+) -> Result<(Vec<Native>, Arc<NativeReply>), OwnerError> {
+    let (_, mut rows, reply) = read_control(owner, CONTEXT_SQL, &[], &[], 1, false)?;
+    match rows.pop() {
+        Some(row) if rows.is_empty() && row.len() == 19 => Ok((row, reply)),
+        _ => Err(exec("POSTGRES_ADBC_NATIVE_CONTEXT")),
+    }
+}
+
+/// The context that the attempt asks for: the pinned server, its own login and settings.
+///
+/// # Errors
+/// `ValueError` for a release that is not `major.minor`, `POSTGRES_ADBC_SERVER_VERSION`,
+/// `POSTGRES_ADBC_NATIVE_CONTEXT`.
+pub fn check_context(owner: &PostgresADBCExecution, row: &[Native]) -> Result<(), OwnerError> {
     let Access::PostgresAccess(a) = &owner.request.access else {
         return Err(exec("EXECUTION_TARGET"));
     };
@@ -98,12 +121,6 @@ pub fn native_context(
     };
     let (major, minor) = release_version(&release(&owner.request))?;
     let refused = || exec("POSTGRES_ADBC_NATIVE_CONTEXT");
-    let [row] = &rows[..] else {
-        return Err(refused());
-    };
-    if row.len() != 19 {
-        return Err(refused());
-    }
     match integer(&row[0]) {
         Some(version) if version == major * 10000 + minor => {}
         Some(_) => return Err(exec("POSTGRES_ADBC_SERVER_VERSION")),
@@ -124,7 +141,7 @@ pub fn native_context(
     if !ok {
         return Err(refused());
     }
-    Ok((row.clone(), reply))
+    Ok(())
 }
 
 /// py: `_project/project_execution_postgres_adbc_context.py:57`

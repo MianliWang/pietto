@@ -6,6 +6,8 @@ use pietto_ast::ast_nodes::LiteralValue;
 use pietto_semantic::semantic::constants::_temporal;
 use pyvalue::decimal::PyDecimal;
 
+pub const MEMBERS: &str = "`in` takes a direct column and 1 to 128 literals.";
+
 impl Expr {
     pub fn date(text: &str) -> Result<Self> {
         let Some(LiteralValue::Date(day)) = _temporal("Date", text) else {
@@ -84,7 +86,7 @@ impl Expr {
 
     pub fn membership(self, options: Vec<Self>, negated: bool) -> Result<Self> {
         if !matches!(self.term, Term::Column(..)) || !(1..=128).contains(&options.len()) {
-            return Err("A membership test needs a column and one to 128 literals.");
+            return Err(MEMBERS);
         }
         let mut values = Vec::with_capacity(options.len());
         for option in options {

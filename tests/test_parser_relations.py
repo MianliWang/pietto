@@ -209,7 +209,13 @@ def test_python_style_layout_mistakes_have_targeted_messages(case: str) -> None:
     ("body", "line", "column", "message"),
     (
         ("    where:\n    select id\n", 4, 5, "Expected an indented block after ':'."),
-        ("    select a = b = c\n", 3, 18, "Unexpected '='."),
+        (
+            "    select a = b = c\n",
+            3,
+            18,
+            "Unexpected '='. Compare with `==`; `=` only names a select output, a let "
+            "binding or a type argument.",
+        ),
         ("    select:\n", 3, 12, "Expected an indented block after ':'."),
         ("    select id\n    order by a,, b\n", 4, 16, "Unexpected ','."),
         (

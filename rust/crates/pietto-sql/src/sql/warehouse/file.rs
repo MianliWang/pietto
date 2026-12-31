@@ -1,7 +1,8 @@
 //! Resolve the immutable single-file IR to the compile-only SQL subset.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 use super::{
-    Dialect, Expr, Frame, Input, Join, JoinKind, JoinOn, Kind, Order, Result, Select, render,
+    Dialect, Expr, Frame, Input, Join, JoinKind, JoinOn, Kind, MEMBERS, Order, Result, Select,
+    TEXT, TEXT_BYTES, render,
 };
 use crate::sql::model::{SqlArtifact, SqlArtifactKind, SqlResult};
 use crate::sql::postgres::{OUTPUT_LIMIT_BYTES, over_output_limit, refusal};
@@ -9,13 +10,13 @@ use crate::sql::relations::{_relation_dependencies, Relations, measure_apart};
 use pietto_ast::ast_nodes::{WindowFrameBoundKind as Edge, WindowFrameUnit as Unit};
 use pietto_ir::ir::model::{
     DefinitionIR, ExpressionIR as E, FieldRefIR, FileRelationsIR, JoinKindIR, NullabilityIR,
-    OrderDirectionIR, RelationIR, RowSchemaIR, ScriptIR, SourceIR, StaticValue, SymbolId,
-    SymbolNamespace, TypeKindIR, TypeRefIR, WindowFrameBoundIR, WindowFrameBoundKindIR as Bound,
-    WindowFrameExclusionIR, WindowFrameUnitIR, WindowNthDirectionIR, WindowNullTreatmentIR,
-    WindowSpecIR,
+    OrderDirectionIR, RelationIR, RowSchemaIR, ScriptIR, SourceIR, SourceSpan, StaticValue,
+    SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR, WindowFrameBoundIR,
+    WindowFrameBoundKindIR as Bound, WindowFrameExclusionIR, WindowFrameUnitIR,
+    WindowNthDirectionIR, WindowNullTreatmentIR, WindowSpecIR,
 };
 use pietto_semantic::semantic::window_stages::is_window_stage;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 type Sources<'a> = HashMap<&'a SymbolId, &'a SourceIR>;
@@ -24,6 +25,7 @@ struct Columns<'a> {
     inputs: Vec<(&'a SymbolId, &'a RowSchemaIR)>,
     outputs: Vec<(String, Expr)>,
     remaining: usize,
+    tied: &'a BTreeSet<SourceSpan>,
 }
 
 fn kind(ty: &TypeRefIR) -> Result<Kind> {
@@ -41,7 +43,8 @@ fn literal(value: &StaticValue) -> Result<Expr> {
         StaticValue::Bool(b) => Ok(Expr::boolean(*b)),
         StaticValue::Date(y, m, d) => Expr::date(&StaticValue::date_isoformat(*y, *m, *d)),
         StaticValue::Decimal(n) => Expr::decimal(n),
-        StaticValue::Str(s) if s.len() <= 16_384 => Ok(Expr::text(s)),
+        StaticValue::Str(s) if s.len() > TEXT_BYTES => Err(TEXT),
+        StaticValue::Str(s) => Ok(Expr::text(s)),
         _ => Err("Expected a Boolean, Int, exact Decimal, Date or short Text literal."),
     }
 }
@@ -79,8 +82,13 @@ impl Columns<'_> {
     }
 
     fn expr(&mut self, expr: &E, depth: usize) -> Result<Expr> {
-        if depth > 48 || self.remaining == 0 {
-            return Err("Warehouse expression limit exceeded.");
+        if depth > 48 {
+            return Err("An expression in a file has at most 49 levels.");
+        }
+        if self.remaining == 0 {
+            return Err(
+                "A query step in a file expands to at most 4,096 expressions. A `let` counts at each read.",
+            );
         }
         self.remaining -= 1;
         let next = depth + 1;
@@ -111,7 +119,8 @@ impl Columns<'_> {
                 self.expr(&c.when_true, next)?,
                 self.expr(&c.when_false, next)?,
             ),
-            E::MembershipIR(m) if m.options.len() <= 128 => {
+            E::MembershipIR(m) if m.options.len() > 128 => Err(MEMBERS),
+            E::MembershipIR(m) => {
                 let options = m
                     .options
                     .iter()
@@ -147,10 +156,12 @@ impl Columns<'_> {
                     && w.null_treatment != Some(WindowNullTreatmentIR::IgnoreNulls)
                     && w.nth_direction != Some(WindowNthDirectionIR::FromLast) =>
             {
-                self.window(&w.identity.name, &w.arguments, &w.spec, next, false)
+                let tied = self.tied.contains(&*w.span);
+                self.window(&w.identity.name, &w.arguments, &w.spec, next, false, tied)
             }
             E::AggregateWindowCallIR(w) if depth == 0 || !self.outputs.is_empty() => {
-                self.window(&w.function, &w.arguments, &w.spec, next, true)
+                let tied = self.tied.contains(&*w.span);
+                self.window(&w.function, &w.arguments, &w.spec, next, true, tied)
             }
             _ => Err("This expression has no exact warehouse lowering."),
         }
@@ -162,6 +173,7 @@ impl Columns<'_> {
         spec: &WindowSpecIR,
         depth: usize,
         aggregate: bool,
+        tied: bool,
     ) -> Result<Expr> {
         let mut arguments = Vec::new();
         for (i, arg) in args.iter().enumerate() {
@@ -205,7 +217,7 @@ impl Columns<'_> {
             }),
             None => None,
         };
-        Expr::window(function, arguments, partition, order, frame)
+        Expr::window(function, arguments, partition, order, frame, tied)
     }
 }
 
@@ -264,6 +276,9 @@ fn select(
         }
         return Select::integers(names, data);
     }
+    if blocks.walk_layers.contains(&r.name) {
+        return Err("A recursive let over tables needs PostgreSQL, MySQL, DuckDB or SQLite.");
+    }
     if r.set.is_some() || !r.grouping_sets.is_empty() {
         return Err("Expected one SELECT without sets or grouping sets.");
     }
@@ -271,6 +286,7 @@ fn select(
         inputs: Vec::new(),
         outputs: Vec::new(),
         remaining: 4096,
+        tied: &blocks.tied,
     };
     let targets = if r.inputs.is_empty() {
         vec![r.source.target.as_ref()]
@@ -357,7 +373,7 @@ fn select(
         let mut on = j.condition.as_ref().map(|c| cols.expr(c, 0)).transpose()?;
         for (n, eq) in j.hops.iter().flat_map(|h| &h.equalities).enumerate() {
             if n >= 32 {
-                return Err("Too many join keys.");
+                return Err("A join has at most 32 relationship keys.");
             }
             let test = cols.field(&eq.left)?.binary("=", cols.field(&eq.right)?)?;
             on = Some(match on {

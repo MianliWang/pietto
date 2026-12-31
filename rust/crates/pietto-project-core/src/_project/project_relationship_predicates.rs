@@ -243,6 +243,9 @@ pub struct ProjectRelationshipPredicateCatalog {
         IndexMap<Id<TypeExpr>, Arc<ResolvedType>>,
         IndexMap<Id<TypeExpr>, EffectiveNullability>,
     ),
+    /// Rust only: the greatest occurrence in the script of each module that declares or imports a
+    /// relationship.
+    pub last_occurrences: IndexMap<pyvalue::PyStr, u32>,
 }
 impl ProjectRelationshipPredicateCatalog {
     /// py: line 93 (`__post_init__`)
@@ -459,6 +462,17 @@ impl ProjectRelationshipPredicateCatalog {
                 }
             }
         }
+        let last_occurrences = (semantic_result.modules.iter())
+            .filter_map(|module| {
+                let parsed = module.parsed_input.as_ref()?;
+                let calls =
+                    checked.contains_key(&module.path) || !parsed.imported_relationships.is_empty();
+                calls.then(|| {
+                    let last = _last_occurrence(ast, parsed.script.raw());
+                    (module.path.clone(), last)
+                })
+            })
+            .collect();
         Self {
             semantic_result,
             templates: checked,
@@ -467,6 +481,7 @@ impl ProjectRelationshipPredicateCatalog {
             diagnostics,
             followed,
             field_types: (expansions, field_nullability),
+            last_occurrences,
         }
     }
     /// py: line 224
@@ -1085,6 +1100,7 @@ pub fn _bind_project_predicates(
             Some(&available),
             Some(&mut observe),
             ordinal,
+            catalog.last_occurrences[&owner.identity.module_path],
             Some(&field_types.0),
             Some(&field_types.1),
         );
@@ -2894,6 +2910,13 @@ fn split_body(
         });
         read.collect()
     };
+    let known = |ast: &mut Ast, body: &SelectBody| {
+        let fields = kinds(ast, body);
+        input_names(ast, body, &|_, name, parts| match parts {
+            [field] => Some((*fields.get(name)?.get(field)?, false)),
+            _ => None,
+        })
+    };
     // Normalize flags before splitting the measures. A flag in a JOIN or an `any(...)` is an error.
     if let Some((written, errors)) = written_out(ast, owner, &rules, &mut Vec::new()) {
         if !errors.is_empty() {
@@ -2928,7 +2951,7 @@ fn split_body(
             }
             owner = whole.unwrap_or(owner);
             let body = body_of(ast, owner).unwrap_or(body);
-            split_measures(ast, &body, &plan_rules)
+            split_measures(ast, &body, &plan_rules, known)
         });
         match found {
             Ok(found) => {
@@ -2951,13 +2974,6 @@ fn split_body(
     }
     rules.reads = &measures.reads;
     let parts = below.len();
-    let known = |ast: &mut Ast, body: &SelectBody| {
-        let fields = kinds(ast, body);
-        input_names(ast, body, &|_, name, parts| match parts {
-            [field] => Some((*fields.get(name)?.get(field)?, false)),
-            _ => None,
-        })
-    };
     let mut staged = split_windows(ast, owner, &rules, known);
     if matches!(staged, Staged::Split { .. }) {
         // The queries of a split would read there what the query itself may not.

@@ -9,8 +9,10 @@ of their routes and in `tests/test_sql_sqlite_native.py`.
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 import re
+import sqlite3
 from typing import Any
 
 import pytest
@@ -348,7 +350,7 @@ def _sqlite_raise(text: str) -> str:
             "months_between(ts, tn)",
             f"{_sqlite_months('`tn`')} - {_sqlite_months('`ts`').replace(' + ', ' - ')}"
             " - (DATE(SUBSTR(`tn`, 1, 8) || SUBSTR(`ts`, 9, 2), 'floor')"
-            " || SUBSTR(`ts`, 11) > `tn`)",
+            " || SUBSTR(`ts`, 11) > `tn` || '')",
         ),
         (
             "add_months(d, n)",
@@ -398,6 +400,38 @@ def test_sqlite_spells_each_call_alike_in_a_file_and_a_project(
     assert project.replace("`s0`.", "") == (
         f"SELECT `id` AS `id`, {sql} AS `v` FROM `main`.`rows` AS `s0`"
     )
+
+
+def test_an_or_with_a_count_of_months_finds_its_rows_by_two_indexes(
+    tmp_path: Path,
+) -> None:
+    """SQLite 3.53.2 looks for none in an `or` in which it sees a COLLATE. The moved time is compared
+    by its bytes without one, whatever collation the file gives the column."""
+    query = (
+        "    from rows\n    where id == 5 or n == 7 and months_between(ts, tn) == 1\n"
+        "    select id\n"
+    )
+    for sql in (
+        time_forms.file_sql(tmp_path, "sqlite", query),
+        time_forms.project(tmp_path / "p", "sqlite", query)["sql"],
+    ):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.create_collation("falling", lambda a, b: (a < b) - (a > b))
+            connection.execute(
+                "CREATE TABLE rows (id INTEGER PRIMARY KEY, n INTEGER,"
+                " ts TEXT, tn TEXT COLLATE falling)"
+            )
+            connection.execute("CREATE INDEX counts ON rows (n)")
+            connection.executemany(
+                "INSERT INTO rows VALUES (?, 7, '2024-01-15 10:00:00.000000', ?)",
+                [
+                    (day, f"2024-02-{day} {hour:02}:00:00.000000")
+                    for day, hour in ((14, 11), (15, 9), (16, 11))
+                ],
+            )
+            plan = connection.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()
+            assert any("MULTI-INDEX OR" in step[3] for step in plan), plan
+            assert connection.execute(sql).fetchall() == [(16,)]
 
 
 def test_a_sqlite_file_compares_a_text_literal_as_the_value_it_spells(

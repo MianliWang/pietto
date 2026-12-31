@@ -217,15 +217,6 @@ pub struct PostgresDeploymentPremise {
 }
 pyvalue::identity_eq!(PostgresDeploymentPremise);
 
-/// py: `_project/project_execution.py:156`
-/// The premise snapshot: an immutable `Arc` is its own state (Python's tuple of the premise and
-/// every field compares equal exactly when the premise is the same object).
-pub fn postgres_deployment_state(
-    premise: Option<&Arc<PostgresDeploymentPremise>>,
-) -> Option<Arc<PostgresDeploymentPremise>> {
-    premise.cloned()
-}
-
 /// The checks every deployment premise shares: the statement's sources, in order, before any other,
 /// and 1-128 distinct non-empty schemas without NUL that cover the namespace of every one.
 fn premise_scope(
@@ -327,13 +318,6 @@ pub struct PostgresADBCDeploymentPremise {
 }
 pyvalue::identity_eq!(PostgresADBCDeploymentPremise);
 
-/// py: `_project/project_execution.py:228` (see `postgres_deployment_state`)
-pub fn postgres_adbc_deployment_state(
-    premise: Option<&Arc<PostgresADBCDeploymentPremise>>,
-) -> Option<Arc<PostgresADBCDeploymentPremise>> {
-    premise.cloned()
-}
-
 /// py: `_project/project_execution.py:243`
 pub fn verify_postgres_adbc_deployment(request: &ExecutionRequest) -> Result<(), ExecutionError> {
     if request.postgres_deployment.is_some() {
@@ -358,23 +342,14 @@ pub fn verify_postgres_adbc_deployment(request: &ExecutionRequest) -> Result<(),
         && premise.route == "postgres_adbc"
         && premise.basis == "EXPLICIT_MANAGED_DEPLOYMENT_PREMISE"
         && premise_scope(&premise.sources, sources, &premise.schemas)
-        && !premise.schemas.iter().any(|s| postgres_system_schema(s))
-        // A statement with no relation root is qualified by its session context
-        // alone; its premise must still name the catalog its CASTs resolve in.
-        && (!sources.is_empty() || premise.schemas.iter().any(|s| s == "pg_catalog"));
+        && premise.schemas.iter().any(|s| s == "pg_catalog")
+        && !premise.schemas.iter().any(|s| postgres_system_schema(s));
     if !valid {
         return Err(ExecutionError::new(
             "POSTGRES_ADBC_DEPLOYMENT_PREMISE_SCOPE",
         ));
     }
     Ok(())
-}
-
-/// py: `_project/project_execution.py:280` (see `postgres_deployment_state`)
-pub fn deployment_state(
-    premise: Option<&Arc<MySQLDeploymentPremise>>,
-) -> Option<Arc<MySQLDeploymentPremise>> {
-    premise.cloned()
 }
 
 /// py: `_project/project_execution.py:288`

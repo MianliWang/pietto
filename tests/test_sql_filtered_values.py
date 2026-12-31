@@ -252,6 +252,29 @@ def test_postgres_projects_write_the_join_that_the_filter_leaves(
     assert f"rows AS m0 {kind.upper()} JOIN rows AS m1" in sql
 
 
+@pytest.mark.parametrize(
+    "reader",
+    [
+        # An `any` before a JOIN.
+        "query result:\n    let p = rows\n    from rows\n"
+        "    where any(m.v == rows.id for m in g)\n    left join p on p.id == rows.id\n"
+        "    select id = rows.id\n",
+        # The body of a `let` with a `capture`.
+        "query result:\n    let m:\n        capture rows\n        from g\n"
+        "        where g.v == rows.id\n        select g.id\n"
+        "    from rows\n    where exists m\n    select id = rows.id\n",
+    ],
+)
+def test_postgres_projects_keep_an_outer_join_that_a_test_reads(
+    tmp_path: Path, reader: str
+) -> None:
+    """The test drops the rows without a match, but it is no condition of the statement."""
+    body = _joined("left", "\n    where rows.flag", "100 / r.id") + reader
+    sql, _ = _project(tmp_path, body)
+    assert "rows AS m0 LEFT JOIN rows AS m1" in sql
+    _replayed(tmp_path)
+
+
 def test_postgres_projects_tell_a_removed_row_from_one_without_a_match(
     tmp_path: Path,
 ) -> None:
@@ -360,6 +383,131 @@ def test_postgres_files_fence_only_what_no_test_tells(
     assert sql.count("EXISTS (") == body.count("any(")
 
 
+def _tested(rest: str) -> str:
+    """`g` over the rows of `rows` with one in `good`, a filtered table, and a JOIN after the test."""
+    return (
+        "query good:\n    from more\n    where b != 0\n    select id, b\n"
+        "query g:\n    let r = more\n    from rows\n"
+        f"    where any(m.id == rows.id and 100 / m.b > 1 for m in good)\n{rest}"
+    )
+
+
+LOST = (
+    "query result:\n    let j = g\n    from more\n    left join j on j.id == more.id\n"
+    "    where coalesce(100 / j.b, 7) > 0\n    select id = more.id\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("target", "body"),
+    [
+        # A condition that computes with aggregates, with columns and with a group key.
+        (
+            "postgres",
+            _tested("    left join r on r.id == rows.id\n    group by r.b\n")
+            + "    select id = r.b, v = sum(rows.a), n = count()\n    having v / n > 20\n"
+            + READER,
+        ),
+        (
+            "postgres",
+            _tested("    inner join r on r.id == rows.id\n")
+            + "    select id = rows.id, rows.a, r.b\n"
+            + READER.replace("v > 5", "a / b > 5"),
+        ),
+        (
+            "postgres",
+            _tested("    left join r on r.id == rows.id\n    group by r.b\n")
+            + "    select id = r.b, v = 100 / r.b, n = count()\n"
+            + READER,
+        ),
+        # A guard that asks whether the row of `g` is there.
+        *(
+            (
+                target,
+                _tested("    right join r on r.id == rows.id\n")
+                + "    where coalesce(rows.b, 1) != 0\n"
+                + "    select id = nullif(rows.id, 4), b = rows.b\n"
+                + LOST,
+            )
+            for target in ("postgres", "mysql")
+        ),
+    ],
+)
+def test_files_read_the_row_of_an_any_in_its_exists_alone(
+    tmp_path: Path, target: str, body: str
+) -> None:
+    head = HEAD.replace("postgres.table", f"{target}.table")
+    run = cli_public.emit_sql(tmp_path, head + body, target)
+    assert run.code == 0, run.err
+    lines = [line for line in run.text.splitlines() if "_pietto_any_1" in line]
+    assert lines and all("EXISTS (" in line for line in lines), run.text
+    # There the test of `good` still guards what computes with its row.
+    guard = 'CASE WHEN "_pietto_any_1"."__pietto_kept" THEN'
+    assert (guard in lines[-1]) is (target == "postgres")
+
+
+@pytest.mark.parametrize("value", ["sum(a) * 2", "sum(a) / sum(b)"])
+def test_postgres_files_sort_the_row_of_a_total_without_a_guard(
+    tmp_path: Path, value: str
+) -> None:
+    """A guard would read a field of the rows beside the aggregates."""
+    body = f"    where flag\n    select v = {value}\n    order by v\n"
+    sql = _file(tmp_path, f"query result:\n    from rows\n{body}")
+    assert "ORDER BY" in sql and "CASE WHEN" not in sql
+    # The rows of a JOIN keep theirs.
+    body = _joined("inner", "\n    where r.flag", "rows.a * 2").replace("g:", "result:")
+    sql = _file(tmp_path, f"{body}    order by v, rows.id\n")
+    assert 'CASE WHEN "r"."flag" THEN' in sql.partition("ORDER BY")[2]
+
+
+def test_postgres_files_ask_each_relation_whose_row_a_join_leaves_out(
+    tmp_path: Path,
+) -> None:
+    """The test of the first `on` reads both `x` and `rows`, which the two RIGHT JOINs leave out."""
+    sql = _file(
+        tmp_path,
+        "query m:\n    from more\n    select k = abs(a)\n"
+        "query g:\n    let x = m\n    from rows\n"
+        "    inner join x on x.k == rows.a and nullif(x.k, rows.b) != 3\n"
+        "    let r = more\n    right join r on r.id == rows.id\n"
+        "    let s = more\n    right join s on s.id == r.id\n"
+        "    select id = s.id, v = x.k\n" + READER,
+    )
+    assert '("rows"."id" IS NULL) OR (("x"."__pietto_row" IS NULL) OR' in sql, sql
+    assert sql.count(' AS "__pietto_row"') == 1
+
+
+def test_files_tell_a_missing_row_by_a_field_and_no_output(tmp_path: Path) -> None:
+    """`place` is a window, which no WHERE can read."""
+    head = HEAD.replace("    b: Int\n", "    b: Int | None\n")
+    body = (
+        "query result:\n    let r = more\n    from rows\n"
+        "    right join r on r.id == rows.id and rows.b > 1\n"
+        "    where 100 / rows.b > 15 or r.id == 4\n"
+        "    select r.id, rows.b, place = rank() window(order by r.id)\n"
+        "    order by place\n"
+    )
+    run = cli_public.emit_sql(tmp_path, head + body, "postgres")
+    assert run.code == 0, run.err
+    where = run.text.partition("\nWHERE ")[2].partition("\nORDER BY")[0]
+    assert '"place"' not in where
+    assert 'CASE WHEN (("rows"."id" IS NULL) OR ("rows"."b" > 1)) THEN' in where, where
+
+    # MySQL computes the windows of a QUALIFY in a SELECT of its own, which has no `place`.
+    body = (
+        "query g:\n    let r = more\n    from rows\n    left join r on r.id == rows.a\n"
+        "    let s = more\n    left join s on r.b == s.id\n    select c = r.a\n"
+        "query result:\n    let j = g\n    from g\n    right join j on g.c == j.c\n"
+        "    where j.c >= 100 / g.c\n"
+        "    select place = row_number() window(order by j.c desc, g.c)\n"
+        "    qualify j.c != 0\n    order by place\n"
+    )
+    head = head.replace("postgres.table", "mysql.table")
+    run = cli_public.emit_sql(tmp_path, head + body, "mysql")
+    assert run.code == 0, run.err
+    assert "`place` IS" not in run.text, run.text
+
+
 @pytest.mark.parametrize("kind", ["Date", "Timestamp"])
 def test_postgres_files_filter_before_the_first_week(tmp_path: Path, kind: str) -> None:
     """The week of 1000-01-01 starts outside the calendar."""
@@ -387,6 +535,12 @@ DEAR = "abs(b) + abs(b) > 0"
 
 
 def _duckdb(tmp_path: Path, body: str) -> tuple[str, Any]:
+    """How many rows `_duckdb_rows` gives, or the failure's detail."""
+    emission, rows = _duckdb_rows(tmp_path, body)
+    return emission, len(rows) if isinstance(rows, list) else rows
+
+
+def _duckdb_rows(tmp_path: Path, body: str) -> tuple[str, Any]:
     """The rows of `result` over 300 rows of which each tenth has `b` 0, or the failure's detail."""
     pa = pytest.importorskip("pyarrow")
     pytest.importorskip("duckdb")
@@ -422,10 +576,10 @@ def _duckdb(tmp_path: Path, body: str) -> tuple[str, Any]:
             premise=None,
             parameters=None,
         ) as result:
-            rows = sum(pa.record_batch(batch).num_rows for batch in result)
+            batches = [pa.record_batch(batch) for batch in result]
     except execution.AttemptFailed as failure:
         return emission, failure.failure.detail
-    return emission, rows
+    return emission, [tuple(row.values()) for b in batches for row in b.to_pylist()]
 
 
 def test_duckdb_orders_nested_predicates_once_per_level(tmp_path: Path) -> None:
@@ -628,6 +782,251 @@ def test_duckdb_still_fails_for_a_row_that_the_filter_keeps(
         f"{good}{RATIO}query result:\n    from g\n    where {where}\n    select id, v\n"
     )
     assert _duckdb(tmp_path, body)[1] == "int_division_by_zero"
+
+
+# No divisor is 0 here, which the compiler does not know.
+SAFE = RATIO.replace("a / b", "a / (b + 1)")
+
+
+@pytest.mark.parametrize(
+    ("body", "answer"),
+    [
+        # Without the value of the row that fails the test, a condition on it removes the row.
+        (
+            "query result:\n    from g\n    inner join more on more.id == g.v\n"
+            "    where 100 / g.b > 5\n    select g.id, g.v\n",
+            "int_division_by_zero",
+        ),
+        (
+            "query h:\n    from g\n    where v > 3\n    select id, b, v\n"
+            "query result:\n    from h\n    where 100 / b > 5\n    select id, v\n",
+            "int_division_by_zero",
+        ),
+        # And where the value removes the row, no later test fails for it.
+        (
+            "query h:\n    from g\n    where not any(m.id == g.v for m in more)\n"
+            "    select id, b, v\n"
+            "query result:\n    from h\n    where 100 / b > 5\n    select id, v\n",
+            [],
+        ),
+    ],
+)
+def test_duckdb_a_row_whose_test_fails_has_its_value(
+    tmp_path: Path, body: str, answer: Any
+) -> None:
+    sql, rows = _duckdb_rows(tmp_path, SAFE + body)
+    assert rows == answer
+    assert sql.count('CASE WHEN "held') == sql.count("coalesce(TRY(") == 1
+
+
+def test_duckdb_a_failing_test_withholds_a_value_that_no_condition_reads(
+    tmp_path: Path,
+) -> None:
+    """The JOIN leaves the row out, for which the test and the value both fail."""
+    body = (
+        f"{GOOD}{RATIO}query result:\n    from g\n    inner join good on good.id == g.id\n"
+        "    where 100 / g.b > 5\n    select g.id, g.v\n"
+    )
+    sql, rows = _duckdb(tmp_path, body)
+    assert rows == 270
+    assert sql.count("(TRY(") == 1 and "coalesce(TRY(" not in sql
+
+
+@pytest.mark.parametrize("first", ["abs(b) > 0", "b * b > 0", "id % 10 > 0", "b != 0"])
+@pytest.mark.parametrize("second", ["100 / b in (33, 20)", "100 / b == 33 or b == 5"])
+@pytest.mark.parametrize(
+    "tests",
+    [
+        "query result:\n    from g\n    where {} and {}\n    select id, v\n",
+        "query h:\n    from g\n    where {}\n    select id, b, v\n"
+        "query result:\n    from h\n    where {}\n    select id, v\n",
+    ],
+)
+def test_duckdb_runs_no_later_test_for_a_row_that_an_earlier_one_removes(
+    tmp_path: Path, first: str, second: str, tests: str
+) -> None:
+    """In one WHERE DuckDB runs a test that compares with a constant after the others."""
+    body = SAFE + tests.format(first, second)
+    assert _duckdb(tmp_path / "removed", body)[1] == 60
+    body = SAFE + tests.format("abs(b) >= 0", second)
+    assert _duckdb(tmp_path / "kept", body)[1] == "int_division_by_zero"
+
+
+@pytest.mark.parametrize("first", ["abs(b) > 0", "b * b > 0", "id % 10 > 0", "b != 0"])
+@pytest.mark.parametrize(
+    "tests",
+    [
+        "query result:\n    from g\n    where {0} and {1}\n    select id, v\n",
+        "query result:\n    from g\n    where {0} and 100 / b > 1 and {1}\n    select id, v\n",
+        "query result:\n    from g\n    where {0} and {1} and 100 / b > 1\n    select id, v\n",
+        "query k:\n    from g\n    where {0}\n    select id, b, v\n"
+        "query g2:\n    from k\n    where 100 / b > 1\n    select id, b, v\n"
+        "query result:\n    from g2\n    where {2}\n    select id, v\n",
+    ],
+)
+def test_duckdb_looks_up_no_row_that_an_earlier_test_removes(
+    tmp_path: Path, first: str, tests: str
+) -> None:
+    """DuckDB joins the relation that a test reads before it asks a CASE. The test fails here only for
+    what a row with a `b` of 0 finds."""
+    found = [
+        f"any(m.id == {row}.id and 100 / m.b > 20 for m in more)" for row in ("g", "g2")
+    ]
+    body = SAFE + tests.format(first, *found)
+    assert _duckdb(tmp_path / "removed", body)[1] == 120
+    body = SAFE + tests.format("abs(b) >= 0", *found)
+    assert _duckdb(tmp_path / "kept", body)[1] == "int_division_by_zero"
+
+
+@pytest.mark.parametrize(
+    ("test", "count"),
+    [
+        ("b in (0, 100 / b)", 30),
+        ("b not in (0, 100 / b)", 270),
+        ("not (b in (0, 100 / b))", 270),
+        ("(b in (3, 0, 100 / b, 7 % b) or b > 8)", 90),
+        ("b in (None, 0, 100 / b)", 30),
+    ],
+)
+@pytest.mark.parametrize(
+    "tests",
+    [
+        "query result:\n    from g\n    where a > 0 and {}\n    select id, v\n",
+        "query result:\n    from g\n    where {} and 100 / (b + 1) > 5\n    select id, v\n",
+        "query h:\n    from g\n    where abs(a) > 0\n    select id, b, v\n"
+        "query result:\n    from h\n    where {}\n    select id, v\n",
+        "query h:\n    from g\n    where v > 5\n    select id, b, v\n"
+        "query result:\n    from h\n    where {}\n    select id, v\n",
+    ],
+)
+def test_duckdb_an_in_computes_no_option_behind_one_that_holds_the_value(
+    tmp_path: Path, tests: str, test: str, count: int
+) -> None:
+    """In a CASE or a SELECT DuckDB computes them all."""
+    _, rows = _duckdb_rows(tmp_path / "held", SAFE + tests.format(test))
+    assert len(rows) == count and all(v == 60 // (i % 10 + 1) for i, v in rows)
+    # One before it is computed.
+    body = SAFE + tests.format(test.replace("0, 100 / b", "100 / b, 0"))
+    assert _duckdb(tmp_path / "before", body)[1] == "int_division_by_zero"
+
+
+def test_duckdb_a_row_that_an_in_keeps_has_its_value(tmp_path: Path) -> None:
+    """The stage before the JOIN asks the test too, and holds the value of a row that passes it."""
+    body = (
+        f"{SAFE}query result:\n    from g\n    inner join more on more.id == g.id\n"
+        "    where g.b in (0, 100 / g.b)\n    select n = count(), s = sum(g.v)\n"
+    )
+    sql, rows = _duckdb_rows(tmp_path, body)
+    assert rows == [(30, 1800)]
+    assert "(TRY(CASE WHEN (" in sql
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "from g\n    where abs(b) > 0 and b in (3, -4, id, 7 % 4)",
+        "from g\n    where abs(b) > 0 and b not in (0, id)",
+        # DuckDB takes these for an `or`.
+        "from g\n    where b in (0, 100 / b)",
+        "from g\n    where b in (0, 100 / b) and b < 5",
+    ],
+)
+def test_duckdb_an_in_is_one_test_where_none_of_its_options_comes_too_early(
+    tmp_path: Path, where: str
+) -> None:
+    sql, rows = _duckdb(
+        tmp_path, f"{SAFE}query result:\n    {where}\n    select id, v\n"
+    )
+    assert rows > 0 and " THEN TRUE" not in sql and " THEN FALSE" not in sql
+
+
+# `f` has 28 digits before the point where `b` is 0: with 12 decimal places it has more than 38.
+WIDE = (
+    "query wide:\n    from rows\n"
+    "    let d = 4999999999999999999999999999.9999999999 if b == 0 else Decimal(b, 38, 10)\n"
+    "    select id, a, b, x = Decimal(b, 38, 20), f = None if id == 1 else d\n"
+    "query g:\n    from wide\n    select id, b, f, x, v = a / (b + 1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("test", "rows"),
+    [
+        ("g.f + 0.00000000001 > 5", 150),
+        ("g.f - 0.00000000001 > 5", 120),
+        ("round(g.f, 12) > 5", 120),
+        ("max(g.f, g.x) > 5", 120),
+        ("coalesce(g.f, g.x) > 5", 120),
+    ],
+)
+@pytest.mark.parametrize("where", [" and ", "\n    where "])
+def test_duckdb_a_test_past_38_digits_fails_for_no_row_that_a_join_leaves_out(
+    tmp_path: Path, test: str, rows: int, where: str
+) -> None:
+    body = (
+        f"{GOOD}{WIDE}query result:\n    from g\n    inner join good on good.id == g.id"
+        f"{where}{test}\n    select g.id, g.v\n"
+    )
+    assert _duckdb(tmp_path, body)[1] == rows
+    kept = body.replace("b != 0", "b >= 0")
+    assert _duckdb(tmp_path / "kept", kept)[1] == "decimal_overflow"
+
+
+@pytest.mark.parametrize(
+    "g",
+    [
+        *(
+            f"{WIDE}query h:\n    from g\n    select id, b, w = {value}\n"
+            for value in ("f + 0.00000000001", "f - 0.00000000001", "round(f, 12)")
+        ),
+        # A pattern that DuckDB cannot read, and a list whose total leaves the range of an Int.
+        'query h:\n    from rows\n    select id, b, w = matches("1", "(" if b == 0 else "1")\n',
+        'query h:\n    from rows\n    select id, b, w = "1" like ("!" if b == 0 else "1")\n',
+        "query lists:\n    let kids:\n        capture rows\n        from more\n"
+        "        where more.a == rows.a and rows.b == 0\n"
+        "        select id, n = 9223372036854775807\n        order by id\n        limit 2\n"
+        "    from rows\n    select id, b, xs = collect kids\n"
+        "query h:\n    from lists\n    select id, b, w = sum(k.n for k in lists.xs)\n",
+    ],
+)
+def test_duckdb_computes_nothing_past_its_range_for_a_removed_row(
+    tmp_path: Path, g: str
+) -> None:
+    body = f"{g}query result:\n    from h\n    where b * b {{}} 0\n    select id, w\n"
+    assert _duckdb(tmp_path / "removed", body.format(">"))[1] == 270
+    assert _duckdb(tmp_path / "kept", body.format(">="))[1] != 300
+
+
+def test_duckdb_tries_no_pattern_that_it_cannot_read(tmp_path: Path) -> None:
+    """No TRY catches the failure of a LIKE. The JOIN leaves out the rows that would fail."""
+    body = (
+        f"{GOOD}{SAFE}query result:\n    from g\n    inner join good on good.id == g.id\n"
+        '    where "1" like ("!" if g.b == 0 else "1")\n    select g.id, g.v\n'
+    )
+    assert _duckdb(tmp_path, body)[1] == 270
+
+
+@pytest.mark.parametrize(
+    ("value", "held"),
+    [
+        ("len(lists.xs)", False),
+        ("sum(1 for k in lists.xs if k.n > 4)", False),
+        ("sum(k.n for k in lists.xs)", True),
+    ],
+)
+def test_duckdb_a_count_of_a_list_waits_for_no_filter(
+    tmp_path: Path, value: str, held: bool
+) -> None:
+    body = (
+        "query lists:\n    let kids:\n        capture rows\n        from more\n"
+        "        where more.id == rows.id\n        select id, n = b\n        order by id\n"
+        "    from rows\n    select id, b, xs = collect kids\n"
+        f"query h:\n    from lists\n    select id, b, w = {value}\n"
+        "query result:\n    from h\n    where b * b > 0\n    select id, w\n"
+    )
+    sql, rows = _duckdb(tmp_path, body)
+    assert rows == 270
+    assert ('"h' in sql) is held
 
 
 @pytest.mark.parametrize("operands", ["g, o", "o, g"])

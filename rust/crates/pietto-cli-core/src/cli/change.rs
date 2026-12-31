@@ -13,11 +13,20 @@ use pietto_project::_project::{
         ProjectAdmission, check_project_parse_with_checks, check_project_semantics,
         with_check_diagnostics,
     },
-    json_v2::{_cli_error_to_json_dict, _diagnostics_to_json_list},
+    json_v2::_diagnostics_to_json_list,
 };
-use pietto_project_core::_project::trusted_source::require_trusted_sources;
+use pietto_project_core::_project::{
+    model::ProjectDiscoveryErrorKind, module_carrier::ProjectCompilationMode,
+    trusted_source::require_trusted_sources,
+};
 use pietto_syntax::{change::Change, parser_api::parse_source};
 use pyvalue::{PyStr, json::Value};
+
+/// The shared refusal of a package root names the commands that read one, and not this one.
+const PACKAGE_ROOT: &str = "emit-change --project needs schema_version = 1 or 2; this project \
+     is a package root (schema_version = 3 or 4). Run pietto emit-change FILE on the file that \
+     declares the change. If that file does not check on its own, put the change and any shape \
+     it names in a separate file.";
 
 #[derive(Default)]
 struct Report {
@@ -78,11 +87,14 @@ impl Report {
         };
         self.diagnostics = _diagnostics_to_json_list(&project, &semantic, &related);
         if !project.errors.is_empty() {
-            self.errors = project
-                .errors
-                .iter()
-                .map(|e| _cli_error_to_json_dict(e))
-                .collect();
+            let package_root = project.compilation_mode == ProjectCompilationMode::PackageRoot;
+            for error in &project.errors {
+                let message = match error.kind {
+                    ProjectDiscoveryErrorKind::ConfigSchema if package_root => PACKAGE_ROOT,
+                    _ => &error.message,
+                };
+                self.error(error.kind.value(), message, error.path.as_ref());
+            }
             return Err(_EXIT_USAGE_ERROR);
         }
         if !ok {

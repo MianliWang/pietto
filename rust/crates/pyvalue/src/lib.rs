@@ -21,6 +21,7 @@
 //! | `hashlib.sha256(data).hexdigest()` | [`hashlib`] |
 //! | `str(PurePosixPath(p))`, `p.parts`, path order | [`path`] |
 //! | `OSError.errno` from an OS error (Windows `winerror_to_errno`), `errno.E*` | [`oserror`] |
+//! | `threading.Thread` under `threading.stack_size(n)` | [`threading`] |
 //! | `str(UUID)`, `UUID(text)` | [`uuid`] |
 //! | `date`/`datetime` `isoformat`, `fromisoformat` | [`datetime`] |
 //! | `str.title()` (ASCII) | [`unicode::title_ascii`] |
@@ -55,6 +56,7 @@ pub mod oserror;
 pub mod path;
 mod pystr;
 pub mod repr;
+pub mod threading;
 pub mod unicode;
 mod unicode_tables;
 pub mod uuid;

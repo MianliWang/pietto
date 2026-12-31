@@ -780,6 +780,9 @@ impl<'a> _Writer<'a> {
 
     /// The `zero_test` of an equality that compares Floats, `Plain` for anything else.
     fn operation_zeros(&mut self, value: &SQLOperation, kept: Kept) -> ZeroTest {
+        if let Some(test) = text_test(self.ast, &self.listed, value, kept) {
+            return test;
+        }
         let test = rows::time_test(self.ast, value, kept);
         // A column that no index is to answer stands in a COALESCE.
         let apart = self.pushed.contains_key(value)
@@ -947,8 +950,17 @@ impl<'a> _Writer<'a> {
                 return Ok(());
             }
             ("null_test", [operand]) => {
-                let by_row = self.guards.nulls.contains(&value_id(operand));
+                let is_one_of = |tags: &[&str]| {
+                    tags.contains(&&*rows::realization_of(ast, operand, family).tag)
+                };
+                let by_row = self.guards.nulls.contains(&value_id(operand))
+                    || self.by_row.contains(&reference)
+                        && is_one_of(&["Date", "Timestamp", "Instant"]);
+                // A column of a view can join two collations. MySQL refuses such a text beside NULL.
+                let length = by_row && is_one_of(&["Text", "Enum"]);
                 let [open, test, close] = match (by_row, value.original.negated(ast)) {
+                    (true, true) if length => ["(NOT (LENGTH(", ") <=> NULL", "))"],
+                    (true, false) if length => ["(LENGTH(", ") <=> NULL", ")"],
                     (true, true) => ["(NOT (", " <=> NULL", "))"],
                     (true, false) => ["(", " <=> NULL", ")"],
                     (false, true) => ["(", " IS NOT NULL", ")"],

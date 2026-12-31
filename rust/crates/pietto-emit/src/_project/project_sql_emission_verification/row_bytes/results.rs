@@ -112,11 +112,16 @@ impl RowBytes<'_> {
         // MySQL groups a DISTINCT by all of its columns where ANY_VALUE shows one of them, and one
         // that must not come from the keys of an index. It sorts the DISTINCT rows of its last SELECT
         // after it has them: as groups, or outside a derived table, where it also casts a DATETIME.
-        let shown = (body.columns.iter()).any(|column| {
-            matches!(column, R::ResultColumn(c) if self.any_value(&c.read).is_some()
-                || body.r#final && enums::ordered(&c.read))
-        });
-        let misread = distinct.is_some() && !shown && misread_distinct(self.ast, self.family, body);
+        let compared = (body.columns.iter()).any(
+            |column| matches!(column, R::ResultColumn(c) if self.any_value(&c.read).is_some()),
+        );
+        let shown = compared
+            || (body.columns.iter()).any(|column| {
+                matches!(column, R::ResultColumn(c) if body.r#final && enums::ordered(&c.read))
+            });
+        // One that GROUP BY compares as it stands can still come from the keys of an index.
+        let misread =
+            distinct.is_some() && !compared && misread_distinct(self.ast, self.family, body);
         let whole = Unit::Result(body.clone());
         let casts = (body.columns.iter())
             .any(|column| matches!(column, R::ResultColumn(c) if rows::shown_cast(&whole, &c.read, &c.column).is_some()));

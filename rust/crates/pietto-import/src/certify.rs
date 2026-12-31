@@ -5,6 +5,7 @@
 //! with, and when no node of either tree is left over.
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{
@@ -31,11 +32,11 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Span;
 
 use crate::convert::{
-    LeftOut, Source, UNNAMED, WhyLeftOut, enums, logical, pietto_name, shape_name, system_columns,
-    type_word, unnamed,
+    LeftOut, Source, UNNAMED, enums, logical, mysql_constant, mysql_name, pietto_name, shapes,
+    sqlite_labels, sqlite_number, system_columns, type_word, unnamed,
 };
 use crate::map::{Certificate, Key, Table as Imported};
-use crate::parse::{compound, only, parsed};
+use crate::parse::{compound, only, parsed, sqlite_orders_by};
 use crate::refusal::{At, Located, Refusal, expression};
 use crate::reuse::{self, Project};
 use groups::{Form, Items};
@@ -58,6 +59,8 @@ pub struct Original<'a> {
     /// Whether an input states that the database's own collation, which a text of constants has,
     /// sorts by bytes (PostgreSQL).
     pub bytes: bool,
+    /// Whether [`crate::tsql`] wrote the SQL, whose FULL JOIN is one for MySQL too.
+    pub translated: bool,
 }
 
 const MISMATCH: &str = "certificate";
@@ -70,11 +73,20 @@ const THERE: &[Kept] = &[
     Kept::WithSpaces,
     Kept::AsNumber,
     Kept::AsText,
+    Kept::AsMicros,
     Kept::ByPlace,
+    Kept::ByLetters,
 ];
-const SAME: &[Kept] = &[Kept::WithSpaces, Kept::ByPlace];
-const SHOWN: &[Kept] = &[Kept::AsText, Kept::ByPlace];
-const SORTED: &[Kept] = &[Kept::ByPlace];
+const SAME: &[Kept] = &[
+    Kept::WithSpaces,
+    Kept::AsMicros,
+    Kept::ByPlace,
+    Kept::ByLetters,
+];
+const SHOWN: &[Kept] = &[Kept::AsText, Kept::ByPlace, Kept::ByLetters];
+/// One that a DISTINCT or the groups show, and the keys of a PARTITION BY or an ORDER BY.
+const WHOLE: &[Kept] = &[Kept::ByPlace, Kept::ByLetters];
+const KEYS: &[Kept] = &[Kept::AsMicros, Kept::ByPlace, Kept::ByLetters];
 
 fn mismatch<T>() -> Located<T> {
     Err(MISMATCH.into())
@@ -153,6 +165,7 @@ pub fn check(from: &Original<'_>, module: &str, certificates: &[Certificate]) ->
             } else {
                 Reader::Query
             },
+            inside: false,
             windows: false,
             varies: false,
             queries: false,
@@ -164,6 +177,8 @@ pub fn check(from: &Original<'_>, module: &str, certificates: &[Certificate]) ->
             found: Vec::new(),
             compared: Vec::new(),
             pushed: BTreeMap::new(),
+            known: BTreeSet::new(),
+            flags: Vec::new(),
         };
         for c in certificates {
             let (written, cited) = (place(c.pietto), sql_place(c.sql));
@@ -178,6 +193,13 @@ pub fn check(from: &Original<'_>, module: &str, certificates: &[Certificate]) ->
         let columns = checker
             .module(script.raw(), statement)
             .at(statement, "query")?;
+        if from.dialect == "sqlite" {
+            // The constant is none where a table has a column of this name.
+            for source in checker.known.iter().filter_map(|i| from.sources.get(*i)) {
+                let mut words = checker.flags.iter().map(bool::to_string);
+                sure(!words.any(|word| source.has_column(&word))).at(statement, "query")?;
+            }
+        }
         checker.compare(certificates)?;
         Ok(columns)
     })
@@ -225,8 +247,12 @@ enum Kept {
     /// A decimal amount of SQLite as an integer of its units, or as its text.
     AsNumber,
     AsText,
+    /// An Instant of SQLite as an integer, which sorts as the time does.
+    AsMicros,
     /// An ENUM of MySQL, which sorts by the place of its label. No computed value is one.
     ByPlace,
+    /// The text that a `WITH ROLLUP` of MySQL makes of one.
+    ByLetters,
 }
 
 /// Whose collation a text has. A column's goes before that of a constant.
@@ -247,15 +273,19 @@ struct Val {
     places: u32,
     /// The places that the module's value has beyond them.
     extra: u32,
-    /// How many digits can stand before the point.
+    /// How many digits can stand before the point; in what DuckDB computes, those of its type.
     ahead: u32,
     nullable: bool,
     /// A quotient or an average as it was computed; on MySQL also what is computed from one.
     quotient: bool,
-    /// An integer in a type of the server without the bounds of the module's Int.
+    /// An integer in a type of the server without the bounds of the module's Int, or a Float that
+    /// no integer or decimal number bounds. Of DuckDB also a decimal number in 38 digits, as a sum
+    /// and what is computed from one.
     wide: bool,
     /// An integer that PostgreSQL holds as `numeric`: it has no integer quotient. A decimal
-    /// number that DuckDB holds as a DOUBLE: it has no exact `round`.
+    /// number that DuckDB holds as a DOUBLE: it has no exact `round`. A quotient on SQLite, a
+    /// product of 12 places or more, and what is computed from one: the module's SQL holds it in
+    /// two parts.
     numeric: bool,
     /// Whether SQLite can hold the value as an integer, and then one that is not 0: two such
     /// values have an integer quotient there.
@@ -276,6 +306,10 @@ struct Val {
 enum Worth {
     /// The rows decide.
     Rows,
+    /// A count, a rank, a calendar part, or the absolute value of an integer of the rows.
+    Nonnegative,
+    /// `YEAR(x)` of MySQL, whose type is not that of an integer.
+    Year,
     /// Literals alone compute it: the units, the decimal places, and what binary64 arithmetic
     /// makes of it.
     Number(i128, u32, f64),
@@ -287,6 +321,20 @@ enum Worth {
 }
 
 impl Worth {
+    fn of_rows(self) -> bool {
+        matches!(self, Self::Rows | Self::Nonnegative | Self::Year)
+    }
+
+    fn could_be(self, n: i64) -> bool {
+        match self {
+            Self::Number(value, ..) => value == i128::from(n),
+            Self::Nonnegative | Self::Year => n >= 0,
+            // None of these constants has 19 significant digits.
+            Self::Several => n != i64::MIN,
+            Self::Unknown | Self::Rows => true,
+        }
+    }
+
     fn of(text: &str) -> Self {
         let places = text.split_once('.').map_or(0, |(_, places)| places.len());
         let number = (
@@ -318,12 +366,12 @@ impl Worth {
 
     /// Of a value of the kind that is the one or the other.
     fn or(self, other: Self, kind: Kind) -> Self {
-        let plain = |w: Self| w == Self::Rows || w.nearest(kind);
+        let plain = |w: Self| w.of_rows() || w.nearest(kind);
         if self == other {
             self
         } else if !plain(self) || !plain(other) {
             Self::Unknown
-        } else if self == Self::Rows || other == Self::Rows {
+        } else if self.of_rows() || other.of_rows() {
             Self::Rows
         } else {
             Self::Several
@@ -333,6 +381,7 @@ impl Worth {
     fn negated(self) -> Self {
         match self {
             Self::Number(units, places, binary) => Self::Number(-units, places, -binary),
+            Self::Nonnegative | Self::Year => Self::Rows,
             worth => worth,
         }
     }
@@ -341,7 +390,7 @@ impl Worth {
     /// computed where the module's 12 places give it whole.
     fn computed(self, op: &BinaryOperator, other: Self, integers: bool) -> Self {
         let ((a, p, x), (b, q, y)) = match (self, other) {
-            (Self::Rows, _) | (_, Self::Rows) => return Self::Rows,
+            _ if self.of_rows() || other.of_rows() => return Self::Rows,
             (Self::Number(a, p, x), Self::Number(b, q, y)) => ((a, p, x), (b, q, y)),
             _ => return Self::Unknown,
         };
@@ -375,6 +424,24 @@ impl Val {
     /// The decimal places of the module's value.
     const fn written(&self) -> u32 {
         self.places + self.extra
+    }
+
+    /// Whether a value of the kind that is computed from it is `wide`.
+    fn widens(&self, kind: Kind) -> bool {
+        self.wide && (kind != Kind::Float || self.kind == Kind::Float)
+    }
+
+    /// How many digits DuckDB's type of the number has before the point. An integer constant is an
+    /// INTEGER up to nine digits, and every other integer has the 19 of a BIGINT.
+    fn typed(&self) -> u32 {
+        match (self.kind, self.worth.of_rows()) {
+            _ if self.wide => 38u32.saturating_sub(self.places),
+            (Kind::Int, false) if self.ahead <= 9 => 10,
+            (Kind::Int, _) => 19,
+            // The zero of `0.5` counts.
+            (_, false) => self.ahead.max(1),
+            _ => self.ahead,
+        }
     }
 
     /// `whole`, where the value is known to be 0 too.
@@ -620,11 +687,15 @@ struct Scope<'q, 's> {
     subtotals: bool,
     /// The groups are those of `WITH ROLLUP`.
     rolled: bool,
+    /// The clause is HAVING.
+    having: bool,
     /// Where the clause reads outputs before columns: each output's name and expression, and
     /// whether it is the field of its name, which it does not hide then.
     outputs: Vec<(String, &'q Expr, bool)>,
     /// The outputs on MySQL, for the keys of the query.
     named: Vec<Named<'q>>,
+    /// The names that an EXISTS gives its outputs.
+    labels: Vec<&'q Ident>,
 }
 
 impl Read {
@@ -734,6 +805,14 @@ enum Relation<'a> {
 fn bare(expr: &Expr) -> &Expr {
     match expr {
         Expr::Nested(e) => bare(e),
+        e => e,
+    }
+}
+
+/// The value of a cast, which PostgreSQL leaves out where it changes no type.
+fn without_cast(expr: &Expr) -> &Expr {
+    match bare(expr) {
+        Expr::Cast { expr, .. } => without_cast(expr),
         e => e,
     }
 }
@@ -1177,10 +1256,12 @@ pub fn columns_of(source: &Source, dialect: &str) -> Vec<Col> {
             "pg_char" => Kept::WithSpaces,
             "sqlite_decimal_integer" => Kept::AsNumber,
             "sqlite_decimal_text" => Kept::AsText,
+            "sqlite_instant_integer_us" => Kept::AsMicros,
             "my_enum" => Kept::ByPlace,
             _ => Kept::AsRead,
         };
         val.ahead = (f.decimal).map_or(19, |(p, s)| u32::from(p) - u32::from(s.min(p)));
+        val.wide = kind == Kind::Float;
         val.collated = match (&f.collation, dialect) {
             (Some(_), "postgres") => Collated::ByLanguage,
             _ => Collated::ByColumn,
@@ -1237,6 +1318,8 @@ struct Checker<'a> {
     /// The next SELECT takes its labels from a column list or from another query.
     renamed: bool,
     reader: Reader,
+    /// Within a block of the statement.
+    inside: bool,
     /// The query computes window functions after the value, whose output calls one or a total.
     windows: bool,
     /// `varies` and `queries` of the parts read so far of the value that is read.
@@ -1256,6 +1339,9 @@ struct Checker<'a> {
     /// What MySQL compares in the statement.
     compared: Vec<Compared>,
     pushed: Bindings,
+    /// The sources that the statement reads, and its constants `true` and `false`.
+    known: BTreeSet<usize>,
+    flags: Vec<bool>,
 }
 
 impl<'a> Checker<'a> {
@@ -1452,17 +1538,15 @@ impl<'a> Checker<'a> {
             sure(declared.name == *name && declared.members == *labels)?;
         }
         sure(declarations.len() == 2 * self.from.sources.len())?;
-        for (index, pair) in declarations.chunks(2).enumerate() {
+        let shapes = shapes(self.from.sources, self.from.query);
+        for ((index, pair), name) in declarations.chunks(2).enumerate().zip(&shapes) {
             let source = self.from.sources.get(index).ok_or(MISMATCH)?;
             let [Definition::ShapeDef(shape), Definition::SourceDef(declared)] = pair else {
                 return mismatch();
             };
             let declared = self.get(*declared);
-            sure(
-                declared.name == source.name
-                    && declared.shape_name.as_deref() == Some(&shape_name(index)),
-            )?;
-            self.shape(self.get(*shape), index, source, enums)?;
+            sure(declared.name == source.name && declared.shape_name.as_ref() == Some(name))?;
+            self.shape(self.get(*shape), name, source, enums)?;
             self.connector(declared.connector, source)?;
             self.sources.insert(source.name.clone(), index);
         }
@@ -1537,11 +1621,11 @@ impl<'a> Checker<'a> {
     fn shape(
         &self,
         shape: &ShapeDef,
-        index: usize,
+        name: &str,
         source: &Source,
         enums: &[(&[String], String)],
     ) -> Located<()> {
-        sure(shape.name == shape_name(index))?;
+        sure(shape.name == name)?;
         let mut keys = Vec::new();
         let mut fields = source.fields.iter();
         for item in &shape.items {
@@ -1722,7 +1806,10 @@ impl<'a> Checker<'a> {
                 .flat_map(|t| t.columns.iter().map(move |c| (t, c)))
                 .filter(|(_, c)| self.is(name, &c.sql));
             if let Some((t, c)) = all.next() {
-                return all.next().is_none().then_some((depth, t, c));
+                // A column without a field makes the name ambiguous as well.
+                let mut others = meant.flat_map(|t| t.others.iter().flatten());
+                let one = all.next().is_none() && !others.any(|(c, _)| self.is(name, c));
+                return one.then_some((depth, t, c));
             }
             let parts = |t| {
                 [schema, qualifier]
@@ -1730,7 +1817,10 @@ impl<'a> Checker<'a> {
                     .flatten()
                     .any(|q| self.has_parts(t, q))
             };
-            if meant.clone().any(|t| self.may_have(t, name)) || s.tables.iter().any(parts) {
+            if meant.clone().any(|t| self.may_have(t, name))
+                || s.tables.iter().any(parts)
+                || schema.is_none() && self.names_another(qualifier, name, s)
+            {
                 return None;
             }
             (depth, at) = (depth + 1, s.outer);
@@ -1745,6 +1835,18 @@ impl<'a> Checker<'a> {
         table.others.as_ref().is_none_or(others) || system.iter().any(|c| self.is(name, c))
     }
 
+    /// Whether a name without a column in the scope is another thing there: DuckDB finds the row of
+    /// a table `x` by `x`, and DuckDB and SQLite find an output of an EXISTS by its label.
+    fn names_another(&self, before: Option<&Ident>, name: &Ident, scope: &Scope<'_, '_>) -> bool {
+        let label = scope.labels.iter().any(|l| self.is(name, &l.value));
+        match (self.from.dialect, before) {
+            ("duckdb", None) => label || scope.tables.iter().any(|t| self.is(name, &t.qualifier)),
+            ("duckdb", Some(word)) => label && self.is(word, "alias"),
+            ("sqlite", None) => label,
+            _ => false,
+        }
+    }
+
     /// Whether DuckDB can read `name.x` as a part of a column of the table: JSON has parts, and a
     /// column of a type that Pietto does not have can have them.
     fn has_parts(&self, table: &Table, name: &Ident) -> bool {
@@ -1752,7 +1854,7 @@ impl<'a> Checker<'a> {
         let mut others = table.others.iter().flatten();
         self.from.dialect == "duckdb"
             && (table.columns.iter().any(json)
-                || others.any(|(c, why)| matches!(why, WhyLeftOut::Type(_)) && self.is(name, c)))
+                || others.any(|(c, why)| why.may_have_parts() && self.is(name, c)))
     }
 
     fn column(
@@ -1887,9 +1989,19 @@ impl<'a> Checker<'a> {
             };
             let taken = self.from.dialect != "postgres" && key.bare.iter().any(label);
             sure(!hidden && !taken).at(sql, expression(sql))?;
+            let own = match sql {
+                Expr::Identifier(id) => Some(&id.value),
+                _ => None,
+            };
+            let mut premises = BTreeSet::new();
+            for name in key.bare.iter().chain(own).filter(|_| scope.having) {
+                if self.beside_constant(name, scope).at(sql, expression(sql))? {
+                    premises.insert("base_table");
+                }
+            }
             let val = key.val;
             (self.varies, self.mixed.0) = (true, scope.rolled);
-            self.found("M05", sql.span(), place);
+            self.found("M05", sql.span(), place).premises = premises;
             return Ok(val);
         }
         if reads == Reads::Groups && scope.subtotals {
@@ -1915,7 +2027,31 @@ impl<'a> Checker<'a> {
         Ok(val)
     }
 
-    /// [`Checker::value`] at the node's own place.
+    /// Whether a name in HAVING is that of a key only as long as the key's relation is no view.
+    /// MySQL knows a constant without a label by its text, and reads it where it is the first output
+    /// of the name that is no column of a table. Only a key that is such a column goes before it.
+    fn beside_constant(&self, name: &str, scope: &Scope<'_, '_>) -> Located<bool> {
+        let column = |text: &Text| text.form == COLUMN;
+        let mut outputs = scope.named.iter().filter(|output| {
+            let label = output.label.as_ref();
+            label.is_some_and(|label| label.eq_ignore_ascii_case(name))
+                && !output.text.as_ref().is_some_and(column)
+        });
+        let first = outputs.next();
+        if first.is_none_or(|output| self.resolve(output.sql, scope).is_some()) {
+            return Ok(false);
+        }
+        let key = scope.keys.iter().find_map(|key| {
+            let text = self.text_of(key.expr, scope, false).filter(column)?;
+            let named = |read: &&Read| read.of.1.eq_ignore_ascii_case(name);
+            text.reads
+                .iter()
+                .find(named)
+                .map(|read| read.view.is_some())
+        });
+        Ok(key.ok_or(MISMATCH)?)
+    }
+
     /// [`Checker::at_node`] of a value of which only this is taken.
     fn taken(
         &mut self,
@@ -1928,6 +2064,7 @@ impl<'a> Checker<'a> {
         self.at_node(sql, node, scope, reads)
     }
 
+    /// [`Checker::value`] at the node's own place.
     fn at_node(
         &mut self,
         sql: &Expr,
@@ -1972,7 +2109,7 @@ impl<'a> Checker<'a> {
         } else {
             beside
         };
-        sure(!rounds || v.worth == Worth::Rows || v.worth.nearest(beside))
+        sure(!rounds || v.worth.of_rows() || v.worth.nearest(beside))
     }
 
     /// Texts that a node compares: it keeps their characters apart, and orders them by code
@@ -2138,6 +2275,9 @@ impl<'a> Checker<'a> {
                 ("M01", val)
             }
             (Expr::Value(v), _) => {
+                if let Value::Boolean(b) = v.value {
+                    self.flags.push(b);
+                }
                 let val = self.literal(&v.value, node)?;
                 self.binary64(val, premises);
                 ("M01", val)
@@ -2158,6 +2298,12 @@ impl<'a> Checker<'a> {
                     let minus = self.get(id);
                     sure(minus.operator == "-")?;
                     let mut val = self.at_node(expr, minus.operand, scope, reads)?;
+                    let wider = val.wide
+                        || self.from.dialect == "sqlite"
+                        || matches!(val.worth, Worth::Number(..));
+                    if val.kind == Kind::Int && wider && val.worth.could_be(i64::MIN) {
+                        premises.insert("number_range");
+                    }
                     val.quotient = self.finer(&[val]);
                     val.worth = val.worth.negated();
                     ("M07", val)
@@ -2197,6 +2343,7 @@ impl<'a> Checker<'a> {
                 }
                 self.texts(&[a, b], sorts, premises)?;
                 self.numbers(a, b, premises)?;
+                self.measured(a, &[b], premises);
                 // A day stands before every time of it, and so does each part of a time.
                 sure(match (self.begins(left, b), self.begins(right, a)) {
                     (false, false) => true,
@@ -2237,12 +2384,15 @@ impl<'a> Checker<'a> {
                     scope,
                 )?;
                 sure(!self.begins(high, v))?;
+                let mut bounds = Vec::new();
                 for (sql, node) in [(low, test.lower), (high, test.upper)] {
                     self.beside = Some(v.kind);
                     let bound = self.compared((expr, v), (sql, node), scope, reads)?;
                     self.texts(&[v, bound], true, premises)?;
                     self.numbers(v, bound, premises)?;
+                    bounds.push(bound);
                 }
+                self.measured(v, &bounds, premises);
                 ("M11", TRUTH)
             }
             (
@@ -2262,13 +2412,16 @@ impl<'a> Checker<'a> {
                     self.note(at, (expr, Role::Equal), &[], scope)?;
                     self.note(at, (one, Role::Equal), &[], scope)?;
                 }
+                let mut all = Vec::new();
                 for (item, node) in items.iter().zip(&test.options) {
                     sure(!self.begins(item, v))?;
                     self.beside = Some(v.kind);
                     let one = self.compared((expr, v), (item, *node), scope, reads)?;
                     self.texts(&[v, one], false, premises)?;
                     self.numbers(v, one, premises)?;
+                    all.push(one);
                 }
+                self.measured(v, &all, premises);
                 ("M10", TRUTH)
             }
             (
@@ -2298,6 +2451,7 @@ impl<'a> Checker<'a> {
                 self.texts(&[v, column.val], false, premises)?;
                 self.compares(v, column.val.kind)?;
                 self.compares(column.val, v.kind)?;
+                sure(self.keeps_places(&[v, column.val], 2))?;
                 ("M17", TRUTH)
             }
             (
@@ -2392,7 +2546,14 @@ impl<'a> Checker<'a> {
                     inner.premises.remove("total_range");
                 }
                 let mut out = val(Kind::Int, 0, v.nullable);
-                (out.ahead, out.worth) = (v.ahead, v.worth);
+                out.worth = match v.worth {
+                    Worth::Year => Worth::Nonnegative,
+                    worth => worth,
+                };
+                // DuckDB counts all the digits of a BIGINT, also for a constant.
+                if self.from.dialect != "duckdb" {
+                    out.ahead = v.ahead;
+                }
                 ("M27", out)
             }
             (Expr::Extract { field, expr, .. }, _) => {
@@ -2504,7 +2665,9 @@ impl<'a> Checker<'a> {
     ) -> Located<(&'static str, Val)> {
         if matches!(op, BinaryOperator::And | BinaryOperator::Or) {
             sure(!float_a && !float_b)?;
-            return Ok(("M02", TRUTH));
+            // Two tests for NULL are never NULL, and neither is what is made of them.
+            let nullable = a.nullable || b.nullable;
+            return Ok(("M02", Val { nullable, ..TRUTH }));
         }
         let dialect = self.from.dialect;
         let integers = (a.kind, b.kind) == (Kind::Int, Kind::Int);
@@ -2549,19 +2712,35 @@ impl<'a> Checker<'a> {
         let divided = kind == Kind::Decimal && *op == BinaryOperator::Divide;
         let mut v = val(kind, places, a.nullable || b.nullable);
         v.numeric = a.numeric || b.numeric;
-        v.wide = a.wide || b.wide;
+        v.wide = a.widens(kind) || b.widens(kind);
         v.quotient = divided || kind == Kind::Decimal && self.finer(&[a, b]);
         // A computed Decimal of the module has 38 digits, its Int 64 bits.
-        let (ahead, written) = match op {
+        let (mut ahead, written) = match op {
             BinaryOperator::Multiply => (a.ahead + b.ahead, (a.written() + b.written()).min(64)),
             _ if divided => (a.ahead + b.written(), a.written().max(b.written()).max(12)),
             BinaryOperator::Divide | BinaryOperator::DuckIntegerDivide => (a.ahead, 0),
             _ => (a.ahead.max(b.ahead) + 1, a.written().max(b.written())),
         };
         let written = written.max(places);
+        let long = *op == BinaryOperator::Multiply && written >= 12 && ahead + written > 18;
+        v.numeric |= dialect == "sqlite" && (divided || long);
         v.extra = written - places;
+        if dialect == "duckdb" && kind == Kind::Decimal {
+            // Its own type has 38 digits too, and fewer places at most. It keeps a product of two
+            // numbers in 64 bits, and a sum in a wider type.
+            let (x, y) = (a.typed(), b.typed());
+            let digits = if *op == BinaryOperator::Multiply {
+                let small = x + a.places <= 18 && y + b.places <= 18 && places < 18;
+                (x + y + places).min(if small { 18 } else { 38 })
+            } else {
+                let longest = (x + a.places).max(y + b.places);
+                (longest.max(x.max(y) + places) + 1).min(38)
+            };
+            ahead = digits.saturating_sub(places);
+        }
         v.ahead = match kind {
             Kind::Int => ahead.min(19),
+            _ if dialect == "duckdb" => ahead,
             _ => ahead.min(38u32.saturating_sub(written)),
         };
         let divides = matches!(
@@ -2570,9 +2749,15 @@ impl<'a> Checker<'a> {
         );
         let bounded = match kind {
             Kind::Decimal => ahead + written > 38,
-            Kind::Int if divides => false,
-            Kind::Int => v.wide || dialect == "sqlite",
-            _ => false,
+            Kind::Int => {
+                (v.wide || dialect == "sqlite")
+                    && (!divides || a.worth.could_be(i64::MIN) && b.worth.could_be(-1))
+            }
+            // MySQL fails past the largest number, and gives 0 for one that is too small.
+            _ => {
+                let small = dialect == "mysql" && (divides || *op == BinaryOperator::Multiply);
+                v.wide && (self.infinite() || small)
+            }
         };
         if bounded {
             premises.insert("number_range");
@@ -2584,6 +2769,102 @@ impl<'a> Checker<'a> {
         v.worth = a.worth.computed(op, b.worth, integers);
         self.binary64(v, premises);
         Ok(("M07", v))
+    }
+
+    /// Whether binary64 arithmetic gives an infinity where the module's fails.
+    fn infinite(&self) -> bool {
+        matches!(self.from.dialect, "duckdb" | "sqlite")
+    }
+
+    /// DuckDB's type of these numbers, of 38 digits at most: those before the point and the decimal
+    /// places. It takes one number after the other. Two decimal numbers leave out places where they
+    /// have too many digits together. An integer leaves out its own digits instead, as the sum of
+    /// integers does, which has 38. None where all is kept, as in a DOUBLE.
+    fn common(&self, all: &[Val]) -> Option<(u32, u32)> {
+        let double = all.iter().any(|v| v.numeric || v.kind == Kind::Float);
+        if self.from.dialect != "duckdb" || double {
+            return None;
+        }
+        let mut common: Option<(Kind, u32, u32)> = None;
+        for v in all.iter().filter(|v| v.kind != Kind::None) {
+            let (kind, before, places) = common.unwrap_or((v.kind, 0, 0));
+            let (mut before, mut places) = (before.max(v.typed()), places.max(v.places));
+            let kind = match (kind, v.kind) {
+                (Kind::Decimal, Kind::Decimal) => {
+                    places = places.min(38u32.saturating_sub(before));
+                    Kind::Decimal
+                }
+                (Kind::Int, Kind::Int) => Kind::Int,
+                _ => {
+                    before = before.min(38u32.saturating_sub(places));
+                    Kind::Decimal
+                }
+            };
+            common = Some((kind, before, places));
+        }
+        common.map(|(_, before, places)| (before, places))
+    }
+
+    /// Whether it has the places of the first `read`, which the module keeps. No other is ever taken.
+    fn keeps_places(&self, all: &[Val], read: usize) -> bool {
+        let held = self.common(all).map_or(u32::MAX, |(_, places)| places);
+        let mut read = all.iter().take(read);
+        read.all(|v| v.places <= held || v.worth.is_zero())
+    }
+
+    /// The digits before the point that always fit beside that many places: 38 in all, and on
+    /// SQLite those of 64 bits, which a quotient has for its whole part alone.
+    fn most(&self, places: u32, quotient: bool) -> u32 {
+        match self.from.dialect {
+            "sqlite" if quotient => 18,
+            "sqlite" => 18u32.saturating_sub(places),
+            _ => 38u32.saturating_sub(places),
+        }
+    }
+
+    /// The module writes each number that `v` can be, the first `read` of them `all`, with the places
+    /// of `v`. DuckDB's type can lack those of a 0, and of one that is never taken.
+    fn chosen(
+        &self,
+        mut v: Val,
+        (all, read): (&[Val], usize),
+        premises: &mut BTreeSet<&'static str>,
+    ) -> Located<Val> {
+        let most = self.most(v.written(), v.numeric);
+        let grows = |x: &Val| x.kind != Kind::None && x.written() < v.written() && x.ahead > most;
+        if v.kind == Kind::Decimal && all.iter().take(read).any(grows) {
+            premises.insert("number_range");
+        }
+        if let (Kind::Decimal, Some((before, places))) = (v.kind, self.common(all)) {
+            sure(self.keeps_places(all, read))?;
+            v.extra = v.written().saturating_sub(places);
+            (v.places, v.ahead) = (places, before);
+        }
+        Ok(v)
+    }
+
+    /// SQLite compares `x` with each of the others as they are, and the module's SQL with the
+    /// places of the finest but for the constants. Units of 64 bits fit where `x` or the other
+    /// one always does.
+    fn measured(&self, x: Val, others: &[Val], premises: &mut BTreeSet<&'static str>) {
+        if self.from.dialect != "sqlite" || x.kind == Kind::Float {
+            return;
+        }
+        let exact = |v: &Val| {
+            matches!(v.kind, Kind::Int | Kind::Decimal) && !matches!(v.worth, Worth::Number(..))
+        };
+        let read: Vec<Val> = others.iter().copied().filter(exact).collect();
+        let all = || read.iter().copied().chain(exact(&x).then_some(x));
+        let places = all().map(|v| v.written()).max().unwrap_or(0);
+        let quotient = all().any(|v| v.numeric);
+        let most = self.most(places, quotient);
+        let long = |v: &Val| matches!(v.kind, Kind::Int | Kind::Decimal) && v.ahead > most;
+        // The value itself can also be a constant that has too many units.
+        let grows = (all().chain([x])).any(|v| v.written() < places && long(&v));
+        let both = long(&x) && others.iter().any(long);
+        if grows && (quotient || both) {
+            premises.insert("number_range");
+        }
     }
 
     /// Whether MySQL computes one of the values with more digits than its type has places.
@@ -2641,11 +2922,14 @@ impl<'a> Checker<'a> {
             sure(integer || v.kind == Kind::Decimal && !v.quotient)?;
             sure(dialect != "duckdb" || !v.numeric)?;
             let mut out = val(Kind::Decimal, places, v.nullable);
+            out.worth = v.worth;
             let digits = number(precision).and_then(|p| u32::try_from(p).ok());
             out.ahead = digits.and_then(|p| p.checked_sub(places)).ok_or(MISMATCH)?;
             return Ok(out);
         }
-        if name == "date" && self.call(node, "date_of").is_ok() {
+        // The day of a day is the day, whose own cast is the `date_of`.
+        let day = matches!(bare(sql), Expr::Cast { data_type, .. } if *data_type == DataType::Date);
+        if name == "date" && !day && self.call(node, "date_of").is_ok() {
             let [value] = self.call(node, "date_of")?.arguments.as_slice() else {
                 return mismatch();
             };
@@ -2890,6 +3174,7 @@ impl<'a> Checker<'a> {
                     self.compares(one, v.kind)?;
                     self.texts(&[v, one], false, premises)?;
                     self.numbers(v, one, premises)?;
+                    self.measured(v, &[one], premises);
                 }
             }
             let own = self.span(branch.when_true.raw());
@@ -2915,6 +3200,10 @@ impl<'a> Checker<'a> {
         let mut result = result.ok_or(MISMATCH)?;
         sure(!floats || result.kind == Kind::Float)?;
         result.quotient = self.finer(&all);
+        result.wide = all.iter().any(|v| v.widens(result.kind));
+        // DuckDB begins with the ELSE.
+        all.rotate_right(1);
+        result = self.chosen(result, (&all, all.len()), premises)?;
         let worths = all.iter().filter(|v| v.kind != Kind::None).map(|v| v.worth);
         let worth = worths.reduce(|a, b| a.or(b, result.kind));
         result.worth = worth.unwrap_or(Worth::Rows);
@@ -2940,7 +3229,7 @@ impl<'a> Checker<'a> {
         sure(matches!(v.kind, Kind::Date | Kind::Timestamp))?;
         let mut part = val(Kind::Int, 0, v.nullable);
         part.numeric = self.from.dialect == "postgres";
-        part.wide = part.numeric;
+        (part.wide, part.worth) = (part.numeric, Worth::Nonnegative);
         Ok(part)
     }
 
@@ -3088,7 +3377,9 @@ impl<'a> Checker<'a> {
                         .is_ok_and(|c| c.arguments.is_empty()) =>
             {
                 let (_, table, column) = self.resolve(bare(e), scope).ok_or(MISMATCH)?;
-                sure(!table.missing && !column.val.nullable)?;
+                // The rows of a window over subtotals include those that lack the key.
+                let key = window.is_some() && scope.subtotals;
+                sure(!key && !table.missing && !column.val.nullable)?;
                 val(Kind::Int, 0, false)
             }
             ("count", [FunctionArgExpr::Expr(e)]) => {
@@ -3096,6 +3387,11 @@ impl<'a> Checker<'a> {
                 let [arg] = self.call(call_node, word)?.arguments.as_slice() else {
                     return mismatch();
                 };
+                // The server can give NULL for no key at all.
+                let key = |k: &GroupKey<'_>| self.same(k.expr, bare(e), scope);
+                if window.is_some() && scope.rolled && scope.keys.iter().any(key) {
+                    premises.insert("rollup_values");
+                }
                 if distinct {
                     self.may = SAME;
                     let v = self.typed(e, *arg, scope, within)?;
@@ -3135,7 +3431,11 @@ impl<'a> Checker<'a> {
             ("year" | "month" | "day", [FunctionArgExpr::Expr(e)])
                 if matches!(self.from.dialect, "mysql" | "duckdb") && window.is_none() =>
             {
-                return Ok(("M14", self.part(&name, e, call_node, scope, within)?));
+                let mut part = self.part(&name, e, call_node, scope, within)?;
+                if self.from.dialect == "mysql" && name == "year" {
+                    part.worth = Worth::Year;
+                }
+                return Ok(("M14", part));
             }
             ("strftime", [_, _]) if self.from.dialect == "sqlite" && !distinct => {
                 let sql = Expr::Function(f.clone());
@@ -3175,11 +3475,21 @@ impl<'a> Checker<'a> {
                 };
                 sure(v.kind == Kind::Decimal && exact)?;
                 let mut out = val(Kind::Decimal, places.min(v.places), v.nullable);
-                (out.extra, out.ahead) = (places - out.places, v.ahead + 1);
+                (out.extra, out.wide) = (places - out.places, v.wide);
+                // On DuckDB the digits behind the last place are free before the point.
+                out.ahead = v.ahead
+                    + match self.from.dialect {
+                        "duckdb" => v.places - out.places,
+                        _ => 1,
+                    };
                 return Ok(("M25", out));
             }
             ("lower" | "upper", [FunctionArgExpr::Expr(e)]) if window.is_none() && !distinct => {
-                return Ok(("M25", self.letters(&name, (e, call_node), scope, within)?));
+                let v = self.letters(&name, (e, call_node), scope, within)?;
+                if self.from.dialect == "postgres" && v.collated == Collated::Outside {
+                    premises.insert("text_collation");
+                }
+                return Ok(("M25", v));
             }
             ("coalesce" | "nullif" | "abs", args) if window.is_none() && !distinct => {
                 let call = self.call(call_node, &name)?;
@@ -3196,22 +3506,51 @@ impl<'a> Checker<'a> {
                 }
                 if name == "nullif" {
                     self.texts(&all, false, premises)?;
+                    // The server makes a text of a day, a time or a year here.
+                    let text = |v: &Val| matches!(v.kind, Kind::Date | Kind::Timestamp);
+                    let year = all.first().is_some_and(|v| v.worth == Worth::Year);
+                    sure(self.from.dialect != "mysql" || !year && !all.iter().any(text))?;
                 }
                 let mut v = scalar(&name, &all)?;
-                sure(!floats || v.kind == Kind::Float)?;
+                // `nullif` has the type of its first argument.
                 let held = if name == "nullif" { 1 } else { all.len() };
-                v.quotient = self.finer(all.get(..held).ok_or(MISMATCH)?);
+                let held = all.get(..held).ok_or(MISMATCH)?;
+                if self.from.dialect == "duckdb" {
+                    v.numeric = held.iter().any(|v| v.numeric);
+                }
+                v = self.chosen(v, (held, read(&name, &all)), premises)?;
+                if name == "abs" && v.kind == Kind::Int {
+                    // The engine of SQLite fails here as the module does.
+                    if v.wide && all.iter().any(|v| v.worth.could_be(i64::MIN)) {
+                        premises.insert("number_range");
+                    }
+                    if v.worth.of_rows() {
+                        v.worth = Worth::Nonnegative;
+                    }
+                }
+                sure(!floats || v.kind == Kind::Float)?;
+                v.quotient = self.finer(held);
                 for one in &all {
                     self.numbers(*one, v, premises)?;
                 }
                 if let ("nullif", [a, b]) = (name.as_str(), all.as_slice()) {
                     self.compares(*a, b.kind)?;
                     self.compares(*b, a.kind)?;
+                    // The module's SQL compares units without a limit here.
+                    if a.numeric || b.numeric {
+                        self.measured(*a, &[*b], premises);
+                    }
                 }
                 return Ok(("M25", v));
             }
             _ => return mismatch(),
         };
+        if matches!(
+            name.as_str(),
+            "count" | "row_number" | "rank" | "dense_rank"
+        ) {
+            v.worth = Worth::Nonnegative;
+        }
         let Some((sql, spec)) = window else {
             return Ok(("M06", v));
         };
@@ -3255,16 +3594,21 @@ impl<'a> Checker<'a> {
             } else {
                 v.worth = Worth::Rows;
                 // The sum of a bigint is wider there; the text does not tell the width.
-                v.numeric = self.from.dialect == "postgres";
-                v.wide = self.from.dialect != "sqlite";
-                if v.kind == Kind::Decimal {
-                    v.ahead = (v.ahead + 19).min(38u32.saturating_sub(v.written()));
-                }
-                premises.insert(match v.kind {
-                    Kind::Int | Kind::Decimal => "total_range",
-                    Kind::Float => "float_order",
+                v.numeric |= self.from.dialect == "postgres";
+                match v.kind {
+                    Kind::Int => v.wide = self.from.dialect != "sqlite",
+                    Kind::Decimal => {
+                        v.ahead = (v.ahead + 19).min(38u32.saturating_sub(v.written()));
+                        v.wide = self.from.dialect == "duckdb";
+                    }
+                    Kind::Float => {
+                        premises.insert("float_order");
+                    }
                     _ => return mismatch(),
-                });
+                }
+                if v.kind != Kind::Float || v.wide && self.infinite() {
+                    premises.insert("total_range");
+                }
                 if v.kind == Kind::Decimal && self.from.dialect == "sqlite" {
                     premises.insert("binary64_arithmetic");
                 }
@@ -3299,6 +3643,9 @@ impl<'a> Checker<'a> {
         match v.kind {
             Kind::Float => {
                 premises.insert("float_order");
+                if v.wide && self.infinite() {
+                    premises.insert("total_range");
+                }
                 Ok(v)
             }
             Kind::Int if widened.is_none() => Ok(val(Kind::Float, 0, v.nullable)),
@@ -3309,7 +3656,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut mean = val(Kind::Decimal, places, v.nullable);
                 mean.extra = v.written().max(12).saturating_sub(places);
-                mean.numeric = self.from.dialect == "duckdb";
+                mean.numeric = matches!(self.from.dialect, "duckdb" | "sqlite");
                 (mean.ahead, mean.quotient) = (v.ahead, true);
                 Ok(mean)
             }
@@ -3335,7 +3682,7 @@ impl<'a> Checker<'a> {
             self.note((call, None, "M23"), (key, Role::Key), &scope.named, scope)?;
         }
         for (key, node) in sql.partition_by.iter().zip(&spec.partition_by) {
-            self.may = SORTED;
+            self.may = KEYS;
             let v = self.typed(key, *node, scope, reads)?;
             if self.computed_order(key, v, scope) {
                 premises.insert("rollup_values");
@@ -3344,7 +3691,7 @@ impl<'a> Checker<'a> {
         }
         for (item, node) in sql.order_by.iter().zip(&spec.order_by) {
             let node = self.get(*node);
-            self.may = SORTED;
+            self.may = KEYS;
             let v = self.typed(&item.expr, node.expression, scope, reads)?;
             if self.computed_order(&item.expr, v, scope) {
                 premises.insert("rollup_values");
@@ -3677,7 +4024,7 @@ impl<'a> Checker<'a> {
     fn named<'q>(&self, items: &[Listed<'q>], scope: &Scope<'_, '_>) -> Vec<Named<'q>> {
         let mut all: Vec<Named<'q>> = (items.iter().filter(|_| self.from.dialect == "mysql"))
             .map(|item| Named {
-                label: self.name_in_sql(item),
+                label: self.name_outside(item),
                 sql: unsigned(item.1),
                 text: self.text_of(item.1, scope, false),
                 behind: match self.resolve(unsigned(item.1), scope) {
@@ -3712,9 +4059,10 @@ impl<'a> Checker<'a> {
         }
         for output in &mut all {
             if let Some((COLUMN, [read])) = (output.text.as_ref()).map(|t| (&*t.form, &*t.reads))
-                && let Some(label) = read.item.as_ref().and_then(|item| labels.get(item))
+                && let Some(item) = &read.item
             {
-                output.label = Some(label.clone());
+                // Without a label here the item has the one from within, whatever a list says.
+                output.label = Some(labels.get(item).unwrap_or(&read.name).clone());
             }
             let texts = output.text.iter_mut().chain(&mut output.behind);
             for read in texts.flat_map(|text| &mut text.reads) {
@@ -4066,7 +4414,8 @@ impl<'a> Checker<'a> {
             Some(_) => true,
         };
         self.texts(&[key], true, premises)?;
-        sure(key.kept == Kept::AsRead || SORTED.contains(&key.kept))?;
+        let sorts = [Kept::AsRead, Kept::AsMicros, Kept::ByPlace];
+        sure(sorts.contains(&key.kept))?;
         sure(sql.with_fill.is_none() && descending == written)?;
         sure(!key.nullable || first == item.null_order().is_first())
     }
@@ -4120,8 +4469,15 @@ impl<'a> Checker<'a> {
             total: false,
             subtotals: false,
             rolled: false,
+            having: false,
             outputs: Vec::new(),
             named: Vec::new(),
+            labels: (select.projection.iter())
+                .filter_map(|item| match item {
+                    SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+                    _ => None,
+                })
+                .collect(),
         };
         // On MySQL a label in it is that of a merged column for the queries around it too.
         let mut labelled = Vec::new();
@@ -4153,10 +4509,19 @@ impl<'a> Checker<'a> {
             }
         }
         let around = std::mem::replace(&mut self.windows, false);
+        let first = self.flags.len();
         self.predicate(test, any.predicate, &inner, Reads::Rows)?;
+        self.unlabelled(select, first..self.flags.len())?;
         self.windows = around;
         self.queries = true;
         Ok(())
+    }
+
+    /// Whether SQLite reads no constant in this part of `flags` as a label of the SELECT.
+    fn unlabelled(&self, select: &Select, clause: Range<usize>) -> Located<()> {
+        let flags = self.flags.get(clause).ok_or(MISMATCH)?;
+        let label = flags.iter().any(|b| sqlite_labels(select, *b));
+        sure(self.from.dialect != "sqlite" || !label).at(select, "SELECT")
     }
 
     /// A set operand or an independent subquery can still read a CTE declared
@@ -4202,10 +4567,11 @@ impl<'a> Checker<'a> {
         relation: Relation<'a>,
         alias: Option<&TableAlias>,
     ) -> Located<Vec<Col>> {
-        let outside = std::mem::replace(&mut self.reader, reader);
+        let outside = (self.reader, self.inside);
+        (self.reader, self.inside) = (reader, true);
         let beside = (self.varies, self.queries, self.mixed);
         let columns = self.query(sql, relation, alias);
-        self.reader = outside;
+        (self.reader, self.inside) = outside;
         (self.varies, self.queries, self.mixed) = beside;
         columns
     }
@@ -4232,10 +4598,15 @@ impl<'a> Checker<'a> {
         relation: &str,
         (binding, at): (&str, Place),
     ) -> Located<Table> {
+        // A `*` writes it before each column, and DuckDB and SQLite read its letters in either case.
+        let folds = matches!(self.from.dialect, "duckdb" | "sqlite");
         let table = |schema: Option<&String>, qualifier: &str, columns, others| Table {
             at,
             schema: schema.cloned(),
-            qualifier: qualifier.to_owned(),
+            qualifier: match folds {
+                true => qualifier.to_ascii_lowercase(),
+                false => qualifier.to_owned(),
+            },
             binding: binding.to_owned(),
             columns,
             others,
@@ -4294,6 +4665,7 @@ impl<'a> Checker<'a> {
                 if let Some(read) = self.imports.get_mut(relation) {
                     *read = true;
                 }
+                self.known.insert(index);
                 let schema = alias.is_none().then_some(&source.namespace);
                 let columns = columns_of(source, self.from.dialect);
                 Ok(Table {
@@ -4331,6 +4703,17 @@ impl<'a> Checker<'a> {
 
     fn with(&mut self, sql: &Query, relation: Relation<'a>) -> Located<Vec<Col>> {
         let renamed = std::mem::take(&mut self.renamed);
+        // On SQLite a name means its CTE in the query of each one, and no table: the module has no
+        // block of this empty name.
+        if self.from.dialect == "sqlite" {
+            for cte in sql.with.iter().flat_map(|w| &w.cte_tables) {
+                self.ctes.push(Cte {
+                    name: self.label(&cte.alias.name),
+                    relation: String::new(),
+                    columns: Vec::new(),
+                });
+            }
+        }
         for cte in sql.with.iter().flat_map(|w| &w.cte_tables) {
             let text = cte.alias.name.to_string();
             if let Some(known) = self.from.tables.iter().find(|t| t.written == text) {
@@ -4339,6 +4722,12 @@ impl<'a> Checker<'a> {
                 }
                 continue;
             }
+            // The last query of a UNION reads the name as this CTE on SQLite, and not as one within.
+            let mut within = cte.query.with.iter().flat_map(|w| &w.cte_tables);
+            let twice = within.any(|c| self.is(&c.alias.name, &cte.alias.name.value));
+            let union = matches!(*cte.query.body, SetExpr::SetOperation { .. });
+            sure(self.from.dialect != "sqlite" || !union || !twice)
+                .at_name(&cte.alias.name, "CTE")?;
             // Its certificate cites the first line of its block.
             let span = sql_place(cte.alias.name.span);
             let line = *self.blocks.get(&span).ok_or(MISMATCH)?;
@@ -4471,15 +4860,19 @@ impl<'a> Checker<'a> {
             a.val.worth = a.val.worth.or(b.val.worth, a.val.kind);
             sure(a.val.kept == Kept::AsRead && b.val.kept == Kept::AsRead)?;
         }
+        let mut premises = BTreeSet::new();
+        // A set of years is one of MySQL's YEAR, which cannot hold them all.
+        if one.iter().any(|c| c.val.worth == Worth::Year) {
+            premises.insert("number_range");
+        }
         // UNION ALL alone compares no rows.
         if (kind, wanted) != (SetOperationKind::Union, SetOperationQuantifier::All) {
-            let mut premises = BTreeSet::new();
             for column in &one {
                 self.texts(&[column.val], false, &mut premises)?;
             }
-            if let Some(found) = self.found.get_mut(at) {
-                found.premises = premises;
-            }
+        }
+        if let Some(found) = self.found.get_mut(at) {
+            found.premises = premises;
         }
         Ok(one)
     }
@@ -4564,6 +4957,7 @@ impl<'a> Checker<'a> {
     ) -> Located<Vec<Col>> {
         let around = std::mem::replace(&mut self.windows, false);
         let renamed = std::mem::take(&mut self.renamed);
+        let first = self.flags.len();
         let alias = |id: &Id<QueryLetDeclaration>| self.get(*id);
         let mut lets: BTreeMap<&str, Node> = BTreeMap::new();
         for id in &of.lets {
@@ -4628,8 +5022,10 @@ impl<'a> Checker<'a> {
             total: false,
             subtotals: false,
             rolled: false,
+            having: false,
             outputs: Vec::new(),
             named: Vec::new(),
+            labels: Vec::new(),
         };
         let every = of_tables(tables.clone());
         let mut scope = of_tables(Vec::new());
@@ -4744,7 +5140,10 @@ impl<'a> Checker<'a> {
             .map(|id| self.get(*id).name.as_str())
             .collect();
         let mut unread = declared.into_iter();
+        let mut written: Vec<String> = Vec::new();
         for (key, name) in read {
+            // DuckDB compares the keys so, without their letters, quotes and parentheses.
+            written.push((key.to_string().replace(['(', ')', '"'], "")).to_lowercase());
             let named = self.bare.len();
             let mut expr = bare(key);
             let mut outputs = scope.named.as_slice();
@@ -4764,20 +5163,31 @@ impl<'a> Checker<'a> {
                 outputs = &[];
             } else if let Expr::Identifier(id) = alone {
                 let named = |item: &&Listed<'_>| {
-                    let column = matches!(
-                        bare(item.1),
-                        Expr::Identifier(_) | Expr::CompoundIdentifier(_)
-                    );
-                    let name = self
-                        .name_in_sql(item)
-                        .filter(|_| item.2.is_some() || !column);
+                    let name = self.name_outside(item);
                     name.is_some_and(|name| self.is(id, &name))
                 };
-                let output = items.iter().find(named).map(|(_, e, _)| bare(e));
-                if self.resolve(alone, &scope).is_none() {
+                if let Some((_, table, column)) = self.resolve(alone, &scope) {
+                    // MySQL takes a name of two tables for an output, and for the column itself only if
+                    // all outputs of the name show it. It refuses the query if one is the bare name.
+                    let own = |(_, e, _): &Listed<'_>| {
+                        let read = self.resolve(unsigned(e), &scope);
+                        read.is_some_and(|(_, _, c)| std::ptr::eq(c, column))
+                    };
+                    let bare_name =
+                        |i: &Listed<'_>| matches!(unsigned(i.1), Expr::Identifier(_)) && own(i);
+                    let open = |t: &Table| t.others.is_none() && !std::ptr::eq(t, table);
+                    let one = !scope.tables.iter().any(open)
+                        || items.iter().any(bare_name)
+                        || items.iter().filter(named).all(own);
+                    sure(self.from.dialect != "mysql" || one)?;
+                } else {
                     // The server reads a column before a label.
                     sure(!scope.tables.iter().any(|t| self.may_have(t, id)))?;
-                    expr = output.ok_or(MISMATCH)?;
+                    sure(!self.names_another(None, id, &scope))?;
+                    let column =
+                        |e| matches!(bare(e), Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+                    let mut labelled = items.iter().filter(|(_, e, l)| l.is_some() || !column(e));
+                    expr = bare(labelled.find(named).ok_or(MISMATCH)?.1);
                     outputs = &[];
                 }
             }
@@ -4798,6 +5208,7 @@ impl<'a> Checker<'a> {
                         };
                         let mut v = column.val;
                         v.nullable |= table.missing;
+                        v.varies |= table.missing;
                         let rests = column.rests;
                         let found = self.found("M01", expr.span(), at);
                         found.premises.extend(rests);
@@ -4829,9 +5240,28 @@ impl<'a> Checker<'a> {
                 NameOrDotted::DottedNameExpr(id) => Node::DottedNameExpr(*id),
             };
             let text = self.name(name);
-            let known = (grouped.iter()).find(|k: &&GroupKey<'_>| sets.several() && k.name == text);
-            if let Some(known) = known {
+            let known = (grouped.iter().zip(&written))
+                .find(|(k, _): &(&GroupKey<'_>, _)| sets.several() && k.name == text);
+            if let Some((known, first)) = known {
                 sure(self.same(known.expr, expr, &scope))?;
+                // One key in two spellings is two to DuckDB, and to PostgreSQL where they are two
+                // outputs: a position or a label names one, and any other key is the first that shows it.
+                let output = |shows: &dyn Fn(&Expr) -> bool| {
+                    items.iter().position(|(_, e, _)| shows(bare(e)))
+                };
+                let [a, b] = [known.expr, expr].map(|key| output(&|e| std::ptr::eq(e, key)));
+                let one = match self.from.dialect {
+                    "duckdb" => false,
+                    "postgres" if a.is_some() || b.is_some() => {
+                        let shown = output(&|e| self.same(expr, e, &scope));
+                        // PostgreSQL leaves out a cast that changes nothing.
+                        let cast =
+                            output(&|e| self.same(without_cast(expr), without_cast(e), &scope));
+                        (shown == cast || a.is_some() && b.is_some()) && a.or(shown) == b.or(shown)
+                    }
+                    _ => true,
+                };
+                sure(one || Some(first) == written.last())?;
                 let (val, bare) = (known.val, known.bare.clone());
                 self.found("M05", key.span(), self.span(node.raw()))
                     .premises = premises;
@@ -4889,17 +5319,32 @@ impl<'a> Checker<'a> {
         if sets.several() {
             sets.lacking(&mut grouped);
         }
+        for key in grouped.iter_mut().filter(|_| rolled.is_some()) {
+            if key.val.kept == Kept::ByPlace {
+                key.val.kept = Kept::ByLetters;
+            }
+        }
         scope.keys = grouped;
         // MySQL gives no row at all then, and the module keeps to that.
         scope.total = sets.total() && rolled.is_none();
         scope.rolled = rolled.is_some();
         // SELECT
+        let clauses = first..self.flags.len();
         let before_items = self.found.len();
         let more = of.items.get(items.len()..).ok_or(MISMATCH)?;
         sure(more.is_empty() == over.is_none())?;
         let mut columns: Vec<Col> = Vec::new();
         let windows = items.iter().any(|(_, e, _)| calls(e, true));
         let mut rounds = Vec::new();
+        let sorted = tail.is_some_and(|q| q.order_by.is_some());
+        let relabels = (self.from.dialect == "mysql" && !self.inside && !renamed)
+            && (sorted || windows || select.distinct.is_some() || !keys.is_empty());
+        let outputs = of.items.iter().map(|id| match self.get(*id).expression {
+            Node::ParameterRefExpr(_) => None,
+            shown => self.name_of(shown),
+        });
+        let outputs: Vec<Option<String>> = outputs.collect();
+        let mut constants: Vec<usize> = Vec::new();
         for (index, ((item, expr, alias), id)) in items.iter().zip(&of.items).enumerate() {
             let output = self.get(*id);
             let name = match &output.alias {
@@ -4911,7 +5356,7 @@ impl<'a> Checker<'a> {
             };
             // The texts `1.0` and `1.00` are two rows of a DISTINCT.
             let plain = of.distinct.is_none() && scope.keys.is_empty();
-            self.may = if plain { SHOWN } else { SORTED };
+            self.may = if plain { SHOWN } else { WHOLE };
             self.windows = windows && (totals(expr) || calls(expr, true));
             let (v, round) = self
                 .item(expr, output.expression, &scope, reads)
@@ -4932,13 +5377,17 @@ impl<'a> Checker<'a> {
                     premises.insert("output_label");
                     format!("column_{}", index + 1)
                 }
-                (Some(alias), _) => self.label(alias),
-                // These two show the column's name as its table spells it.
+                (Some(alias), e) => {
+                    // SQLite has a number for this one, where a `*` shows it.
+                    if unnamed(e) && sqlite_number(&name) {
+                        premises.insert("output_label");
+                    }
+                    self.label(alias)
+                }
                 (None, e @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
-                    if matches!(self.from.dialect, "duckdb" | "sqlite") =>
+                    if let Some(name) = self.name_below(e, &scope) =>
                 {
-                    let (_, _, column) = self.resolve(e, &scope).ok_or(MISMATCH)?;
-                    column.sql.clone()
+                    name
                 }
                 (None, Expr::Identifier(id)) => self.label(id),
                 (None, Expr::CompoundIdentifier(path)) => self.label(path.last().ok_or(MISMATCH)?),
@@ -4954,24 +5403,47 @@ impl<'a> Checker<'a> {
                     }
                 }
             };
+            // In a temporary table MySQL can call two outputs that show one constant by the label of
+            // the last.
+            let column = outputs.get(index).and_then(Option::as_ref);
+            let key = scope.keys.iter().find(|key| Some(&key.name) == column);
+            let varies = key.map_or(v, |key| key.val).varies;
+            // What a merged query computes is one item under each of its names.
+            let made = |i: usize| scope.named.get(i).and_then(|output| output.value.as_ref());
+            let one = |i: usize| {
+                let both = made(i).zip(made(index));
+                outputs.get(i).and_then(Option::as_ref) == column
+                    || both.is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            };
+            if relabels && !varies && column.is_some() {
+                if constants.iter().copied().any(one) {
+                    premises.insert("output_label");
+                }
+                constants.push(index);
+            }
             let twice = columns.iter().any(|c| c.name.eq_ignore_ascii_case(&name));
             // A column list or the first query of a set operation names the outputs otherwise.
             sure(!twice && (label == name || renamed)).at(*item, "SELECT item")?;
             let at = self.place_of(*id);
             self.found("M01", item.span(), at).premises = premises;
             // The server knows an output without a label by a name of its own, or by none.
-            let own = self.name_in_sql(&items[index]);
+            let below = self.name_below(bare(expr), &scope);
+            let own = below.filter(|_| alias.is_none());
+            let own = own.or_else(|| self.name_outside(&items[index]));
             // Of two outputs with one name DuckDB and SQLite give it to the first.
             let (others, own_too) = match self.from.dialect {
                 "duckdb" | "sqlite" => (&items[..index], 0),
                 _ => (&items[..], 1),
             };
             let twice = |own: &String| {
-                let names = others.iter().filter_map(|item| self.name_in_sql(item));
-                names.filter(|name| name == own).count() > own_too
+                let names = others.iter().filter_map(|item| self.name_outside(item));
+                names.filter(|name| self.alike(name, own)).count() > own_too
             };
             columns.push(Col {
                 sql: match own {
+                    _ if self.from.dialect == "sqlite" && sqlite_number(&name) => {
+                        format!("{UNNAMED}{name}")
+                    }
                     _ if renamed => name.clone(),
                     Some(own) if own == "?column?" || twice(&own) => format!("{UNNAMED}{name}"),
                     Some(own) if self.alike(&own, &name) => name.clone(),
@@ -4999,6 +5471,7 @@ impl<'a> Checker<'a> {
                 }),
             });
         }
+        let listed = self.flags.len();
         // MySQL stores the rows of a table that has groups, a window function or fewer rows than
         // those it reads, or that computes a value from a subquery and its row.
         let typed = match self.reader {
@@ -5095,9 +5568,9 @@ impl<'a> Checker<'a> {
             (None, None) => {}
             (Some(having), Some((node, place))) => {
                 sure(reads != Reads::Rows).at(having, "HAVING")?;
-                scope.rolled = false;
+                (scope.rolled, scope.having) = (false, true);
                 self.predicate_at(having, node, place, &scope, reads)?;
-                scope.rolled = rolled.is_some();
+                (scope.rolled, scope.having) = (rolled.is_some(), false);
                 self.found("M19", having.span(), place);
             }
             _ => return mismatch(),
@@ -5120,6 +5593,8 @@ impl<'a> Checker<'a> {
             (&columns, &labels),
             (&expressions, Some((&scope, reads == Reads::Rows, more))),
         )?;
+        self.unlabelled(select, clauses)?;
+        self.unlabelled(select, listed..self.flags.len())?;
         self.windows = around;
         Ok(columns)
     }
@@ -5134,15 +5609,28 @@ impl<'a> Checker<'a> {
         match (alias, bare(sql)) {
             (Some(alias), _) => Some(self.label(alias)),
             (None, e @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
-                if matches!(self.from.dialect, "duckdb" | "sqlite") =>
+                if let Some(name) = self.name_below(e, scope) =>
             {
-                Some(self.resolve(e, scope)?.2.sql.clone())
+                Some(name)
             }
             (None, Expr::Identifier(id)) => Some(self.label(id)),
             (None, Expr::CompoundIdentifier(path)) => path.last().map(|id| self.label(id)),
             (None, Expr::Function(f)) => Some(function_name(f)),
             (None, e) => self.own_label(e, items),
         }
+    }
+
+    /// The name of a column as what stands below the SELECT writes it, where the server shows that
+    /// one: DuckDB, MySQL for an item of a merged query, and SQLite for the user but not for another
+    /// query.
+    fn name_below(&self, sql: &Expr, scope: &Scope<'_, '_>) -> Option<String> {
+        let (_, _, column) = self.resolve(sql, scope)?;
+        let shown = match self.from.dialect {
+            "mysql" => matches!(column.held, Held::Merged(_) | Held::Made(..)),
+            "sqlite" => !self.inside,
+            dialect => dialect == "duckdb",
+        };
+        shown.then(|| column.sql.clone())
     }
 
     /// The name that PostgreSQL gives `sql` without a label, where no other of the `items` has it
@@ -5164,6 +5652,15 @@ impl<'a> Checker<'a> {
             Some(id) => Some(self.label(id)),
             None => self.called(sql).map(|(name, _)| name),
         }
+    }
+
+    /// [`Checker::name_in_sql`], or the name by which MySQL knows a constant or `+x` without a label.
+    /// No ORDER BY of the same SELECT can read that of a constant.
+    fn name_outside(&self, item: &Listed<'_>) -> Option<String> {
+        self.name_in_sql(item).or_else(|| {
+            let known = self.from.dialect == "mysql" && item.2.is_none();
+            mysql_name(item.1).filter(|name| known && pietto_name(name).is_ok())
+        })
     }
 
     /// The name that the server gives an output without a label, and whether it is one that lasts
@@ -5533,7 +6030,9 @@ impl<'a> Checker<'a> {
             J::Join(c) | J::Inner(c) => (AuthoredJoinKind::Inner, c),
             J::Left(c) | J::LeftOuter(c) => (AuthoredJoinKind::Left, c),
             J::Right(c) | J::RightOuter(c) if !list => (AuthoredJoinKind::Right, c),
-            J::FullOuter(c) if !list => (AuthoredJoinKind::Full, c),
+            J::FullOuter(c) if !list && (self.from.dialect != "mysql" || self.from.translated) => {
+                (AuthoredJoinKind::Full, c)
+            }
             J::CrossJoin(c) => (AuthoredJoinKind::Cross, c),
             _ => return mismatch().at(sql, "JOIN"),
         };
@@ -5625,6 +6124,20 @@ impl<'a> Checker<'a> {
             let first = same.next();
             sure(first.is_none_or(|(_, first)| same.all(|(_, e)| e == first)))
                 .at(key, "ORDER BY item")?;
+            // MySQL reads the text of a constant without a label as the name of its output, where
+            // no output of the name stands before it that is no column of a table.
+            if let ("mysql", Expr::Identifier(id), Some((scope, ..))) =
+                (self.from.dialect, expr, over)
+            {
+                let computed = |(l, e): &(&Option<String>, &&Expr)| {
+                    let column = |text: Text| text.form == COLUMN;
+                    label(l) && !self.text_of(e, scope, false).is_some_and(column)
+                };
+                let hides = |name: String| self.is(id, &name);
+                let mut before = labels.iter().zip(expressions).take_while(|o| !computed(o));
+                sure(!before.any(|(l, e)| l.is_none() && mysql_constant(e).is_some_and(hides)))
+                    .at(key, "ORDER BY item")?;
+            }
             // After `WITH ROLLUP` MySQL reads the label `id` for `t.id` too.
             if let Expr::CompoundIdentifier(path) = expr
                 && over.is_some_and(|(scope, _, _)| scope.rolled)
@@ -5645,6 +6158,10 @@ impl<'a> Checker<'a> {
                 None => (labels.iter().position(label))
                     .or_else(|| expressions.iter().position(|e| *e == expr)),
             };
+            if let (None, "sqlite", Expr::Identifier(id)) = (over, self.from.dialect, expr) {
+                let index = wanted.ok_or(MISMATCH).at(key, "ORDER BY item")?;
+                sure(sqlite_orders_by(&sql.body, &id.value, index)).at(key, "ORDER BY item")?;
+            }
             let read = self.name_of(item.expression);
             let mut premises = BTreeSet::new();
             if let Some((scope, _, _)) = over {
@@ -5671,7 +6188,7 @@ impl<'a> Checker<'a> {
                 (Some(_), Some(rows)) => {
                     let output = wanted.and_then(|i| expressions.get(i));
                     let output = output.ok_or(MISMATCH).at(key, "ORDER BY item")?;
-                    self.may = SORTED;
+                    self.may = KEYS;
                     self.typed(output, item.expression, rows, Reads::Rows)?
                 }
                 (None, Some(rows)) => {
@@ -5680,7 +6197,7 @@ impl<'a> Checker<'a> {
                         read.as_ref() == Some(&c.name) && self.get(*id).alias.is_some()
                     };
                     sure(!columns.iter().zip(&of.items).any(hidden)).at(key, "ORDER BY item")?;
-                    self.may = SORTED;
+                    self.may = KEYS;
                     self.typed(expr, item.expression, rows, Reads::Rows)?
                 }
                 (None, None) => {
@@ -5766,6 +6283,13 @@ fn ends_in_one(expr: &Expr) -> bool {
     matches!(bare(expr), Expr::BinaryOp { op: BinaryOperator::Multiply, right, .. } if number(right) == Some("1.0"))
 }
 
+/// How many of the arguments the function can return: `coalesce` stops at one that is never None.
+fn read(name: &str, all: &[Val]) -> usize {
+    let held = if name == "nullif" { 1 } else { all.len() };
+    let last = all.iter().position(|v| !v.nullable);
+    last.map_or(held, |last| held.min(last + 1))
+}
+
 fn scalar(name: &str, all: &[Val]) -> Located<Val> {
     let decimal = all.iter().any(|v| v.kind == Kind::Decimal);
     let first = all.iter().find(|v| v.kind != Kind::None).ok_or(MISMATCH)?;
@@ -5780,20 +6304,13 @@ fn scalar(name: &str, all: &[Val]) -> Located<Val> {
     let mut v = val(kind, places, nullable);
     v.extra = all.iter().map(Val::written).max().unwrap_or(0) - places;
     v.numeric = all.iter().any(|v| v.numeric);
-    v.wide = all.iter().any(|v| v.wide);
+    v.wide = all.iter().any(|v| v.widens(kind));
     v.ahead = all.iter().map(|v| v.ahead).max().unwrap_or(0);
     v.collated = (all.iter().map(|v| v.collated).max()).unwrap_or(Collated::Outside);
     v.whole = all.iter().take(held).filter_map(Val::integer).max();
-    // `coalesce` reads up to the first value that is never None.
-    let mut worth = None;
-    for v in all.iter().take(held) {
-        if v.kind != Kind::None {
-            worth = Some(worth.map_or(v.worth, |w: Worth| w.or(v.worth, kind)));
-        }
-        if !v.nullable {
-            break;
-        }
-    }
+    let worths = all.iter().take(read(name, all));
+    let worths = worths.filter(|v| v.kind != Kind::None).map(|v| v.worth);
+    let worth = worths.reduce(|a, b| a.or(b, kind));
     v.worth = match worth.unwrap_or(Worth::Rows) {
         Worth::Number(units, places, binary) if name == "abs" => {
             Worth::Number(units.abs(), places, binary.abs())

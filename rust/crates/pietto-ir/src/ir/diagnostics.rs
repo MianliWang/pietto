@@ -38,16 +38,21 @@ pub fn join_explain_diagnostics(
     walk_layers: &std::collections::BTreeSet<String>,
     written: &std::collections::BTreeSet<(i64, i64)>,
 ) -> Vec<std::sync::Arc<pietto_diag::errors::Diagnostic>> {
+    // The compiler joins a walk with its private relations. No author wrote that.
+    let private = |relation: &crate::ir::model::RelationIR, at: i64| {
+        (relation.inputs.iter())
+            .any(|input| input.ordinal == at && walk_layers.contains(&input.target.name))
+    };
     let mut found: Vec<_> = script
         .definitions
         .iter()
         .filter_map(|definition| match definition {
             crate::ir::model::DefinitionIR::RelationIR(relation)
                 if !walk_layers.contains(&relation.name)
-                    && relation
-                        .joins
-                        .iter()
-                        .any(|join| !written.contains(&(join.span.line, join.span.column))) =>
+                    && relation.joins.iter().any(|join| {
+                        !written.contains(&(join.span.line, join.span.column))
+                            && !private(relation, join.target_input)
+                    }) =>
             {
                 Some(_diagnostic(
                     _JOIN_EXPLAIN_MESSAGE,

@@ -15,9 +15,14 @@ pub(super) type GroupKey = (Expr, Term, Vec<String>);
 /// The word of an item and its key lists. A plain key has no word and is the one key of its list.
 type Lists<'e> = (&'static str, Vec<Vec<&'e Expr>>);
 
+/// A key as [`written`], and the output that it names by a position or a label.
+type Spelled = (String, Option<usize>);
+
 #[derive(Default)]
 pub(super) struct Groups {
     pub(super) keys: Vec<GroupKey>,
+    /// Each of the `keys` as the GROUP BY has it.
+    spelled: Vec<Spelled>,
     /// An item adds subtotals or a total.
     pub(super) several: bool,
     /// One of the sets is `()`, whose row stands there without input too.
@@ -59,6 +64,20 @@ fn lists(item: &Expr) -> Located<Lists<'_>> {
             .collect()
     };
     Ok((word, sets.into_iter().map(keys).collect()))
+}
+
+/// A key as the GROUP BY has it, but for the letters, quotes and parentheses that DuckDB leaves out
+/// of account.
+fn written(key: &Expr) -> String {
+    (key.to_string().replace(['(', ')', '"'], "")).to_lowercase()
+}
+
+/// The value of a cast. PostgreSQL has none to the type that a value has.
+fn uncast(expr: &Expr) -> &Expr {
+    match inner(expr) {
+        Expr::Cast { expr, .. } => uncast(expr),
+        expr => expr,
+    }
 }
 
 fn several(item: Item) -> Located<Vec<Vec<usize>>> {
@@ -169,6 +188,20 @@ impl Mapper<'_> {
             .at(key, "GROUP BY item")
         {
             Ok((expr, value, text)) => {
+                let named = |(_, e, _, _): &Listed<'_, '_>| std::ptr::eq(inner(e), expr);
+                let own = (written(key), outputs.0.iter().position(named));
+                let again = (made.keys.iter().zip(&made.spelled))
+                    .find(|((_, known, _), _)| strip(&known.text) == strip(&value.text));
+                if made.several
+                    && value.kind != Kind::Gap
+                    && again
+                        .is_some_and(|(_, first)| self.apart(expr, [first, &own], outputs.0, scope))
+                {
+                    let refusal = Refusal::from("sql_ungrouped");
+                    let refusal = refusal.at_span(key.span(), "ambiguous subtotal key");
+                    return self.gap(refusal, before);
+                }
+                made.spelled.push(own);
                 let column = matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
                 let reads = if column {
                     Vec::new()
@@ -179,6 +212,32 @@ impl Mapper<'_> {
                 text
             }
             Err(refusal) => self.gap(refusal, before),
+        }
+    }
+
+    /// Whether the engine can take the key `expr` in a second spelling for a key of its own, NULL
+    /// where the first one groups. DuckDB does so for each other text. PostgreSQL groups by an output:
+    /// that of the position or the label, or the first one that shows the key, also in a cast that
+    /// changes nothing.
+    fn apart(
+        &self,
+        expr: &Expr,
+        [(first, one), (second, two)]: [&Spelled; 2],
+        outputs: &[Listed<'_, '_>],
+        scope: &Scope<'_>,
+    ) -> bool {
+        match self.dialect {
+            _ if first == second => false,
+            "duckdb" => true,
+            "postgres" if one.is_some() || two.is_some() => {
+                let shown = |(_, e, _, _): &Listed<'_, '_>| self.repeats(expr, e, scope);
+                let cast =
+                    |(_, e, _, _): &Listed<'_, '_>| self.repeats(uncast(expr), uncast(e), scope);
+                let shown = outputs.iter().position(shown);
+                let unsure = one.is_none() || two.is_none();
+                one.or(shown) != two.or(shown) || unsure && shown != outputs.iter().position(cast)
+            }
+            _ => false,
         }
     }
 

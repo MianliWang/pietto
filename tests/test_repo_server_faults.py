@@ -170,6 +170,33 @@ FORMS = {
 """,
         "COALESCE a, a <=> a AND a <=> COALESCE a, a AND a = a",
     ),
+    "extreme-by-another-collation": (
+        """
+    from t
+    where s == "open"
+    select last = max(id)
+""",
+        "MAX COALESCE id",
+    ),
+    "constants-compared-by-the-collation-of-a-column": (
+        """
+    from t
+    where (id < 5 and s == "open" or id == 7) and s == "Open"
+    select n = count()
+""",
+        "COLLATE utf8mb4_0900_bin AND COALESCE s =",
+    ),
+    "pushed-null-test-of-a-day": (
+        """
+    from u
+    where d is None
+    select n = count()
+
+table u:
+    union all a, b
+""",
+        "WHERE d <=> NULL",
+    ),
     "other-zero-missed-in-an-index": (
         """
     from t
@@ -256,6 +283,51 @@ table g:
 """,
         "WITH ROLLUP UNION ALL SELECT NULL, NULL HAVING COUNT * = 0",
     ),
+    "self-joined-key-in-a-total": (
+        """
+    let u = t
+    from t
+    inner join u on u.id == t.id
+    group by rollup(t.x, u.x)
+    select x = t.x, y = u.x, n = count()
+""",
+        "SELECT x + 0 AS x, y + 0 AS y, n AS n FROM SELECT",
+    ),
+    "constant-key-in-a-total": (
+        """
+    from t
+    let c = Float(2.5)
+    group by rollup(id, c)
+    select id, c, n = count()
+""",
+        "SELECT id AS id, c + 0 AS c, n AS n FROM SELECT id AS id, COALESCE CAST '2.5' "
+        "AS float8, CAST '2.5' AS float8 AS c, COUNT * AS n",
+    ),
+    "key-of-a-merged-table-taken-for-another": (
+        """
+    from p
+    inner join b on b.id == p.boss
+    group by rollup(p.x, b.x)
+    select y = b.x, n = count()
+
+table b:
+    from p
+    select p.id, p.x
+""",
+        "GROUP BY x + 0, COALESCE x, x + 0 WITH ROLLUP",
+    ),
+    "literal-taken-for-a-key-under-rollup": (
+        """
+    from x
+    group by rollup(b, k, n)
+    select b, y = any(o.b > 0 for o in group)
+
+table x:
+    from t
+    select b, k = 0, n = 0.0
+""",
+        "GROUP BY b, COALESCE k, k, COALESCE n, n WITH ROLLUP",
+    ),
     "two-keys-of-one-item-under-rollup": (
         """
     from w
@@ -267,6 +339,19 @@ table w:
     select a = k, b = k
 """,
         "GROUP BY a, COALESCE b, b WITH ROLLUP",
+    ),
+    "tested-key-known-under-rollup": (
+        """
+    from d
+    where any(x.o == d.id and x.k == d.k for x in r)
+    group by rollup(k)
+    select k, f = grouping(k), n = count()
+
+table d:
+    from o
+    select id, k = 1 if a is None else 2
+""",
+        "CASE WHEN a <=> NULL THEN 1 ELSE 2 END AS k",
     ),
 }
 
@@ -281,7 +366,7 @@ def test_a_repaired_text_has_the_form_that_pietto_writes(name: str) -> None:
         for column, kind in re.findall(
             r"(\w+) (DECIMAL\(\d+, \d+\)|double precision|[A-Z]+)", columns
         ):
-            if kind != "KEY":
+            if kind not in ("KEY", "NULL"):
                 kind = COLUMN_TYPES.get(kind, kind.title())
                 program += f"    {column}: {kind} | None\n"
         connector = f'{fault["server"]}.table("{table}")'

@@ -19,11 +19,12 @@ use pietto_project_core::_project::module_catalog::occ_def_raw;
 use pietto_project_core::_project::module_graph::import_path;
 use pietto_project_core::_project::project_completed_semantics::ProjectConcreteCompletedSemanticResult;
 use pietto_project_core::_project::project_final_outputs::ProjectConcreteEffectiveOutputEntry as Entry;
+use pietto_project_core::_project::project_row_keys::ProjectRowUniquenessStrength;
 use pietto_semantic::semantic::models::{
-    ImportedModel, MEASURE_FUNCTION_NAMES, ModelModule, ModelRows, declared_constants,
+    ImportedModel, MEASURE_FUNCTION_NAMES, ModelFact, ModelModule, ModelRows, declared_constants,
     declared_defs, declared_relations, declared_relationships, declares_measure_function,
 };
-use pietto_semantic::semantic::total_order::{PathRows, RowFacts};
+use pietto_semantic::semantic::total_order::{PathRows, RowFacts, RowRule};
 use pyvalue::PyStr;
 
 use crate::_project::check::{_DefImports, _Read, _ReadInput};
@@ -392,6 +393,42 @@ impl<'a> ProjectModelRows<'a> {
     fn entry(&self, module: usize, name: &str) -> Option<&Entry> {
         let path = self.modules.get(module)?.path.clone()?;
         self.entries.get(&(path, name.to_owned()))
+    }
+
+    /// The catalog and exports need each declared source key in order. The planner's
+    /// candidate keys can merge or drop declarations and reorder their fields.
+    pub(super) fn retain_source_keys(&self, ast: &Ast, models: &mut [ModelFact]) {
+        let Some(completed) = self.completed else {
+            return;
+        };
+        let relational = &completed.verification.root.base_relational;
+        let mut declared: HashMap<NodeId, Vec<RowRule>> = HashMap::new();
+        for evidence in relational.origins.value_fds.row_keys.evidence() {
+            let source = evidence.source_shape_resolution.reference.source;
+            let key = evidence.declaration.unique;
+            let fields = ast.get(key).field_names.clone();
+            let nullable = evidence.strength == ProjectRowUniquenessStrength::Lax;
+            let rule = RowRule::key(fields, nullable, vec![(source, key)]);
+            declared.entry(source.raw()).or_default().push(rule);
+        }
+        // All paths to a source share one copy, separate from the rows used for inference.
+        let mut shared = HashMap::new();
+        let mut retain = |node: NodeId, rows: &mut Arc<RowFacts>| {
+            if let Some(rules) = declared.remove(&node)
+                && rules != rows.rules
+            {
+                Arc::make_mut(rows).rules = rules;
+                shared.insert(node, Arc::clone(rows));
+            } else if let Some(source) = shared.get(&node) {
+                rows.clone_from(source);
+            }
+        };
+        for model in models {
+            retain(model.relation.1, &mut model.rows);
+            for path in &mut model.paths {
+                retain(path.target.1, &mut path.rows);
+            }
+        }
     }
 }
 

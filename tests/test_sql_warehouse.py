@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import Counter
 from contextlib import closing
@@ -434,6 +435,12 @@ query by_id:
     select id, n = sum(1 if active else 0), total = sum(7 if active else -2)
     order by id
 
+query peaks:
+    from sales
+    group by id
+    select id, high = max(3 if coalesce(amount, -1) >= 0 else 2)
+    order by id
+
 query arithmetic:
     from sales
     let quantity = amount
@@ -475,9 +482,8 @@ query unmatched:
     ]
     assert not plans["unmatched"]["columns"][1]["nullable"]
     files = {a["name"]: a["sql"] for a in single.json["artifacts"]}
-    assert (
-        files.keys() == plans.keys() == {"totals", "by_id", "arithmetic", "unmatched"}
-    )
+    names = {"totals", "by_id", "peaks", "arithmetic", "unmatched"}
+    assert files.keys() == plans.keys() == names
     for statements, prefix in (
         (files, ""),
         ({n: d["sql"] for n, d in plans.items()}, "raw_"),
@@ -498,6 +504,7 @@ query unmatched:
             db.executemany(f"INSERT INTO {table} VALUES (?,?,?)", rows)
             assert db.execute(statements["totals"]).fetchall() == [(1,)]
             assert db.execute(statements["by_id"]).fetchall() == [(1, 0, -4), (2, 1, 5)]
+            assert db.execute(statements["peaks"]).fetchall() == [(1, 3), (2, 3)]
             assert Counter(db.execute(statements["unmatched"])) == Counter(
                 [(1, -99), (1, 2), (1, 2), (2, -99), (2, -99)]
             )
@@ -919,7 +926,9 @@ def test_warehouse_window_peers_and_target_limits(tmp_path: Path, target: str) -
     src = tmp_path / "sales.pietto"
     header = src.read_text(encoding="utf-8").split("query recent:")[0]
     header = header.replace("active: Bool", "active: Bool\n    sale_key = unique(id)")
-    whole = "order by id rows between unbounded preceding and unbounded following"
+    rows = "order by id rows between"
+    whole = f"{rows} unbounded preceding and unbounded following"
+    small = target != "snowflake"
     for value, spec, admits, expected in (
         ("count()", "order by amount", target != "redshift", [2, 2, 3]),
         (
@@ -928,7 +937,30 @@ def test_warehouse_window_peers_and_target_limits(tmp_path: Path, target: str) -
             target != "redshift",
             [2, 2, 1],
         ),
-        ("count()", "order by amount, id", target in ("snowflake", "trino"), [1, 2, 3]),
+        (
+            "count()",
+            "order by amount desc nulls first",
+            target != "redshift",
+            [3, 3, 1],
+        ),
+        ("count()", "order by amount, id", target != "redshift", [1, 2, 3]),
+        (
+            "count()",
+            "order by amount range between current row and unbounded following",
+            target != "redshift",
+            [3, 3, 1],
+        ),
+        (
+            "count()",
+            "order by amount, id range between current row and unbounded following",
+            target in ("snowflake", "trino"),
+            [3, 2, 1],
+        ),
+        ("count()", f"{rows} 999 preceding and current row", True, [1, 2, 3]),
+        ("count()", f"{rows} 1000 preceding and current row", small, [1, 2, 3]),
+        ("count()", f"{rows} 500 preceding and 499 following", True, [3] * 3),
+        ("count()", f"{rows} 500 preceding and 500 following", small, [3] * 3),
+        ("count()", f"{rows} 1000 preceding and unbounded following", small, [3] * 3),
         ("count()", "", True, [3, 3, 3]),
         ("nth_value(id, 1000)", whole, True, [None] * 3),
         ("nth_value(id, 1001)", whole, target != "snowflake", [None] * 3),
@@ -955,6 +987,544 @@ def test_warehouse_window_peers_and_target_limits(tmp_path: Path, target: str) -
                 f"INSERT INTO {table} VALUES(?,?)", [(3, None), (2, 4), (1, 4)]
             )
             assert db.execute(data["sql"]).fetchall() == list(enumerate(expected, 1))
+
+
+def both_ways(root: Path, target: str, text: str) -> dict[str, str]:
+    """The statements of `text`, which its file and its project must agree on."""
+    (root / "sales.pietto").write_text(text, encoding="utf-8")
+    single = root / "single"
+    single.mkdir(exist_ok=True)
+    out = emit_sql(single, text, target, "--format", "json")
+    assert out.code == 0, out.json
+    files = {a["name"]: a["sql"] for a in out.json["artifacts"]}
+    batch = compiler.compile_all_sql(
+        root, dialect=target, emission_contract="contract.json"
+    )
+    assert batch.status == "VERIFIED", batch.document
+    items = json.loads(batch.document)["items"]
+    assert files == {i["owner"]["name"]: i["document"]["sql"] for i in items}
+    return files
+
+
+def refusals(root: Path, target: str, text: str, name: str) -> tuple[str, str]:
+    """Why the file and the project emit no statement for the query `name`."""
+    (root / "sales.pietto").write_text(text, encoding="utf-8")
+    single = root / "single"
+    single.mkdir(exist_ok=True)
+    out = emit_sql(single, text, target, "--format", "json").json
+    assert name not in {a["name"] for a in out["artifacts"]}
+    [error] = [
+        d["message"] for d in out["diagnostics"] if f": {name}. " in d["message"]
+    ]
+    result = compiler.compile_sql(root, **selection(target, name))
+    data = json.loads(result.document)
+    assert result.status == "BLOCKED" and data["artifact"] is None
+    [blocker] = data["blockers"]
+    return error.split(f": {name}. ")[1], blocker["suggestion"]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_rows_may_tie_for_one_window_of_a_query_only(
+    tmp_path: Path, target: str
+) -> None:
+    """Trino sorts anew for some windows and then takes tied rows in another order, so that a
+    running total and a row number of one row need not belong together."""
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    lots = "    let lots:\n        values(id: Int, amount: Int):\n"
+    lots += "            1, 5\n" * 4
+    tied = "window(partition by id order by amount"
+    call = f"row_number() {tied})"
+    number = f"seq = {call}"
+    frame = "rows between 1 preceding and current row"
+    total = f"near = sum(amount) {tied} {frame})"
+
+    def step(kind: str, read: str, *items: str) -> str:
+        rows = lots if read == "lots" else ""
+        columns = "".join(f"        {item}\n" for item in ("id", "amount", *items))
+        return f"{kind}:\n{rows}    from {read}\n    select:\n{columns}"
+
+    for read in ("sales", "lots"):
+        text = header + step("query recent", read, number, total)
+        reasons = refusals(tmp_path, target, text + "    qualify seq <= 3\n", "recent")
+        assert len(set(reasons)) == 1
+        assert reasons[0].startswith("Each window of a warehouse query may take the ")
+        # A window alone, or beside one that gives all tied rows one value, needs no such order.
+        # A filter can name it again, because the SQL has one window for all that are equal.
+        for items, test, expected in (
+            ((), f"{call} >= 2 and {call} <= 3", [(1, 5)] * 2),
+            (
+                (number, f"place = dense_rank() {tied})"),
+                f"{call} <= 3",
+                [(1, 5, 1, 1), (1, 5, 2, 1), (1, 5, 3, 1)],
+            ),
+        ):
+            text = header + step("query recent", read, *items)
+            sql = both_ways(tmp_path, target, f"{text}    qualify {test}\n")["recent"]
+            assert sql.count("ROW_NUMBER()") == 1
+            if read == "lots":
+                with closing(sqlite3.connect(":memory:")) as db:
+                    assert sorted(db.execute(sql)) == expected
+        # A step that reads such a relation is refused with it.
+        text = header + step("table numbered", read, number, total)
+        text += "\nquery recent:\n    from numbered\n    select id, seq\n"
+        assert set(refusals(tmp_path, target, text, "recent")) == {reasons[0]}
+        # Redshift's SQL needs a second window for a default.
+        text = header + step("query recent", read, f"b = lag(amount, 1, 0) {tied})")
+        if target == "redshift":
+            [reason] = set(refusals(tmp_path, target, text, "recent"))
+            assert reason.startswith("On Redshift the default of lag or lead takes a ")
+        else:
+            both_ways(tmp_path, target, text)
+    # The table of another connector is the first reason.
+    text = header.replace(f"{target}.", "postgres.")
+    text += step("query recent", "sales", number, total)
+    out = emit_sql(tmp_path / "single", text, target, "--format", "json").json
+    [error] = out["diagnostics"]
+    assert error["message"].endswith(
+        ": recent. The connector does not belong to this warehouse dialect."
+    )
+    # The number of an earlier step ends the ties.
+    sql = both_ways(
+        tmp_path,
+        target,
+        header
+        + step("table numbered", "lots", number)
+        + f"""
+query recent:
+    from numbered
+    select id, seq, near = sum(amount) window(partition by id order by seq {frame})
+    qualify seq <= 3
+    order by seq
+""",
+    )["recent"]
+    with closing(sqlite3.connect(":memory:")) as db:
+        assert db.execute(sql).fetchall() == [(1, 1, 5), (1, 2, 10), (1, 3, 10)]
+
+
+def test_bigquery_range_frames_take_only_its_own_place_for_nulls(
+    tmp_path: Path,
+) -> None:
+    """GoogleSQL and SQLite put NULLs first for ASC and last for DESC unless told otherwise.
+    In a RANGE frame, also the default one, BigQuery refuses to be told otherwise. An aggregate
+    is told so in no frame."""
+    project(tmp_path, "bigquery")
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    header = header.replace("active: Bool", "active: Bool\n    sale_key = unique(id)")
+    amount, end = "t0.`amount`", "between current row and unbounded following"
+    for spec, order, expected in (
+        ("order by amount", f"({amount} IS NULL) ASC, {amount} ASC", [1, 2, 3]),
+        (
+            "order by amount desc nulls first",
+            f"({amount} IS NULL) DESC, {amount} DESC",
+            [3, 2, 1],
+        ),
+        ("order by amount desc", f"{amount} DESC NULLS LAST", [2, 1, 3]),
+        ("order by amount asc nulls first", f"{amount} ASC NULLS FIRST", [2, 3, 1]),
+        (
+            "partition by active order by amount, id desc",
+            f"({amount} IS NULL) ASC, {amount} ASC, t0.`id` DESC NULLS LAST",
+            [1, 2, 3],
+        ),
+        (
+            f"order by amount range {end}",
+            f"-CAST({amount} AS NUMERIC) DESC RANGE {end.upper()}",
+            [3, 2, 1],
+        ),
+        (
+            f"order by amount desc nulls first groups {end}",
+            f"-CAST({amount} AS NUMERIC) ASC RANGE {end.upper()}",
+            [1, 2, 3],
+        ),
+        (
+            f"order by amount desc range {end}",
+            f"{amount} DESC NULLS LAST RANGE {end.upper()}",
+            [2, 3, 1],
+        ),
+        (
+            "order by amount, id rows between 1 preceding and current row",
+            f"({amount} IS NULL) ASC, {amount} ASC, (t0.`id` IS NULL) ASC, t0.`id` ASC"
+            " ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+            [1, 2, 2],
+        ),
+    ):
+        sql = both_ways(
+            tmp_path,
+            "bigquery",
+            header + "query recent:\n    from sales\n"
+            f"    select id, n = count() window({spec})\n    order by id\n",
+        )["recent"]
+        assert f"ORDER BY {order}) AS `n`" in sql
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute(
+                'CREATE TABLE "main.sales"(id INTEGER, amount INTEGER, active INTEGER)'
+            )
+            db.executemany(
+                'INSERT INTO "main.sales" VALUES(?,?,1)', [(3, None), (2, 4), (1, -4)]
+            )
+            assert db.execute(sql).fetchall() == list(enumerate(expected, 1)), sql
+    read = "query recent:\n    from sales\n    select id, n = "
+    for call, frame in (
+        ("row_number()", ""),
+        ("lag(amount)", ""),
+        ("first_value(id)", " rows unbounded preceding"),
+    ):
+        text = f"{header}{read}{call} window(order by amount, id{frame})\n"
+        sql = both_ways(tmp_path, "bigquery", text)["recent"]
+        assert f"ORDER BY {amount} ASC NULLS LAST, t0.`id` ASC NULLS LAST" in sql
+    text = header + read + "count() window({})\n"
+    # Every type of key takes the default frame. Another frame needs one number.
+    sql = both_ways(
+        tmp_path, "bigquery", text.format("order by region, active desc nulls first")
+    )["recent"]
+    assert (
+        "OVER (ORDER BY (t0.`region` IS NULL) ASC, CAST(t0.`region` AS BYTES) ASC, "
+        "(t0.`active` IS NULL) DESC, t0.`active` DESC) AS `n`" in sql
+    )
+    for spec in (f"order by region range {end}", f"order by id, amount groups {end}"):
+        reasons = refusals(tmp_path, "bigquery", text.format(spec), "recent")
+        assert set(reasons) == {"Use one numeric order key for a BigQuery RANGE frame."}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_an_output_named_like_an_input_gives_that_step_other_aliases(
+    tmp_path: Path, target: str
+) -> None:
+    """In ORDER BY, Trino and BigQuery read `t0.id` as a field of an output called t0.
+    BigQuery does so in GROUP BY and HAVING too."""
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    header = header.replace("active: Bool", "active: Bool\n    sale_key = unique(id)")
+    second = "t1" if target == "redshift" else "T1"
+    files = both_ways(
+        tmp_path,
+        target,
+        header
+        + f"""query grouped:
+    let copy = sales
+    from sales
+    inner join copy on sales.active == copy.active
+    group by sales.id
+    select t0 = sales.id, {second} = count(copy.amount)
+    having {second} > 0
+    order by {second} desc, t0
+
+query twice:
+    from sales
+    select t0 = amount, t_0 = id
+    order by t_0 desc
+
+query filtered:
+    from sales
+    select t0 = id
+    qualify row_number() window(order by id desc) <= 2
+    order by t0
+
+query plain:
+    from sales
+    select id, t1 = amount, t00 = id
+    order by id
+""",
+    )
+    aliases = {
+        name: set(re.findall(r"\b(t_*[0-9]+)\.", sql)) for name, sql in files.items()
+    }
+    assert aliases == {
+        "grouped": {"t_0", "t_1"},
+        "twice": {"t__0"},
+        "filtered": {"t0", "t_0"},
+        "plain": {"t0"},
+    }
+    for name, sql in files.items():
+        assert set(re.findall(r" AS (t_*[0-9]+)\b", sql)) == aliases[name]
+    with closing(sqlite3.connect(":memory:")) as db:
+        table = local_table(target)
+        db.execute(f"CREATE TABLE {table}(id INTEGER, amount INTEGER, active INTEGER)")
+        db.executemany(
+            f"INSERT INTO {table} VALUES(?,?,?)", [(3, None, 1), (2, 5, 1), (1, 7, 0)]
+        )
+        assert {name: db.execute(sql).fetchall() for name, sql in files.items()} == {
+            "grouped": [(1, 1), (2, 1), (3, 1)],
+            "twice": [(None, 3), (5, 2), (7, 1)],
+            "filtered": [(2,), (3,)],
+            "plain": [(1, 7, 1), (2, 5, 2), (3, None, 3)],
+        }
+
+
+def test_bigquery_refuses_result_names_that_it_reserves(tmp_path: Path) -> None:
+    project(tmp_path, "bigquery")
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    for name in (
+        "_PARTITIONDATE",
+        "_table_key",
+        "_File_x",
+        "_row_timestamp",
+        "__root__",
+        "_colidentifier_1",
+        "_CHANGE_TYPE",
+    ):
+        text = f"{header}query recent:\n    from sales\n    select {name} = id\n"
+        for reason in refusals(tmp_path, "bigquery", text, "recent"):
+            assert reason.startswith("BigQuery reserves output names that begin with ")
+            assert reason.endswith(" Choose another output name.")
+            assert any(
+                name.upper().startswith(word)
+                for word in re.findall(r"_[A-Z_]+", reason)
+            )
+    # A pseudocolumn can be read, and an earlier relation can use such a name.
+    text = (
+        header.replace("amount: Int", "_PARTITION_ID: Int")
+        + "table parts:\n    from sales\n    select _table_no = _PARTITION_ID, id\n\n"
+        "query recent:\n    from parts\n    where _table_no > 1\n    select no = _table_no, _partial = id\n"
+    )
+    src.write_text(text, encoding="utf-8")
+    out = run("emit-sql", src, "--dialect", "bigquery", "--format", "json")
+    assert out.code == 1
+    [artifact] = out.json["artifacts"]
+    assert artifact["name"] == "recent" and "AS `_table_no`" in artifact["sql"]
+    project(tmp_path, "trino")
+    both_ways(
+        tmp_path,
+        "trino",
+        src.read_text(encoding="utf-8").split("query recent:")[0]
+        + "query recent:\n    from sales\n    select _PARTITIONDATE = id\n",
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_redshift_full_join_takes_keys_only(tmp_path: Path, target: str) -> None:
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    text = (
+        header
+        + """query recent:
+    let copy = sales
+    from sales
+    full join copy on sales.id == copy.amount and sales.active == copy.active{}
+    select id = sales.id, other = copy.id
+"""
+    )
+    rows = [(1, 2, 1), (2, 1, 1), (3, 9, 0)]
+    for more, expected in (
+        ("", [(1, 2), (2, 1), (3, None), (None, 3)]),
+        (" and copy.id > 1", [(1, 2), (2, None), (3, None), (None, 1), (None, 3)]),
+    ):
+        if more and target == "redshift":
+            assert set(refusals(tmp_path, target, text.format(more), "recent")) == {
+                "A Redshift FULL JOIN takes only equalities between its two inputs."
+            }
+            continue
+        sql = both_ways(tmp_path, target, text.format(more))["recent"]
+        with closing(sqlite3.connect(":memory:")) as db:
+            table = local_table(target)
+            db.execute(
+                f"CREATE TABLE {table}(id INTEGER, amount INTEGER, active INTEGER)"
+            )
+            db.executemany(f"INSERT INTO {table} VALUES(?,?,?)", rows)
+            assert Counter(db.execute(sql)) == Counter(expected)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_text_constant_has_a_type_for_the_steps_that_read_it(
+    tmp_path: Path, target: str
+) -> None:
+    """Redshift leaves a plain literal in a SELECT list without a type. Its other uses need none."""
+    project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    sql = both_ways(
+        tmp_path,
+        target,
+        header
+        + """table labelled:
+    from sales
+    where region != "web"
+    select id, kind = "web", none = "", mark = "a.b", side = "l" if active else "r"
+
+query recent:
+    from labelled
+    group by kind
+    select kind, n = count(none)
+""",
+    )["recent"]
+    typed = ("CAST('web' AS VARCHAR(3))", "CAST('' AS VARCHAR(1))")
+    kind, none = typed if target == "redshift" else ("'web'", "''")
+    quote = "`" if target == "bigquery" else '"'
+    assert f", {kind} AS {quote}kind{quote}, {none} AS {quote}none{quote}, " in sql
+    assert "CAST('l'" not in sql and "612e62" in sql
+    assert f"<> {BINARY[target].replace(f't0.{quote}region{quote}', "'web'")})" in sql
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_warehouse_refusals_name_the_limit_or_the_cause(
+    tmp_path: Path, target: str
+) -> None:
+    doc = project(tmp_path, target)
+    src = tmp_path / "sales.pietto"
+    header = src.read_text(encoding="utf-8").split("query recent:")[0]
+    header = header.replace("active: Bool", "active: Bool\n    sale_key = unique(id)")
+
+    def joined(count: int) -> str:
+        return (
+            f"{header}query recent:\n    from sales\n"
+            + "".join(
+                f"    let j{i} = sales\n    inner join j{i} on sales.id == j{i}.id\n"
+                for i in range(count)
+            )
+            + "    select sales.id\n"
+        )
+
+    def steps(names: int) -> str:
+        """`names` names and nothing else, in steps of up to 1,024."""
+        text, read = header, "sales"
+        for i in range(0, names, 1024):
+            text += f"table s{i}:\n    from {read}\n    select:\n"
+            columns = min(1024, names - i)
+            text += "".join(f"        c{n} = id\n" for n in range(columns - 1))
+            text, read = text + "        id\n", f"s{i}"
+        head, _, body = text.rpartition("table ")
+        return f"{head}query recent:{body.partition(':')[2]}"
+
+    def nested(count: int) -> str:
+        test = "not (" * count + "active" + ")" * count
+        return (
+            f"{header}query recent:\n    from sales\n    where {test}\n    select id\n"
+        )
+
+    def compiled(text: str) -> tuple[bool, str | None]:
+        """Whether the file has a statement, and the reason if the project has none."""
+        src.write_text(text, encoding="utf-8")
+        out = run("emit-sql", src, "--dialect", target, "--format", "json").json
+        data = json.loads(compiler.compile_sql(tmp_path, **selection(target)).document)
+        found = "recent" in {a["name"] for a in out["artifacts"]}
+        return found, None if "sql" in data else data["blockers"][0]["suggestion"]
+
+    assert compiled(joined(30)) == (True, None)
+    levels = "An expression in a project has at most 64 levels with the path to its columns. "
+    assert compiled(joined(31)) == (
+        True,
+        levels + "Each later join on that path takes two.",
+    )
+    assert compiled(steps(4096)) == (True, None)
+    assert compiled(steps(4097)) == (
+        True,
+        "A project statement has at most 4,096 names, literals and operations.",
+    )
+    assert compiled(nested(48)) == (True, None)
+    for text, file, reason in (
+        (
+            joined(33),
+            "Expected 1 to 1,024 columns and at most 32 joins.",
+            "A query step has at most 32 joins.",
+        ),
+        (
+            nested(62),
+            "An expression in a file has at most 49 levels.",
+            levels + "Each later join on that path takes two.",
+        ),
+    ):
+        assert refusals(tmp_path, target, text, "recent") == (file, reason)
+    query = f"{header}query recent:\n    from sales\n"
+    members = ", ".join(map(str, range(128)))
+    assert compiled(f"{query}    where id in ({members})\n    select id\n") == (
+        True,
+        None,
+    )
+    far = "2147483648) window(order by id)"
+    for clause, reason in (
+        (
+            f"    where id in ({members}, 128)\n    select id\n",
+            "`in` takes a direct column and 1 to 128 literals.",
+        ),
+        (
+            f'    where region == "{"a" * 16_385}"\n    select id\n',
+            "Text literals must be NUL-free and at most 16 KiB.",
+        ),
+        (
+            f"    select id, n = lag(id, {far}\n",
+            "Use an offset from 0 to 2,147,483,647 and a matching integer, Boolean"
+            " or text literal default.",
+        ),
+        (
+            f"    select id, n = ntile({far}\n",
+            "Use a count or position from 1 to 2,147,483,647.",
+        ),
+        (
+            f"    select id, n = nth_value(id, {far}\n",
+            "Use a count or position from 1 to 2,147,483,647.",
+        ),
+    ):
+        assert set(refusals(tmp_path, target, query + clause, "recent")) == {reason}
+    keys = [f"k{i}" for i in range(33)]
+    for count in (32, 33):
+        some = keys[:count]
+        text = "shape Rate:\n" + "".join(f"    {key}: Int\n" for key in some)
+        text += f"    since: Date\n    rate_key = unique({', '.join(some)}, since)\n\n"
+        text += f'source rates: Rate = {target}.table("main.rates")\n\n'
+        text += "query recent:\n    from rates\n    let rate = rates\n"
+        on = " and ".join(f"rates.{key} == rate.{key}" for key in some)
+        text += f"    asof left join rate on {on} and rates.since >= rate.since\n"
+        text += "    select day = rate.since\n"
+        out = emit_sql(tmp_path / "single", text, target, "--format", "json").json
+        assert [
+            d["message"].partition(": recent. ")[2] for d in out["diagnostics"]
+        ] == (
+            []
+            if count == 32
+            else [
+                "Use 1 to 32 direct equality keys and two Date columns for an ASOF join"
+                " to a table."
+            ]
+        )
+    for clause in (
+        "    select id, n = lag(amount, step) window(order by id)\n",
+        "    select id, n = count() window(order by id rows step preceding)\n",
+        "    select id\n    order by id\n    limit step\n",
+    ):
+        src.write_text(
+            f"{header}query recent(step: Int):\n    from sales\n{clause}",
+            encoding="utf-8",
+        )
+        result = compiler.compile_sql(tmp_path, **selection(target))
+        assert result.status == "BLOCKED"
+        assert json.loads(result.document)["blockers"][0]["suggestion"] == (
+            "A limit, frame offset or window argument cannot read a query parameter."
+        )
+
+    [table] = doc["sources"]
+    text = f"{header}query recent:\n    from sales\n    select id\n"
+
+    def rejected(text: str) -> tuple[str | None, str]:
+        src.write_text(text, encoding="utf-8")
+        contract(tmp_path, doc)
+        result = compiler.compile_sql(tmp_path, **selection(target))
+        assert result.status == "INPUT_REJECTED"
+        [error] = json.loads(result.document)["cli_errors"]
+        return error["path"], error["message"]
+
+    path, message = rejected(text.replace("active: Bool", "active: Timestamp"))
+    assert path == "sources/0/fields/3/representation"
+    assert "Only Int, Text, Bool, Date and Decimal(p, s) " in message
+    assert message.endswith(" have one. Leave other fields out of the shape.")
+    long = "s" * 128
+    table["relation"]["name"] = long
+    assert rejected(text.replace("main.sales", f"main.{long}")) == (
+        "sources/0/relation",
+        "Expected a simple identifier of at most 127 bytes.",
+    )
+    if target == "redshift":
+        table["relation"]["name"] = "Sales"
+        assert rejected(text.replace("main.sales", "main.Sales")) == (
+            "sources/0/relation",
+            "Use lowercase identifiers on Redshift to avoid case folding.",
+        )
+    doc["sources"] = []
+    assert rejected(text)[1] == "The contract has no entry for source sales."
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -1466,6 +2036,25 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
         with closing(sqlite3.connect(":memory:")) as db:
             assert Counter(db.execute(sql)) == Counter(expected)
 
+    # Without rows no table stands behind the columns, so no WHERE can follow them. With many,
+    # Trino would plan a stage for each SELECT of a union.
+    for count, unions in ((0, 0), (1, 0), (200, 1 if target == "trino" else 199)):
+        rows = [(i % 50, None if i % 7 == 0 else i) for i in range(count)]
+        text = f"""query walk:
+    let rows:
+        values(id: Int, v: Int | None){":" if rows else ""}
+{"".join(f"            {i}, {v}" + chr(10) for i, v in rows)}    from rows
+    select n = count(), total = sum(v), ids = count_distinct(id)
+"""
+        sql = both_ways(tmp_path, target, text)["walk"]
+        assert (sql.count("UNION ALL"), "WHERE" in sql) == (unions, False)
+        assert (" LIMIT 0)" in sql) == (not rows)
+        with closing(sqlite3.connect(":memory:")) as db:
+            total = sum(v for _, v in rows if v is not None)
+            assert db.execute(sql).fetchall() == [
+                (count, total, len({i for i, _ in rows}))
+            ]
+
     project(tmp_path, target)
     source = src.read_text(encoding="utf-8").split("query recent:")[0]
     query = (
@@ -1481,7 +2070,10 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
     )
     for unsupported in (
         query,
+        query.replace("union distinct", "union distinct as distances"),
         query.replace("union distinct", "union all limit 1"),
+        query.replace("union distinct", "union all limit 0 as paths"),
+        query.replace("union distinct", "union all limit 2 as distances"),
         query.replace("sales.id", '"a"').replace("sales.amount", '"A"'),
     ):
         src.write_text(unsupported, encoding="utf-8")
@@ -1489,3 +2081,9 @@ def test_literal_graphs_preserve_empty_walks_nulls_and_path_counts(
         assert checked.status == "BLOCKED" and "sql" not in json.loads(checked.document)
         single = emit_sql(dest, unsupported, target, "--format", "json")
         assert single.code and not single.json["artifacts"]
+        # The message names what the author wrote, and no layer of the compiler.
+        reason = (
+            "A recursive let over tables needs PostgreSQL, MySQL, DuckDB or SQLite."
+        )
+        messages = [item["message"] for item in single.json["diagnostics"]]
+        assert any(reason in text for text in messages) is ("sales.id" in unsupported)

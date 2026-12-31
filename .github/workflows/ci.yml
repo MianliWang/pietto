@@ -878,13 +878,15 @@ jobs:
           version: "0.11.19"
           enable-cache: false
           prune-cache: true
-      - name: Install uv-managed CPython 3.13.13
+      # This interpreter loads the test SQLite dynamically. The managed
+      # interpreter used to reproduce historical fixtures has SQLite built in.
+      - name: Set up CPython for SQLite qualification
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.13"
+      - name: Select the interpreter and an isolated environment
         run: |
-          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python"
-          uv python install --no-bin 3.13.13
-          interpreter="$(uv python find --system --managed-python 3.13.13)"
-          echo "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" >> "$GITHUB_ENV"
-          echo "UV_PYTHON=$interpreter" >> "$GITHUB_ENV"
+          echo "UV_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
           echo "UV_PROJECT_ENVIRONMENT=$RUNNER_TEMP/pietto-venv" >> "$GITHUB_ENV"
           echo "UV_CACHE_DIR=$RUNNER_TEMP/uv-cache" >> "$GITHUB_ENV"
       # RUNNER_TEMP is on the runner's root ext4, which its image mounts
@@ -911,6 +913,8 @@ jobs:
           uv sync --locked --no-install-project --extra arrow
           uv pip install --python "$UV_PROJECT_ENVIRONMENT" --no-deps "$RUNNER_TEMP"/wheel/*.whl
           echo "UV_NO_SYNC=1" >> "$GITHUB_ENV"
+      - name: Build and check the locked SQLite with the release compiler
+        run: uv run python scripts/ci_sqlite.py --qualified
       - name: Require CPython 3.13.13, qualified storage and the measured SQLite build
         run: uv run python scripts/ci_validation.py check-qualified --python 3.13
       # A test still running after five minutes dumps every thread's stack.
@@ -1027,7 +1031,7 @@ jobs:
           # PRs check the merge tree. For a longer push or missing base, run all checks.
           if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null &&
              git diff --quiet "$BASE_SHA" HEAD -- tools/pietto-review rust rust-toolchain.toml \
-               .cargo grammar src/pietto examples/projects .github/workflows/ci.yml .github/actions/rust-cache
+               .cargo grammar src/pietto examples/projects examples/models .github/workflows/ci.yml .github/actions/rust-cache
           then
             echo "Review inputs unchanged"
             exit 0

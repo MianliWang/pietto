@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 import re
 from typing import Any
 
@@ -267,6 +268,7 @@ class _Joins(_State):
                 not mixed or self.peek() == "every_row",
                 "a mixing LATERAL body keeps every row",
             )
+            bound = self.binds_a_capture(self.lexical[begin : self.cursor])
             self.every_row(block, body)
             if mixed:
                 body["every_row"] = None
@@ -283,6 +285,8 @@ class _Joins(_State):
                 "body": body,
                 "generated": generated,
                 "kept": kept,
+                "block": block,
+                "bound": bound,
             }
         else:
             copied = self.copy_of(None) is not None
@@ -685,6 +689,34 @@ class _Joins(_State):
                     return True
         return False
 
+    def binds_a_capture(self, tokens):
+        """Whether a column is a value of the row around alone that binds a value."""
+        item: set[str] = set()
+        for interval, _ in tokens:
+            role = interval["role"]
+            if role in {"select", "separator", "from"}:
+                if {"capture_scope", "parameter"} <= item and "value_scope" not in item:
+                    return True
+                item = set()
+            item |= {role, interval["kind"]}
+        return False
+
+    @contextmanager
+    def captured_on(self, kind, left, right):
+        """The ON of a LEFT JOIN of a LATERAL table on MySQL names a value of the left row in place of
+        the column of the table that repeats it. It is authored in the `let` of the table."""
+        captures = (self.family, kind, right["kind"]) == ("mysql", "left", "lateral")
+        if captures:
+            frame = {"alias": left["alias"], "incoming": left["columns"]}
+            self.capture_frames.append(frame)
+            self.captured_let[0] = right["block"]
+        yield
+        if captures:
+            self.capture_frames.pop()
+            self.captured_let[0] = None
+            if right["bound"] and "every_row" in right["body"]:
+                right["body"]["every_row"] = None
+
     def lateral_row(self, join_ref, right):
         """MySQL pushes a LIMIT above this JOIN below it unless a condition reads the
         LATERAL body that it keeps: ``NULLIF(c, c) IS NULL`` holds for each row."""
@@ -814,9 +846,10 @@ class _Joins(_State):
                 )
             else:
                 self.take("syntax", "join_on", " ON ", join_ref)
-                equalities, predicate, scopes = self.join_condition(
-                    (left, right), join_ref, join_ref
-                )
+                with self.captured_on(kind, left, right):
+                    equalities, predicate, scopes = self.join_condition(
+                        (left, right), join_ref, join_ref
+                    )
                 self.null_safe_keys(predicate)
                 self.outer_on[0] = False
                 if window is not None:
@@ -1046,16 +1079,17 @@ class _Joins(_State):
             nulled = bool(carrier.get("nulled", False)) or side in nulls
             logical_outputs.append({"port": port, "nulled": nulled})
             logical_outgoing.append(by_position[i])
-        self.join_generated(
-            join_ref,
-            authored,
-            membership,
-            inputs,
-            equalities,
-            predicate,
-            logical_outputs,
-            scopes,
-        )
+        with self.captured_on(kind, left, right):
+            self.join_generated(
+                join_ref,
+                authored,
+                membership,
+                inputs,
+                equalities,
+                predicate,
+                logical_outputs,
+                scopes,
+            )
         body = {
             "block": join_ref,
             "columns": columns,

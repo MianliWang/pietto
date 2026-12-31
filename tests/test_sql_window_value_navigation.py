@@ -451,6 +451,12 @@ _EXTREMES = [
         "order by y, id rows between 0 preceding and 3 following",
         "LAST_VALUE(y) OVER w",
     ),
+    # No row lies at an end of a frame that begins or ends at the current row and does not hold it.
+    (
+        "min(y)",
+        "order by y, id rows between 0 preceding and 2 preceding",
+        "CASE WHEN ROW_NUMBER() OVER w > 1 THEN MIN(COALESCE(y)) OVER w END",
+    ),
     # MySQL's own shortcut, and frames that it reads once or whose rows are few.
     ("max(y)", "order by y, id rows 40 preceding", "MAX(y) OVER w"),
     ("max(y)", "order by id rows 40 preceding", "MAX(y) OVER w"),
@@ -570,6 +576,27 @@ _RUNNING = [
         "id DESC",
     ),
 ]
+
+
+@pytest.mark.parametrize("call", ("max(x)", "min(y)", "sum(x)"))
+@pytest.mark.parametrize("left_out", ("current row", "group", "ties"))
+def test_mysql_refuses_a_running_frame_that_leaves_out_rows(
+    tmp_path: Path, call: str, left_out: str
+) -> None:
+    """MySQL has no EXCLUDE, and the window over ROWS that holds a running extreme has none."""
+    window = "order by y range between unbounded preceding and current row"
+    fields = "".join(f"    {name}: Int\n" for name in ("id", "p", "x", "y"))
+    text = (
+        f"shape Row:\n{fields}    row_key = unique(id)\n\n"
+        'source rows: Row = mysql.table("app.rows")\n\nquery q:\n    '
+    )
+    kept = _OWN_KEY.format(call=call, window=window)
+    run = cli_public.emit_sql(tmp_path, text + kept, "mysql")
+    assert run.code == 0, run
+    kept = _OWN_KEY.format(call=call, window=f"{window} exclude {left_out}")
+    run = cli_public.emit_sql(tmp_path, text + kept, "mysql", "--format", "json")
+    assert (run.code, run.codes) == (1, ["PIE-B1000"])
+    assert "EXCLUDE" in run.json["diagnostics"][0]["message"]
 
 
 @pytest.mark.parametrize("mode", ("file", "project"))

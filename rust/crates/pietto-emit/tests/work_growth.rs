@@ -253,6 +253,53 @@ fn only_a_successful_parse_of_the_same_opened_contract_is_shared() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The program that a rule changed for one statement ends with that statement. A batch that kept
+/// each of them until its end took gigabytes beside many modules.
+#[test]
+fn a_changed_program_ends_with_its_statement() {
+    use pietto_emit::_project::project_sql_emission_cli::{
+        _emit_owner_at, _prepare_emission_context, DEFAULT_RULES, EMIT_OWNER_FRAMES,
+    };
+    use pietto_emit::py::EmissionOutcomeOrDuckDBEmissionOrSQLiteEmission as Outcome;
+    use pietto_plan::_project::project_sql_plan_literals::ProjectSQLLiteralPolicy;
+    use pietto_project_base::_project::project_verification_scope::{entry, item};
+    use std::sync::Arc;
+
+    let root = project("changed", 1);
+    let counted = "table counted:\n    from rhs\n    group by key\n    select key, n = count()\n";
+    let query = "query picked:\n    from lhs\n    inner join counted on \
+                 counted.key == lhs.key\n    where lhs.id == 1\n    \
+                 select id = lhs.id, n = counted.n\n";
+    let main = root.join("main.pietto");
+    let text = std::fs::read_to_string(&main).expect("main.pietto");
+    std::fs::write(&main, text + counted + query).expect("main.pietto");
+    let context = _prepare_emission_context(&root, &"contract.json".into())
+        .unwrap_or_else(|_| panic!("no emission context"));
+    let picked = (context.owners.iter())
+        .find(|owner| owner.identity.declared_name == "picked")
+        .expect("picked");
+    let program = || {
+        let Outcome::EmissionOutcome(outcome) = _emit_owner_at(
+            EMIT_OWNER_FRAMES,
+            &context,
+            picked,
+            "postgres",
+            ProjectSQLLiteralPolicy::PreserveLiterals,
+            DEFAULT_RULES,
+            false,
+        ) else {
+            panic!("no outcome")
+        };
+        assert!(outcome.changed.get().is_some(), "no rule changed it");
+        let artifact = outcome.artifact.as_ref().and_then(|a| a.base());
+        let plan = artifact.expect("verified").request.plan().expect("plan");
+        let changed = plan.scope.analysis_bundle.root();
+        Arc::downgrade(&changed.base_plan.attribution._authority)
+    };
+    entry(|| assert!(item(program).upgrade().is_none()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn equal_module_paths_do_not_share_membership_between_authorities() {
     use pietto_emit::_project::project_sql_emission_cli::{_emit_owner, _prepare_emission_context};

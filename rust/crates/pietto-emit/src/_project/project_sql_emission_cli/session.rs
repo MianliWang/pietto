@@ -409,6 +409,31 @@ export source pairs
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn a_discarded_session_frees_the_analysis_of_each_form_of_query() {
+        let dir = scratch("session_freed");
+        // A projection of a source, a chain of them, a chain with a column that nothing reads, and
+        // a filter: the first two write their statement as it is.
+        let root = project(
+            &dir,
+            "example",
+            "\ntable both:\n    from rows\n    select a = id, b = id\n\
+             query one:\n    from rows\n    select id\n\
+             query chain:\n    from both\n    select a, b\n\
+             query part:\n    from both\n    select a\n\
+             query few:\n    from rows\n    where id > 1\n    select id\n",
+        );
+        set_identifier_case(&root);
+        for name in ["one", "chain", "part", "few"] {
+            let mut session = ProjectSession::default();
+            let prepared = named_plan(&root, &mut session, "query", name);
+            let analysis = Arc::downgrade(&prepared.1.completed);
+            drop((prepared, session));
+            assert!(analysis.upgrade().is_none(), "{name} keeps its analysis");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn set_identifier_case(root: &std::path::Path) {
         let contract = root.join("contract.json");
         let draft = fs::read_to_string(&contract).unwrap().replacen(

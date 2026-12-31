@@ -691,6 +691,75 @@ fn an_order_names_the_place_of_none_where_a_key_can_be_none() {
     }
 }
 
+/// `HAVING` could read the label for the column that the key computes with.
+#[test]
+fn a_label_that_is_a_column_in_other_letters_hides_it_from_having() {
+    let sql = "SELECT upper(s) AS S, count(*) AS n FROM @t GROUP BY upper(s)";
+    for dialect in ["postgres", "mysql", "duckdb", "sqlite"] {
+        assert_eq!(refusals(dialect, sql), [], "{dialect}");
+        let having = format!("{sql} HAVING upper(s) <> 'x'");
+        // The parser's place of a call ends before its last parenthesis.
+        let hidden = [("sql_hidden", "upper(s".to_owned())];
+        let expected = &hidden[usize::from(dialect == "postgres")..];
+        assert_eq!(refusals(dialect, &having), expected, "{dialect}");
+        let other = having.replace(" AS S,", " AS label,");
+        assert_eq!(refusals(dialect, &other), [], "{dialect}");
+    }
+}
+
+#[test]
+fn the_day_of_a_day_is_the_day() {
+    for (dialect, table, at, day) in [
+        ("postgres", "app.log", "pg_timestamp", "pg_date"),
+        ("mysql", "app.log", "my_datetime", "my_date"),
+        ("duckdb", "log", "arrow_timestamp_us", "arrow_date32"),
+    ] {
+        let namespace = if dialect == "duckdb" { "arrow" } else { "app" };
+        let fields = [("at", "at", at, true), ("day", "day", day, true)];
+        let log = source(namespace, "log", "log", &fields);
+        for (value, read) in [
+            ("CAST(at AS DATE)", "date_of(at)"),
+            ("CAST((CAST(at AS DATE)) AS DATE)", "date_of(at)"),
+            (
+                "CAST(CAST(CAST(at AS DATE) AS DATE) AS DATE)",
+                "date_of(at)",
+            ),
+            ("CAST(day AS DATE)", "day"),
+        ] {
+            let sql = format!("SELECT {value} AS d FROM {table}");
+            let sources = std::slice::from_ref(&log);
+            let made = convert(&sql, sources, "report", dialect, namespace, &[], &[]);
+            let made = made.unwrap_or_else(|r| panic!("{dialect} {sql}: {:?}", r.refusals));
+            let line = format!("        d = {read}\n");
+            assert!(made.text.contains(&line), "{}", made.text);
+        }
+    }
+}
+
+/// What is made of tests for NULL is never NULL, and needs no place for it.
+#[test]
+fn an_order_by_tests_for_null_names_no_place_of_none() {
+    for dialect in ["postgres", "mysql", "duckdb", "sqlite"] {
+        for (word, direction) in [("AND", ""), ("OR", " DESC")] {
+            let order = |other: &str| {
+                let sql = format!(
+                    "SELECT id, a IS NULL {word} {other} AS x FROM @t ORDER BY x{direction}, id"
+                );
+                let made =
+                    over(dialect, &sql).unwrap_or_else(|r| panic!("{:?}: {sql}", r.refusals));
+                made.text.contains("nulls first")
+            };
+            assert!(!order("s IS NULL"), "{dialect}");
+            // NULL comes first there without a word for it.
+            let first = match direction {
+                "" => ["mysql", "sqlite"].contains(&dialect),
+                _ => dialect == "postgres",
+            };
+            assert_eq!(order("a_key = 1"), first, "{dialect}");
+        }
+    }
+}
+
 #[test]
 fn duckdb_region_is_a_column_without_broadening_other_roles() {
     for path in ["region", "v.region", "\"region\""] {
@@ -835,6 +904,30 @@ fn a_space_or_comment_that_the_engine_ends_elsewhere_is_refused() {
         }
     }
     assert!(direct("mysql", "id", "SELECT id # note\nFROM app.visits").is_ok());
+}
+
+#[test]
+fn no_reader_leaves_out_what_duckdb_reads_behind_a_carriage_return() {
+    use crate::inventory::classify;
+    let script = "SELECT 1; -- note\rDELETE FROM t;";
+    assert_eq!(inspect(script, "duckdb"), Err("sql_conditional_comment"));
+    assert_eq!(
+        classify("SELECT 1 -- note\r; SELECT 2", Some("duckdb")),
+        ("sql_conditional_comment", None)
+    );
+    // The parser ends the comment there for PostgreSQL, and MySQL and SQLite read on as it does.
+    assert_eq!(inspect(script, "postgres"), Err("sql_not_query"));
+    for dialect in ["mysql", "sqlite"] {
+        assert_eq!(inspect(script, dialect), Ok(1));
+    }
+    for sql in [
+        script
+            .replace('\r', "\r\n")
+            .replace("DELETE FROM t", "SELECT 2"),
+        "SELECT '-- a\rb'; SELECT 2 -- end\r".to_owned(),
+    ] {
+        assert_eq!(inspect(&sql, "duckdb"), Ok(2), "{sql:?}");
+    }
 }
 
 /// SQL's sum of nothing is NULL and Pietto's is 0: a SUM that can have nothing to add keeps its NULL.
@@ -1059,6 +1152,43 @@ const SQLITE_AMOUNTS: [&str; 5] = [
     "SELECT DISTINCT fee FROM main.bills",
     "SELECT id, fee FROM main.bills ORDER BY fee",
 ];
+
+/// The file's integer sorts as its time does and is no time.
+#[test]
+fn a_time_that_sqlite_keeps_as_an_integer_is_no_output() {
+    let run = |storage: &str, sql: &str| {
+        let fields = [
+            ("id", "id", "sqlite_integer", false),
+            ("at", "at", storage, true),
+        ];
+        let table = source("main", "log", "log", &fields);
+        let made = convert(sql, &[table], "report", "sqlite", "main", &[], &[]);
+        made.err().map(|refused| refused.refusals[0].word)
+    };
+    let (integer, text) = ("sqlite_instant_integer_us", "sqlite_instant_text_us");
+    for sql in [
+        "SELECT id FROM main.log WHERE at IS NOT NULL ORDER BY at DESC, id",
+        "SELECT count(at) AS n, count(DISTINCT at) AS days FROM main.log",
+        "SELECT count(*) AS n FROM main.log GROUP BY at",
+        "SELECT id, rank() OVER (PARTITION BY id ORDER BY at) AS r FROM main.log",
+        "SELECT id, row_number() OVER (PARTITION BY at ORDER BY id) AS r FROM main.log",
+    ] {
+        for storage in [integer, text] {
+            assert_eq!(run(storage, sql), None, "{storage} {sql}");
+        }
+    }
+    for sql in [
+        "SELECT id, at FROM main.log",
+        "SELECT DISTINCT at FROM main.log",
+        "SELECT min(at) AS start FROM main.log",
+        "SELECT at, count(*) AS n FROM main.log GROUP BY at",
+        "SELECT id FROM (SELECT id, at FROM main.log) x",
+        "SELECT at FROM main.log UNION ALL SELECT at FROM main.log",
+    ] {
+        assert_eq!(run(integer, sql), Some("sql_units"), "{sql}");
+        assert_eq!(run(text, sql), None, "{sql}");
+    }
+}
 
 #[test]
 fn a_day_moves_as_sqlite_moves_it() {
@@ -1372,6 +1502,15 @@ fn a_text_of_constants_has_the_collation_of_no_column() {
             );
         }
     }
+    // PostgreSQL changes the letters of such a text by the collation of the database.
+    let database = ("text_collation", "the database's collation".to_owned());
+    for (text, needs) in [(SIZE, true), ("s", false), ("coalesce(s, 'x')", false)] {
+        for (dialect, named) in [("postgres", needs), ("mysql", false), ("duckdb", false)] {
+            let sql = format!("SELECT id, upper({text}) AS b FROM @t");
+            let found = premises(dialect, &sql).contains(&database);
+            assert_eq!(found, named, "{dialect}: {sql}");
+        }
+    }
 }
 
 #[test]
@@ -1518,6 +1657,78 @@ fn a_column_list_changes_no_name_within_the_query() {
         &format!("WITH w (y, x) AS ({set} x) SELECT x FROM w"),
     );
     assert_eq!(refused[0].1, "x", "{refused:?}");
+}
+
+/// SQLite takes the name from the first of the queries that has it: as a label behind AS, or as a
+/// column that one table alone has there.
+#[test]
+fn the_order_of_a_set_operation_names_the_output_that_sqlite_finds() {
+    let joined = "FROM @t x JOIN @u y ON y.id = x.id";
+    for (first, second, key, found) in [
+        (format!("x.id, x.a {joined}"), "a, id FROM @u", "id", false),
+        (
+            format!("x.id, x.a {joined}"),
+            "a, a_key AS id FROM @u",
+            "id",
+            false,
+        ),
+        (
+            format!("x.id, x.a {joined}"),
+            "* FROM (SELECT a, id FROM @u) k",
+            "id",
+            false,
+        ),
+        (format!("x.id, x.a {joined}"), "id, a FROM @u", "id", true),
+        (format!("x.id, x.a {joined}"), "a, id FROM @u", "1", true),
+        (
+            format!("x.id AS id, x.a {joined}"),
+            "a, id FROM @u",
+            "id",
+            true,
+        ),
+        ("id, a FROM @t".to_owned(), "a, id FROM @u", "id", true),
+        (
+            "* FROM (SELECT id, a FROM @t) k".to_owned(),
+            "a, id FROM @u",
+            "id",
+            true,
+        ),
+        // The first output that is the column.
+        (
+            "a AS k, a FROM @t".to_owned(),
+            "id, a_key FROM @u",
+            "a",
+            false,
+        ),
+        (
+            "a, a AS k FROM @t".to_owned(),
+            "id, a_key FROM @u",
+            "a",
+            true,
+        ),
+    ] {
+        let sql = format!("SELECT {first} UNION ALL SELECT {second} ORDER BY {key}");
+        let refused = [("sql_set_order", key.to_owned())];
+        assert_eq!(
+            refusals("sqlite", &sql),
+            refused[usize::from(found)..],
+            "{sql}"
+        );
+        for dialect in ["postgres", "mysql", "duckdb"] {
+            assert_eq!(refusals(dialect, &sql), [], "{dialect}: {sql}");
+        }
+    }
+    // Of two outputs of a name SQLite takes the one with the label, and DuckDB the first.
+    for (items, found) in [("a, id AS a", false), ("id AS a, a", true)] {
+        let sql = format!("SELECT {items} FROM @t UNION ALL SELECT id, a FROM @u ORDER BY a");
+        let refused = [("sql_set_order", "a".to_owned())];
+        assert_eq!(
+            refusals("sqlite", &sql),
+            refused[usize::from(found)..],
+            "{sql}"
+        );
+        assert_eq!(refusals("duckdb", &sql), [], "{sql}");
+    }
 }
 
 /// One refused output is one refusal, however often the query around it reads the column.
@@ -1683,6 +1894,16 @@ fn a_number_that_pietto_cannot_hold_is_a_premise() {
             assert_eq!(range(&sql, dialect), expected, "{dialect} {value}");
         }
     }
+    // DuckDB fails past the digits of its own type, and Pietto's SQL before it only with more places.
+    for (value, expected) in [
+        ("c * c * c * c", None),
+        ("sum(c) * 100 * 1.5", None),
+        ("coalesce(sum(c), 0.00) + 1", None),
+        ("coalesce(sum(c), 0.000) + 1", decimal.clone()),
+    ] {
+        let sql = format!("SELECT {value} AS v FROM @t");
+        assert_eq!(range(&sql, "duckdb"), expected, "{value}");
+    }
     // Pietto's quotient has 12 places, where MySQL counts four more than the dividend has.
     for (value, expected) in [
         ("avg(c) * avg(c)", decimal.clone()),
@@ -1722,6 +1943,977 @@ fn a_number_that_pietto_cannot_hold_is_a_premise() {
     assert_eq!(range("SELECT sum(a) + 1 AS v FROM @t", "duckdb"), integer);
     // SQLite goes on with a REAL.
     assert_eq!(range("SELECT a + 1 AS v FROM @t", "sqlite"), integer);
+    let quotient = "SELECT a / id AS v FROM @t";
+    assert_eq!(range(quotient, "sqlite"), integer);
+    assert_eq!(range(quotient, "postgres"), None);
+    assert_eq!(range("SELECT a // id AS v FROM @t", "duckdb"), None);
+    for value in [
+        "-a",
+        "a / -1",
+        "-(-9223372036854775808)",
+        "-9223372036854775808 / id",
+    ] {
+        let sql = format!("SELECT {value} AS v FROM @t");
+        assert_eq!(range(&sql, "sqlite"), integer, "{value}");
+    }
+    for value in [
+        "-1",
+        "-9223372036854775808",
+        "-9223372036854775807",
+        "a / 2",
+        "1 / a",
+        "-f",
+        "abs(a)",
+        "-abs(a)",
+        "a / abs(id)",
+        "-count(*)",
+        "-CAST(strftime('%d', d) AS INTEGER)",
+        "-(CASE WHEN a > 0 THEN 1 ELSE 2 END)",
+    ] {
+        let sql = format!("SELECT {value} AS v FROM @t");
+        assert_eq!(range(&sql, "sqlite"), None, "{value}");
+    }
+    for (value, expected) in [("a", integer.clone()), ("-1", None), ("abs(a)", None)] {
+        let sql = format!("SELECT -q.x AS v FROM (SELECT {value} AS x FROM @t) q");
+        assert_eq!(range(&sql, "sqlite"), expected, "{value}");
+    }
+    // The type of a total holds the negative of the smallest Int. That of a column does not.
+    let servers = &["postgres", "mysql", "duckdb"][..];
+    for (dialects, value, expected) in [
+        (servers, "-sum(a)", integer.clone()),
+        (servers, "abs(sum(a))", integer.clone()),
+        (servers, "abs(coalesce(sum(a), a_key))", integer.clone()),
+        (servers, "-(-9223372036854775808)", integer.clone()),
+        (servers, "-count(a)", None),
+        (servers, "-a_key", None),
+        (servers, "abs(a_key)", None),
+        (servers, "-EXTRACT(YEAR FROM max(d))", None),
+        (&["postgres"], "-CAST(sum(a) AS bigint)", None),
+        (&["duckdb"], "sum(a) // -1", integer.clone()),
+        (&["duckdb"], "a_key // sum(a)", integer),
+        (&["duckdb"], "sum(a) // 2", None),
+        (&["duckdb"], "a_key // -1", None),
+        (&["sqlite"], "abs(sum(a))", None),
+    ] {
+        for dialect in dialects {
+            let value = match *dialect {
+                "duckdb" if value.contains("EXTRACT") => "-year(max(d))",
+                _ => value,
+            };
+            let sql = format!("SELECT a_key, {value} AS v FROM @t GROUP BY a_key");
+            assert_eq!(range(&sql, dialect), expected, "{dialect} {value}");
+        }
+    }
+}
+
+/// Pietto's SQL gives each value of a CASE the places of all, where the engine keeps the value.
+#[test]
+fn a_value_that_can_be_a_decimal_has_the_places_of_the_others() {
+    let range = |dialect: &str, value: &str| {
+        let found = premises(dialect, &format!("SELECT {value} AS v FROM @t"));
+        let mut found = found.into_iter().filter(|p| p.0 == "number_range");
+        found.next().map(|p| p.1)
+    };
+    for (value, needs) in [
+        ("CASE WHEN id > 1 THEN a ELSE 0.5 END", true),
+        ("coalesce(a, 0.5)", true),
+        ("nullif(a, 0.5)", true),
+        ("nullif(0.5, a)", false),
+        ("coalesce(0.5, a)", false),
+        ("CASE WHEN id > 1 THEN 100 ELSE 0.5 END", false),
+        (
+            "CASE WHEN id > 1 THEN 12345678901234567 ELSE 0.5 END",
+            false,
+        ),
+        (
+            "CASE WHEN id > 1 THEN 1234567890123456789 ELSE 0.5 END",
+            true,
+        ),
+        ("CASE WHEN id > 1 THEN a ELSE 0 END", false),
+        // These have all places already.
+        ("abs(0.5 / 3)", false),
+        ("coalesce(0.5 / nullif(3.0, id), 1.0)", false),
+    ] {
+        let units = "signed 64 bits in units of the last decimal place";
+        let expected = needs.then(|| units.to_owned());
+        assert_eq!(range("sqlite", value), expected, "{value}");
+        assert_eq!(range("postgres", value), None, "{value}");
+    }
+    for dialect in ["postgres", "mysql"] {
+        let decimal = Some("at most 38 digits".to_owned());
+        let long = "coalesce(max(c * c * c), avg(c))";
+        assert_eq!(range(dialect, long), decimal, "{dialect}");
+        for value in [
+            "coalesce(max(c * c), avg(c))",
+            "coalesce(max(c * c * c), 0)",
+        ] {
+            assert_eq!(range(dialect, value), None, "{dialect} {value}");
+        }
+    }
+}
+
+#[test]
+fn a_total_names_the_range_that_its_sql_has() {
+    for (dialect, namespace, storage, about) in [
+        (
+            "sqlite",
+            "main",
+            "sqlite_decimal_real",
+            "signed 64 bits in units of the last decimal place",
+        ),
+        ("duckdb", "arrow", "arrow_decimal128", "at most 38 digits"),
+    ] {
+        let mut table = source(namespace, "t", "t", &[("p", "p", storage, false)]);
+        table.fields[0].decimal = Some((12, 2));
+        let sql = "SELECT sum(p) AS s FROM t";
+        let made = convert(sql, &[table], "report", dialect, namespace, &[], &[]).unwrap();
+        let mut premises = made.certificates.iter().flat_map(|c| &c.premises);
+        let range = premises.find(|p| p.key == "total_range").unwrap();
+        assert_eq!(range.about, about, "{dialect}");
+    }
+}
+
+/// DuckDB finds one type of at most 38 digits for the values, and a total has 38 of its own.
+#[test]
+fn a_value_that_duckdb_rounds_beside_a_total_is_refused() {
+    let words = |dialect: &str, sql: &str| -> Vec<_> {
+        refusals(dialect, sql).into_iter().map(|r| r.0).collect()
+    };
+    for (item, rounds) in [
+        ("coalesce(sum(c), 0.125)", true),
+        // The total is never read, and still gives the type.
+        ("coalesce(0.125, sum(c))", true),
+        ("coalesce(0.25, sum(c), 0.125)", false),
+        ("coalesce(0.125, max(c))", false),
+        (
+            "CASE WHEN count(*) > 1 THEN sum(c) ELSE max(c * c) END",
+            true,
+        ),
+        ("coalesce(sum(a) + 0.5, 0.125)", true),
+        ("coalesce(sum(a), max(c), 0.125)", true),
+        ("coalesce(sum(a), max(c), 0.25)", false),
+        ("coalesce(-sum(c) * 2, sum(c * c))", true),
+        ("coalesce(round(sum(c), 1), 0.25)", true),
+        ("coalesce(sum(c), 0.25)", false),
+        ("coalesce(sum(c), 0.000)", false),
+        ("coalesce(sum(c), CAST(0 AS DECIMAL(18, 4)))", false),
+        ("coalesce(sum(c), CAST(0.5 AS DECIMAL(18, 4)))", true),
+        // DuckDB's type has the places of the total alone, and not those of the 0.
+        (
+            "CASE WHEN count(*) > 1 THEN coalesce(sum(c), 0.000) ELSE 0.125 END",
+            true,
+        ),
+        (
+            "CASE WHEN count(*) > 1 THEN coalesce(sum(c), 0.000) ELSE 0.25 END",
+            false,
+        ),
+        (
+            "CASE WHEN count(*) > 1 THEN coalesce(1, sum(c), 0.125) ELSE 0.125 END",
+            true,
+        ),
+        // A constant has ten digits in the type of a product, which are 41 then.
+        ("coalesce(min(a * c) * 1, 0.125)", true),
+        ("coalesce(min(a * c) * 1, 0.25)", false),
+        ("coalesce(min(a * c), 0.125)", false),
+        // The type of the sum has 38 digits, and none for the third place of the 0.
+        (
+            "coalesce(nullif(min(CAST(c AS DECIMAL(38, 2))), 0.000) + 0, 0.125)",
+            true,
+        ),
+        ("coalesce(nullif(min(c), 0.000) + 0, 0.125)", false),
+        // A product of numbers of at most 18 digits has 18, and `round` keeps the digits of a type.
+        ("coalesce(max(c) * min(c) * max(c) * min(c), 0.125)", false),
+        (
+            "coalesce(round(max(CAST(c AS DECIMAL(38, 9))), 2), 0.125)",
+            true,
+        ),
+        (
+            "coalesce(round(max(CAST(c AS DECIMAL(38, 9))), 2), 0.25)",
+            false,
+        ),
+        // The first two have the type DECIMAL(21, 2), and its product 38 digits.
+        (
+            "coalesce((CASE WHEN count(*) > 1 THEN max(c) ELSE 10000000000 END) * count(*), 0.125)",
+            true,
+        ),
+        (
+            "coalesce((CASE WHEN count(*) > 1 THEN max(c) ELSE 1 END) * count(*), 0.125)",
+            false,
+        ),
+        // An integer takes no place from a decimal number that it meets, and has the digits of its
+        // type beside the next one. DuckDB begins with the ELSE.
+        ("coalesce(max(CAST(c AS DECIMAL(38, 20))), max(a))", false),
+        (
+            "coalesce(max(c), max(a), max(CAST(c AS DECIMAL(38, 20))))",
+            true,
+        ),
+        (
+            "coalesce(max(CAST(c AS DECIMAL(38, 20))), max(c), max(a))",
+            false,
+        ),
+        (
+            "CASE min(a) WHEN 1 THEN max(a) WHEN 2 THEN max(CAST(c AS DECIMAL(38, 20))) ELSE max(c) END",
+            true,
+        ),
+        (
+            "CASE min(a) WHEN 1 THEN max(CAST(c AS DECIMAL(38, 20))) WHEN 2 THEN max(a) ELSE max(c) END",
+            false,
+        ),
+        (
+            "CASE min(a) WHEN 1 THEN max(CAST(c AS DECIMAL(38, 20))) WHEN 2 THEN max(c) ELSE max(a) END",
+            false,
+        ),
+        // Ten digits of a constant, 19 of its BIGINT, and the zero before a point.
+        (
+            "coalesce(nullif(1, 2), nullif(0.5, 1), max(CAST(c AS DECIMAL(38, 28))))",
+            false,
+        ),
+        (
+            "coalesce(nullif(1, 2), nullif(0.5, 1), max(CAST(c AS DECIMAL(38, 29))))",
+            true,
+        ),
+        (
+            "coalesce(CAST(1 AS BIGINT) * max(CAST(c AS DECIMAL(19, 2))), 0.125)",
+            true,
+        ),
+        ("coalesce(1 * max(CAST(c AS DECIMAL(19, 2))), 0.125)", false),
+        ("coalesce(max(CAST(c AS DECIMAL(38, 38))), 0.5)", true),
+        ("coalesce(max(CAST(c AS DECIMAL(38, 37))), 0.5)", false),
+        // `nullif` has the type of its first argument, and is no DOUBLE.
+        ("coalesce(nullif(0.125, avg(c)), sum(c))", true),
+        ("coalesce(nullif(0.25, avg(c)), sum(c))", false),
+        ("coalesce(sum(a), 0.125)", false),
+        ("coalesce(max(c), 0.125)", false),
+        ("coalesce(CAST(sum(c) AS DECIMAL(18, 2)), 0.125)", false),
+        ("coalesce(avg(c), 0.125)", false),
+        ("nullif(sum(c), 0.125)", false),
+        ("sum(c) + 0.125", false),
+    ] {
+        for sql in [
+            format!("SELECT {item} AS v FROM @t"),
+            format!("SELECT coalesce(x.v, 0.000) AS v FROM (SELECT {item} AS v FROM @t) x"),
+        ] {
+            let expected = if rounds {
+                &["sql_total_places"][..]
+            } else {
+                &[]
+            };
+            assert_eq!(words("duckdb", &sql), expected, "{sql}");
+            assert!(words("postgres", &sql).is_empty(), "{sql}");
+        }
+    }
+    // The total of a group is a value, and the other one, which would be rounded, is never read.
+    let sql = "SELECT coalesce(x.v, 0.125) AS v FROM (SELECT a, sum(id * 0.25) AS v FROM @t GROUP BY a) x";
+    assert!(words("duckdb", sql).is_empty());
+    let within = "SELECT x.v FROM (SELECT sum(c) AS v FROM @t) x WHERE";
+    for (test, rounds) in [
+        ("coalesce(x.v, 0.125) > 1", true),
+        ("x.v IN (SELECT c * c FROM @u)", true),
+        ("x.v IN (SELECT c FROM @u)", false),
+        ("x.v > 0.125 AND x.v IN (0.125, 1)", false),
+    ] {
+        let sql = format!("{within} {test}");
+        let expected = if rounds {
+            &["sql_total_places"][..]
+        } else {
+            &[]
+        };
+        assert_eq!(words("duckdb", &sql), expected, "{sql}");
+        assert!(words("postgres", &sql).is_empty(), "{sql}");
+    }
+}
+
+/// `true` is a word of the other dialects. SQLite looks for a column of this name first, in every
+/// query around the constant, and for a label.
+#[test]
+fn a_constant_that_sqlite_reads_as_a_column_is_refused() {
+    let run = |column: &str, left_out: Option<LeftOut>, sql: &str| {
+        let fields = [
+            ("id", "id", "sqlite_integer", false),
+            ("open", column, "sqlite_integer", false),
+        ];
+        let mut flags = source("main", "flags", "flags", &fields);
+        flags.left_out = Some(left_out.into_iter().collect());
+        let days = source("main", "days", "days", &fields[..1]);
+        let made = convert(sql, &[flags, days], "report", "sqlite", "main", &[], &[]);
+        made.err().map(|refused| refused.refusals[0].word)
+    };
+    let left_out = |name: &str| Some((name.to_owned(), WhyLeftOut::Open));
+    let refused = Some("sql_word_column");
+    for sql in [
+        "SELECT id, TRUE AS t FROM flags",
+        "SELECT id FROM days WHERE EXISTS (SELECT 1 FROM flags f WHERE f.id = days.id AND true)",
+        "SELECT id FROM flags WHERE EXISTS (SELECT 1 FROM days d WHERE d.id = flags.id AND true)",
+        "SELECT id FROM flags WHERE id IN (SELECT id FROM days WHERE true)",
+        "SELECT id FROM flags WHERE id IN (SELECT x.id FROM (SELECT id FROM days WHERE true) x)",
+        "SELECT id, (SELECT count(*) FROM days WHERE true) AS n FROM flags",
+    ] {
+        assert_eq!(run("True", None, sql), refused, "{sql}");
+        assert_eq!(run("open", left_out("true"), sql), refused, "{sql}");
+        assert_eq!(run("open", left_out("false"), sql), None, "{sql}");
+        assert_eq!(
+            run(
+                "True",
+                None,
+                &sql.replace("true", "false").replace("TRUE", "false")
+            ),
+            None,
+            "{sql}"
+        );
+    }
+    for (sql, taken) in [
+        ("SELECT id, true AS t FROM days", false),
+        ("SELECT id - 1 AS \"TRUE\" FROM days WHERE true", true),
+        ("SELECT id - 1 TRUE FROM days WHERE true", true),
+        (
+            "SELECT id - 1 AS \"TRUE\" FROM days ORDER BY CASE WHEN true THEN id ELSE 0 END",
+            true,
+        ),
+        (
+            "SELECT id - 1 AS \"TRUE\" FROM days WHERE id IN (SELECT id FROM days WHERE true)",
+            true,
+        ),
+        // Its name is `column2` for the query that reads it.
+        (
+            "WITH x (id, \"TRUE\") AS (SELECT id, id - 1 FROM days) SELECT id FROM x WHERE true",
+            false,
+        ),
+        (
+            "SELECT id FROM days WHERE EXISTS (SELECT 1 AS \"TRUE\" FROM days d WHERE d.id = days.id AND true)",
+            true,
+        ),
+        ("SELECT id - 1 AS \"TRUE\" FROM days WHERE NOT false", false),
+        // The SELECT list reads no label.
+        (
+            "SELECT max(CASE WHEN true THEN id END) AS \"TRUE\", id FROM days WHERE id > 1 GROUP BY id",
+            false,
+        ),
+        (
+            "SELECT CASE WHEN id > 1 THEN true ELSE false END AS t FROM days GROUP BY CASE WHEN id > 1 THEN true ELSE false END",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            run("true", None, sql),
+            taken.then_some("sql_word_column"),
+            "{sql}"
+        );
+    }
+}
+
+/// `y."true"` is no column there, and `"true"` alone is a text.
+#[test]
+fn an_output_true_has_no_name_for_another_query_of_sqlite() {
+    let of = |name: &str, order: &str| {
+        format!("SELECT y.id FROM (SELECT id, a AS \"{name}\" FROM @t) y ORDER BY {order}")
+    };
+    for (sql, refused) in [
+        (of("TRUE", "y.\"true\""), true),
+        (of("FALSE", "\"false\""), true),
+        (of("truth", "y.\"truth\""), false),
+        (
+            "WITH y (id, \"TRUE\") AS (SELECT id, a FROM @t) SELECT y.id FROM y ORDER BY \"true\""
+                .into(),
+            true,
+        ),
+        (
+            "SELECT id, a AS \"TRUE\" FROM @t ORDER BY \"true\"".into(),
+            false,
+        ),
+    ] {
+        let words = refusals("sqlite", &sql).into_iter().map(|r| r.0);
+        assert_eq!(
+            words.collect::<Vec<_>>(),
+            ["sql_column"][usize::from(!refused)..],
+            "{sql}"
+        );
+        assert_eq!(refusals("duckdb", &sql), [], "{sql}");
+    }
+}
+
+/// SQLite shows it as `column2` where a `*` reads it, and by its name where the statement itself has it.
+#[test]
+fn a_star_of_sqlite_shows_an_output_true_under_a_number() {
+    let block = "(SELECT id, a AS \"TRUE\" FROM @t)";
+    let label = ("output_label", "TRUE".to_owned());
+    for (sql, named) in [
+        (format!("SELECT * FROM {block} x"), true),
+        (format!("WITH y AS {block} SELECT y.*, 1 AS n FROM y"), true),
+        ("SELECT id, a AS \"TRUE\" FROM @t".into(), false),
+    ] {
+        assert_eq!(premises("sqlite", &sql).contains(&label), named, "{sql}");
+        assert!(!premises("duckdb", &sql).contains(&label), "{sql}");
+    }
+}
+
+/// MySQL calls an output without a label that is a constant by its text, and an ORDER BY reads it
+/// before the column of the name.
+#[test]
+fn an_order_that_mysql_reads_as_a_constant_is_refused() {
+    let hidden = [("sql_hidden", "a".to_owned())];
+    for (sql, refused) in [
+        ("SELECT 'a', id FROM @t ORDER BY a", true),
+        ("SELECT id, ('A'), a FROM @t ORDER BY a DESC", true),
+        ("SELECT ' \ta', id FROM @t ORDER BY a", true),
+        ("SELECT 'a' AS k, id FROM @t ORDER BY a", false),
+        ("SELECT 'a', id FROM @t t ORDER BY t.a", false),
+        ("SELECT 'a', id FROM @t ORDER BY a + 0", false),
+        // It reads the first output of the name that is no column of a table.
+        ("SELECT id + 1 AS a, 'a' FROM @t ORDER BY a", false),
+        ("SELECT 'a', id + 1 AS a FROM @t ORDER BY a", true),
+        ("SELECT id AS a, 'a' FROM @t ORDER BY a", true),
+        (
+            "SELECT a, 'a' FROM (SELECT id + 1 AS a FROM @t) x ORDER BY a",
+            false,
+        ),
+        (
+            "SELECT a, 'a' FROM (SELECT id AS a FROM @t) x ORDER BY a",
+            true,
+        ),
+        ("SELECT 'a', rank() OVER (ORDER BY a) AS r FROM @t", false),
+        (
+            "SELECT 'a', count(*) AS n FROM @t GROUP BY a HAVING a > 1",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            refusals("mysql", sql),
+            hidden[usize::from(!refused)..],
+            "{sql}"
+        );
+        assert_eq!(refusals("sqlite", sql), [], "{sql}");
+    }
+    let column = "false";
+    let fields = [
+        ("id", "id", "my_bigint", false),
+        ("open", column, "my_bigint", false),
+    ];
+    let flags = [source("app", "flags", "flags", &fields)];
+    for (value, refused) in [("FALSE", Some("sql_hidden")), ("1 = 0", None)] {
+        let sql = format!("SELECT {value}, id FROM app.flags ORDER BY `{column}`");
+        let made = convert(&sql, &flags, "report", "mysql", "app", &[], &[]);
+        let word = made.err().map(|refused| refused.refusals[0].word);
+        assert_eq!(word, refused, "{sql}");
+    }
+}
+
+/// The queries around a constant of MySQL without a label read it by its text, and so do a HAVING
+/// and a GROUP BY that name no column of a table. Elsewhere it has no such name.
+#[test]
+fn a_constant_of_mysql_has_its_text_for_a_name() {
+    let block = "(SELECT ' a', id AS i FROM @u) q";
+    let exists = |inner: &str| {
+        format!(
+            "SELECT id FROM @t t WHERE EXISTS (SELECT 1 FROM {inner} WHERE q.i = t.id AND a = 'x')"
+        )
+    };
+    let joined = |rest: &str| format!("FROM {block} JOIN @t t ON t.id = q.i {rest}");
+    let computed = |distinct: &str, outputs: &str, rest: &str| {
+        let rows = format!("(SELECT {distinct} id, a + 1 AS z FROM @t) q");
+        format!("SELECT {outputs}, count(*) AS n FROM {rows} GROUP BY z {rest}")
+    };
+    let read = |sql: &str| match over("mysql", sql) {
+        Ok(made) => made.text,
+        Err(refused) => refused.refusals[0].word.to_owned(),
+    };
+    for (sql, found) in [
+        (exists(block), "q_row.column_1 == \"x\""),
+        (
+            exists("(SELECT DISTINCT 'a', id AS i FROM @u) q"),
+            "q_row.column_1 == \"x\"",
+        ),
+        (
+            "SELECT id FROM @t t WHERE EXISTS (SELECT 1 FROM (SELECT +a, id AS i FROM @u) q WHERE q.i = t.id AND a = 1)".into(),
+            "q_row.column_1 == 1",
+        ),
+        // A label gives it another name.
+        (exists("(SELECT 'a' AS b, id AS i FROM @u) q"), NO_RULE),
+        (
+            format!("SELECT q.* {}", joined("ORDER BY a")),
+            "order by q.column_1\n",
+        ),
+        (
+            format!("SELECT q.* {}", joined("ORDER BY t.a")),
+            "order by t.a nulls first",
+        ),
+        (
+            format!("SELECT t.id {}", joined("WHERE a = 'x'")),
+            "sql_ambiguous",
+        ),
+        (
+            format!("SELECT count(*) AS n {}", joined("GROUP BY t.id, a")),
+            "sql_ambiguous",
+        ),
+        (format!("SELECT * FROM {block}"), "        a = column_1\n"),
+        (
+            "SELECT 'a', id FROM @t UNION ALL SELECT s, id FROM @u ORDER BY a, id".into(),
+            "order by column_1 nulls first, id",
+        ),
+        (
+            "SELECT 'x', count(*) AS n FROM @t GROUP BY x".into(),
+            "    let key = \"x\"\n",
+        ),
+        (
+            "SELECT 'a', a + 1 AS b, count(*) AS n FROM @t GROUP BY a + 1 HAVING a + 1 > 7".into(),
+            "sql_hidden",
+        ),
+        (
+            "SELECT 'a', a + 1 AS b, count(*) AS n FROM @t GROUP BY a + 1 HAVING count(*) > 7"
+                .into(),
+            "having count() > 7",
+        ),
+        // A key that is a column of a table goes before it.
+        (
+            "SELECT 'a', a + 1 AS b, count(*) AS n FROM @t GROUP BY a, a + 1 HAVING a + 1 > 7"
+                .into(),
+            "having b > 7",
+        ),
+        // One that a merged query computes does so only as an output that stands before it.
+        (computed("", "'z', z", "HAVING z > 7"), "sql_hidden"),
+        (computed("", "z, 'z'", "HAVING z > 7"), "having z > 7"),
+        (computed("DISTINCT", "'z', z", "HAVING z > 7"), "having z > 7"),
+        (
+            computed("", "'z', z", "ORDER BY z + count(*)"),
+            "order_key = z + count()",
+        ),
+        // No output in Pietto can have this name.
+        (
+            "SELECT * FROM (SELECT 'and', id FROM @t) q".into(),
+            "        column_1\n",
+        ),
+    ] {
+        let text = read(&sql);
+        assert!(text.contains(found), "{sql}\n{text}");
+    }
+    // Where a view computes the key, HAVING reads the constant.
+    let table = |sql: &str| premises("mysql", sql).contains(&("base_table", "app.t".into()));
+    for (sql, named) in [
+        (
+            "SELECT 'a', a, count(*) AS n FROM @t GROUP BY a HAVING a > 7",
+            true,
+        ),
+        (
+            "SELECT 'a', a + 1 AS b, count(*) AS n FROM @t GROUP BY a, a + 1 HAVING a + 1 > 7",
+            true,
+        ),
+        (
+            "SELECT 'b', a, count(*) AS n FROM @t GROUP BY a HAVING a > 7",
+            false,
+        ),
+        (
+            "SELECT 'a', a, count(*) AS n FROM @t GROUP BY a HAVING count(*) > 7",
+            false,
+        ),
+        (&computed("DISTINCT", "'z', z", "HAVING z > 7"), false),
+    ] {
+        assert_eq!(table(sql), named, "{sql}");
+    }
+    // The other databases name it by the text of the SQL, or by nothing.
+    for dialect in ["postgres", "duckdb", "sqlite"] {
+        let made = over(dialect, &exists(block))
+            .err()
+            .map(|r| r.refusals[0].word);
+        assert_eq!(made, Some(NO_RULE), "{dialect}");
+    }
+}
+
+/// SQLite takes each number as it is. Pietto's SQL counts the units of the finer one in 64 bits,
+/// or holds a quotient and what stands beside it in two parts.
+#[test]
+fn a_number_beside_a_finer_one_fits_the_units_or_the_parts() {
+    let fields = [
+        ("id", "id", "sqlite_integer", false),
+        ("n", "n", "sqlite_integer", false),
+        ("p", "p", "sqlite_decimal_real", false),
+        ("w", "w", "sqlite_decimal_real", true),
+        ("f", "f", "sqlite_real", false),
+    ];
+    let mut table = source("main", "t", "t", &fields);
+    table.fields[2].decimal = Some((12, 2));
+    table.fields[3].decimal = Some((15, 12));
+    let tables = [table];
+    let range = |sql: &str| {
+        let made = convert(sql, &tables, "report", "sqlite", "main", &[], &[]);
+        let made = made.unwrap_or_else(|r| panic!("{:?}: {sql}", r.refusals));
+        let all = made.certificates.into_iter().flat_map(|c| c.premises);
+        let ranges = all.filter(|p| p.key == "number_range").map(|p| p.about);
+        ranges.collect::<BTreeSet<_>>()
+    };
+    let units = &["signed 64 bits in units of the last decimal place"][..];
+    let parts = &["a whole part up to 4 * 10^18"][..];
+    for (test, expected) in [
+        ("n > p / 3", parts),
+        ("n > -(p / 3 * 2 + p)", parts),
+        ("p / 3 IN (n, 2)", parts),
+        ("p BETWEEN n AND p / 3", parts),
+        ("2 IN (n, p / 3)", parts),
+        ("CASE n WHEN abs(p / 3) THEN 1 ELSE 2 END = 1", parts),
+        ("nullif(p / 3, n) > 1", parts),
+        ("n > (SELECT avg(p) FROM t)", parts),
+        ("n > p * p", units),
+        ("n IN (id, p)", units),
+        ("n BETWEEN id AND p", units),
+        ("n > p * w", parts),
+        ("n > p * p * p", units),
+        ("p BETWEEN n AND id", &[]),
+        ("n IN (id, 2.5)", &[]),
+        // The units of a constant can be too many as well.
+        ("n IN (p, 9223372036854775807)", units),
+        ("n BETWEEN p AND 100000000000000000", units),
+        ("92233720368547760 IN (p, n)", units),
+        ("-92233720368547760 BETWEEN p AND 92233720368547760", units),
+        ("-92233720368547760 BETWEEN p AND 5", &[]),
+        ("n IN (p, 5)", &[]),
+        ("p IN (n, 9223372036854775807)", &[]),
+        ("f BETWEEN n AND p / 3", &[]),
+        // One side always fits, or is a constant.
+        ("n > p", &[]),
+        ("n > w", &[]),
+        ("p > w", &[]),
+        ("p > p / 3", &[]),
+        ("p > p * w", &[]),
+        ("n / 2.5 > p / 3", &[]),
+        ("p > (SELECT avg(p) FROM t)", &[]),
+        ("p / 3 > 10000000", &[]),
+        ("n > 30.0 / 4", &[]),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {test}");
+        let expected: BTreeSet<_> = expected.iter().map(|&s| s.to_owned()).collect();
+        assert_eq!(range(&sql), expected, "{test}");
+    }
+    for (test, expected) in [
+        ("sum(p) < max(n)", units),
+        ("sum(p) = sum(w)", units),
+        ("sum(w) < max(p)", units),
+        ("avg(p) < max(n)", parts),
+        ("avg(p) < sum(p)", parts),
+        ("avg(p) < max(p)", &[]),
+        ("sum(p) > max(w)", &[]),
+        ("sum(p) > 92233720368547759", &[]),
+        ("nullif(sum(p), max(n)) > 1", &[]),
+        ("sum(third) > max(n)", parts),
+        ("sum(third) > max(p)", &[]),
+    ] {
+        let rows = "(SELECT id, n, p, w, p / 3 AS third FROM t) x";
+        let sql = format!("SELECT id FROM {rows} GROUP BY id HAVING {test}");
+        let expected: BTreeSet<_> = expected.iter().map(|&s| s.to_owned()).collect();
+        assert_eq!(range(&sql), expected, "{test}");
+    }
+    for (value, expected) in [
+        ("CASE WHEN id > 1 THEN n ELSE p END", units),
+        ("CASE WHEN id > 1 THEN p ELSE w END", units),
+        ("coalesce(w, p)", units),
+        ("CASE WHEN id > 1 THEN n ELSE p / 3 END", parts),
+        ("coalesce(w, n, p / 3)", parts),
+        ("nullif(n, p / 3)", parts),
+        // What is computed fits them too, and not the 38 digits of the other targets.
+        ("p * p * p * p", units),
+        ("p * p * p / p", parts),
+        ("CASE WHEN id > 1 THEN p ELSE p / 3 END", &[]),
+        ("coalesce(w, p / 3, p)", &[]),
+    ] {
+        let sql = format!("SELECT {value} AS v FROM t");
+        let expected: BTreeSet<_> = expected.iter().map(|&s| s.to_owned()).collect();
+        assert_eq!(range(&sql), expected, "{value}");
+    }
+}
+
+#[test]
+fn a_float_that_leaves_binary64_is_a_premise_where_the_engine_goes_on() {
+    let range = |dialect: &str, value: &str| {
+        let sql = format!("SELECT a_key, {value} AS v FROM @t GROUP BY a_key");
+        let found = premises(dialect, &sql).into_iter();
+        let ranges = found.filter(|p| p.1 == FINITE || p.1 == FINITE_ABOVE_ZERO);
+        ranges.map(|p| p.0).collect::<Vec<_>>()
+    };
+    for dialect in ["duckdb", "sqlite"] {
+        for (value, about) in [
+            ("max(f) + 1", FINITE),
+            // A number that is too small is 0 there too, also the quotient by an integer.
+            ("max(f) * max(f)", FINITE_ABOVE_ZERO),
+            ("max(a) / max(f)", FINITE_ABOVE_ZERO),
+            ("max(f) / 0.01", FINITE_ABOVE_ZERO),
+            ("max(f) / 100", FINITE_ABOVE_ZERO),
+            (
+                "CASE WHEN max(a) > 1 THEN max(f) ELSE avg(a) END * 2",
+                FINITE_ABOVE_ZERO,
+            ),
+        ] {
+            let sql = format!("SELECT a_key, {value} AS v FROM @t GROUP BY a_key");
+            let premise = ("number_range", about.to_owned());
+            assert!(
+                premises(dialect, &sql).contains(&premise),
+                "{dialect} {value}"
+            );
+            assert_eq!(range(dialect, value), ["number_range"], "{dialect} {value}");
+        }
+        for value in ["sum(f)", "avg(f)"] {
+            assert_eq!(range(dialect, value), ["total_range"], "{dialect} {value}");
+        }
+        // What a few integers and decimal numbers give is far from it.
+        for value in [
+            "-max(f)",
+            "abs(max(f))",
+            "avg(a) * 100",
+            "coalesce(sum(a), avg(a)) * 2.5",
+        ] {
+            assert_eq!(range(dialect, value), [""; 0], "{dialect} {value}");
+        }
+    }
+    assert_eq!(range("duckdb", "sum(a) / sum(id) * 100"), [""; 0]);
+    assert_eq!(range("duckdb", "sum(a / id) * 100"), [""; 0]);
+    for value in ["max(f) * max(f)", "sum(f)"] {
+        assert_eq!(range("postgres", value), [""; 0]);
+        assert_eq!(range("mysql", value), [""; 0]);
+    }
+    // MySQL ends where Pietto does at the large end, and gives 0 at the small one.
+    for (value, small) in [
+        ("max(f) * max(f)", true),
+        ("max(a) / max(f)", true),
+        ("max(f) / 100", true),
+        ("max(f) + max(f)", false),
+        ("sum(f)", false),
+    ] {
+        let sql = format!("SELECT a_key, {value} AS v FROM @t GROUP BY a_key");
+        let premise = ("number_range", ABOVE_ZERO.to_owned());
+        assert_eq!(premises("mysql", &sql).contains(&premise), small, "{value}");
+        assert!(!premises("postgres", &sql).contains(&premise), "{value}");
+    }
+}
+
+/// `YEAR(x)` of MySQL has a type of its own. Its `nullif` is a VARCHAR too, which sorts by its digits
+/// beside other numbers, and a set of years has 0 for one that the type lacks.
+#[test]
+fn a_year_of_mysql_is_no_integer_of_its_own() {
+    let of = |year: &str| format!("SELECT {year} AS y FROM @t");
+    for (sql, refused) in [
+        (of("nullif(year(d), 2024)"), true),
+        (of("coalesce(nullif((year(d)), 2024), a)"), true),
+        (of("nullif(coalesce(year(d), year(d)), 0)"), true),
+        (of("nullif(CASE WHEN a > 1 THEN year(d) END, 0)"), true),
+        (of("nullif(max(year(d)), 0)"), true),
+        (
+            "SELECT nullif(x.y, 0) AS z FROM (SELECT year(d) AS y FROM @t) x".into(),
+            true,
+        ),
+        (of("nullif(EXTRACT(YEAR FROM d), 2024)"), false),
+        (of("nullif(month(d), 1)"), false),
+        (of("nullif(year(d) + 0, 2024)"), false),
+        (of("nullif(CAST(year(d) AS SIGNED), 2024)"), false),
+        (of("nullif(coalesce(year(d), a), 2024)"), false),
+        (of("nullif(2024, year(d))"), false),
+    ] {
+        let word = over("mysql", &sql).err().map(|r| r.refusals[0].word);
+        assert_eq!(word, refused.then_some(NO_RULE), "{sql}");
+    }
+    let years = ("number_range", "the years 1901 to 2155".to_owned());
+    for (sets, named) in [
+        (
+            "year(d) AS y FROM @t UNION ALL SELECT year(d) FROM @u",
+            true,
+        ),
+        (
+            "year(d) AS y FROM @t EXCEPT SELECT max(year(d)) FROM @u",
+            true,
+        ),
+        ("year(d) AS y FROM @t UNION SELECT a FROM @u", false),
+        (
+            "EXTRACT(YEAR FROM d) AS y FROM @t UNION SELECT year(d) FROM @u",
+            false,
+        ),
+    ] {
+        let found = premises("mysql", &format!("SELECT {sets}"));
+        assert_eq!(found.contains(&years), named, "{sets}");
+    }
+    let duckdb = "SELECT nullif(year(d), 2024) AS y FROM @t UNION SELECT year(d) FROM @u";
+    assert_eq!(premises("duckdb", duckdb), BTreeSet::new());
+}
+
+/// `nullif` of two days or times is a VARCHAR on MySQL: the text shows, and a function of a time reads
+/// it without its fraction.
+#[test]
+fn mysql_makes_a_text_of_the_nullif_of_days() {
+    for dialect in ["postgres", "mysql", "duckdb", "sqlite"] {
+        let word = |sql: &str| over(dialect, sql).err().map(|r| r.refusals[0].word);
+        let text = (dialect == "mysql").then_some(NO_RULE);
+        for item in ["nullif(d, max(d))", "coalesce(nullif(d, max(d)), max(d))"] {
+            let sql = format!("SELECT d, {item} AS x FROM @t GROUP BY d");
+            assert_eq!(word(&sql), text, "{dialect}: {sql}");
+        }
+        for item in ["nullif(a, id)", "coalesce(d, d)"] {
+            let sql = format!("SELECT {item} AS x FROM @t");
+            assert_eq!(word(&sql), None, "{dialect}: {sql}");
+        }
+    }
+}
+
+/// The letters of a column's name without a label, as SQLite 3.53.2, MySQL 8.4.13 and DuckDB 2.0.1
+/// show them. The column of the table is `a`.
+#[test]
+fn an_output_without_a_label_has_the_letters_that_the_server_shows() {
+    for (sql, sqlite, mysql, duckdb) in [
+        ("SELECT A FROM @t", "a", "A", "a"),
+        ("SELECT A FROM (SELECT a FROM @t) x", "a", "a", "a"),
+        ("SELECT x.a FROM (SELECT A FROM @t) x", "A", "A", "a"),
+        ("SELECT B FROM (SELECT a AS b FROM @t) x", "b", "b", "b"),
+        ("SELECT B FROM (SELECT a + 1 AS b FROM @t) x", "b", "b", "b"),
+        (
+            "WITH x AS (SELECT A FROM @t) SELECT * FROM x",
+            "A",
+            "A",
+            "a",
+        ),
+        // MySQL stores this block, and reads the column of it by the name in the SELECT.
+        (
+            "SELECT B FROM (SELECT DISTINCT a AS b FROM @t) x",
+            "b",
+            "B",
+            "b",
+        ),
+        ("SELECT A FROM @t UNION ALL SELECT a FROM @u", "a", "A", "a"),
+    ] {
+        for (dialect, shown) in [("sqlite", sqlite), ("mysql", mysql), ("duckdb", duckdb)] {
+            let made = over(dialect, sql).unwrap_or_else(|r| panic!("{:?}: {sql}", r.refusals));
+            assert_eq!(made.outputs[0].name, shown, "{dialect}: {sql}");
+        }
+    }
+}
+
+/// MySQL 8.4.13 gives both outputs of one constant the label of the last in a temporary table.
+#[test]
+fn an_output_that_repeats_a_constant_of_mysql_can_lose_its_label() {
+    let block = |item: &str| format!("FROM (SELECT {item} AS k, 1 AS m, id FROM @t) x");
+    for (sql, lost) in [
+        (
+            format!("SELECT DISTINCT x.k AS p, x.k AS q {}", block("1")),
+            &["p"][..],
+        ),
+        (
+            format!(
+                "SELECT x.k AS p, x.id, x.k AS q, x.k AS r {} ORDER BY x.id",
+                block("1")
+            ),
+            &["p", "q"],
+        ),
+        (
+            "SELECT 'a' AS p, 'a' AS q FROM @t GROUP BY 1".into(),
+            &["p"],
+        ),
+        (
+            format!(
+                "SELECT x.k AS p, x.k AS q, rank() OVER (ORDER BY x.id) AS r {}",
+                block("1")
+            ),
+            &["p"],
+        ),
+        // A merged query between gives the one constant two names.
+        (
+            format!(
+                "SELECT DISTINCT y.p, y.q FROM (SELECT x.k AS p, x.k AS q {}) y",
+                block("1")
+            ),
+            &["p"],
+        ),
+        (
+            format!(
+                "SELECT DISTINCT y.p, y.q FROM (SELECT x.k AS p, x.m AS q {}) y",
+                block("1")
+            ),
+            &[],
+        ),
+        (
+            format!(
+                "SELECT DISTINCT y.p, y.q FROM (SELECT DISTINCT x.k AS p, x.k AS q {}) y",
+                block("1")
+            ),
+            &[],
+        ),
+        (format!("SELECT x.k AS p, x.k AS q {}", block("1")), &[]),
+        (
+            format!("SELECT DISTINCT x.k AS p, x.m AS q {}", block("1")),
+            &[],
+        ),
+        (
+            format!("SELECT DISTINCT x.k AS p, x.k AS q {}", block("a")),
+            &[],
+        ),
+        // Pietto's query shows the column alone.
+        (
+            format!("SELECT DISTINCT +x.k AS p, x.k AS q {}", block("1")),
+            &["p"],
+        ),
+        // Pietto's query rounds this constant, and the next one is NULL where no row matches.
+        (
+            format!("SELECT DISTINCT x.k AS p, x.k AS q {}", block("0.5 / 7")),
+            &[],
+        ),
+        (
+            "SELECT x.k AS p, x.k AS q FROM @u u LEFT JOIN (SELECT 1 AS k FROM @t) x ON 1 = 1 GROUP BY 1"
+                .into(),
+            &[],
+        ),
+        ("SELECT DISTINCT 'a' AS p, 'a' AS q FROM @t".into(), &[]),
+        (
+            format!(
+                "SELECT count(*) AS n FROM (SELECT DISTINCT x.k AS p, x.k AS q {}) y",
+                block("1")
+            ),
+            &[],
+        ),
+    ] {
+        let labels = |dialect: &str| {
+            let found = premises(dialect, &sql).into_iter();
+            let labels = found.filter(|p| p.0 == "output_label").map(|p| p.1);
+            labels.collect::<Vec<_>>()
+        };
+        assert_eq!(labels("mysql"), lost, "{sql}");
+        assert!(labels("sqlite").is_empty(), "{sql}");
+    }
+}
+
+/// The rows without a day tie in a key with the day, so no key with it orders all rows.
+#[test]
+fn the_key_that_an_order_needs_has_no_field_that_can_be_none() {
+    let fields = |order: &str| {
+        let sql = format!("SELECT x.d FROM @t x JOIN @u y ON y.id = x.id ORDER BY {order} LIMIT 3");
+        let made = over("sqlite", &sql).unwrap_or_else(|r| panic!("{:?}: {sql}", r.refusals));
+        let of = made.limited[0].1.iter();
+        of.map(|(_, fields)| fields.join(" ")).collect::<Vec<_>>()
+    };
+    assert_eq!(fields("x.d, x.id"), ["id"]);
+    assert_eq!(fields("x.id, x.d"), ["id"]);
+    assert_eq!(fields("x.d, x.id, y.a"), ["id", "a"]);
+    // No other field is there: the refusal asks for a test of these.
+    assert_eq!(fields("x.d, x.a"), ["d a"]);
+}
+
+/// A source, the query or a field can have a name that the importer would give.
+#[test]
+fn the_names_of_the_importer_leave_those_of_the_contract() {
+    let fields = [
+        ("id", "id", "sqlite_integer", false),
+        ("imported_key", "imported_key", "sqlite_integer", false),
+    ];
+    let sources = [
+        source("main", "a", "ImportedRow1", &fields),
+        source("main", "b", "b", &fields[..1]),
+    ];
+    let key = |name: &str, field: &str| (name.to_owned(), vec![field.to_owned()]);
+    let keys = [
+        key("ImportedRow1", "id"),
+        key("ImportedRow1", "imported_key"),
+        key("b", "id"),
+    ];
+    let sql = "SELECT b.id FROM b JOIN a ON a.id = b.id";
+    let made = convert(sql, &sources, "ImportedRow3", "sqlite", "main", &keys, &[]);
+    let text = made.unwrap_or_else(|r| panic!("{:?}", r.refusals)).text;
+    for line in [
+        "shape ImportedRow2:\n    id: Int\n    imported_key: Int\n    imported_key_2 = unique(id)\n    \
+         imported_key_3 = unique(imported_key)\n\nsource ImportedRow1: ImportedRow2 = ",
+        "shape ImportedRow4:\n    id: Int\n    imported_key = unique(id)\n\nsource b: ImportedRow4 = ",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
 }
 
 /// MySQL groups, sorts and counts by the places of a value's type, and so does the module. What it
@@ -2279,6 +3471,27 @@ fn a_window_key_that_mysql_reads_as_a_label_is_refused() {
     let listed = over("ORDER BY a", "d AS z", &merged);
     let listed = format!("WITH w (id, r, a) AS ({listed}) SELECT id, r, a FROM w");
     assert_eq!(word("mysql", &listed), None);
+    // An item keeps the label from within a column list until an output gives it another.
+    for (inner, output, found) in [
+        ("a AS d, id AS nam", "k", true),
+        ("a AS d, id AS nam", "x.k", true),
+        ("a AS d, id AS nam", "k AS z", false),
+        ("a AS nam, id AS d", "k", false),
+        ("a, id", "k", false),
+        ("DISTINCT a AS d, id AS nam", "k", false),
+        ("a AS d, id + 1 AS nam", "k", false),
+    ] {
+        let block = format!("SELECT {inner} FROM @t");
+        for sql in [
+            format!("SELECT {output}, rank() OVER (ORDER BY nam) AS r FROM ({block}) x (nam, k)"),
+            format!("SELECT {output}, count(*) AS n FROM ({block}) x (nam, k) GROUP BY nam, k"),
+            format!("WITH x (nam, k) AS ({block}) SELECT {output} FROM x ORDER BY nam, x.k"),
+        ] {
+            let expected = if found { hidden("nam") } else { None };
+            assert_eq!(word("mysql", &sql), expected, "{sql}");
+            assert_eq!(word("postgres", &sql), None, "{sql}");
+        }
+    }
 }
 
 /// MySQL compares an expression among the keys with the outputs by the names of its columns, and an
@@ -3273,7 +4486,10 @@ fn the_order_of_added_floats_and_of_null_are_premises() {
     let keys = |dialect: &str, sql: &str| -> Vec<_> {
         premises(dialect, sql).into_iter().map(|p| p.0).collect()
     };
-    assert_eq!(keys("duckdb", sql), ["float_order", "null_order"]);
+    assert_eq!(
+        keys("duckdb", sql),
+        ["float_order", "null_order", "total_range"]
+    );
     assert_eq!(keys("postgres", sql), ["float_order"]);
     let sql = "SELECT id, a FROM @t ORDER BY a NULLS FIRST, id";
     assert_eq!(keys("duckdb", sql), [""; 0]);
@@ -3363,6 +4579,16 @@ fn a_column_without_a_field_is_no_outer_column_and_no_label() {
         "SELECT id FROM app.orders o WHERE EXISTS (SELECT 1 FROM app.lines o WHERE o.qty = 1)";
     let left_out = lines_with(Some(("qty", WhyLeftOut::Open)));
     assert_eq!(word(inner, &left_out).unwrap_err().0, "sql_column_left_out");
+    // Beside a table that has a field for it, the name has two columns: MySQL groups by the output.
+    let both = "SELECT 2 AS qty, count(*) AS n FROM app.orders o JOIN app.lines l ON l.order_id = o.id GROUP BY qty";
+    assert_eq!(
+        word(both, &lines_with(Some(("other", WhyLeftOut::Open)))),
+        Ok(())
+    );
+    for why in [WhyLeftOut::Open, WhyLeftOut::Name] {
+        let two = word(both, &lines_with(Some(("qty", why))));
+        assert_eq!(two, Err(("sql_ambiguous", None)));
+    }
     // No list of a table's columns has PostgreSQL's own ones.
     let own = LABEL.replace("qty", "xmin");
     assert_eq!(word(&own, &tables()).unwrap_err().0, "sql_column_open");
@@ -3432,7 +4658,89 @@ fn on_duckdb_a_name_before_a_column_can_be_a_column_with_parts() {
     let block = doc.replace("FROM lines l", "FROM (SELECT id, doc FROM lines) l");
     assert_eq!(word(&block, &with("arrow_json_utf8", &[])), parts("doc"));
     assert_eq!(word(&doc, &with("arrow_string", &[])), Ok(()));
-    assert_eq!(word(sql, &with("arrow_string", &[("o", None)])), Ok(()));
+    // The same of a column without a field, unless its type is known to have none.
+    for (why, read) in [
+        (WhyLeftOut::Json, parts("o")),
+        (WhyLeftOut::Name, parts("o")),
+        (WhyLeftOut::Open, Ok(())),
+    ] {
+        let mut sources = with("arrow_string", &[]);
+        sources[1].left_out = Some(vec![("o".to_owned(), why)]);
+        assert_eq!(word(sql, &sources), read);
+    }
+    let mut sources = with("arrow_string", &[]);
+    sources[1].left_out = Some(vec![("o".to_owned(), WhyLeftOut::Json)]);
+    let whole = "SELECT id FROM lines WHERE o IS NULL";
+    let column = Err(("sql_column_left_out", Some("lines.o".to_owned())));
+    assert_eq!(word(whole, &sources), column);
+}
+
+/// DuckDB reads the name of a table as its row, and DuckDB and SQLite read a label of an EXISTS in
+/// its WHERE. Both go before a column of the query around it, and the row before a label of the
+/// SELECT that a GROUP BY names.
+#[test]
+fn a_name_with_a_nearer_meaning_is_no_column_further_out() {
+    let exists = |item: &str, alias: &str, test: &str| {
+        format!(
+            "SELECT alias.id FROM @t AS alias WHERE EXISTS (SELECT {item} FROM (SELECT id AS k FROM @u) AS {alias} WHERE {test})"
+        )
+    };
+    let far = "EXISTS (SELECT 1 FROM (SELECT id AS i FROM @u) AS v WHERE v.i = a)";
+    for (sql, nearer) in [
+        (exists("1", "a", "a IS NULL"), &["duckdb"][..]),
+        (exists("1 AS a", "w", "a = 1"), &["duckdb", "sqlite"]),
+        (exists("w.k AS A", "w", "a = 1"), &["duckdb", "sqlite"]),
+        (exists("1 AS a", "w", far), &["duckdb", "sqlite"]),
+        (exists("1 AS a", "w", "alias.a = 1"), &["duckdb"]),
+        // The table's name or another label, and a column of the EXISTS goes first.
+        (exists("1", "a", "alias.a IS NULL"), &[]),
+        (exists("1 AS b", "w", "a = 1"), &[]),
+        (exists("1 AS k", "w", "k = 1"), &[]),
+        (exists("1 AS a", "w", "alias.id = 1"), &[]),
+        (
+            "SELECT 1 AS a, count(*) AS n FROM (SELECT id AS k FROM @u) AS a GROUP BY a".into(),
+            &["duckdb"],
+        ),
+        (
+            "SELECT 1 AS a, count(*) AS n FROM (SELECT id AS k FROM @u) AS w GROUP BY a".into(),
+            &[],
+        ),
+    ] {
+        for dialect in ["postgres", "mysql", "duckdb", "sqlite"] {
+            let found = refusals(dialect, &sql);
+            let words: Vec<_> = found.iter().map(|(word, _)| *word).collect();
+            let wanted = nearer.contains(&dialect).then_some("sql_nearer");
+            assert_eq!(words, Vec::from_iter(wanted), "{dialect}: {sql}");
+            let place = found
+                .first()
+                .map(|(_, text)| text.trim_start_matches("alias."));
+            assert_eq!(place, wanted.map(|_| "a"), "{dialect}: {sql}");
+        }
+    }
+}
+
+/// MySQL has no FULL JOIN. It takes the word for the alias of the table before it, so the JOIN is an
+/// inner one, and it refuses the word behind another alias.
+#[test]
+fn a_full_join_is_none_on_mysql() {
+    let short = "SELECT id, k FROM @t FULL JOIN (SELECT id AS k FROM @u) y ON id = k";
+    let named = short.replace("FULL", "x full");
+    for sql in [short, &named, &named.replace("full", "FULL OUTER")] {
+        for dialect in ["postgres", "duckdb", "sqlite"] {
+            let made = over(dialect, sql).unwrap_or_else(|r| panic!("{:?}: {sql}", r.refusals));
+            assert!(made.text.contains("\n    full join y on "), "{}", made.text);
+        }
+        let refused = over("mysql", sql).unwrap_err().refusals;
+        let found: Vec<_> = refused.iter().map(|r| (r.word, r.construct)).collect();
+        assert_eq!(found, [(NO_RULE, Some("FULL JOIN"))], "{sql}");
+    }
+    // Behind AS the word is an alias like another one.
+    let made = over("mysql", &named.replace("x full", "AS full")).unwrap();
+    assert!(
+        made.text.contains("\n    inner join y on "),
+        "{}",
+        made.text
+    );
 }
 
 #[test]
@@ -3563,6 +4871,25 @@ fn a_query_reads_an_output_only_by_a_name_that_the_server_knows() {
     }
     let unnamed = "select x.column_1 from (select a + 1 from @t) x";
     assert_eq!(refusals("postgres", unnamed)[0].0, "sql_column");
+}
+
+/// Letters tell no two names apart there: the first of two such outputs has the name.
+#[test]
+fn the_first_of_two_outputs_has_their_name_in_any_letters() {
+    let text = |dialect: &str, sql: &str| {
+        let made = over(dialect, sql);
+        (made.unwrap_or_else(|r| panic!("{:?}: {sql}", r.refusals))).text
+    };
+    for dialect in ["duckdb", "sqlite"] {
+        for shown in ["x.a AS y", "*"] {
+            let sql = format!("SELECT {shown} FROM (SELECT id AS a, a FROM @t) x");
+            let other = sql.replace(", a ", ", A ");
+            assert_eq!(text(dialect, &sql), text(dialect, &other), "{dialect}");
+        }
+    }
+    // DuckDB shows the letters of the table.
+    let sql = "SELECT * FROM (SELECT A, a FROM @t) x";
+    assert_eq!(text("duckdb", sql), text("duckdb", &sql.replace('A', "a")));
 }
 
 #[test]
@@ -3837,6 +5164,40 @@ fn an_enum_of_mysql_is_taken_where_a_column_shows_it() {
         assert_eq!(run("mysql", sql), Err("sql_enum"), "{sql}");
         assert!(run("postgres", sql).is_ok(), "{sql}");
     }
+    // A key of a `WITH ROLLUP` is such a text too, also for a query around it.
+    let totals = "SELECT mood, count(*) AS n FROM app.person GROUP BY ROLLUP (mood)";
+    for (sql, sorts) in [
+        (format!("{totals} ORDER BY n"), false),
+        (format!("{totals} ORDER BY mood"), true),
+        (
+            totals.replace(" AS n", " AS n, rank() OVER (ORDER BY mood) AS r"),
+            true,
+        ),
+        (
+            totals.replace(
+                " AS n",
+                " AS n, rank() OVER (PARTITION BY mood ORDER BY count(*)) AS r",
+            ),
+            false,
+        ),
+        (
+            format!("SELECT x.mood, sum(x.n) AS n FROM ({totals}) x GROUP BY x.mood"),
+            false,
+        ),
+        (
+            format!("SELECT x.mood FROM ({totals}) x ORDER BY x.mood"),
+            true,
+        ),
+        (
+            format!("SELECT DISTINCT x.mood FROM ({totals}) x ORDER BY x.mood"),
+            true,
+        ),
+    ] {
+        let mysql = sql.replace("ROLLUP (mood)", "mood WITH ROLLUP");
+        let expected = if sorts { Err("sql_enum") } else { Ok(()) };
+        assert_eq!(run("mysql", &mysql).map(drop), expected, "{mysql}");
+        assert_eq!(run("postgres", &sql).map(drop), Ok(()), "{sql}");
+    }
 }
 
 /// The value that EXISTS discards can still rename an outer column on MySQL.
@@ -3974,4 +5335,51 @@ fn a_label_of_a_merged_view_reaches_the_column_in_an_expression() {
             .flat_map(|c| &c.premises)
             .any(|p| p.key == "base_table" && p.about == "raw_items")
     );
+}
+
+/// SQLite reads the name of a CTE in its own query and in those before it. DuckDB reads the table
+/// there.
+#[test]
+fn a_table_that_sqlite_takes_for_a_cte_is_refused() {
+    for sql in [
+        "WITH t AS (SELECT id FROM t WHERE a > 1) SELECT id FROM t",
+        "WITH t AS (SELECT id FROM u UNION SELECT id FROM T) SELECT id FROM t",
+        "WITH x AS (SELECT id FROM \"t\"), T AS (SELECT id FROM u) \
+         SELECT x.id FROM x JOIN t ON t.id = x.id",
+        "WITH x AS (SELECT i.id FROM (SELECT id FROM t) AS i), t AS (SELECT id FROM u) \
+         SELECT x.id FROM x JOIN t ON t.id = x.id",
+        "WITH x AS (SELECT id FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.id = u.id)), \
+         t AS (SELECT id FROM u) SELECT x.id FROM x JOIN t ON t.id = x.id",
+        "WITH x AS (WITH y AS (SELECT id FROM t) SELECT id FROM y), t AS (SELECT id FROM u) \
+         SELECT x.id FROM x JOIN t ON t.id = x.id",
+        "WITH y AS (SELECT id FROM u), x AS (WITH y AS (SELECT id FROM y) SELECT id FROM y) \
+         SELECT x.id FROM x JOIN y ON y.id = x.id",
+        // The second query of the UNION reads the outer CTE, although one of its name stands within.
+        "WITH y AS (WITH Y AS (SELECT id FROM t) SELECT id FROM y UNION SELECT id FROM y) \
+         SELECT id FROM y",
+    ] {
+        let refused = refusals("sqlite", sql);
+        let [(word, place)] = refused.as_slice() else {
+            panic!("{refused:?}: {sql}");
+        };
+        assert_eq!(*word, "sql_cte_taken", "{sql}");
+        assert!(
+            ["t", "T", "\"t\"", "y"].contains(&place.as_str()),
+            "{place}"
+        );
+        assert_eq!(refusals("duckdb", sql), [], "{sql}");
+    }
+    for sql in [
+        "WITH t AS (SELECT id FROM main.t WHERE a > 1) SELECT id FROM t",
+        "WITH x AS (SELECT id FROM t), y AS (SELECT id FROM x) SELECT id FROM y",
+        "WITH y AS (SELECT id FROM u), x AS (WITH y AS (SELECT id FROM t) SELECT id FROM y) \
+         SELECT x.id FROM x JOIN y ON y.id = x.id",
+        "SELECT t.id FROM (WITH t AS (SELECT id FROM u) SELECT id FROM t) AS q \
+         JOIN t ON t.id = q.id",
+        "WITH y AS (WITH y AS (SELECT id FROM t) SELECT id FROM y) SELECT id FROM y",
+        "WITH x AS (WITH y AS (SELECT id FROM t) SELECT id FROM y UNION SELECT id FROM y) \
+         SELECT id FROM x",
+    ] {
+        assert_eq!(refusals("sqlite", sql), [], "{sql}");
+    }
 }

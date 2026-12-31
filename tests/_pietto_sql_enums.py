@@ -14,7 +14,7 @@ RELEASES = {
     "postgres": "18.7",
     "mysql": "8.4.13",
     "duckdb": "2.0.1",
-    "sqlite": "3.53.1",
+    "sqlite": "3.53.2",
 }
 ENVIRONMENT = {
     "postgres": {

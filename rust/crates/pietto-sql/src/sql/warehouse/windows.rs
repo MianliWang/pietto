@@ -32,6 +32,10 @@ impl Frame {
         if self.unit != Unit::Rows && (self.start.1.is_some() || self.end.1.is_some()) {
             return Err("Only ROWS frames admit offsets.");
         }
+        // Snowflake takes no frame of more than 1,000 rows.
+        if d == Dialect::Snowflake && self.start.1.unwrap_or(0) + self.end.1.unwrap_or(0) > 999 {
+            return Err("The offsets of a Snowflake ROWS frame may add up to at most 999.");
+        }
         if order.is_empty() {
             // Every row is a peer, so an offset-free RANGE or GROUPS is the partition.
             if self.unit == Unit::Rows && !all {
@@ -46,10 +50,15 @@ impl Frame {
             if d == Dialect::Redshift {
                 return Err("Redshift needs an explicit ROWS frame for an ordered window.");
             }
-            if d == Dialect::BigQuery
-                && !matches!(order, [o] if matches!(o.expr.kind, Kind::Int | Kind::Decimal { .. }))
-            {
-                return Err("Use one numeric order key for a BigQuery RANGE frame.");
+            if d == Dialect::BigQuery {
+                // GoogleSQL has this frame when none is written, and then takes any order keys.
+                if self.start.0 == Edge::UnboundedPreceding && self.end.0 == Edge::CurrentRow {
+                    return Ok(None);
+                }
+                if !matches!(order, [o] if matches!(o.expr.kind, Kind::Int | Kind::Decimal { .. }))
+                {
+                    return Err("Use one numeric order key for a BigQuery RANGE frame.");
+                }
             }
             "RANGE"
         };
@@ -64,6 +73,8 @@ pub(super) struct Window {
     partition: Vec<Expr>,
     order: Vec<Order>,
     frame: Option<Frame>,
+    /// Whether rows tie in the order and the value depends on which of them comes first.
+    tied: bool,
 }
 
 impl Expr {
@@ -75,6 +86,7 @@ impl Expr {
         partition: Vec<Self>,
         order: Vec<Order>,
         frame: Option<Frame>,
+        tied: bool,
     ) -> Result<Self> {
         let direct = |e: &Self| matches!(e.term, Term::Column(..));
         if !partition
@@ -104,7 +116,7 @@ impl Expr {
                             ) => {}
                     _ => {
                         return Err(
-                            "Use a nonnegative offset and a matching integer, Boolean or text literal default.",
+                            "Use an offset from 0 to 2,147,483,647 and a matching integer, Boolean or text literal default.",
                         );
                     }
                 }
@@ -125,6 +137,9 @@ impl Expr {
             {
                 (v.kind, if function == "min" { "MIN" } else { "MAX" }, true)
             }
+            ("ntile" | "nth_value", [.., n]) if !positive(n) => {
+                return Err("Use a count or position from 1 to 2,147,483,647.");
+            }
             _ => return Err("This window function or argument has no warehouse lowering."),
         };
         if framed != frame.is_some()
@@ -140,6 +155,7 @@ impl Expr {
                 partition,
                 order,
                 frame,
+                tied,
             })),
         })
     }
@@ -154,7 +170,7 @@ impl Expr {
                     return Ok(Self::column(self.kind, 0, name));
                 }
                 if columns.len() >= 1024 {
-                    return Err("Too many columns for the window filter.");
+                    return Err("A step with a window filter reads at most 1,024 columns.");
                 }
                 let name = format!("v{}", columns.len());
                 let read = Self::column(self.kind, 0, &name);
@@ -199,15 +215,40 @@ impl Window {
         if !self.partition.is_empty() && !self.order.is_empty() {
             over.push(' ');
         }
+        let frame = match &self.frame {
+            Some(frame) => Some(frame.sql(d, &self.order)?),
+            None => None,
+        };
+        let aggregate = matches!(self.name, "COUNT" | "SUM" | "MIN" | "MAX");
         for (i, item) in self.order.iter().enumerate() {
             over.push_str(if i == 0 { "ORDER BY " } else { ", " });
-            over.push_str(&item.expr.key(d)?);
-            item.direction(&mut over);
+            let key = item.expr.key(d)?;
+            // BigQuery puts NULLs first for ASC and last for DESC. In a RANGE frame, written or
+            // not, it takes no other place for them, so move them without a NULLS clause. SQLGlot
+            // 30.41.0 says the same of every frame of an aggregate, so none has the clause.
+            let moved = d == Dialect::BigQuery && item.descending == item.nulls_first;
+            let (way, back) = if item.descending {
+                ("DESC", "ASC")
+            } else {
+                ("ASC", "DESC")
+            };
+            match &frame {
+                // This frame takes one numeric key.
+                Some(Some(text)) if moved && text.starts_with("RANGE") => {
+                    over.push_str(&format!("-CAST({key} AS NUMERIC) {back}"));
+                }
+                Some(text) if moved && (text.is_none() || aggregate) => {
+                    let null = format!("({} IS NULL)", item.expr.render(d)?);
+                    over.push_str(&format!("{null} {way}, {key} {way}"));
+                }
+                _ => {
+                    over.push_str(&key);
+                    item.direction(&mut over);
+                }
+            }
             check_size(over.len())?;
         }
-        if let Some(frame) = &self.frame
-            && let Some(text) = frame.sql(d, &self.order)?
-        {
+        if let Some(Some(text)) = frame {
             over.push(' ');
             over.push_str(&text);
         }
@@ -232,6 +273,30 @@ impl Window {
 }
 
 impl Select {
+    /// Trino sorts anew for some windows of one SELECT, also where all of them name one order, and
+    /// takes the rows that tie in it as they come. The other targets promise nothing better, so
+    /// one window of the SQL at most can depend on them. Snowflake's integer total writes its window
+    /// twice, but the second one only tests the range.
+    pub(super) fn check_ties(&self, d: Dialect) -> Result<()> {
+        let mut tied = (self.columns.iter()).filter_map(|(_, value)| match &value.term {
+            Term::Window(window) if window.tied => Some(window),
+            _ => None,
+        });
+        let first = tied.next();
+        if tied.next().is_some() {
+            return Err(
+                "Each window of a warehouse query may take the rows that tie in an order of its own. End the orders of these windows with a unique key, or number the rows in an earlier relation and order by that number.",
+            );
+        }
+        // See the two windows that `Window::render` writes for a default.
+        if d == Dialect::Redshift && first.is_some_and(|window| window.arguments.len() == 3) {
+            return Err(
+                "On Redshift the default of lag or lead takes a second window, which may take the rows that tie in another order. End the order with a unique key, or number the rows in an earlier relation and order by that number.",
+            );
+        }
+        Ok(())
+    }
+
     /// Filter after the windows and before DISTINCT, ORDER BY and LIMIT.
     /// Internal names cannot shadow a physical column or a user's output.
     pub fn qualify(mut self, predicate: Option<Expr>) -> Result<Self> {

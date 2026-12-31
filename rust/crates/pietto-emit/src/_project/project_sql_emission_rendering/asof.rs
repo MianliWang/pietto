@@ -4,6 +4,7 @@ use super::joins::{join_items, shown_columns};
 use super::*;
 
 use crate::_project::project_asof_joins::{LatestRows, LatestTest};
+use crate::_project::project_sql_emission_extremes::misread_bound;
 use crate::_project::project_sql_emission_rows::SQLStageReference;
 
 /// `scope`.`name`, a name that the window generates.
@@ -116,6 +117,22 @@ fn first_matches(
     w.identifier("lo", "asof_time", &on)?;
     w.syntax(" FROM ", "asof_from", &on)?;
     read(w, right, "y", &Subject::from(&right.original.r#ref()))?;
+    // A few earlier rows need no group of each other key. Without the time: where one key is
+    // frequent and has no early price, MySQL would compare every pair.
+    w.syntax(" WHERE EXISTS (SELECT 1 FROM ", "asof_keyed_open", &on)?;
+    read(w, left, "e", &Subject::from(&left.original.r#ref()))?;
+    for (n, (_, key, _)) in named.iter().enumerate() {
+        let (text, role) = if n == 0 {
+            (" WHERE ", "asof_where")
+        } else {
+            (" AND ", "asof_and")
+        };
+        w.syntax(text, role, &on)?;
+        field(w, "e", &key.earlier, "asof_key", &on)?;
+        w.syntax(" = ", "asof_operator", &on)?;
+        field(w, "y", &key.joined, "asof_key", &on)?;
+    }
+    w.syntax(")", "asof_keyed_close", &on)?;
     for (n, (_, key, _)) in named.iter().enumerate() {
         let before = if n == 0 { " GROUP BY " } else { ", " };
         w.syntax(before, "asof_group", &on)?;
@@ -366,6 +383,9 @@ pub(super) fn latest_rows(
         let (first, tests) = first.unwrap_or_else(|| (left.clone(), tests.clone()));
         let (time, keys) = (tests.split_last()).ok_or_else(|| unrenderable("asof JOIN time"))?;
         let named = name(w, keys);
+        let misread = !own
+            && !named.iter().any(|(.., marks)| marks.entered[0])
+            && misread_bound(w.ast, &first, &tests);
         w.syntax(" INNER JOIN (SELECT ", "asof_bound_open", &on)?;
         for (name, key, marks) in &named {
             field(w, "e", &key.earlier, "asof_key", &on)?;
@@ -374,9 +394,14 @@ pub(super) fn latest_rows(
             w.identifier(name, "asof_key", &on)?;
             w.syntax(", ", "asof_separator", &on)?;
         }
-        w.syntax("MAX(", "asof_bound", &on)?;
+        let (open, close) = if misread {
+            ("MAX(COALESCE(", ")) AS ")
+        } else {
+            ("MAX(", ") AS ")
+        };
+        w.syntax(open, "asof_bound", &on)?;
         field(w, "e", &time.earlier, "asof_time", &on)?;
-        w.syntax(") AS ", "asof_bound", &on)?;
+        w.syntax(close, "asof_bound", &on)?;
         w.identifier("hi", "asof_time", &on)?;
         w.syntax(" FROM ", "asof_from", &on)?;
         read(w, &first, "e", &Subject::from(&first.original.r#ref()))?;

@@ -675,6 +675,17 @@ CAPTURE_DIAGNOSTICS = {
             ("PIE-S2334", "ANY is not supported in this context", 15, 11),
         ],
     ),
+    # A JOIN by an alias takes the order and the limit of the let also where another
+    # error leaves the alias unresolved.
+    "ordered_body_joined_by_an_alias_beside_an_error": (
+        CAPTURE.replace(
+            "            id\n    from lhs\n    where exists m\n",
+            "            id\n        order by:\n            id\n        limit 1\n"
+            "    from lhs\n    let n = m\n    let x = n\n    left join x on True\n"
+            "    where any(r.id == lhs.id for r in rhs)\n",
+        ),
+        [("PIE-S2334", "ANY is not supported in this context", 20, 11)],
+    ),
     "set_body_declaration": (
         "query q:\n    let m:\n        capture lhs\n        from rhs\n"
         "        select:\n            id\n    union all:\n        from m\n"

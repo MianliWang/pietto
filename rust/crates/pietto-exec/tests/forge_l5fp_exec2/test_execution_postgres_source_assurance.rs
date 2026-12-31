@@ -7,6 +7,7 @@ use std::sync::Arc;
 use pietto_drivers::Value as Native;
 use pietto_emit::_project::project_catalog_storage::{ColumnType, EnumType};
 use pietto_emit::_project::project_premise_proof::{RelationFacts, RelationPremises};
+use pietto_emit::_project::project_sql_emission_contract::BoundSource;
 use pietto_exec::_project::project_check_execution::{ROLLBACK_TO_SAVEPOINT, SAVEPOINT};
 use pietto_exec::_project::project_execution::{
     _description_context, CompiledOwner, ExecutionOutcome, ExecutionRequest,
@@ -727,6 +728,34 @@ fn zero_source_request(schemas: &[&str]) -> Arc<ExecutionRequest> {
     ))
 }
 
+/// The source `public`.`name`, whose contract names the role that reads it where `role` does.
+fn bound(name: &str, role: Option<&str>) -> Arc<BoundSource> {
+    let (source, contract, policy) = fixture("bag/postgres");
+    let premise = role.map_or_else(String::new, |role| {
+        format!(r#"{{"key":"row_security","scope":"source","value":"{role}"}},"#)
+    });
+    let contract = (contract.replace("phase66 source é", name))
+        .replace(r#""premises":["#, &format!(r#""premises":[{premise}"#));
+    let artifact = artifact(&emission(&source, &contract, policy));
+    artifact.fields().sources()[0].clone()
+}
+
+/// A source of a recoverable save whose registry is the relation `namespace`.`name`.
+fn requirement(namespace: &str, name: &str) -> Arc<RetainedSourceRequirement> {
+    Arc::new(RetainedSourceRequirement {
+        source: bound("items", None),
+        provider: "p".to_owned(),
+        version: "v".to_owned(),
+        revision: "r".to_owned(),
+        registry_namespace: namespace.to_owned(),
+        registry_name: name.to_owned(),
+        definition: "view".to_owned(),
+        token_columns: vec!["id".to_owned()],
+        role: "reader".to_owned(),
+        provider_guarantee: "VERSION_CHANGES_WITH_CONTENT".to_owned(),
+    })
+}
+
 /// tests/test_execution_postgres_source_assurance.py::test_role_depth_exhaustion_is_explicit_in_both_traversals
 ///
 /// Stub route: Python stubs `verify_postgres_adbc_deployment`; here the owner's request is an
@@ -785,6 +814,156 @@ fn test_role_depth_exhaustion_is_explicit_in_both_traversals() {
         ["ExecutionError"],
         "RESOURCE_LIMIT"
     );
+}
+
+/// `source`, the replies for `public.items`, with `levels` relations below it, each the one child of
+/// the last.
+fn chained(source: &[CatalogReply], levels: i64) -> Vec<CatalogReply> {
+    let (own, rest): (Vec<_>, Vec<_>) = (source.iter().cloned())
+        .partition(|r| ["relation", "attributes", "rewrite"].contains(&r.kind.as_str()));
+    let mut replies: Vec<_> = (rest.into_iter().filter(|r| r.kind != "children")).collect();
+    for oid in 50000..=50000 + levels {
+        for known in &own {
+            let mut rows = known.rows.clone();
+            if known.kind == "relation" {
+                rows[0][0] = int(oid);
+            }
+            replies.push(reply(&known.kind, vec![int(oid)], rows));
+        }
+        let child = vec![int(oid + 1), int(1), PyValue::Bool(false)];
+        let children = vec![child; usize::from(oid < 50000 + levels)];
+        replies.push(reply("children", vec![int(oid)], children));
+    }
+    replies
+}
+
+/// A source may have 64 levels of relations below it. Both traversals refuse one more by the word
+/// that they have for a cycle.
+#[test]
+fn a_relation_below_64_levels_is_refused_in_both_traversals() {
+    let (context, raw, source) = catalog();
+    let chain = |levels: i64| {
+        let replies = chained(&source, levels);
+        let mut owner = Owner {
+            request: zero_source_request(&["public", "pg_catalog"]),
+            context: context.clone(),
+            replies: replies.clone(),
+            qualification: None,
+            native: Some(raw.clone()),
+            requirements: vec![requirement("public", "items")],
+            failed: None,
+            ran: vec![],
+            refuses: None,
+        };
+        (
+            verify(&replies, &context, &raw),
+            qualify_sources(&mut owner),
+        )
+    };
+    let (verified, qualified) = chain(64);
+    assert_eq!(verified.expect("verified").len(), 65);
+    assert_eq!(qualified.expect("qualified").paths.len(), 65);
+    let (verified, qualified) = chain(65);
+    assert_py_err!(verified, ["ExecutionError"], "CYCLE_OR_DEPTH");
+    assert_py_err!(qualified, ["ExecutionError"], "CYCLE_OR_DEPTH");
+}
+
+/// The type of the one column of `public.items`, as the check of a source reads it.
+fn column_types(oid: i64) -> CatalogReply {
+    let id = vec![text("id"), int(20), int(-1), text("bigint"), PyValue::None];
+    reply("column_types", vec![int(oid)], vec![id])
+}
+
+/// `public`.`name` is the relation `oid`.
+fn resolve(name: &str, oid: i64) -> CatalogReply {
+    reply(
+        "resolve",
+        vec![text("public"), text(name)],
+        vec![vec![int(oid)]],
+    )
+}
+
+/// The verdict of a relation that another source led to before holds, with the levels below it,
+/// whichever of the two has a role in the contract: no table below has row security.
+#[test]
+fn levels_that_another_source_led_to_do_not_count_again() {
+    let (context, raw, source) = catalog();
+    let mut replies = chained(&source, 79);
+    for known in &mut replies {
+        if known.kind == "relation" && atoms_eq(&known.arguments, &[int(50040)]) {
+            let mut rows = known.rows.clone();
+            rows[0][2] = text("lower");
+            *known = reply("relation", vec![int(50040)], rows);
+        }
+    }
+    replies.extend([
+        resolve("lower", 50040),
+        column_types(50040),
+        column_types(50000),
+    ]);
+    let roots = ["lower", "items"].map(|name| ("public".to_owned(), name.to_owned()));
+    let id = || BTreeSet::from(["id".to_owned()]);
+    let role = Some("reader");
+    for roles in [[None, None], [role, None], [None, role], [role, role]] {
+        let verified = verify_catalog(
+            &roots,
+            &[int(50040), int(50000)],
+            &replies,
+            &context,
+            &strings(&["public", "pg_catalog"]),
+            Some(&raw),
+            &[bound("lower", roles[0]), bound("items", roles[1])],
+            &[id(), id()],
+            &|| Ok(()),
+            &mut None,
+        );
+        assert_eq!(verified.err(), None, "{roles:?}");
+    }
+}
+
+/// The contract names a role for a source and none for its registry: the same role reads both.
+#[test]
+fn the_role_of_a_source_reads_its_registry_too() {
+    let (context, raw, mut replies) = catalog();
+    // `public.secured` is a copy of `public.items` with row security, which the role reads past.
+    for known in replies.clone() {
+        if atoms_eq(&known.arguments, &[int(50000)]) {
+            let mut rows = known.rows.clone();
+            if known.kind == "relation" {
+                rows[0][0] = int(50001);
+                rows[0][2] = text("secured");
+                rows[0][6] = PyValue::Bool(true);
+            }
+            replies.push(reply(&known.kind, vec![int(50001)], rows));
+        }
+    }
+    let active = vec![vec![PyValue::Bool(false)]];
+    replies.extend([
+        resolve("secured", 50001),
+        reply("row_security", vec![int(50001), int(10)], active),
+        column_types(50000),
+    ]);
+    let roots = ["items", "secured"].map(|name| ("public".to_owned(), name.to_owned()));
+    let mut at = None;
+    let mut read = |role| {
+        verify_catalog(
+            &roots,
+            &[int(50000), int(50001)],
+            &replies,
+            &context,
+            &strings(&["public", "pg_catalog"]),
+            Some(&raw),
+            &[bound("items", role)],
+            &[BTreeSet::from(["id".to_owned()])],
+            &|| Ok(()),
+            &mut at,
+        )
+    };
+    let secured = read(Some("reader")).expect("qualified").row_security;
+    let secured: Vec<_> = (secured.iter().map(|s| (&*s.relation.1, s.active))).collect();
+    assert_eq!(secured, [("secured", false)]);
+    assert_py_err!(read(None), ["ExecutionError"], "RLS_NOT_QUALIFIED");
+    assert_eq!(at.map(|at: Fault| at.root), Some(1));
 }
 
 /// tests/test_execution_postgres_source_assurance.py::test_a_zero_root_statement_is_qualified_by_its_session_context_alone
@@ -888,11 +1067,7 @@ fn a_view_that_may_choose_its_rows_is_read_once() {
     let number = (holder("v"), Named::Function(3100));
     let now = (holder("v"), Named::Function(1299));
     let request = zero_source_request(&["pg_catalog"]);
-    let (text_source, contract, policy) = fixture("bag/postgres");
-    let source = artifact(&emission(&text_source, &contract, policy))
-        .fields()
-        .sources()[0]
-        .clone();
+    let requirement = requirement("app", "registry");
     let name =
         |oid: i64, name: &str| reply("function_name", vec![int(oid)], vec![vec![text(name)]]);
     let serial = std::cell::Cell::new("0");
@@ -912,18 +1087,6 @@ fn a_view_that_may_choose_its_rows_is_read_once() {
             ..Closure::default()
         };
         let record = SourceQualification::new(1, request.clone(), vec![], roots, vec![], closure);
-        let requirement = Arc::new(RetainedSourceRequirement {
-            source: source.clone(),
-            provider: "p".to_owned(),
-            version: "v".to_owned(),
-            revision: "r".to_owned(),
-            registry_namespace: "app".to_owned(),
-            registry_name: "registry".to_owned(),
-            definition: "view".to_owned(),
-            token_columns: vec!["id".to_owned()],
-            role: "reader".to_owned(),
-            provider_guarantee: "VERSION_CHANGES_WITH_CONTENT".to_owned(),
-        });
         Owner {
             request: request.clone(),
             context: vec![],
@@ -934,7 +1097,7 @@ fn a_view_that_may_choose_its_rows_is_read_once() {
             ],
             qualification: Some(Arc::new(record)),
             native: None,
-            requirements: vec![requirement; usize::from(pages)],
+            requirements: vec![requirement.clone(); usize::from(pages)],
             failed: None,
             ran: vec![],
             refuses: None,
@@ -945,7 +1108,7 @@ fn a_view_that_may_choose_its_rows_is_read_once() {
         let reads = RootReads {
             unsteady,
             later,
-            parted: false,
+            ..RootReads::default()
         };
         owner_of(vec![("v", reads)], pages)
     };
@@ -1100,25 +1263,6 @@ fn a_view_that_may_choose_its_rows_is_read_once() {
 /// that the role reads in part. The others keep their locks, which come before the snapshot.
 #[test]
 fn each_source_that_can_be_locked_is_locked_before_the_snapshot() {
-    let (text_source, contract, policy) = fixture("bag/postgres");
-    let source = artifact(&emission(&text_source, &contract, policy))
-        .fields()
-        .sources()[0]
-        .clone();
-    let requirement = |name: &str| {
-        Arc::new(RetainedSourceRequirement {
-            source: source.clone(),
-            provider: "p".to_owned(),
-            version: "v".to_owned(),
-            revision: "r".to_owned(),
-            registry_namespace: "app".to_owned(),
-            registry_name: name.to_owned(),
-            definition: "view".to_owned(),
-            token_columns: vec!["id".to_owned()],
-            role: "reader".to_owned(),
-            provider_guarantee: "VERSION_CHANGES_WITH_CONTENT".to_owned(),
-        })
-    };
     let ran = |names: &[&str], refuses| {
         let mut owner = Owner {
             request: zero_source_request(&["pg_catalog"]),
@@ -1126,7 +1270,7 @@ fn each_source_that_can_be_locked_is_locked_before_the_snapshot() {
             replies: vec![],
             qualification: None,
             native: None,
-            requirements: names.iter().map(|name| requirement(name)).collect(),
+            requirements: names.iter().map(|name| requirement("app", name)).collect(),
             failed: None,
             ran: vec![],
             refuses,

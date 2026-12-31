@@ -17,13 +17,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+from time import process_time
 from typing import Any
 
 import pytest
 
 from _pietto_harness_needed_rows import project, single
+from _pietto_project_package import _TreePackage, _write_package_tree
 from pietto.cli import main
-from pietto.compiler import compile_sql
+from pietto.compiler import compile_all_sql, compile_sql
 from pietto.execution import compile_query, export_bundle
 
 pytestmark = pytest.mark.ci_workload("general-runtime")
@@ -109,7 +111,7 @@ def emit(root: Path, dialect: str, **options: Any) -> dict[str, Any]:
 
 
 def file_sql(capsys: pytest.CaptureFixture[str], path: Path, *options: str) -> str:
-    dialect = "mysql" if "mysql.table" in path.read_text() else "postgres"
+    dialect = re.findall(r"= (\w+)\.table\(", path.read_text())[0]
     command = ["emit-sql", str(path), "--dialect", dialect, "--format", "json"]
     assert main([*command, *options]) == 0
     document = json.loads(capsys.readouterr().out)
@@ -135,6 +137,37 @@ def test_a_project_reads_the_keys_first(
     assert [[c[key] for key in seen] for c in changed["columns"]] == [
         [c[key] for key in seen] for c in authored["columns"]
     ]
+
+
+def test_a_batch_takes_a_time_that_grows_with_its_queries(tmp_path: Path) -> None:
+    """Each changed statement is compiled again with what it reads alone, also where other modules
+    can import the rest and a model names all of it. With the whole project in its place, eight
+    times as many queries took more than 20 times as long."""
+
+    def spent(queries: int) -> float:
+        body = "".join(
+            f"export query per_k{n}, query main{n}\n\n"
+            + PARTNER.replace("per_k", f"per_k{n}")
+            .replace("query main:", f"query main{n}:")
+            .replace("group by k", f"where v > {n}\n    group by k")
+            .replace("== p.pid", "== p.pj")
+            .replace('p.tag == "a"', f"{n} == p.pid")
+            for n in range(queries)
+        )
+        paths = (f"    to{n} = per_k{n} on to{n}.k == pj\n" for n in range(queries))
+        body += f"\nmodel p:\n{''.join(paths)}"
+        root = project(tmp_path / str(queries), body, "postgres")
+        start = process_time()
+        batch = compile_all_sql(
+            root, dialect="postgres", emission_contract="contract.json"
+        )
+        took = process_time() - start
+        assert batch.status == "VERIFIED"
+        assert str(batch.document).count(" IN (SELECT ") == queries
+        return took
+
+    spent(1)
+    assert spent(64) < 16 * spent(8)
 
 
 def test_a_model_changes_no_statement(
@@ -166,6 +199,81 @@ def test_a_file_reads_the_keys_first(
     assert changed.count("EXISTS (SELECT 1 FROM ") == 1
     stored = dialect == "postgres" and form == "partner"
     assert ("MATERIALIZED" in changed) == stored
+
+
+FIRST_SALES = """shape Sale:
+    id: Int
+    cust: Int
+    item: Int
+    sale_key = unique(id)
+
+shape Item:
+    id: Int
+    item_key = unique(id)
+
+source sales: Sale = sqlite.table("sales")
+
+source items: Item = sqlite.table("items")
+
+query joined:
+    from sales
+    inner join items on items.id == sales.item
+    select sales.id, sales.cust
+
+query ranked:
+    from sales
+    select id, cust, item, pos = row_number() window(partition by cust order by id desc)
+
+query main:
+    from joined
+    inner join ranked on ranked.cust == joined.cust
+    where ranked.pos == 1
+    select joined.id, ranked.item
+"""
+FIRST_PRICES = """shape Order:
+    id: Int
+    item: Int
+    at: Timestamp
+    order_key = unique(id)
+
+shape Price:
+    item: Int
+    since: Timestamp
+    cents: Int
+    price_key = unique(item, since)
+
+source orders: Order = postgres.table("orders")
+
+source prices: Price = postgres.table("prices")
+
+query main:
+    from orders
+    asof inner join prices on orders.item == prices.item and orders.at >= prices.since
+    select orders.id, prices.cents
+    order by orders.id
+    limit 5
+"""
+
+
+@pytest.mark.parametrize(
+    "source, form",
+    [
+        (FIRST_SALES, "MAX(`sales`.`id`)"),
+        (FIRST_PRICES, "__pietto_first"),
+        (FIRST_PRICES.replace("postgres.", "mysql."), "__pietto_first"),
+    ],
+    ids=["sqlite", "postgres", "mysql"],
+)
+def test_off_turns_off_no_form_outside_the_rule_set(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], source: str, form: str
+) -> None:
+    """The lookups of a SQLite file and the first rows of an asof JOIN belong to no rule set
+    (docs/language.md, Forms that hold under every value)."""
+    path = tmp_path / "f.pietto"
+    path.write_text(source, encoding="utf-8")
+    default = file_sql(capsys, path)
+    assert form in default
+    assert default == file_sql(capsys, path, "--rewrite-rules", "off")
 
 
 BEST = """query best:
@@ -318,6 +426,67 @@ def test_what_the_reader_asks_of_a_key_stands_beside_the_condition(
         assert changed == authored
 
 
+@pytest.mark.parametrize(
+    ("dialect", "key", "equal", "test", "tests"),
+    [
+        ("postgres", "t", "tag", 'like "%-7"', 1),
+        ("mysql", "t", "tag", 'like "%-7"', 3),
+        ("postgres", "k", "pid", ">= 7", 3),
+        ("mysql", "k", "pid", ">= 7", 2),
+    ],
+)
+def test_a_file_does_not_tell_the_type_of_an_equal_column(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    dialect: str,
+    key: str,
+    equal: str,
+    test: str,
+    tests: int,
+) -> None:
+    """A MySQL ``YEAR`` that equals an ``INT`` passes other tests with a constant. PostgreSQL groups two
+    texts of a ``citext`` that it tells apart beside a ``text``, so the keys of another table pick no
+    groups by a text. The contract of a project tells the types."""
+    body = f"""query per_key:
+    from f
+    group by {key}
+    select {key}, n = count(v)
+
+query main:
+    from p
+    inner join per_key on per_key.{key} == p.{equal}
+    where per_key.{key} {test} and p.x == 1
+    select per_key.{key}, per_key.n
+"""
+    path = single(tmp_path / "f", body, dialect)
+    root = project(tmp_path / "p", body, dialect)
+    for shapes in (path, root / "binding.pietto"):
+        text = shapes.read_text(encoding="utf-8")
+        text = text.replace("unique(pid)", f"unique({equal})")
+        shapes.write_text(text.replace("index(k, id)", f"index({key})"), "utf-8")
+    # The reader's own test, one beside the condition, and one of the partner's column.
+    sign = f" {test.split()[0].upper()} "
+    of_project = emit(root, dialect)["sql"]
+    assert " IN (SELECT " in of_project and of_project.count(sign) == 3, of_project
+    of_file = file_sql(capsys, path)
+    assert of_file.count(sign) == tests, of_file
+    assert ("EXISTS (SELECT 1 FROM " in of_file) == (tests > 1)
+    authored = file_sql(capsys, path, "--rewrite-rules", "off")
+    assert (of_file == authored) == (tests == 1)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_a_text_key_of_a_postgres_file_can_be_an_enum(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], dialect: str
+) -> None:
+    """The own rows are compared by ``COALESCE(t, '')``, and PostgreSQL has no enum ``''``."""
+    body = OWN.replace("partition by k", "partition by t").replace('t == "a"', "v == 1")
+    for mode, (authored, changed) in both(tmp_path, capsys, body, dialect).items():
+        assert "COALESCE" not in authored
+        assert (changed == authored) == (mode == "file" and dialect == "postgres")
+        assert changed == authored or changed.count("COALESCE(") >= 2
+
+
 def test_postgres_transfers_a_list_on_the_join_key_without_a_second_read(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -451,6 +620,37 @@ def test_groups_that_can_fail_are_not_stored(
             assert ("MATERIALIZED" in changed) != stays, total
 
 
+@pytest.mark.parametrize(
+    ("having", "test", "stays"),
+    [
+        ("", "per_k.n > 1", False),
+        ("", "per_k.k == p.pj", True),
+        ("", "not (p.x < 5 or per_k.n < 1)", True),
+        ("", "p.x == per_k.least", True),
+        ("    having k > 5 and n > 1\n", "p.x > 0", True),
+    ],
+    ids=["value", "two-columns", "part", "constant", "having"],
+)
+def test_mysql_asks_the_partner_before_it_groups(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    having: str,
+    test: str,
+    stays: bool,
+) -> None:
+    """Where no row of ``p`` passes what MySQL takes from the tests, the authored statement computes no
+    group, and no sum that passes its type."""
+    more = "total = count(v), n = count(), least = 100\n" + having
+    body = PARTNER.replace("total = count(v)\n", more)
+    body = body.replace('p.tag == "a"', f'p.tag == "a" and {test}')
+    for total, authors in (("count(v)", False), ("sum(v)", stays)):
+        program = body.replace("count(v)", total)
+        for authored, changed in both(
+            tmp_path / total[:3], capsys, program, "mysql"
+        ).values():
+            assert (changed == authored) == authors, total
+
+
 @pytest.mark.parametrize("dialect", ["postgres", "mysql"])
 def test_a_distinct_reads_the_window_that_it_shows(
     tmp_path: Path, dialect: str
@@ -570,6 +770,213 @@ def test_a_query_that_reads_a_path_reads_the_keys_first(
     )
     assert " IN (SELECT " in read
     assert read == written
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize("packaged", [False, True], ids=["modules", "package"])
+def test_what_a_statement_does_not_read_changes_nothing_of_it(
+    tmp_path: Path, dialect: str, packaged: bool
+) -> None:
+    """The statement is compiled again without the rest of its project: another model, whose path is
+    read first, and a query that one module exports and the next hands on under its own name. The
+    grouped query that a path leads to stays private to its module."""
+
+    stats = f"""from "binding.pietto" import source f, source p
+
+export model f, model p, query idle
+
+query idle:
+    from p
+    select pid, tag
+
+{GROUPS}query private:
+    from p
+    select pid, tag
+
+model f:
+    near = private on near.pid == f.k
+
+model p:
+    per_k = per_k on per_k.k == pid
+"""
+    target = "package:example/stats/stats.pietto" if packaged else "stats.pietto"
+    main = f"""from "{target}" import model f, model p, query idle as spare
+
+export query spare
+
+query first:
+    from f
+    select id, tag = near.tag
+
+query rows:
+    from spare
+    select n = count()
+
+query main:
+    from p
+    where tag == "a"
+    select pid, total = per_k.total
+"""
+    root = project(tmp_path / "p", "", dialect)
+    binding = root / "binding.pietto"
+    if packaged:
+        place = "deps/stats"
+        assets = (
+            ("binding.pietto", binding.read_bytes()),
+            ("stats.pietto", stats.encode()),
+        )
+        own = (("main.pietto", main.encode()),)
+        binding.unlink()
+        _write_package_tree(
+            root,
+            _TreePackage(place, "stats", assets),
+            _TreePackage(".", "root", own, (place,)),
+        )
+        contract = root / "contract.json"
+        text = contract.read_text(encoding="utf-8")
+        text = text.replace("binding.pietto", f"{place}/binding.pietto")
+        contract.write_text(text, encoding="utf-8")
+    else:
+        (root / "stats.pietto").write_text(stats, encoding="utf-8")
+        (root / "main.pietto").write_text(main, encoding="utf-8")
+    alone = project(tmp_path / "q", PARTNER.replace("inner join", "left join"), dialect)
+
+    changed = emit(root, dialect)["sql"]
+
+    assert " IN (SELECT " in changed
+    assert changed == emit(alone, dialect)["sql"]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_an_import_that_the_statement_does_not_read_orders_the_modules(
+    tmp_path: Path, dialect: str
+) -> None:
+    """``groups`` waits for ``unread`` by such an import, so the relations of ``lows`` come first.
+    The statement that is compiled again has them in this order too."""
+
+    root = project(tmp_path / "p", "", dialect)
+    source = 'from "binding.pietto" import source {}\n\n'
+    low = "export query {0}\n\nquery {0}:\n    from p\n    select pid, tag\n"
+    for name, text in (
+        ("lows", source.format("p") + low.format("low")),
+        ("unread", source.format("p") + low.format("far")),
+        (
+            "groups",
+            'from "unread.pietto" import query far\n'
+            + source.format("f, source p")
+            + "export query per_k\n\n"
+            + GROUPS
+            + "query idle:\n    from far\n    select n = count()\n",
+        ),
+        (
+            "main",
+            'from "groups.pietto" import query per_k\nfrom "lows.pietto" import query low\n'
+            + source.format("p")
+            + PARTNER.removeprefix(GROUPS)
+            .replace("    where", "    left join low on low.pid == p.pj\n    where")
+            .replace("total = per_k.total", "total = per_k.total, low.tag"),
+        ),
+    ):
+        (root / f"{name}.pietto").write_text(text, encoding="utf-8")
+
+    changed, authored = (
+        emit(root, dialect, rewrite_rules=rules)["sql"] for rules in ("v2", "off")
+    )
+
+    assert " IN (SELECT " in changed
+    names = re.compile(r'[`"](s\d+)[`"]\.[`"]tag[`"] AS ')
+    assert names.findall(changed) == names.findall(authored) == ["s0"]
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize("apart", [False, True], ids=["one", "two"])
+def test_a_table_that_only_a_path_names_is_no_partner(
+    tmp_path: Path, dialect: str, apart: bool
+) -> None:
+    """No module here can name ``t`` but the one of the model, so nothing asks for the keys of its
+    rows. The other grouped query still asks for those of ``p``."""
+
+    root = project(tmp_path / "p", "", dialect)
+    binding = root / "binding.pietto"
+    binding.write_text("export shape P\n" + binding.read_text(), encoding="utf-8")
+    table = "needed.t" if dialect == "mysql" else "t"
+    models = f"""from "binding.pietto" import source p, shape P
+
+export model p
+
+source t: P = {dialect}.table("{table}")
+
+model p:
+    near = t on near.pid == p.pj
+"""
+    (root / "models.pietto").write_text(models, encoding="utf-8")
+    contract = json.loads((root / "contract.json").read_text(encoding="utf-8"))
+    [own] = [item for item in contract["sources"] if item["selector"]["name"] == "p"]
+    selector = {**own["selector"], "module": "models.pietto", "name": "t"}
+    relation = {**own["relation"], "name": "t"}
+    contract["sources"].append({**own, "selector": selector, "relation": relation})
+    (root / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    grouped = GROUPS + GROUPS.replace("per_k", "most_k").replace("count", "max")
+    main = """query main:
+    from p
+    inner join per_k on per_k.k == p.pj
+    inner join most_k on most_k.k == p.pid
+    where p.near.tag == "a" and p.tag == "b"
+    select pid = p.pid, n = per_k.total, most = most_k.total
+"""
+    head = (
+        'from "models.pietto" import model p\nfrom "binding.pietto" import source f\n\n'
+    )
+    if apart:
+        # The module of the grouped queries reads the same path.
+        read = "query near:\n    from p\n    select pid, tag = near.tag\n"
+        (root / "groups.pietto").write_text(
+            head + "export query per_k, query most_k\n\n" + grouped + read,
+            encoding="utf-8",
+        )
+        head = (
+            head.splitlines()[0]
+            + '\nfrom "groups.pietto" import query per_k, query most_k\n\n'
+        )
+        grouped = ""
+    (root / "main.pietto").write_text(head + grouped + main, encoding="utf-8")
+
+    assert emit(root, dialect)["sql"].count(" IN (SELECT ") == 1
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_a_changed_statement_keeps_the_warnings_of_the_authored_one(
+    tmp_path: Path, dialect: str
+) -> None:
+    """The one in ``share`` speaks of a header parameter that only ``other`` passes, and those beside
+    ``years`` stand in a JOIN and in a query that rule W takes away."""
+
+    share = (
+        "def share(x: Int | None, y: Int | None) -> Int | None:\n    return x / y\n\n"
+    )
+    other = "query other(wanted: Int):\n    from p\n    select pid, part = share(pj, wanted)\n\n"
+    keys = PARTNER.replace("total = per_k.total", "total = share(p.x, p.pj)")
+    bodies = [share + other + keys]
+    bodies += [bodies[0] + "\nmodel p:\n    rows = count()\n"]
+    if dialect == "mysql":
+        bodies += [
+            BEFORE.replace(
+                "    select years.t", "    where last.total > 3\n    select years.t"
+            ),
+            TOTAL.replace("k, best", "k, best, low").replace(
+                "max(total)",
+                "max(total), low = min(total if k not in (1, None) else 0)",
+            ),
+        ]
+    for place, body in enumerate(bodies):
+        root = project(tmp_path / str(place), body, dialect)
+        changed, authored = (
+            emit(root, dialect),
+            emit(root, dialect, rewrite_rules="off"),
+        )
+        assert changed["sql"] != authored["sql"]
+        assert authored["diagnostics"]
+        assert changed["diagnostics"] == authored["diagnostics"]
 
 
 def test_a_parameter_picks_the_keys_in_its_own_query(tmp_path: Path) -> None:

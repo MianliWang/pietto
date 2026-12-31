@@ -304,6 +304,16 @@ fn root_load_errors_are_rebased_onto_the_root_mount() {
             Some("pkg/pietto-package.toml")
         )]
     );
+    // A malformed root pin stands in pietto.toml, which lies outside the mount.
+    activate(&project, "pkg", "root", "PIN");
+    assert_eq!(
+        errors(&project),
+        [error(
+            Kind::ConfigSchema,
+            "Project package activation sha256 must be exactly 64 lowercase hexadecimal characters.",
+            Some("pietto.toml")
+        )]
+    );
     // A stale root pin names the digest found (PC2.08).
     activate(&project, "pkg", "root", &digest);
     let found = package(

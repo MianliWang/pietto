@@ -180,16 +180,15 @@ COMPILE_REACH = {
     "linux-raw-sys",
     "log",
     "r-efi",
+    "rand_core",
     "rustix",
     "sha2",
     "sqlparser",
     "tinyvec",
     "typenum",
     "unicode-normalization",
-    "wasip2",
     "windows-link",
     "windows-sys",
-    "wit-bindgen",
 }
 SOCKET_FORBID = "#![forbid(clippy::disallowed_types, clippy::disallowed_methods)]"
 FETCH_DEPENDENCIES = {

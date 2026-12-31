@@ -19,11 +19,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use pietto_ir::ir::model::{
-    _field_refs, _input_of, BinaryIR, CallIR, ComparisonIR, ConditionalIR, DefinitionIR, ExistsIR,
-    ExpressionIR, ExpressionRewrite, FieldId, FieldRefIR, FieldRefRewrite, IsNullIR, JoinIR,
-    JoinKindIR, LiteralIR, MembershipIR, NamedWindowLocalSpecIR, NullabilityIR, RelationIR,
-    ScriptIR, ShapeItemIR, StaticValue, SymbolId, SymbolNamespace, TypeKindIR, TypeRefIR, UnaryIR,
-    field_rewrite, rewrite_local_spec,
+    _field_refs, _input_of, AggregateCallIR, BinaryIR, CallIR, ComparisonIR, ConditionalIR,
+    DefinitionIR, ExistsIR, ExpressionIR, ExpressionRewrite, FieldId, FieldRefIR, FieldRefRewrite,
+    IsNullIR, JoinIR, JoinKindIR, LiteralIR, MembershipIR, NamedWindowLocalSpecIR, NullabilityIR,
+    ProjectionIR, RelationIR, ScriptIR, ShapeItemIR, StaticValue, SymbolId, SymbolNamespace,
+    TypeKindIR, TypeRefIR, UnaryIR, field_rewrite, rewrite_local_spec,
 };
 use pietto_semantic::semantic::data_rules::Reference;
 use pietto_semantic::semantic::source_connectors::{FILE_SET, FILE_VALUES};
@@ -32,27 +32,28 @@ use crate::sql::early_tests::Certain;
 use crate::sql::expressions::_builtin_type_name;
 use crate::sql::filter_guards::{
     Equated, Reading, Told, Valued, equated, guard_tested, has_outer_join, is_pushed_failing, keep,
-    pushed_failing,
+    parsed, pushed_failing,
 };
 use crate::sql::grouping_sets::{is_flag, replace_key};
 use crate::sql::joins::{
     _exists_keyword, ConditionOf, full_join_key, is_outer, joined_tests, rowless,
 };
-use crate::sql::latest_rows::{LatestRows, conjuncts, earlier_rows};
+use crate::sql::latest_rows::{LatestRows, conjuncts, earlier_rows, earlier_sides};
 use crate::sql::mysql_collations::TextColumns;
 use crate::sql::mysql_expressions::{
-    _FUNCTION_ARITIES, beside_any, column, drop_plus, equals_bound, fails_itself,
+    _FUNCTION_ARITIES, are_alike, beside_any, column, drop_plus, equals_bound, fails_itself,
     has_canonical_key, hold_again, hold_brought, hold_order, hold_text_columns, holds, is_builtin,
-    is_choice, is_computed_once, is_guard, is_literal, is_mysql_double, is_near_zero, is_split,
-    is_whole, marked, may_be_integer_column, nests_any, number_literal, render_mysql_expression,
-    reruns, runs_again, sorted_extreme, with_reader, without_plus, written_alike,
+    is_choice, is_computed_once, is_enum, is_guard, is_literal, is_mysql_double, is_near_zero,
+    is_split, is_text, is_walk_step, is_whole, late_outputs, marked, may_be_integer_column,
+    nests_any, number_literal, render_mysql_expression, reruns, runs_again, sorted_extreme,
+    with_reader, without_plus, written_alike,
 };
 use crate::sql::mysql_extremes::{Comparison, Computed, Held, Test, any_other, misread};
-use crate::sql::mysql_filters::filter_stored;
+use crate::sql::mysql_filters::{filter_stored, reads_relation};
 use crate::sql::mysql_lookups::Declared;
 use crate::sql::mysql_paired::_sha256;
 use crate::sql::mysql_pairs;
-use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql};
+use crate::sql::mysql_relations::{_join_aliases, _relation_input_sql, flagged_keys, sets_alone};
 use crate::sql::mysql_zeros::{Kept, Operand, ZeroTest, range_test, zero_test};
 use crate::sql::null_order::{NullOrderDialect, key_order};
 use crate::sql::relations::{
@@ -126,6 +127,9 @@ pub fn declared(script: &ScriptIR, references: &[Reference]) -> Declared<Arc<Sym
     found
 }
 
+/// How an alias of `own_input` begins.
+const OWN_INPUT: &str = "__pietto_input";
+
 /// The alias by which a SELECT reads its relation where MySQL could take a key of it for an output,
 /// the `number`th of its statement. The statement may read a view that is made of another one of
 /// Pietto, with such an alias in it: but that one has other `names`, as no view reads itself.
@@ -133,7 +137,7 @@ pub fn declared(script: &ScriptIR, references: &[Reference]) -> Declared<Arc<Sym
 pub fn own_input(number: usize, names: impl IntoIterator<Item = String>) -> String {
     let names: Vec<_> = names.into_iter().collect();
     let digest = _sha256(&names.join(", "));
-    format!("__pietto_input{number}_{}", &digest[..8])
+    format!("{OWN_INPUT}{number}_{}", &digest[..8])
 }
 
 /// What MySQL makes of one relation, in whichever statement.
@@ -355,12 +359,20 @@ impl Ctes {
         sources: &Sources,
         relations: &Relations,
     ) -> Result<Vec<Arc<RelationIR>>, Box<Self>> {
+        let mut statement = null_tests_of_rows(statement);
+        null_tests_of_keys(&mut statement);
+        let statement: &[_] = &statement.iter().collect::<Vec<_>>();
         let stored =
             |item: &RelationIR| self.kept.contains(&item.symbol) || !merges(item, &|_| false);
         hold_brought(statement, &stored);
         hold_again(run_again(statement, &stored));
         let mut written = Vec::new();
         let mut kept = self.kept.clone();
+        // The next step of a walk and the rows of the walk both read each of these steps. Merged,
+        // each read would join all steps before it again, and MySQL could begin that JOIN at edges
+        // that no seed reaches.
+        let steps = statement.iter().map(|item| &item.symbol);
+        kept.extend(steps.filter(|step| is_walk_step(step)).cloned());
         let filtered = filter_stored(statement, &mut kept, sources);
         let statement: Vec<_> = filtered.iter().collect();
         let plain: Vec<_> = (statement.iter().copied())
@@ -422,6 +434,7 @@ impl Ctes {
         self.extremes_apart(&mut written);
         self.lookups_apart(&mut written);
         self.pushed_nulls_apart(&mut written);
+        self.null_days_apart(&mut written);
         let limited = self.limited(&written);
         let merged = |symbol: &Arc<SymbolId>| self.merges(symbol) && !limited.contains(symbol);
         // `mysql_relations` writes each of these with a derived table of the inputs before.
@@ -478,6 +491,55 @@ impl Ctes {
             for read in &described.reads {
                 let count = times.entry(read).or_default();
                 *count = count.saturating_add(own);
+            }
+        }
+    }
+
+    /// Write the null test of a day or a time, by which MySQL reads the rows of a set that it stores, as
+    /// `x <=> NULL`. Where the column is NOT NULL in every table of the set, MySQL makes the test
+    /// `x = '0000-00-00'`, pushes it into the SELECTs of the set as text, and then refuses the date
+    /// (error 1525) under NO_ZERO_DATE, which the default `sql_mode` has. It does so with a test that
+    /// each row has to pass, of a column that no merged relation gives.
+    // server fault: pushed-null-test-of-a-day
+    fn null_days_apart(&self, statement: &mut [Arc<RelationIR>]) {
+        if statement.iter().all(|item| item.set.is_none()) {
+            return;
+        }
+        // The relations that read the rows of a set, through any number of others.
+        let mut of_sets: HashSet<Arc<SymbolId>> = HashSet::new();
+        for item in statement {
+            let is_day = |value: &ExpressionIR| {
+                let read = match without_plus(value) {
+                    ExpressionIR::FieldRefIR(field) => input_of(field, item),
+                    ExpressionIR::AnyFieldIR(field) => &field.relation,
+                    _ => return false,
+                };
+                is_type(value.value_type(), &["Date", "Timestamp", "Instant"])
+                    && of_sets.contains(read)
+                    && !self.merges(read)
+            };
+            let mut apart = (**item).clone();
+            for place in places(&mut apart) {
+                match place {
+                    Place::Expression(part) => *part = null_days(part, None, &is_day),
+                    Place::Condition(part, any) => {
+                        *part = null_days(part, any.map(|_| true), &is_day);
+                    }
+                    Place::Field(_) | Place::Window(_) => {}
+                }
+            }
+            let filter = (apart.filter.iter_mut()).map(|item| &mut Arc::make_mut(item).expression);
+            let qualify = apart.qualify.iter_mut();
+            let qualify = qualify.map(|item| &mut Arc::make_mut(item).expression);
+            for part in filter.chain(qualify) {
+                *part = null_days(part, Some(true), &is_day);
+            }
+            let reads = &self.described[&item.symbol].reads;
+            if item.set.is_some() || reads.iter().any(|read| of_sets.contains(read)) {
+                of_sets.insert(item.symbol.clone());
+            }
+            if apart != **item {
+                *item = Arc::new(apart);
             }
         }
     }
@@ -572,7 +634,7 @@ impl Ctes {
         let told = |relation: &SymbolId| self.told(relation);
         let valued = &self.declared.valued;
         let (relation, told) = keep(
-            (true, true),
+            (true, true, None),
             &written,
             read,
             &told,
@@ -1284,11 +1346,11 @@ impl Ctes {
             let mut apart = (**item).clone();
             let hashed_keys = (keys.iter().enumerate()).filter(|(_, key)| is_hashed(key));
             for (position, key) in hashed_keys.take(count) {
-                let own = *key;
                 let key = coalesced(key);
                 if !item.grouping_sets.is_empty() {
-                    // One more key would be in no set: this one stands in place of its own.
-                    replace_key(&mut apart, position, own, &key);
+                    // One more key would be in no set: this one stands in place of its own, which the
+                    // outputs have with its unary plus.
+                    replace_key(&mut apart, position, &item.group_keys[position], &key);
                 } else if top {
                     Arc::make_mut(&mut apart.order_by[position]).expression = key;
                 } else if !(apart.group_keys.iter())
@@ -1315,20 +1377,31 @@ impl Ctes {
     }
 
     /// Write what MySQL may take from the wrong keys of an index (`mysql_extremes`) so that it reads
-    /// the rows. The conditions that count are those of the relation and of the relations below it
-    /// that MySQL merges, down to the table.
+    /// the rows, also the greatest time of each key before an asof JOIN (`reached`). The conditions that
+    /// count are those of the relation and of the relations below it that MySQL merges, down to the
+    /// table.
     fn extremes_apart(&self, statement: &mut [Arc<RelationIR>]) {
         let mut merged: HashMap<Arc<SymbolId>, Rows> = HashMap::new();
         for item in statement {
             let source = &item.source.target;
             let below = merged.get(source);
-            if !item.joins.is_empty() || below.is_none() && self.described.contains_key(source) {
+            if below.is_none() && self.described.contains_key(source) {
                 continue;
             }
             let mut rows = below.cloned().unwrap_or_default();
-            if let Some(filter) = &item.filter {
-                rows.tests.push(Arc::new(rows.test(&filter.expression)));
+            if let Some((reached, time)) = self.reached(item)
+                && reached.joins.is_empty()
+            {
+                rows.filter(&reached);
+                if rows.apart(&reached).is_some() {
+                    *item = Arc::new(time_apart(item, &time));
+                }
+                continue;
             }
+            if !item.joins.is_empty() {
+                continue;
+            }
+            rows.filter(item);
             if self.merges(&item.symbol) {
                 let columns = (item.projections.iter())
                     .filter_map(|item| Some((item.name.clone()?, rows.read(&item.expression))))
@@ -1344,24 +1417,125 @@ impl Ctes {
     /// Write a MIN or MAX without GROUP BY so that MySQL reads the rows where it can look up another
     /// value than the one that a condition names (`mysql_extremes`). The conditions that count are
     /// those of the relation, of its JOINs, and of the relations below it that MySQL merges.
+    // server fault: extreme-by-another-collation
     fn lookups_apart(&self, statement: &mut [Arc<RelationIR>]) {
         for at in 0..statement.len() {
             let (below, item) = statement.split_at_mut(at);
             let item = &mut item[0];
-            if self.merges(&item.symbol) || !item.group_keys.is_empty() {
+            // Beside a text MySQL can only find a later time here, which leaves out fewer joined rows.
+            if let Some((reached, time)) = self.reached(item)
+                && reached.group_keys.is_empty()
+                && rounds_key(&self.merged_into(&reached, below))
+            {
+                *item = Arc::new(time_apart(item, &time));
+            }
+            let has_total = || sets_alone(item).iter().any(|set| set.group_keys.is_empty());
+            if self.merges(&item.symbol) || !item.group_keys.is_empty() && !has_total() {
                 continue;
             }
             let apart = over_coalesce(item, &|function, value| {
                 matches!(function, "min" | "max")
                     && matches!(without_plus(value), ExpressionIR::FieldRefIR(_))
             });
-            if apart != **item && rounds_key(&self.merged_into(item, below)) {
+            if apart != **item
+                && (rounds_key(&self.merged_into(item, below)) || self.finds_texts(item, below))
+            {
                 *item = Arc::new(apart);
             }
         }
     }
 
-    /// `relation` and those of `below` that MySQL reads in one SELECT with it, by FROM and JOINs.
+    /// The relation that gives the greatest time of each key before the asof JOIN of `relation`, and the
+    /// column of that time. With `LatestRows::Window` the SQL leaves out the joined rows after it, all of
+    /// them where MySQL loses the group.
+    fn reached(&self, relation: &RelationIR) -> Option<(RelationIR, ExpressionIR)> {
+        let mut reached = self.earlier(relation)?;
+        if self.latest_rows(relation) != LatestRows::Window {
+            return None;
+        }
+        let (keys, time) = earlier_sides(relation.joins.get(reached.joins.len())?)?;
+        reached.group_keys = keys;
+        reached.projections = vec![Arc::new(ProjectionIR {
+            name: None,
+            expression: ExpressionIR::AggregateCallIR(Arc::new(AggregateCallIR {
+                span: time.span().clone(),
+                value_type: time.value_type().clone(),
+                function: "max".to_owned(),
+                arguments: vec![time.clone()],
+                order_by: Vec::new(),
+                or_zero: false,
+            })),
+            type_ref: None,
+            span: time.span().clone(),
+        })];
+        Some((reached, time))
+    }
+
+    /// Whether MySQL can look a MIN or MAX of `relation` up by an equality of a text in a column of a table.
+    /// The tests that count are those of the relation and of the relations of `below` that MySQL merges
+    /// into it. Those of an outer JOIN and of the side that it may leave out count only where a test that
+    /// counts reads that side, other than as `x is None`. If that test fails without the row, MySQL makes
+    /// an inner JOIN of it, and if not, it looks nothing up.
+    fn finds_texts(&self, relation: &RelationIR, below: &[Arc<RelationIR>]) -> bool {
+        // The relations whose tests count, and the outputs of relations that such a test reads.
+        let mut counted = HashSet::from([relation.symbol.clone()]);
+        let mut read = HashSet::new();
+        for item in self.merged_into(relation, below) {
+            if !counted.contains(&item.symbol) {
+                continue;
+            }
+            let of_table = |column: &ExpressionIR, text: &ExpressionIR| {
+                is_literal(text)
+                    && matches!(column, ExpressionIR::FieldRefIR(field)
+                        if !self.described.contains_key(input_of(field, item)))
+            };
+            let outputs = item.projections.iter().filter(|output| {
+                let name = output.name.clone();
+                name.is_some_and(|name| read.contains(&(item.symbol.clone(), name)))
+            });
+            let outputs: Vec<_> = outputs.map(|output| &output.expression).collect();
+            let mut fields = _field_refs(&outputs);
+            let mut tests: Vec<_> = (item.filter.iter())
+                .map(|filter| &filter.expression)
+                .collect();
+            let joins = (item.joins.iter()).filter(|join| _exists_keyword(join.kind).is_none());
+            // Those whose ON does not count so far.
+            let mut others: Vec<_> = joins.collect();
+            loop {
+                if (tests.iter()).any(|test| finds_text(test, true, true, &of_table)) {
+                    return true;
+                }
+                let mut parts: Vec<_> = tests.drain(..).flat_map(conjuncts).collect();
+                parts.retain(|part| !matches!(part, ExpressionIR::IsNullIR(test) if !test.negated));
+                fields.extend(_field_refs(&parts));
+                let is_read =
+                    |input: &i64| fields.iter().any(|field| _input_of(field) == Some(*input));
+                let (inner, rest): (Vec<_>, _) = others.iter().copied().partition(|join| {
+                    // A RIGHT JOIN may leave out what the JOINs before it give.
+                    let mut later = others.iter().filter(|other| !Arc::ptr_eq(other, join));
+                    let missed = &join.null_extends;
+                    (missed.is_empty() || missed.iter().any(is_read))
+                        && !later.any(|other| other.null_extends.contains(&join.target_input))
+                });
+                others = rest;
+                if inner.is_empty() {
+                    break;
+                }
+                tests.extend(inner.into_iter().filter_map(|join| join.condition.as_ref()));
+            }
+            let names = fields.iter();
+            read.extend(names.map(|field| (input_of(field, item).clone(), field.name.clone())));
+            let missed = |input| (others.iter()).any(|join| join.null_extends.contains(&input));
+            let joined = item.inputs.iter().filter(|input| !missed(input.ordinal));
+            counted.extend(joined.map(|input| input.target.clone()));
+            if !missed(0) {
+                counted.insert(item.source.target.clone());
+            }
+        }
+        false
+    }
+
+    /// `relation` and those of `below` that MySQL can read in one SELECT with it, by FROM and JOINs.
     fn merged_into<'a>(
         &self,
         relation: &'a RelationIR,
@@ -1374,7 +1548,7 @@ impl Ctes {
         let mut read: HashSet<_> = inputs(relation).collect();
         let mut merged = vec![relation];
         for item in below.iter().rev() {
-            if read.contains(&item.symbol) && self.merges(&item.symbol) {
+            if read.contains(&item.symbol) && (self.merges(&item.symbol) || may_merge(item)) {
                 read.extend(inputs(item));
                 merged.push(item);
             }
@@ -1478,9 +1652,24 @@ struct Rows {
     columns: Option<HashMap<String, Computed<String>>>,
     /// The conditions so far, on the columns of the table.
     tests: Vec<Arc<Test<String>>>,
+    /// Whether one of them finds the rows by a text (`finds_text`).
+    texts: bool,
 }
 
 impl Rows {
+    /// Adds the conditions of `relation`, which reads these rows.
+    fn filter(&mut self, relation: &RelationIR) {
+        let Some(filter) = &relation.filter else {
+            return;
+        };
+        let texts = finds_text(&filter.expression, true, false, &|column, text| {
+            matches!(self.read(column), Computed::Column(_))
+                && self.read(text) == Computed::Constant
+        });
+        self.texts |= texts;
+        self.tests.push(Arc::new(self.test(&filter.expression)));
+    }
+
     fn read(&self, value: &ExpressionIR) -> Computed<String> {
         match value {
             ExpressionIR::UnaryIR(node) if node.operator == "+" => self.read(&node.operand),
@@ -1528,13 +1717,28 @@ impl Rows {
 
     /// `relation` where MySQL may take from the wrong keys of an index what it reads: a MIN, MAX or
     /// COUNT(DISTINCT) reads the COALESCE of its column, and a DISTINCT is the GROUP BY of its
-    /// columns (`mysql_relations` counts the rows of each group in its HAVING).
+    /// columns (`mysql_relations` counts the rows of each group in its HAVING). It takes nothing so under
+    /// `WITH ROLLUP`.
     fn apart(&self, relation: &RelationIR) -> Option<RelationIR> {
+        let texts = self.texts && relation.grouping_sets.is_empty();
+        let apart = (self.misread(relation, texts)).or_else(|| {
+            let is_misread = |set: &RelationIR| self.misread(set, self.texts).is_some();
+            let sets = sets_alone(relation);
+            sets.iter().any(is_misread).then(|| relation.clone())
+        })?;
+        let is_column = |value: &ExpressionIR| matches!(self.read(value), Computed::Column(_));
+        Some(over_coalesce(&apart, &|_, value| is_column(value)))
+    }
+
+    /// `relation`, with the keys of its DISTINCT, where MySQL may take its groups from the wrong keys of an
+    /// index. An equality of a text counts where `texts` says so.
+    fn misread(&self, relation: &RelationIR, texts: bool) -> Option<RelationIR> {
         let column = |value: &ExpressionIR| match self.read(value) {
             Computed::Column(column) => Some(column),
             _ => None,
         };
         let (mut aggregates, mut counted, mut extremes) = (false, false, Vec::new());
+        let mut as_texts = false;
         for item in source_order(relation_expressions(relation)) {
             let ExpressionIR::AggregateCallIR(call) = item else {
                 continue;
@@ -1547,6 +1751,8 @@ impl Rows {
                 // MySQL reads the rows for any other aggregate.
                 _ => return None,
             }
+            let mut arguments = call.arguments.iter();
+            as_texts |= arguments.any(|value| is_text(value) || is_enum(value));
             aggregates = true;
         }
         let grouped = !relation.group_keys.is_empty();
@@ -1562,12 +1768,29 @@ impl Rows {
         }
         // A key that is no column gives MySQL no key of an index.
         let keys: Option<Vec<_>> = apart.group_keys.iter().map(column).collect();
+        let keys = keys?;
+        // Neither does the COLLATE of a text, or the sum of a Float key.
+        let texts = texts
+            && !as_texts
+            && !(apart.group_keys.iter()).any(|key| has_canonical_key(key) || is_enum(key));
         let tests = self.tests.iter().map(|test| &**test);
-        if !misread(tests, &keys?, &extremes) {
-            return None;
-        }
-        Some(over_coalesce(&apart, &|_, value| column(value).is_some()))
+        (texts || misread(tests, &keys, &extremes)).then_some(apart)
     }
+}
+
+/// `relation` with `time`, the one before its first asof JOIN, as a COALESCE there.
+fn time_apart(relation: &RelationIR, time: &ExpressionIR) -> RelationIR {
+    let mut apart = relation.clone();
+    if let Some(join) = (apart.joins.iter_mut()).find(|join| join.latest.is_some()) {
+        let join = Arc::make_mut(join);
+        join.condition = join.condition.take().map(|on| {
+            on.rewrite(&mut |item| match item {
+                ExpressionIR::ComparisonIR(key) if key.operator == "==" => Some(item.clone()),
+                item => (item == time).then(|| coalesce(vec![time.clone()])),
+            })
+        });
+    }
+    apart
 }
 
 /// `relation` where each aggregate whose name and argument pass `test` reads the COALESCE of it. A
@@ -1614,6 +1837,58 @@ fn compared(condition: &ExpressionIR) -> Option<(Comparison, Vec<&ExpressionIR>)
         ),
         _ => return None,
     })
+}
+
+/// Whether a condition that `compared` takes is an equality where it holds, or where it does not. A
+/// list is one with each of its values, a range with two bounds that are one.
+fn equates(condition: &ExpressionIR) -> Option<bool> {
+    match condition {
+        ExpressionIR::ComparisonIR(node) => match &*node.operator {
+            "==" => Some(true),
+            "!=" => Some(false),
+            _ => None,
+        },
+        ExpressionIR::BetweenIR(node) => {
+            (placeless(&node.lower) == placeless(&node.upper)).then_some(true)
+        }
+        _ => Some(true),
+    }
+}
+
+/// Whether MySQL can find the rows where `condition` `holds`, or fails, by an equality of a text in a
+/// column, by a list only where its text stands `alone`. An equality counts under OR too: MySQL leaves
+/// out a side that it knows without a row, as the null test of a column that is NOT NULL, or an `any`
+/// that reads no column of the row. `finds` takes the column and what stands beside it.
+fn finds_text(
+    condition: &ExpressionIR,
+    holds: bool,
+    alone: bool,
+    finds: &dyn Fn(&ExpressionIR, &ExpressionIR) -> bool,
+) -> bool {
+    match condition {
+        ExpressionIR::UnaryIR(node) if node.operator == "not" => {
+            finds_text(&node.operand, !holds, alone, finds)
+        }
+        ExpressionIR::BinaryIR(node) if matches!(&*node.operator, "and" | "or") => {
+            let found = |part: &ExpressionIR| finds_text(part, holds, alone, finds);
+            found(&node.left) || found(&node.right)
+        }
+        _ => {
+            let Some((_, operands)) = compared(condition) else {
+                return false;
+            };
+            let [one, other, more @ ..] = &operands[..] else {
+                return false;
+            };
+            let not_in = matches!(condition, ExpressionIR::MembershipIR(node) if node.negated);
+            equates(condition) == Some(holds != not_in)
+                && are_alike(&operands)
+                && (!alone || more.iter().all(|more| placeless(more) == placeless(other)))
+                && [(one, other), (other, one)]
+                    .iter()
+                    .any(|(column, text)| finds(without_plus(column), text))
+        }
+    }
 }
 
 /// Whether a condition of `relations`, which MySQL reads in one SELECT, compares a column with a
@@ -2358,7 +2633,7 @@ impl Reader<'_> {
     /// value, whose columns come from tables that it may know by the aliases of the key's.
     fn may_take(&self, key: &ExpressionIR, output: &ExpressionIR) -> bool {
         let others = _field_refs(&[output]);
-        placeless(output) != placeless(key)
+        placeless(&parsed(output)) != placeless(&parsed(key))
             && (is_field(output)
                 || _field_refs(&[key])
                     .iter()
@@ -2368,6 +2643,32 @@ impl Reader<'_> {
                         self.below(other)
                             .is_some_and(|table| alias.is_none_or(|alias| table.is(&alias)))
                     }))
+    }
+
+    /// Whether MySQL can take the computed `key` for `other`, one of the same text: it knows a column that
+    /// a merged CTE gives by its name there and by the alias of the table below, and `other` can read a
+    /// column of that name from a table of that alias. No table below has an alias of `own_input`.
+    pub fn is_taken_for(&self, key: &ExpressionIR, other: &ExpressionIR) -> bool {
+        let text = |key: &ExpressionIR| {
+            aside(&key.rewrite_field_refs(&mut |field| {
+                Some(Arc::new(FieldRefIR {
+                    name: casefold(&field.name),
+                    qualifier: Vec::new(),
+                    ..(**field).clone()
+                }))
+            }))
+        };
+        let (fields, others) = (_field_refs(&[key]), _field_refs(&[other]));
+        let is_taken = |(field, other): (&Arc<FieldRefIR>, &Arc<FieldRefIR>)| {
+            let alias = other.qualifier.first();
+            let alias = alias.filter(|alias| !alias.starts_with(OWN_INPUT));
+            let below = self.below(field).zip(alias.map(|alias| casefold(alias)));
+            field.field == other.field
+                || input_of(field, self.relation) != input_of(other, self.relation)
+                    && below.is_some_and(|(table, alias)| table.is(&alias))
+        };
+        fields.iter().zip(&others).all(is_taken)
+            && text(key).is_some_and(|key| text(other) == Some(key))
     }
 
     /// The table below a merged CTE, or that of a source, that stores the column of `field`.
@@ -2898,6 +3199,23 @@ impl Reader<'_> {
         self.output(expression, true).constant.is_some()
     }
 
+    /// Whether a key of a `WITH ROLLUP` has to hide the column `field`, once MySQL has merged the relations
+    /// below: a constant that is the `whole` key. And, where a HAVING reads the key (`tested`), a value behind
+    /// an outer JOIN that MySQL computes while it plans, from constants or the one row that it reads of a table.
+    pub fn hides(&self, field: &FieldRefIR, whole: bool, tested: bool) -> bool {
+        let relation = self.relation;
+        let column = self.column(field, relation.joins.len());
+        let outer = || {
+            (relation.joins.iter()).any(|join| is_outer(join.kind))
+                || (0..relation.inputs.len().max(1))
+                    .any(|input| self.ctes.joins(self.input(input))[0] > 0)
+        };
+        match column.constant {
+            Some((_, plain)) => whole || tested && !plain && outer(),
+            None => tested && column.table.is_none() && self.fixed() && outer(),
+        }
+    }
+
     /// Whether it compares a column with a constant by equality, or reads a relation that does
     /// or that has one row.
     fn fixed(&self) -> bool {
@@ -3145,10 +3463,11 @@ fn is_null_test(key: &ExpressionIR) -> ExpressionIR {
     }))
 }
 
-/// The SQL of an expression as MySQL compares it with another one (`compared_sql`), which no statement
-/// holds and the output limit does not count.
-fn aside(expression: &ExpressionIR) -> Option<String> {
-    let sql = statement(0, usize::MAX, || render_mysql_expression(expression)).ok()?;
+/// The SQL of an expression as MySQL compares it with another one (`parsed`, `compared_sql`), which no
+/// statement holds and the output limit does not count.
+pub(crate) fn aside(expression: &ExpressionIR) -> Option<String> {
+    let expression = parsed(expression);
+    let sql = statement(0, usize::MAX, || render_mysql_expression(&expression)).ok()?;
     Some(compared_sql(&sql))
 }
 
@@ -3329,6 +3648,95 @@ pub fn merges(relation: &RelationIR, constant: &dyn Fn(&FieldRefIR) -> bool) -> 
             .projections
             .iter()
             .any(|item| apart(&item.expression))
+}
+
+/// Whether MySQL merges a relation that `merges` takes for a stored one, where the database declares the
+/// columns of its null tests NOT NULL, as only the server knows. MySQL takes such a test for a constant, and
+/// nothing else of the row stands beside an `any` there.
+fn may_merge(relation: &RelationIR) -> bool {
+    let late = late_outputs(&relation.symbol);
+    let is_late = |output: &Arc<ProjectionIR>| {
+        output.name.as_ref().is_some_and(|name| late.contains(name))
+            || !reads_relation(&output.expression)
+    };
+    !late.is_empty()
+        && merges(relation, &|_| true)
+        && !merges(relation, &|_| false)
+        && relation.projections.iter().all(is_late)
+}
+
+/// `statement` with `x <=> NULL` for each `x IS NULL` in the outputs of the relations that it reads, where
+/// MySQL `may_merge` one of these, so that it stores that one in any case. A statement without a JOIN,
+/// groups, a `count_distinct` or a value that can fail has the same rows either way, once
+/// `Ctes::lookups_apart` has seen to its MIN and MAX, and is faster over the merged one.
+fn null_tests_of_rows(statement: &[&Arc<RelationIR>]) -> Vec<Arc<RelationIR>> {
+    let mut written: Vec<_> = statement.iter().copied().cloned().collect();
+    let read = statement.len().saturating_sub(1);
+    let tells = |item: &Arc<RelationIR>| {
+        !item.joins.is_empty()
+            || !item.group_keys.is_empty()
+            || !item.grouping_sets.is_empty()
+            || (relation_expressions(item).into_iter()).any(|value| {
+                source_order(vec![value.clone()]).any(|part| {
+                    fails_itself(&part)
+                        || matches!(&part, ExpressionIR::AggregateCallIR(call) if call.function.starts_with("count_distinct"))
+                })
+            })
+    };
+    if statement[..read].iter().any(|item| may_merge(item)) && written.iter().any(tells) {
+        for item in (written[..read].iter_mut()).filter(|item| merges(item, &|_| true)) {
+            for output in &mut Arc::make_mut(item).projections {
+                let output = Arc::make_mut(output);
+                output.expression = nulls_apart(&output.expression);
+            }
+        }
+    }
+    written
+}
+
+/// Writes `x <=> NULL` for each `x IS NULL` that gives one of the `flagged_keys` of a relation, in the
+/// relations below it that MySQL can merge.
+// server fault: rollup-by-a-null-test-without-its-column, tested-key-known-under-rollup
+fn null_tests_of_keys(statement: &mut [Arc<RelationIR>]) {
+    for at in 0..statement.len() {
+        let reader = &statement[at];
+        let mut read: Vec<_> = (flagged_keys(reader).iter())
+            .flat_map(|(_, key)| columns_of(key, reader))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some((owner, name)) = read.pop() {
+            let mut below = statement[..at].iter_mut();
+            let found = below.find(|item| item.symbol == owner);
+            let Some(item) = found.filter(|item| merges(item, &|_| true)) else {
+                continue;
+            };
+            let mut outputs = item.projections.iter();
+            let output = outputs.position(|output| output.name.as_ref() == Some(&name));
+            let Some(output) = output.filter(|_| seen.insert((owner, name))) else {
+                continue;
+            };
+            let value = item.projections[output].expression.clone();
+            read.extend(columns_of(&value, item));
+            let apart = nulls_apart(&value);
+            if apart != value {
+                let outputs = &mut Arc::make_mut(item).projections;
+                Arc::make_mut(&mut outputs[output]).expression = apart;
+            }
+        }
+    }
+}
+
+/// The columns that `value` of `reader` reads, each by the relation or source that has it.
+fn columns_of(value: &ExpressionIR, reader: &RelationIR) -> Vec<(Arc<SymbolId>, String)> {
+    let fields = _field_refs(&[value]);
+    (fields.iter())
+        .map(|field| (input_of(field, reader).clone(), field.name.clone()))
+        .collect()
+}
+
+/// `value` with `x <=> NULL` for each `x IS NULL` that MySQL finds in it.
+pub(super) fn nulls_apart(value: &ExpressionIR) -> ExpressionIR {
+    value.rewrite(&mut |part| null_tests_apart(part, false, &|_| true))
 }
 
 /// The relations of a statement, `relation` and what it reads, whose SELECT MySQL runs over one
@@ -3656,7 +4064,7 @@ fn is_chosen(value: &ExpressionIR) -> bool {
 /// TRUE there either).
 // server fault: never-null-behind-an-outer-join
 pub fn null_without_row(output: &ExpressionIR, witness: Option<&Arc<FieldRefIR>>) -> ExpressionIR {
-    let written = output.rewrite(&mut |part| null_tests_apart(part, false, &|_| true));
+    let written = nulls_apart(output);
     let chosen =
         is_chosen(output) && is_type(output.value_type(), &["Date", "Timestamp", "Instant"]);
     if !chosen && witness.is_none() {
@@ -3691,7 +4099,7 @@ pub fn null_without_row(output: &ExpressionIR, witness: Option<&Arc<FieldRefIR>>
 }
 
 /// None, in the place of `like`.
-fn none(like: &ExpressionIR) -> ExpressionIR {
+pub(crate) fn none(like: &ExpressionIR) -> ExpressionIR {
     ExpressionIR::LiteralIR(Arc::new(LiteralIR {
         span: like.span().clone(),
         value_type: like.value_type().clone(),
@@ -3701,7 +4109,7 @@ fn none(like: &ExpressionIR) -> ExpressionIR {
 
 /// Rewrite `value` with `x <=> NULL` for each `x IS NULL` of an `x` in `tested` that MySQL finds in it,
 /// also for the one that it makes of an `x IS NOT NULL` where the condition is `negated`.
-fn null_tests_apart(
+pub(super) fn null_tests_apart(
     value: &ExpressionIR,
     negated: bool,
     tested: &dyn Fn(&ExpressionIR) -> bool,
@@ -3727,6 +4135,34 @@ fn null_tests_apart(
         }
         part.rewrite(&mut |item| null_tests_apart(item, false, tested))
     }))
+}
+
+/// `value` with `x <=> NULL` for each `x IS NULL` of an `x` in `tested` that a row has to pass where
+/// `value` is a condition that `holds`, or fails, and in the condition of each `any`.
+fn null_days(
+    value: &ExpressionIR,
+    holds: Option<bool>,
+    tested: &dyn Fn(&ExpressionIR) -> bool,
+) -> ExpressionIR {
+    let of_parts = |holds| value.map_expression_fields(|part| null_days(part, holds, tested));
+    match value {
+        ExpressionIR::ExistsIR(_) => of_parts(Some(true)),
+        ExpressionIR::UnaryIR(node) if node.operator == "not" => {
+            of_parts(holds.map(|holds| !holds))
+        }
+        ExpressionIR::BinaryIR(node)
+            if matches!(
+                (&*node.operator, holds),
+                ("and", Some(true)) | ("or", Some(false))
+            ) =>
+        {
+            of_parts(holds)
+        }
+        ExpressionIR::IsNullIR(test) if holds == Some(!test.negated) => {
+            null_tests_apart(value, test.negated, tested).unwrap_or_else(|| value.clone())
+        }
+        _ => of_parts(None),
+    }
 }
 
 /// Write each `same_value` of two columns so that neither is a value that MySQL looks the other up

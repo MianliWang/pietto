@@ -91,7 +91,7 @@ pub const COUNTS: &[&str] = &[
 
 /// Which tests of the relations of a file have a value for each row.
 pub(crate) struct Certain<'r> {
-    relations: &'r Relations,
+    pub(super) relations: &'r Relations,
     /// Whether the operation of an expression itself has one on the target.
     own: fn(&ExpressionIR) -> bool,
     /// The outputs of relations that have one: a statement can hold a long chain of these.

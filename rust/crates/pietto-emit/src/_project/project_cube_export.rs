@@ -393,7 +393,7 @@ fn reserved(name: &str, dimension: bool) -> bool {
     ];
     KEYWORDS.contains(&name)
         || if dimension {
-            matches!(name, "sql" | "sql_table")
+            matches!(name, "sql" | "sql_table" | "extends")
         } else {
             name == "constructor"
         }

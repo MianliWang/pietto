@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,8 @@ use pietto_project_core::_project::model::{
 use pietto_project_core::_project::module_carrier::ProjectCompilationMode;
 use pietto_project_core::_project::module_package_compilation::ProjectPackageCompilation;
 use pyvalue::PyStr;
+#[cfg(target_os = "linux")]
+use rustix::fs::ResolveFlags;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use rustls::ClientConfig;
@@ -44,8 +47,9 @@ use rustls::ClientConfig;
 use crate::https::{Failure, Get, Resolve, Url, read_ca_file};
 use crate::names::name_refusal;
 use crate::texts::{
-    bad_name, bad_stream, changed, left_behind, location_url, needs_sources, no_location,
-    not_created, not_regular, outside, over_limit, transport, unreadable, unusable_ca_file,
+    bad_name, bad_stream, changed, left_alone, left_behind, location_url, needs_sources,
+    no_location, not_created, not_regular, outside, over_limit, transport, unreadable,
+    unusable_ca_file,
 };
 use crate::{FETCH, REFUSED, Refusal, print_refusal};
 
@@ -69,17 +73,27 @@ pub(crate) struct Limits {
     pub(crate) run: Duration,
 }
 
-/// Frozen from the slowest shape measured (Phase84 S3, release build on a loaded host): a package
-/// whose 1 MiB manifest lists 17,900 empty modules takes about 2.0 s to fetch from a local
-/// directory (decode, write, both loads) and 1.6 s to verify when present, so 128 of them take
-/// about 4.2 minutes, under half the run's 10; a 64 MiB stream arrives over loopback TLS in 0.04 s
-/// and is placed in 0.2 s.
+/// The slowest packages measured have a 1 MiB manifest (release build, 2.5 GHz Xeon Gold 6248, from
+/// a local directory): 17,840 empty modules side by side take 5 s to fetch (decode, write, both
+/// loads) and as long to verify when present, and 7,017 modules, each below 46 folders of its own in
+/// a directory below 14 names of 255 bytes, 31 s and 29 s. So 128 of them can pass the run's 10
+/// minutes, and the next GET then times out. A 64 MiB stream arrives over loopback TLS in 0.04 s and
+/// is placed in 0.2 s.
 pub(crate) const LIMITS: Limits = Limits {
     packages: 128,
     bytes: 256 << 20,
     stream: Duration::from_secs(60),
     run: Duration::from_secs(600),
 };
+
+/// The most names from the project directory down to a file or directory that fetch creates, with
+/// room for twenty packages nested in each other. The run keeps the path of each directory that it
+/// makes, and a load looks at every directory above each module, so a path of thousands of names,
+/// which a small stream can hold, would cost the square of their number.
+const DEPTH: usize = 64;
+
+/// No system that fetch runs on opens a path of so many bytes, so no load could read what lies there.
+const PATH_BYTES: usize = 4096;
 
 /// Why the walk stopped.
 enum Stop {
@@ -102,9 +116,13 @@ enum Location {
 
 /// One directory or file this run created, with what proves it is still its own.
 struct Created {
-    /// Project-relative: cleanup reaches it again from the root, and TD6 names it.
+    /// The directory of its package, or nothing for one on the way there. All that is in the package
+    /// shares it: a copy of a long path for each of 300,000 directories would take gigabytes.
+    mount: Rc<str>,
+    /// Its path from there: cleanup reaches it again from the root, and names it where it stays.
     path: String,
-    /// `None` when the entry could not be opened after its creation: never provably its own.
+    /// A directory as it was made, a file as it was written; `None` when that could not be read:
+    /// never provably its own.
     stat: Option<Stat>,
     directory: bool,
 }
@@ -217,6 +235,12 @@ pub(crate) fn run(
         config.compilation_mode == ProjectCompilationMode::PackageRoot && config.schema_version == 4
     });
     if config.ok() && !package_tree {
+        let config = config.config.as_ref();
+        if config.is_some_and(|config| config.root_package.is_some()) {
+            // One of schema 3, which `check --project` refuses: in its words.
+            let project = pyvalue::os::fsdecode(request.project.as_os_str());
+            return cli::_run_project_check(&project, cli::_FORMAT_TEXT, &[]).unwrap_or(REFUSED);
+        }
         // A project without a root package declares no dependency.
         return 0;
     }
@@ -242,6 +266,8 @@ pub(crate) fn run(
         Err(Stop::Refused(refusal)) => print_refusal(FETCH, &refusal),
         Err(Stop::Loader(errors)) => errors.iter().for_each(|e| cli::_print_project_error(e)),
         Err(Stop::Interrupted) => {}
+        // The last package's load can take seconds, and this one loads every package again.
+        Ok(()) | Err(Stop::Judge) if interrupted() => {}
         Ok(()) | Err(Stop::Judge) => match load_package_compilation(&config, FRAMES) {
             // An interrupt during the run-end load fails the run too, before any line prints.
             Ok(_) if interrupted() => {}
@@ -284,6 +310,11 @@ fn parent(mount: &str) -> &str {
     mount.rsplit_once('/').map_or(".", |(parent, _)| parent)
 }
 
+/// The last component of `path`.
+fn last(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 fn beneath(mount: &str, anchor: &str) -> bool {
     anchor == "."
         || mount
@@ -310,6 +341,13 @@ fn occurrences(package: &LoadedPackage) -> Result<Vec<Arc<PackageDependencyOccur
 }
 
 impl Walk<'_> {
+    fn poll(&self) -> Result<(), Stop> {
+        if (self.interrupted)() {
+            return Err(Stop::Interrupted);
+        }
+        Ok(())
+    }
+
     /// The walk checks the branch that first places each transitive package. Check every
     /// branch on the verified graph as well, including descendants of a shared package.
     /// Visit each package at most once per distinct root dependency, even with many paths.
@@ -388,9 +426,7 @@ impl Walk<'_> {
                 .anchor
                 .clone()
                 .unwrap_or_else(|| parent(&mount).to_owned());
-            if (self.interrupted)() {
-                return Err(Stop::Interrupted);
-            }
+            self.poll()?;
             // Compare even an already visited mount, before consulting any location for
             // this entry. Only the root's own first entry may choose a source for its mount.
             let own = direct.get(&mount);
@@ -545,9 +581,7 @@ impl Walk<'_> {
                 return Err(Stop::Refused(needs_sources(coordinate, source)));
             }
             (None, Some(source)) => {
-                if (self.interrupted)() {
-                    return Err(Stop::Interrupted);
-                }
+                self.poll()?;
                 let stream = self.get(&Url::parse(source), source, pin, coordinate)?;
                 let stream = stream.ok_or_else(|| Stop::Refused(no_location(coordinate)))?;
                 (PyStr::from(source.as_str()), stream)
@@ -570,9 +604,7 @@ impl Walk<'_> {
     fn stream_at(&self, pin: &str, coordinate: &str) -> Result<Option<(PyStr, Vec<u8>)>, Stop> {
         let mut found = None;
         for location in &self.locations {
-            if (self.interrupted)() {
-                return Err(Stop::Interrupted);
-            }
+            self.poll()?;
             found = match location {
                 Location::Local { text, directory } => {
                     read_local(directory, pin, coordinate, text)?.map(|stream| (text, stream))
@@ -633,6 +665,7 @@ impl Walk<'_> {
         decoded: &DecodedPackageStream<'_>,
     ) -> Result<bool, Stop> {
         let mut path = parts[..existing].join("/");
+        let way = Rc::from("");
         for (index, part) in parts.iter().enumerate().skip(existing) {
             path = join(&path, part);
             // Only Linux can prove that a directory which may have to serve a second
@@ -640,7 +673,7 @@ impl Walk<'_> {
             // without a watch serves only this package.
             #[cfg(target_os = "linux")]
             let watch = (index + 1 < parts.len()).then(|| self.watch(&directory));
-            match self.make_directory(&directory, part, &path) {
+            match self.make_directory(&directory, &way, &path) {
                 Ok((next, _)) => {
                     #[cfg(target_os = "linux")]
                     if let Some(Some(watch)) = watch
@@ -669,50 +702,54 @@ impl Walk<'_> {
                 Err(Made::Failed) => return Err(Stop::Refused(not_created(&path))),
             }
         }
-        let mount = path;
+        let mount = Rc::from(path);
         self.write_file(
             &directory,
-            _PACKAGE_MANIFEST_FILENAME,
             decoded.manifest(),
-            &join(&mount, _PACKAGE_MANIFEST_FILENAME),
+            &mount,
+            _PACKAGE_MANIFEST_FILENAME,
         )?;
-        // This package's own directories, by project-relative path, with the identity each had
-        // when made: each made once, then reopened (no-follow) for each later asset and used only
+        // This package's own directories, by their path in it, with the identity each had when
+        // made: each made once, then reopened (no-follow) for each later asset and used only
         // while it is still that directory (TD3 otherwise). So one asset's folders are held at a
         // time, and every module goes into a directory this run made: here, or before on the way
         // to a package inside this one, whose own directory takes no module of another.
-        let mut made: HashMap<String, Stat> = HashMap::new();
-        for (asset, bytes) in decoded.catalog().assets.iter().zip(decoded.assets()) {
-            let (folders, name) = asset.path.rsplit_once('/').unwrap_or(("", &asset.path));
+        let mut made: HashMap<&str, Stat> = HashMap::new();
+        let assets = decoded.catalog().assets.iter().zip(decoded.assets());
+        for (index, (asset, bytes)) in assets.enumerate() {
+            // One manifest can list thousands of modules, each below folders of its own.
+            if index % 64 == 63 {
+                self.poll()?;
+            }
             let mut parent: Option<OwnedFd> = None;
-            let mut path = mount.clone();
-            for folder in folders.split('/').filter(|folder| !folder.is_empty()) {
-                path = join(&path, folder);
+            for (end, _) in asset.path.match_indices('/') {
+                let folder = &asset.path[..end];
+                let path = join(&mount, folder);
                 let base = parent.as_ref().unwrap_or(&directory);
                 let shared = || {
                     self.made(&path)
                         .filter(|_| !self.placed.contains_key(&path))
                 };
-                let next = match made.get(&path).copied().or_else(shared) {
-                    Some(then) => open_directory(base, folder)
+                let next = match made.get(folder).copied().or_else(shared) {
+                    Some(then) => open_directory(base, last(folder))
                         .ok()
                         .filter(|next| rustix::fs::fstat(next).is_ok_and(|now| same(&now, &then)))
                         .ok_or_else(|| Stop::Refused(changed(&path)))?,
                     None => {
                         let (next, stat) =
-                            self.make_directory(base, folder, &path)
+                            self.make_directory(base, &mount, folder)
                                 .map_err(|failure| match failure {
                                     Made::Exists | Made::Changed => Stop::Refused(changed(&path)),
                                     Made::Failed => Stop::Refused(not_created(&path)),
                                 })?;
-                        made.insert(path.clone(), stat);
+                        made.insert(folder, stat);
                         next
                     }
                 };
                 parent = Some(next);
             }
             let parent = parent.as_ref().unwrap_or(&directory);
-            self.write_file(parent, name, bytes, &join(&path, name))?;
+            self.write_file(parent, bytes, &mount, &asset.path)?;
         }
         Ok(true)
     }
@@ -727,23 +764,25 @@ impl Walk<'_> {
         pietto_cli_core::_creation_watch(watches, parent.as_fd()).ok()
     }
 
-    /// `mkdirat` then a no-follow open of the new directory, recorded as this run's own with the
-    /// identity it has then.
+    /// `mkdirat` in `parent` then a no-follow open of the new directory, recorded as this run's own
+    /// at `path` below `mount` with the identity it has then.
     fn make_directory(
         &mut self,
         parent: &OwnedFd,
-        name: &str,
+        mount: &Rc<str>,
         path: &str,
     ) -> Result<(OwnedFd, Stat), Made> {
+        let name = last(path);
         match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o777)) {
             Ok(()) => {}
             Err(Errno::EXIST) => return Err(Made::Exists),
             Err(_) => return Err(Made::Failed),
         }
-        at(path);
+        at(mount, path);
         let opened = open_directory(parent, name)
             .and_then(|opened| rustix::fs::fstat(&opened).map(|stat| (opened, stat)));
         self.created.push(Created {
+            mount: Rc::clone(mount),
             path: path.to_owned(),
             stat: opened.as_ref().ok().map(|(_, stat)| *stat),
             directory: true,
@@ -751,50 +790,62 @@ impl Walk<'_> {
         opened.map_err(|_| Made::Changed)
     }
 
-    /// One create-new, no-follow file holding `bytes`, recorded as this run's own.
+    /// One create-new, no-follow file in `parent` holding `bytes`, recorded as this run's own at
+    /// `path` below `mount`.
     fn write_file(
         &mut self,
         parent: &OwnedFd,
-        name: &str,
         bytes: &[u8],
+        mount: &Rc<str>,
         path: &str,
     ) -> Result<(), Stop> {
         use std::io::Write as _;
-        let file = rustix::fs::openat(
+        let (name, whole) = (last(path), || join(mount, path));
+        let mut file = rustix::fs::openat(
             parent,
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o666),
         )
         .map_err(|error| match error {
-            Errno::EXIST | Errno::LOOP => Stop::Refused(changed(path)),
-            _ => Stop::Refused(not_created(path)),
-        })?;
-        let stat = rustix::fs::fstat(&file).map_err(|_| Stop::Refused(not_created(path)))?;
+            Errno::EXIST | Errno::LOOP => Stop::Refused(changed(&whole())),
+            _ => Stop::Refused(not_created(&whole())),
+        })
+        .map(std::fs::File::from)?;
+        let own = rustix::fs::fstat(&file);
+        let written = file.write_all(bytes);
+        drop(file);
+        at(mount, path);
+        // As the close leaves it: some file systems set the time of a write only then. A file of
+        // another inode or size is another writer's already.
+        let left = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok();
+        let ours = |left: &Stat| {
+            own.is_ok_and(|own| same(left, &own))
+                && (written.is_err() || left.st_size == bytes.len() as i64)
+        };
         self.created.push(Created {
+            mount: Rc::clone(mount),
             path: path.to_owned(),
-            stat: Some(stat),
+            stat: left.filter(ours),
             directory: false,
         });
-        std::fs::File::from(file)
-            .write_all(bytes)
-            .map_err(|_| Stop::Refused(not_created(path)))
+        written.map_err(|_| Stop::Refused(not_created(&whole())))
     }
 
     /// Removes what this run created after its first `kept` entries, newest first, each only
     /// while it is provably its own: the same device and inode at its path, reached again from
-    /// the held root without following links. TD6 names each entry left at a path that still holds something or that
-    /// cannot be reached (a link, a file or no access on the way); a path that is gone is passed
-    /// over. So entries that another writer moves during a run stay where they went, and TD6
-    /// names them, if at all, by the paths the run created them at.
+    /// the held root without following links, and a file only while nothing has written into it
+    /// since. Each entry left at a path that still holds something or that cannot be reached (a
+    /// link, a file or no access on the way) is named, by TD6 only where it is the run's own and
+    /// holds nothing else; a path that is gone is passed over. So entries that another writer
+    /// moves during a run stay where they went, and are named, if at all, by the paths the run
+    /// created them at.
     fn cleanup(&mut self, kept: usize) {
         while self.created.len() > kept
             && let Some(created) = self.created.pop()
         {
-            let (parent, name) = created
-                .path
-                .rsplit_once('/')
-                .unwrap_or(("", created.path.as_str()));
+            let path = join(&created.mount, &created.path);
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
             let found = self
                 .root
                 .as_ref()
@@ -804,31 +855,35 @@ impl Walk<'_> {
                     rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
                         .map(|now| (parent, now))
                 });
-            let parent = match found {
-                Ok((parent, now)) => created
-                    .stat
-                    .is_some_and(|then| same(&now, &then))
-                    .then_some(parent),
-                // Nothing at its path: gone, or moved away (perhaps with an ancestor) by another
-                // writer; either way nothing of this run's is left there to remove.
-                Err(Errno::NOENT) => continue,
-                Err(_) => None,
+            let own = |now: &Stat| {
+                created.stat.is_some_and(|then| {
+                    same(now, &then) && (created.directory || unchanged(now, &then))
+                })
             };
             let flags = if created.directory {
                 AtFlags::REMOVEDIR
             } else {
                 AtFlags::empty()
             };
-            let removed =
-                parent.is_some_and(|parent| rustix::fs::unlinkat(&parent, name, flags).is_ok());
-            if !removed {
-                print_refusal(self.command, &left_behind(&created.path));
-            }
+            let text = match found {
+                Ok((parent, now)) if own(&now) => {
+                    match rustix::fs::unlinkat(&parent, name, flags) {
+                        Ok(()) => continue,
+                        Err(Errno::NOTEMPTY) => left_alone,
+                        Err(_) => left_behind,
+                    }
+                }
+                // Nothing at its path: gone, or moved away (perhaps with an ancestor) by another
+                // writer; either way nothing of this run's is left there to remove.
+                Err(Errno::NOENT) => continue,
+                _ => left_alone,
+            };
+            print_refusal(self.command, &text(&path));
         }
     }
 }
 
-/// A test's action after each directory this run makes, before it opens it.
+/// A test's action after each directory this run makes, before it opens it, and after each file.
 #[cfg(test)]
 pub(crate) type At = Box<dyn FnMut(&str)>;
 
@@ -838,12 +893,12 @@ std::thread_local! {
     pub(crate) static AT: std::cell::RefCell<Option<At>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs a test's action at `_path` (test builds only; see [`AT`]).
-fn at(_path: &str) {
+/// Runs a test's action at `_path` below `_mount` (test builds only; see [`AT`]).
+fn at(_mount: &str, _path: &str) {
     #[cfg(test)]
     AT.with_borrow_mut(|action| {
         if let Some(action) = action {
-            action(_path);
+            action(&join(_mount, _path));
         }
     });
 }
@@ -877,15 +932,10 @@ fn decode<'a>(
             ));
         }
     };
-    let assets = &decoded.catalog().assets;
-    for asset in assets {
-        let mut path = mount.clone();
-        for part in asset.path.split('/') {
-            path = join(&path, part);
-            if let Some(reason) = name_refusal(part, true) {
-                return Err(Stop::Refused(bad_name(&path, coordinate, reason)));
-            }
-        }
+    let above = mount.split('/').count();
+    for path in asset_paths(&decoded) {
+        let parts: Vec<&str> = mount.split('/').chain(path.split('/')).collect();
+        named(&parts, above, coordinate, true)?;
     }
     if let Some(path) = clashing(&asset_paths(&decoded)) {
         return Err(Stop::Refused(not_created(&join(mount, path))));
@@ -893,14 +943,25 @@ fn decode<'a>(
     Ok(decoded)
 }
 
-/// The missing components `parts[existing..]` of the mount of `coordinate` have names that fetch
-/// creates; `transitive`: another package than the root declares it.
-fn named(parts: &[&str], existing: usize, coordinate: &str, transitive: bool) -> Result<(), Stop> {
+/// The missing components `parts[existing..]` of a path of the package `coordinate`, from the
+/// project directory, have names that fetch creates, are at most [`DEPTH`] deep and shorter than
+/// [`PATH_BYTES`]; `third_party`: a package manifest, not the root's, chose them.
+fn named(parts: &[&str], existing: usize, coordinate: &str, third_party: bool) -> Result<(), Stop> {
+    // A path that is too deep is printed up to its first name past the limit, however many exist.
+    let existing = existing.min(DEPTH);
     let mut path = parts[..existing].join("/");
-    for part in &parts[existing..] {
+    for (depth, part) in (existing + 1..).zip(&parts[existing..]) {
         path = join(&path, part);
-        if let Some(reason) = name_refusal(part, transitive) {
+        let reason = if depth > DEPTH {
+            Some("a place deeper than 64 names")
+        } else {
+            name_refusal(part, third_party)
+        };
+        if let Some(reason) = reason {
             return Err(Stop::Refused(bad_name(&path, coordinate, reason)));
+        }
+        if path.len() >= PATH_BYTES {
+            return Err(Stop::Refused(not_created(&path)));
         }
     }
     Ok(())
@@ -946,6 +1007,18 @@ fn clashing<'a>(paths: &[&'a str]) -> Option<&'a str> {
 
 /// A no-follow walk from `root` down the project-relative directory `path` (`""`: the root).
 fn open_beneath(root: &OwnedFd, path: &str) -> Result<OwnedFd, Errno> {
+    // In one call where the kernel has it, since the cleanup comes here for each file and directory
+    // that the run made. Where that fails, the walk below says why.
+    #[cfg(target_os = "linux")]
+    if let Ok(opened) = rustix::fs::openat2(
+        root,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    ) {
+        return Ok(opened);
+    }
     path.split('/')
         .filter(|part| !part.is_empty())
         .try_fold(open_directory(root, ".")?, |directory, part| {
@@ -971,6 +1044,14 @@ fn deepest(root: OwnedFd, parts: &[&str]) -> Result<(OwnedFd, usize), usize> {
 /// Whether `now` and `then` describe one entry: the same device and inode.
 fn same(now: &Stat, then: &Stat) -> bool {
     now.st_dev == then.st_dev && now.st_ino == then.st_ino
+}
+
+/// Whether nothing has written into the file `now` since `then`. An inode number does not tell: a
+/// new file can get that of a removed one.
+fn unchanged(now: &Stat, then: &Stat) -> bool {
+    now.st_size == then.st_size
+        && (now.st_mtime, now.st_mtime_nsec) == (then.st_mtime, then.st_mtime_nsec)
+        && (now.st_ctime, now.st_ctime_nsec) == (then.st_ctime, then.st_ctime_nsec)
 }
 
 /// A no-follow open of the directory `name` beneath `parent`.

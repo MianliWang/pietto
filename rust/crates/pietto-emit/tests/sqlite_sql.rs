@@ -201,6 +201,7 @@ fn select(value: &Value) -> SQLiteSelect {
     SQLiteSelect {
         float_keys: Default::default(),
         known: Default::default(),
+        texts: Default::default(),
         unique: Default::default(),
         float_picks: Default::default(),
         qualify: None,
@@ -508,6 +509,48 @@ fn sqlite_sql_matches_oracle() {
     assert!(cases > 0 && rendered > 0 && held > 0);
 }
 
+/// The default of a window can be a -0.0, which is a product, and no other product.
+#[test]
+fn a_window_takes_only_a_negative_zero_as_a_product() {
+    use SQLiteExpression as E;
+    let holds = |function: &str, factor: LiteralValue, of_text: bool| {
+        let factor = E::SQLiteLiteral(Arc::new(SQLiteLiteral {
+            value: factor,
+            subject: 0,
+        }));
+        let window = SQLiteWindow {
+            function: "lag".to_owned(),
+            argument: Some(Arc::new(SQLiteColumn {
+                units: None,
+                average: None,
+                epoch: false,
+                time: false,
+                input: 0,
+                field: 0,
+                subject: 0,
+            })),
+            count: Some((Count::Static(1), 0)),
+            default: Some(E::SQLiteScalar(Arc::new(SQLiteScalar {
+                function: function.to_owned(),
+                arguments: vec![factor],
+                text: false,
+                subject: 0,
+            }))),
+            partition_by: vec![],
+            order_by: vec![],
+            frame: None,
+            collate: false,
+            or_zero: false,
+            subject: 0,
+        };
+        _window_holds(&window, &|_| of_text)
+    };
+    assert!(holds("negative_float", LiteralValue::Float(0.0), false));
+    assert!(!holds("negative_float", LiteralValue::Float(1.5), false));
+    assert!(!holds("abs_float", LiteralValue::Float(0.0), false));
+    assert!(!holds("negative_float", LiteralValue::Float(0.0), true));
+}
+
 /// The rule set takes a calendar call in its own shape alone: a unit that the type has, both
 /// operands, and a result that is text for a civil value and not for a part.
 #[test]
@@ -516,6 +559,7 @@ fn a_calendar_call_of_another_shape_breaks_the_rules() {
     let ast = |function: &str, arguments: Vec<E>, text| SQLiteSelect {
         float_keys: Default::default(),
         known: Default::default(),
+        texts: Default::default(),
         unique: Default::default(),
         float_picks: Default::default(),
         qualify: None,

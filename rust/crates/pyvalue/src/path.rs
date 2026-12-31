@@ -334,15 +334,19 @@ pub fn ntpath_join(path: &PyStr, segment: &PyStr) -> PyStr {
 /// `pathlib.Path.joinpath(part)` for one part of a `/`-split relative path: `ntpath.join` on
 /// Windows, where a part with a drive but no root on the path's own drive (`c:x` under
 /// `C:\pkg`) continues the path (`c:\pkg\x`) and `PathBuf::push` would replace it; elsewhere
-/// `Path::join` of the part's `os.fsencode`.
+/// `PathBuf::push` of the part's `os.fsencode`, so that a path of many parts is copied once.
 ///
 /// # Errors
 /// The `UnicodeEncodeError` of `os.fsencode(part)` (never on Windows).
-pub fn joinpath(path: &std::path::Path, part: &PyStr) -> Result<std::path::PathBuf, crate::PyError> {
+pub fn joinpath(path: std::path::PathBuf, part: &PyStr) -> Result<std::path::PathBuf, crate::PyError> {
     #[cfg(windows)]
     return crate::os::fsencode(&ntpath_join(&crate::os::fsdecode(path.as_os_str()), part));
     #[cfg(not(windows))]
-    Ok(path.join(crate::os::fsencode(part)?))
+    {
+        let mut path = path;
+        path.push(crate::os::fsencode(part)?);
+        Ok(path)
+    }
 }
 
 /// `ntpath.split(path)`: the head, its trailing separators dropped, and the last component.
@@ -576,7 +580,25 @@ mod windows_tests {
         for (part, joined) in
             [("c:x.pietto", r"c:\pkg\dir\x.pietto"), ("d:x.pietto", "d:x.pietto"), ("x.pietto", r"C:\pkg\dir\x.pietto")]
         {
-            assert_eq!(super::joinpath(root, &crate::PyStr::from(part)).unwrap().as_os_str(), joined, "{part}");
+            let path = super::joinpath(root.to_path_buf(), &crate::PyStr::from(part)).unwrap();
+            assert_eq!(path.as_os_str(), joined, "{part}");
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod posix_tests {
+    /// Each part goes behind the last in one buffer: a package manifest can name a path of
+    /// 500,000 parts, and a copy for each would take their square.
+    #[test]
+    fn joinpath_writes_every_part_into_one_buffer() {
+        let mut path = std::path::PathBuf::with_capacity(4096);
+        path.push("/pkg");
+        let buffer = path.as_os_str().as_encoded_bytes().as_ptr();
+        for _ in 0..1000 {
+            path = super::joinpath(path, &crate::PyStr::from("d")).unwrap();
+        }
+        assert_eq!(path.as_os_str().to_str().unwrap(), format!("/pkg{}", "/d".repeat(1000)));
+        assert_eq!(path.as_os_str().as_encoded_bytes().as_ptr(), buffer);
     }
 }

@@ -964,7 +964,7 @@ def test_a_conditional_condition_known_not_to_be_bool_is_refused_beside_unknowns
                 (7, "x != 0"),
                 (8, "x != 0"),
                 (9, 'x != ""'),
-                (10, "c != 0"),
+                (10, "c != 0` for `c"),
             )
         ),
         ("PIE-S2102", "Unknown field: missing", 7, 13),

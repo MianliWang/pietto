@@ -63,6 +63,8 @@ def extreme_forms(name, nullable, key, frame):
     whole = f"{name}(x) whole"
     if key is None or start is None and end in (None, 0):
         return call
+    if empty and 0 in (start, end):  # it holds no row
+        return call
     descending, none_first = key
     if not coalesced and not (nullable and none_first == descending):
         return call

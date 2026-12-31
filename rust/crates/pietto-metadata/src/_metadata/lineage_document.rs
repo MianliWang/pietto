@@ -764,9 +764,15 @@ pub fn lineage_readers_text(
             .output
             .as_deref()
             .map_or_else(String::new, |output| format!(".{output}"));
+        let at = &reader.location;
+        // What a model of another module reads stands in the text of that module.
+        let path = match (&at.path, &reader.place.module) {
+            (Some(path), Some(module)) if path != module => format!("{}:", lossy(path)),
+            _ => String::new(),
+        };
         out.push(format!(
-            "{owner}{output} {how} {}:{}",
-            reader.location.line, reader.location.column
+            "{owner}{output} {how} {path}{}:{}",
+            at.line, at.column
         ));
     }
     out

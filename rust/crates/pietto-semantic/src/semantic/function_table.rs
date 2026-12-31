@@ -62,8 +62,8 @@ pub const FUNCTIONS: &[FunctionDoc] = &[
     ),
     doc(
         "all",
-        &["all(condition for row in relation) -> Bool"],
-        "True when the condition holds for every row of the relation.",
+        &["all(condition for row in group) -> Bool"],
+        "True when the condition holds for every row of the group.",
     ),
     doc(
         "any",

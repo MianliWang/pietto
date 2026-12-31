@@ -200,7 +200,7 @@ def test_bool_operator_matrix_preserves_current_behavior() -> None:
                 (
                     "PIE-S2105",
                     f"Invalid operands for operator {operator}: expected Bool operands; "
-                    "a condition is a test: write `amount != 0`",
+                    "a condition is a test: write `amount != 0` for `amount`",
                 ),
             )
         for left, right in (
@@ -694,7 +694,7 @@ def test_type_alias_operands_read_as_their_base_type() -> None:
         (
             "age and flag",
             "and",
-            "expected Bool operands; a condition is a test: write `age != 0`",
+            "expected Bool operands; a condition is a test: write `age != 0` for `age`",
         ),
         ("age % ratio", "%", "expected Int operands"),
         ("ratio in (age)", "in", "expected same canonical membership operands"),

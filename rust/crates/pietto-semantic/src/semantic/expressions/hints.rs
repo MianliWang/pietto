@@ -2,6 +2,7 @@
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::semantic::generators::GROUP_SOURCE;
 
 /// [`read_way`] of the read `parts` of no field of `row_schema`.
 #[must_use]
@@ -14,10 +15,12 @@ pub fn row_read_way(ast: &Ast, parts: &[String], row_schema: &RowSchema) -> Opti
         names: None,
         method_field: None,
         qualifier: None,
+        binder: None,
+        type_expansions: None,
     };
     read_way(parts, |receiver| {
         let field = known.field(&receiver.join("."))?;
-        Some(type_name(ast, &field))
+        Some(known.type_name(&field))
     })
 }
 
@@ -30,6 +33,24 @@ pub fn with_near_name_hint(diagnostic: &Diagnostic, read: &str) -> Arc<Diagnosti
         suggestion: Some(PyStr::from(hint)),
         ..diagnostic.clone()
     })
+}
+
+/// [`with_near_name_hint`] for `expression`, a read of no field: a generator over the group reads the
+/// field `read` as a member.
+#[must_use]
+pub fn with_near_read_hint(
+    ast: &Ast,
+    expression: Expr,
+    diagnostic: &Diagnostic,
+    read: &str,
+) -> Arc<Diagnostic> {
+    let member = ast.member(expression.raw());
+    match member.and_then(|raw| Expr::of(ast, raw)) {
+        Some(Expr::DottedNameExpr(id)) => {
+            with_near_name_hint(diagnostic, &format!("{}.{read}", ast.get(id).parts[0]))
+        }
+        _ => with_near_name_hint(diagnostic, read),
+    }
 }
 
 /// py: `semantic/expressions.py:6660`
@@ -285,6 +306,8 @@ pub fn _unknown_function_diagnostic(
         names: cx.and_then(|cx| cx.bare_value_types),
         method_field: cx.and_then(|cx| cx.method_field),
         qualifier: cx.and_then(|cx| cx.field_qualifier),
+        binder: binder_of(ast, expression),
+        type_expansions: cx.and_then(|cx| cx.type_expansions),
     };
     let callee = python_words::callee(function_name, lowered, |text| known.reads(text));
     let way = known
@@ -299,33 +322,40 @@ pub fn _unknown_function_diagnostic(
         .find(|(name, _)| *name == lowered)
         .map(|&(_, test)| test);
     if let Some(test) = test {
-        let arguments = &ast.get(expression).arguments;
-        let argument = match arguments.as_slice() {
+        let argument = match ast.get(expression).arguments.as_slice() {
             [one] => Some(*one),
             _ => None,
         };
-        let mut field = match argument {
-            Some(Expr::NameExpr(id)) => ast.get(id).name.clone(),
-            Some(Expr::DottedNameExpr(id)) => ast.get(id).parts.last().cloned().unwrap_or_default(),
-            _ => "x".to_owned(),
-        };
-        let known = match (value_types, argument) {
-            (Some(value_types), Some(argument)) => value_types.get(&argument).cloned(),
-            _ => None,
-        };
-        if !(row_schema.is_none_or(|row| {
-            row.is_unknown
-                // A joined row's keys are `binding.field`.
-                || row
-                    .fields
-                    .keys()
-                    .any(|key| key.rsplit_once('.').map_or(key.as_str(), |(_, tail)| tail) == field)
-        }) || known.is_some_and(|known| known.kind == ValueTypeKind::Known))
-        {
-            // Such as a relation's name: not a member's field.
-            field = "x".to_owned();
-        }
-        hint = Some(format!("write `{test}(o.{field} for o in group)`"));
+        // A joined row's keys are `binding.field`.
+        let last = |name: &str| name.rsplit('.').next().map(str::to_owned);
+        // `having` and `ensure` read the groups, which hold no field of their rows, and `having`
+        // takes no generator.
+        let groups = (known.qualifier).is_some_and(crate::semantic::window_stages::holds_groups);
+        let read = argument.and_then(|argument| {
+            let name = written_name(ast, argument)?;
+            let typed = value_types.and_then(|types| types.get(&argument));
+            (groups
+                || row_schema.is_none_or(|row| {
+                    row.is_unknown || row.fields.keys().any(|key| last(key) == last(&name))
+                })
+                || typed.is_some_and(|typed| typed.kind == ValueTypeKind::Known))
+            .then_some(name)
+        });
+        // Such as a relation's name: no value of a row.
+        let read = read.unwrap_or("x".to_owned());
+        let counted = groups || known.over_join();
+        let way = crate::semantic::aggregates::group_test(test, &read, known.lets, counted);
+        hint = Some(match argument {
+            Some(Expr::GeneratorExpr(id))
+                if test == "all" && ast.get(id).source != [GROUP_SOURCE] =>
+            {
+                "`all` reads the rows of a group alone: write `not` before an `any` with the opposite test"
+                    .to_owned()
+            }
+            // The generator stays as it is.
+            Some(Expr::GeneratorExpr(_)) => near_name_hint(test),
+            _ => format!("write `{way}`"),
+        });
     }
     // A name that SQL knows and Pietto spells otherwise, or not at all, is no misspelling.
     if hint.is_none() && !_SQL_ONLY_NAMES.contains(&lowered) {
@@ -525,6 +555,23 @@ struct Operands<'a> {
     lets: Option<&'a NameExprs>,
     names: Option<&'a NameTypes>,
     qualifier: Option<&'a str>,
+    /// The name of a member in the generator over the group that holds the call.
+    binder: Option<&'a str>,
+    type_expansions: Option<&'a TypeExpansions>,
+}
+
+/// The binder of the generator over the group in which `call` reads a member, also as the receiver
+/// of a method.
+fn binder_of(ast: &Ast, call: Id<CallExpr>) -> Option<&str> {
+    let call = ast.get(call);
+    let arguments = (call.arguments.iter()).map(|&argument| as_written(ast, argument).raw());
+    let member = std::iter::once(call.callee.raw())
+        .chain(arguments)
+        .find_map(|read| ast.member(read))?;
+    match Expr::of(ast, member)? {
+        Expr::DottedNameExpr(member) => ast.get(member).parts.first().map(String::as_str),
+        _ => None,
+    }
 }
 
 impl Operands<'_> {
@@ -538,11 +585,10 @@ impl Operands<'_> {
         let arguments = &self.ast.get(call).arguments;
         let of = match (&callee.receiver, arguments.first()) {
             (Some(receiver), _) => (self.field(receiver))
-                .map(|field| type_name(self.ast, &field))
+                .map(|field| self.type_name(&field))
                 .or_else(|| {
                     let ty = self.names?.get(receiver)?;
-                    (ty.kind == ValueTypeKind::Known)
-                        .then(|| type_name(self.ast, &ty.resolved_type))
+                    (ty.kind == ValueTypeKind::Known).then(|| self.type_name(&ty.resolved_type))
                 })
                 .or_else(|| Some(self.name(*self.lets?.get(receiver)?)))
                 .unwrap_or_default(),
@@ -590,6 +636,7 @@ impl Operands<'_> {
         );
         let aggregate = match method {
             "mean" | "fmean" => "avg",
+            "sum_if" | "sumif" => "sum",
             _ => method,
         };
         if let Some(Some(value)) = written.first()
@@ -695,17 +742,21 @@ impl Operands<'_> {
             }
             _ => 0,
         };
-        if text_arguments != 0
-            && (of != "Text"
-                || args
-                    .iter()
-                    .take(text_arguments)
-                    .any(|&arg| self.name(arg) != "Text"))
-        {
-            return Some(incomplete_way(
-                format!("`{method}` needs Text values"),
-                written.get(text_arguments + 1..).unwrap_or_default(),
-            ));
+        let mut untyped = false;
+        if text_arguments != 0 {
+            let types = args.iter().take(text_arguments).map(|&arg| self.name(arg));
+            let types: Vec<String> = std::iter::once(of.clone()).chain(types).collect();
+            if types
+                .iter()
+                .any(|name| !matches!(name.as_str(), "Text" | ""))
+            {
+                return Some(incomplete_way(
+                    format!("`{method}` needs Text values"),
+                    written.get(text_arguments + 1..).unwrap_or_default(),
+                ));
+            }
+            // Not every clause knows the type of a receiver.
+            untyped = types.iter().any(String::is_empty);
         }
         // Only a quoted character can fill a pad or be counted by the change of length.
         let not_character = |text: &mut String| {
@@ -714,11 +765,19 @@ impl Operands<'_> {
                 .and_then(|s| s.strip_suffix('"'))
                 .is_some_and(|s| s.chars().count() == 1)
         };
-        callee.words.iter().find_map(|word| {
+        let way = callee.words.iter().find_map(|word| {
             // A sign can move under lpad, and lower does not fold case.
             let same = !matches!(word.as_str(), "zfill" | "casefold");
             let mut word = word.as_str();
             let mut operands = written.clone();
+            if word == "strftime"
+                && callee.receiver.is_none()
+                && let [Expr::LiteralExpr(_), _, ..] = arguments[..]
+            {
+                // SQLite writes the format before the time.
+                operands.swap(0, 1);
+                operands[0].take_if(|time| !self.reads(time));
+            }
             let mut rest = Vec::new();
             let mut note = "";
             let second = operands.get(1).cloned().flatten();
@@ -732,6 +791,7 @@ impl Operands<'_> {
             if !of.is_empty() {
                 let aggregate = match word {
                     "mean" | "fmean" => "avg",
+                    "sum_if" | "sumif" => "sum",
                     _ => word,
                 };
                 if _AGGREGATE_NAMES.contains(&aggregate)
@@ -849,8 +909,20 @@ impl Operands<'_> {
                         *first = self.test(test);
                     }
                 }
+                "count_if" | "countif" | "sum_if" | "sumif" => {
+                    let at = usize::from(word.starts_with("sum"));
+                    if callee.receiver.is_some()
+                        || matches!(arguments[..], [Expr::GeneratorExpr(_)])
+                    {
+                        word = "count_if for";
+                    } else if let (Some(&test), Some(operand)) =
+                        (arguments.get(at), operands.get_mut(at))
+                    {
+                        *operand = self.test(test);
+                    }
+                }
                 // `coalesce` takes no other type beside the value.
-                "fillna" if operands.len() == 2 => {
+                "fillna" | "ifnull" | "isnull" | "nvl" if operands.len() == 2 => {
                     let given = arguments.last().map(|&argument| self.name(argument));
                     let given = given.unwrap_or_default();
                     let literal = arguments.last().is_some_and(|&arg| {
@@ -859,6 +931,12 @@ impl Operands<'_> {
                     if !of.is_empty() && !given.is_empty() && !beside(&of, &given, literal) {
                         operands[1] = None;
                     }
+                }
+                // `round` takes the digits as a literal.
+                "trunc" | "truncate" if operands.len() == 2 => {
+                    operands[1].take_if(|digits| {
+                        !(digits.parse::<i8>()).is_ok_and(|digits| (-30..=30).contains(&digits))
+                    });
                 }
                 "pow" | "math.pow" if operands.len() == 2 => {
                     let product = (operands.first().and_then(Option::as_deref))
@@ -945,7 +1023,14 @@ impl Operands<'_> {
             } else {
                 Default::default()
             };
-            let order = python_words::Order { key: &key, source };
+            let computed =
+                crate::semantic::aggregates::computed_lets(self.ast, &operands, self.lets);
+            let order = python_words::Order {
+                key: &key,
+                source,
+                joined: self.over_join(),
+                computed: &computed,
+            };
             let way = |kind| python_words::ordered_way(kind, word, &of, &operands, order);
             let method = callee.receiver.as_ref().and_then(|_| way(Kind::Method));
             let call = || (!is_own || word != own_name).then(|| way(Kind::Call))?;
@@ -964,7 +1049,12 @@ impl Operands<'_> {
                 way.call = None;
             }
             Some(way)
-        })
+        });
+        if !untyped {
+            return way;
+        }
+        let way = way.or_else(|| self.method_way(call, callee, name, own))?;
+        Some(incomplete_way(format!("for Text values {}", way.text), &[]))
     }
 
     /// A missing pandas threshold keeps the value. SQL min and max would lose it.
@@ -1035,7 +1125,13 @@ impl Operands<'_> {
         } else {
             Default::default()
         };
-        let order = python_words::Order { key: &key, source };
+        let computed = crate::semantic::aggregates::computed_lets(self.ast, &operands, self.lets);
+        let order = python_words::Order {
+            key: &key,
+            source,
+            joined: self.over_join(),
+            computed: &computed,
+        };
         if !own.contains(&method) {
             // What the function itself refuses has the way of its own message.
             let word = match (method, of.as_str()) {
@@ -1112,6 +1208,11 @@ impl Operands<'_> {
         })
     }
 
+    /// Whether the row is one of a JOIN: a project looks its fields up in the inputs.
+    fn over_join(&self) -> bool {
+        self.method_field.is_some() || self.row.is_some_and(|row| row.joined)
+    }
+
     /// [`unique_key`] of the row, whose field or `let` is `value`.
     fn key(&self, call: Id<CallExpr>, value: Option<&str>) -> (Vec<String>, bool) {
         self.row
@@ -1124,8 +1225,12 @@ impl Operands<'_> {
         self.field(name).is_some() || self.lets.is_some_and(|lets| lets.contains_key(name))
     }
 
-    /// The field that `name` reads, alone or behind the name of its relation.
+    /// The field that `name` reads, alone, behind the name of its relation or as a member `o.f`.
     fn field(&self, name: &str) -> Option<Arc<ResolvedType>> {
+        let name = match name.split_once('.') {
+            Some((binder, field)) if self.binder == Some(binder) && !field.contains('.') => field,
+            _ => name,
+        };
         if let Some(lookup) = self.method_field {
             return lookup(name);
         }
@@ -1156,8 +1261,25 @@ impl Operands<'_> {
             .filter(|value_type| value_type.kind == ValueTypeKind::Known)
             .map(|value_type| &value_type.resolved_type)
             .or(read.as_ref())
-            .map(|resolved| type_name(self.ast, resolved))
+            .map(|resolved| self.type_name(resolved))
             .unwrap_or_default()
+    }
+
+    /// The name of the type `resolved`, or of the type that its alias, which can name another one,
+    /// stands for; empty for one that is not known.
+    fn type_name(&self, resolved: &ResolvedType) -> String {
+        if resolved.kind == TypeKind::Unknown {
+            return String::new();
+        }
+        let alias = (resolved.definition).and_then(|id| self.ast.cast::<TypeDef>(id));
+        let Some(alias) = alias else {
+            return resolved.name.clone();
+        };
+        let base = self.ast.get(alias).base;
+        (self.type_expansions.and_then(|types| types.get(&base))).map_or_else(
+            || self.ast.get(base).name.clone(),
+            |canonical| self.type_name(canonical),
+        )
     }
 
     /// `expression` as it was written, if it is a name or a literal.
@@ -1167,24 +1289,12 @@ impl Operands<'_> {
 
     /// The test `expression` as it was written, if it is a name or compares two operands.
     fn test(&self, expression: Expr) -> Option<String> {
-        let Expr::ComparisonExpr(id) = expression else {
+        written_comparison(self.ast, expression).or_else(|| {
             // A value that is no Bool is no test.
-            return (self.written(expression))
-                .filter(|_| matches!(self.name(expression).as_str(), "Bool" | ""));
-        };
-        let node = self.ast.get(id);
-        let (left, right) = (self.written(node.left)?, self.written(node.right)?);
-        Some(format!("{left} {} {right}", node.operator))
+            (self.written(expression))
+                .filter(|_| matches!(self.name(expression).as_str(), "Bool" | ""))
+        })
     }
-}
-
-/// The name of the type `resolved`, or of the type that its alias stands for.
-fn type_name(ast: &Ast, resolved: &ResolvedType) -> String {
-    let alias = (resolved.definition).and_then(|definition| ast.cast::<TypeDef>(definition));
-    alias.map_or_else(
-        || resolved.name.clone(),
-        |alias| ast.get(ast.get(alias).base).name.clone(),
-    )
 }
 
 /// The way for `operand`, a value of a known type that is no Bool, where a condition stands.
@@ -1202,6 +1312,21 @@ pub fn condition_way(
     let name = written_name(ast, operand);
     let way = python_words::way(Kind::Operator, "condition", &of.resolved_type.name, &[name])?;
     Some(way.text)
+}
+
+/// [`condition_way`] in a message that stands at the operator, and so names the `operand`.
+#[must_use]
+pub(super) fn operand_condition_way(
+    ast: &Ast,
+    operand: Expr,
+    value_type: &Arc<ValueType>,
+    type_expansions: Option<&TypeExpansions>,
+) -> Option<String> {
+    let way = condition_way(ast, operand, value_type, type_expansions)?;
+    Some(match written_name(ast, operand) {
+        Some(name) => format!("{way} for `{name}`"),
+        None => way,
+    })
 }
 
 /// The way for `a or b` and `a and b` over a value that is no Bool: Python's `or` gives the first
@@ -1247,7 +1372,7 @@ pub fn junction_way(
         .0;
     // A literal beside a test has no test that is worth a name.
     let literal = written_name(ast, operand).is_none() && written_operand(ast, operand).is_some();
-    (!literal).then(|| condition_way(ast, operand, value_type, type_expansions))?
+    (!literal).then(|| operand_condition_way(ast, operand, value_type, type_expansions))?
 }
 
 fn is_exact(name: &str) -> bool {
@@ -1355,7 +1480,7 @@ pub fn read_way(parts: &[String], typed: impl Fn(&[String]) -> Option<String>) -
 /// `expression` as it was written, if it is a name.
 pub(crate) fn written_name(ast: &Ast, expression: Expr) -> Option<String> {
     let name = matches!(
-        as_written(ast, expression),
+        as_read(ast, expression),
         Expr::NameExpr(_) | Expr::DottedNameExpr(_)
     );
     name.then(|| written_operand(ast, expression))?
@@ -1363,7 +1488,7 @@ pub(crate) fn written_name(ast: &Ast, expression: Expr) -> Option<String> {
 
 /// `expression` as it was written, if it is a name or a literal that a message can repeat.
 pub(crate) fn written_operand(ast: &Ast, expression: Expr) -> Option<String> {
-    match as_written(ast, expression) {
+    match as_read(ast, expression) {
         Expr::NameExpr(id) => Some(ast.get(id).name.clone()),
         Expr::DottedNameExpr(id) => Some(ast.get(id).parts.join(".")),
         literal @ Expr::LiteralExpr(id) if stands_there(ast, literal) => match &ast.get(id).value {
@@ -1384,4 +1509,17 @@ pub(crate) fn written_operand(ast: &Ast, expression: Expr) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// `expression` as it was written, if it compares two operands that a message can repeat.
+pub(crate) fn written_comparison(ast: &Ast, expression: Expr) -> Option<String> {
+    let Expr::ComparisonExpr(id) = expression else {
+        return None;
+    };
+    let node = ast.get(id);
+    let (left, right) = (
+        written_operand(ast, node.left)?,
+        written_operand(ast, node.right)?,
+    );
+    Some(format!("{left} {} {right}", node.operator))
 }

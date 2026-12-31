@@ -25,7 +25,12 @@
 //! correlated one is not. So is a value of columns that are constants in the relations that MySQL
 //! merges, or that the conditions make equal to one, as in `q = 1 AND n <= q + 3.5`.
 //! `COALESCE(n)` stops this too. Measured on 8.4.13.1; a constant beyond the range of the column,
-//! and one beside a DECIMAL, a DOUBLE or a VARCHAR, never went wrong.
+//! and one beside a DECIMAL or a DOUBLE, never went wrong.
+//!
+//! Both plans find the keys of `s = 'ab' COLLATE utf8mb4_0900_bin` by the collation of the column,
+//! which can hold 'AB' for equal too, and test 'ab' on the one key that they read, or not at all. The
+//! module cannot tell such a test from another range: a file asks `mysql_ctes::finds_text`. A `<>`, a
+//! range and a LIKE give no keys under another collation than the column's.
 // server fault: group-read-from-one-key
 
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]

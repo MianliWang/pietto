@@ -9,7 +9,7 @@
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::mutable_key_type)] // units hash by identity (their address), not by interior state
 
-use super::project_sql_emission_ast::{Producer, RowColumn, Unit};
+use super::project_sql_emission_ast::{Producer, RowColumn, Unit, inline_body};
 use super::project_sql_emission_joins::{JoinBody, JoinColumn, JoinInput, JoinOutput};
 use super::project_sql_emission_rendering::{Absent, absent};
 use super::project_sql_emission_rows::{self as rows, PlanRef, RowValue, StageColumn};
@@ -57,6 +57,12 @@ fn of_input(column: &JoinColumn, input: &JoinInput) -> bool {
     (column.scope.as_ref()).is_some_and(|scope| Arc::ptr_eq(scope, &input.symbol))
 }
 
+/// Whether a column of a JOIN is one of an input that the JOIN can miss.
+pub(super) fn can_lack(join: &JoinBody, column: &JoinColumn) -> bool {
+    let [left, right] = lacks(join.kind());
+    left && of_input(column, &join.inputs.0) || right && of_input(column, &join.inputs.1)
+}
+
 /// The columns of `join` in a row without its left or its right input.
 fn missing(join: &JoinBody, left: bool) -> Values {
     let input = if left { &join.inputs.0 } else { &join.inputs.1 };
@@ -81,6 +87,11 @@ fn missing(join: &JoinBody, left: bool) -> Values {
 fn drops(ast: &Ast, readers: &HashMap<Unit, Vec<Unit>>, unit: &Unit, mut values: Values) -> bool {
     let mut unit = unit;
     while let Some([reader]) = readers.get(unit).map(Vec::as_slice) {
+        // The verifier looks for the condition in the units of the statement, of which the body of a
+        // `let` with a `capture` is none.
+        if inline_body(reader) {
+            return false;
+        }
         let passed = |column: &StageColumn, read: &StageColumn| {
             Some((column.terminal.clone(), *values.get(&read.terminal)?))
         };
@@ -108,11 +119,13 @@ fn drops(ast: &Ast, readers: &HashMap<Unit, Vec<Unit>>, unit: &Unit, mut values:
             }
             Unit::Join(join) if join.latest.is_none() => {
                 let right = matches!(&join.inputs.1.producer, Producer::Unit(read) if read == unit);
-                if lost(join, right) && unmatched(ast, join, &values) {
-                    return true;
-                }
+                // A test gives no column of the relation that it reads, and the verifier looks for no
+                // condition on one there.
                 if right && join.membership.is_some() {
                     return false;
+                }
+                if lost(join, right) && unmatched(ast, join, &values) {
+                    return true;
                 }
                 let columns = join.columns.iter().filter_map(|column| match column {
                     JoinOutput::Column(column) => passed(&column.column, &column.read),

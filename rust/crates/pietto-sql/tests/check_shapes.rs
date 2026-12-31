@@ -212,19 +212,22 @@ fn an_enum_scan_compares_labels_by_code_point() {
 
 #[test]
 fn a_coverage_is_an_anti_join_by_code_point_and_value() {
-    let pairs = [("code", "code"), ("price", "price")];
-    let found = statements(|ir| CheckBody::References {
-        source: source(ir, "items"),
-        parent: source(ir, "shop"),
-        fields: pairs
-            .map(|(child, parent)| (child.to_owned(), parent.to_owned()))
-            .to_vec(),
-        guarded: vec!["code".to_owned()],
-    });
+    let of = |fields: &[&str], keyed| {
+        let same = |field: &&str| ((*field).to_owned(), (*field).to_owned());
+        let fields: Vec<_> = fields.iter().map(same).collect();
+        statements(move |ir| CheckBody::References {
+            source: source(ir, "items"),
+            parent: source(ir, "shop"),
+            fields: fields.clone(),
+            guarded: vec!["code".to_owned()],
+            keyed,
+        })
+    };
+    let found = of(&["code", "price"], false);
     let mut wanted = filtered([
         "\"s\".\"code\" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM \"shop\" AS \"q\" WHERE CAST(\"q\".\"code\" AS text) COLLATE \"C\" = CAST(\"s\".\"code\" AS text) COLLATE \"C\" AND \"q\".\"price\" = \"s\".\"price\")",
         "`s`.`code` IS NOT NULL AND NOT EXISTS (SELECT 1 FROM `shop` AS `q` WHERE `q`.`code` COLLATE utf8mb4_0900_bin = `s`.`code` COLLATE utf8mb4_0900_bin AND CASE WHEN `q`.`price` = 0 THEN 0 ELSE `q`.`price` END = CASE WHEN `s`.`price` = 0 THEN 0 ELSE `s`.`price` END AND COALESCE(CASE WHEN `q`.`price` = 0 THEN 0 ELSE `q`.`price` END = CASE WHEN `s`.`price` = 0 THEN 0 ELSE `s`.`price` END))",
-        "`s`.`code` IS NOT NULL AND NOT EXISTS (SELECT 1 FROM `shop` AS `q` WHERE `q`.`code` COLLATE BINARY = `s`.`code` COLLATE BINARY AND `q`.`price` = `s`.`price`)",
+        "`s`.`code` IS NOT NULL AND CASE WHEN (`s`.`code` COLLATE BINARY, `s`.`price`) IN (SELECT `q`.`code`, `q`.`price` FROM `shop` AS `q`) THEN 0 ELSE 1 END",
     ]);
     // Two keys of the parent, a second table and an IS NOT NULL: by its text MySQL may plan it again
     // for each row.
@@ -237,6 +240,15 @@ fn a_coverage_is_an_anti_join_by_code_point_and_value() {
         *sql = sql.replace(MYSQL_HINT, &hint);
     }
     assert_eq!(found, wanted);
+    // Where the parent has a key among several fields, SQLite reads its one match by a JOIN.
+    let (mut keyed, joined) = (of(&["code", "price"], true), "FROM `items` AS `s`
+LEFT JOIN `shop` AS `q` ON `q`.`code` COLLATE BINARY = +`s`.`code` COLLATE BINARY AND `q`.`price` = +`s`.`price`
+WHERE `s`.`code` IS NOT NULL AND `q`.`code` IS NULL");
+    let (count, rows) = keyed.pop().expect("SQLite's");
+    assert_eq!(count, format!("SELECT COUNT(*) AS `violations`\n{joined}"));
+    assert_eq!(rows, format!("SELECT\n{}\n{joined}", columns("`")));
+    assert_eq!(keyed, wanted[..2]);
+    assert_eq!(of(&["code"], true), of(&["code"], false));
 }
 
 /// MySQL compares two DECIMALs of other digits, and two DATETIMEs of unknown ones, in a hash key
@@ -269,6 +281,7 @@ source costs: Cost = mysql.table(\"costs\")
             parent: source(&ir, "costs"),
             fields: vec![(child.to_owned(), parent.to_owned())],
             guarded: Vec::new(),
+            keyed: false,
         };
         let rules = [rule("check", "r", body)];
         let found = within(
@@ -329,6 +342,10 @@ HAVING COUNT(*) > 1";
             "SELECT {MYSQL_HINT} COUNT(*) AS `violations`\nFROM (\nSELECT SQL_BIG_RESULT{mysql}\n) AS `d`"
         )
     );
+    // A text in the column stays a text beside the one zero.
+    let price =
+        "    CASE WHEN `s`.`price` = 0 THEN `s`.`price` + 0 ELSE `s`.`price` END AS `price`,\n";
+    assert!(found[2].1.contains(price), "{}", found[2].1);
     let found = key(&["code"]);
     assert_eq!(
         found[0].1,

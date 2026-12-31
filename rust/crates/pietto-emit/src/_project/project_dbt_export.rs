@@ -126,6 +126,14 @@ pub fn jinja_opener(sql: &[u8]) -> bool {
         .any(|pair| matches!(pair, b"{{" | b"{%" | b"{#"))
 }
 
+/// R5 for the SQL of `owner`, a model or a data test.
+fn jinja_refusal(report: &mut Report, mut owner: PyStr, sql: &[u8]) {
+    if jinja_opener(sql) {
+        owner.push_str(" has a Jinja opener in its SQL.");
+        report.refuse(STATEMENT, &owner);
+    }
+}
+
 /// [`run_export_dbt`] with the tree's byte limit given.
 pub fn _export_dbt_at(
     request: &ExportRequest<'_>,
@@ -475,6 +483,7 @@ fn data_tests(
     }
     collations.into_iter().for_each(add);
     for test in &tests {
+        jinja_refusal(report, test.phrase(), test.rows.as_bytes());
         let mut name = prefix.clone();
         name.push_str(&format!("__{}", test.rule));
         // A file system may fold case.
@@ -498,7 +507,54 @@ fn data_tests(
     tests
 }
 
-/// The refusals of `--prefix` (R7b, R11b), first of all.
+/// dbt Core 1.12's `dbt.contracts.project.BANNED_PROJECT_NAMES` after R7b rules out
+/// `_sql_results`, plus the built-in packages of dbt Core and dbt-postgres.
+const RESERVED_PROJECT_NAMES: &[&str] = &[
+    "adapter",
+    "api",
+    "column",
+    "config",
+    "context",
+    "database",
+    "dbt",
+    "dbt_postgres",
+    "env",
+    "env_var",
+    "exceptions",
+    "execute",
+    "flags",
+    "fromjson",
+    "fromyaml",
+    "graph",
+    "invocation_id",
+    "load_agate_table",
+    "load_result",
+    "log",
+    "model",
+    "modules",
+    "post_hooks",
+    "pre_hooks",
+    "ref",
+    "render",
+    "return",
+    "run_started_at",
+    "schema",
+    "source",
+    "sql",
+    "sql_now",
+    "store_raw_result",
+    "store_result",
+    "target",
+    "this",
+    "tojson",
+    "toyaml",
+    "try_or_compiler_error",
+    "var",
+    "write",
+];
+
+/// The refusals of `--prefix` (R7b, R7c, R11b), first of all.
+#[deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 fn prefix_refusals(report: &mut Report, prefix: &PyStr) {
     let line = |rest: &str| {
         let mut text = PyStr::from("prefix ");
@@ -506,8 +562,12 @@ fn prefix_refusals(report: &mut Report, prefix: &PyStr) {
         text.push_str(rest);
         text
     };
-    if !prefix.as_str().is_some_and(snake_case) {
-        report.refuse(INPUT, &line(" is not a lowercase snake-case name."));
+    match prefix.as_str().filter(|name| snake_case(name)) {
+        None => report.refuse(INPUT, &line(" is not a lowercase snake-case name.")),
+        Some(name) if RESERVED_PROJECT_NAMES.contains(&name) => {
+            report.refuse(INPUT, &line(" is reserved by dbt."));
+        }
+        Some(_) => {}
     }
     if let Some(class) = refused_class(prefix) {
         let rest = format!(" contains {class}, which export-dbt does not write.");
@@ -632,9 +692,7 @@ fn statement_refusals(
             );
         }
     }
-    if jinja_opener(&model.sql) {
-        refuse(report, " has a Jinja opener in its SQL.");
-    }
+    jinja_refusal(report, current.phrase(), &model.sql);
     if model.reads.is_none() {
         refuse(
             report,
@@ -820,16 +878,19 @@ fn depends_on(prefix: &str, (namespace, relation): &(String, String)) -> String 
     format!("-- depends_on: {{{{ source('{prefix}_{namespace}', '{relation}') }}}}\n")
 }
 
-/// A model file: one `depends_on` line per relation the statement reads, its VERIFIED SQL and a
-/// final newline; None when R6 refused it.
+/// The file of a VERIFIED statement: one `depends_on` line for each of `relations`, the SQL and a
+/// final newline. Every such statement of the package becomes a file here. dbt runs the Jinja of
+/// the whole file, so there is none for SQL that R5 refuses.
+fn statement_file(prefix: &str, relations: &[(String, String)], sql: &[u8]) -> Option<Vec<u8>> {
+    let edges: String = (relations.iter())
+        .map(|relation| depends_on(prefix, relation))
+        .collect();
+    (!jinja_opener(sql)).then(|| [edges.as_bytes(), sql, b"\n"].concat())
+}
+
+/// A model file; None when R5 or R6 refused it.
 pub fn model_file(prefix: &str, model: &Model) -> Option<Vec<u8>> {
-    let mut sql = Vec::new();
-    for relation in model.reads.as_deref()? {
-        sql.extend_from_slice(depends_on(prefix, relation).as_bytes());
-    }
-    sql.extend_from_slice(&model.sql);
-    sql.push(b'\n');
-    Some(sql)
+    statement_file(prefix, model.reads.as_deref()?, &model.sql)
 }
 
 /// The generated files: each model file and the two property files under `models/`, each singular
@@ -938,7 +999,7 @@ fn package(
                 );
             }
         }
-        file.extend(model_file(prefix, model).expect("R6 refused the rest"));
+        file.extend(model_file(prefix, model).expect("R5 and R6 refused the rest"));
         files.push((format!("models/{name}.sql"), file));
         yaml.push_str(&format!("  - name: {}\n", quoted(name)));
         if let Some(sentence) = model_description(model) {
@@ -1026,11 +1087,10 @@ fn package(
     files.push(("models/_pietto_sources.yml".to_owned(), yaml.into_bytes()));
     for test in tests {
         // With a second source here dbt would run the test after the models that read one of them.
-        let source = (test.relation.iter()).map(|relation| depends_on(prefix, relation));
-        let sql = format!("{}{}\n", source.collect::<String>(), test.rows);
+        let file = statement_file(prefix, test.relation.as_slice(), test.rows.as_bytes());
         files.push((
             format!("tests/{prefix}__{}.sql", test.rule),
-            sql.into_bytes(),
+            file.expect("R5 refused the rest"),
         ));
     }
     if semantics.models > 0 {

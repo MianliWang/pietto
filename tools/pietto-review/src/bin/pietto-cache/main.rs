@@ -281,7 +281,7 @@ fn run() -> Option<i32> {
         let (code, bytes, status) = on_command_stack(|| state.compile(&args))?;
         out.write_all(&bytes).ok()?;
         out.flush().ok()?;
-        eprintln!("{status}");
+        writeln!(io::stderr(), "{status}").ok()?;
         if !session {
             return i32::try_from(code).ok();
         }
@@ -289,7 +289,10 @@ fn run() -> Option<i32> {
 }
 fn main() {
     std::process::exit(run().unwrap_or_else(|| {
-        eprintln!("pietto-cache: invalid request or unavailable output");
+        let _ = writeln!(
+            io::stderr(),
+            "pietto-cache: invalid request or unavailable output"
+        );
         2
     }));
 }

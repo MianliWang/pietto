@@ -6,7 +6,8 @@
 //! native: the values of a project's statement that MySQL computes once for all rows, for its
 //! renderer and its verifier: the arguments of a `count_distinct` and the columns beside a Decimal.
 //! MySQL 8.4.12 and 8.4.13.1 count such a value without a look at whether it is NULL, where it holds
-//! a subquery, a `now()` or a bound value, which it has not read then.
+//! a subquery, a `now()` or a bound value, which it has not read then. With `big_tables=on` they count
+//! it once more for each row, NULL or not.
 // server fault: null-counted-as-distinct
 
 use std::collections::HashMap;
@@ -24,33 +25,45 @@ use crate::_project::project_sql_emission_ast::{
     row_value_roots, spliced_value_nodes,
 };
 use crate::_project::project_sql_emission_joins::JoinOutput;
+use crate::_project::project_sql_emission_orphans::can_lack;
 use crate::_project::project_sql_emission_pushed::bare;
-use crate::_project::project_sql_emission_rendering::now;
+use crate::_project::project_sql_emission_rendering::{merged_inputs, now};
 use crate::_project::project_sql_emission_rows::{
     self as rows, PlanRef, RowValue, SQLOperation, value_nodes,
 };
 use crate::py::ResultColumnOrResultGroupColumn;
 
+/// How a `count_distinct` over such values is written.
+pub struct Late {
+    /// The arguments that a COUNT of their own counts, by position.
+    counted: Vec<bool>,
+    /// Whether 1 stands in place of the COUNT(DISTINCT ..), as each row has the same arguments.
+    single: bool,
+}
+
 /// The arguments of `column` that a COUNT of their own counts before its COUNT(DISTINCT ..), whose
-/// least one is 0 for a NULL that this one counts: those of `late`, and one that binds a value.
+/// least one is 0 for a NULL that this one counts: those of `late`, and one that binds a value. Also
+/// whether 1 stands in place of that COUNT(DISTINCT ..).
 pub fn counted_before<'a>(
     column: &'a AggregateValueColumn,
-    late: &HashMap<PlanRef, Vec<bool>>,
-) -> Vec<&'a RowValue> {
+    late: &HashMap<PlanRef, Late>,
+) -> (Vec<&'a RowValue>, bool) {
     if !DISTINCT_FUNCTIONS.contains(&column.function.as_str()) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let arguments = column.argument.iter().chain(&column.extra_arguments);
     match late.get(&column.column.terminal) {
-        Some(late) => (arguments.zip(late))
-            .filter_map(|(argument, late)| late.then_some(argument))
-            .collect(),
-        None => (arguments.take(column.repeats.len())).collect(),
+        Some(late) => {
+            let counted = (arguments.zip(&late.counted))
+                .filter_map(|(argument, counted)| counted.then_some(argument));
+            (counted.collect(), late.single)
+        }
+        None => ((arguments.take(column.repeats.len())).collect(), false),
     }
 }
 
-/// Which arguments of each `count_distinct` can be such a value, by its output, where one can.
-pub fn late_arguments(units: &[Unit]) -> HashMap<PlanRef, Vec<bool>> {
+/// Each `count_distinct` that has an argument of that kind, by its output.
+pub fn late_arguments(units: &[Unit]) -> HashMap<PlanRef, Late> {
     let mut walk = Walk::default();
     units.iter().for_each(|unit| walk.unit(unit));
     walk.found
@@ -138,18 +151,27 @@ pub fn single_operands(ast: &Ast, units: &[Unit]) -> HashMap<Arc<SQLOperation>, 
     found
 }
 
+/// A value that MySQL can compute once for all rows.
+#[derive(Clone, Copy)]
+struct Once {
+    /// Whether it holds a subquery, a `now()` or a bound value.
+    late: bool,
+    /// Whether it is one for all rows whatever the database declares, and MySQL knows that: no test for
+    /// None of a column of the row, no column that a LEFT JOIN can fill or that MySQL stores.
+    single: bool,
+}
+
 #[derive(Default)]
 struct Walk {
-    /// The columns that have one value in all rows of their relation, each with whether that holds
-    /// a subquery or a bound value.
-    columns: HashMap<PlanRef, bool>,
-    found: HashMap<PlanRef, Vec<bool>>,
+    /// The columns that have one value in all rows of their relation.
+    columns: HashMap<PlanRef, Once>,
+    found: HashMap<PlanRef, Late>,
 }
 
 impl Walk {
     fn unit(&mut self, unit: &Unit) {
         match unit {
-            Unit::Row(body) => self.row(body),
+            Unit::Row(body) => self.row(body, merged_inputs(unit).is_some()),
             Unit::Join(join) => {
                 self.producer(&join.inputs.0.producer);
                 self.producer(&join.inputs.1.producer);
@@ -160,15 +182,17 @@ impl Walk {
                     (join.columns.iter()).filter(|_| join.kind() != AuthoredJoinKind::Full)
                 {
                     if let JoinOutput::Column(column) = column {
-                        self.copy(&column.read.terminal, &column.column.terminal);
+                        let single = !can_lack(join, column);
+                        self.copy(&column.read.terminal, &column.column.terminal, single);
                     }
                 }
             }
             Unit::Result(body) => {
                 self.producer(&Producer::Unit(Unit::Row(body.scan.body.clone())));
+                let merged = merged_inputs(unit).is_some();
                 for column in &body.columns {
                     if let ResultColumnOrResultGroupColumn::ResultColumn(column) = column {
-                        self.copy(&column.read.terminal, &column.column.terminal);
+                        self.copy(&column.read.terminal, &column.column.terminal, merged);
                     }
                 }
             }
@@ -193,13 +217,20 @@ impl Walk {
         }
     }
 
-    fn copy(&mut self, read: &PlanRef, column: &PlanRef) {
-        if let Some(late) = self.columns.get(read).copied() {
-            self.columns.insert(column.clone(), late);
+    /// `column` is `read`, in a row that MySQL knows as `single`.
+    fn copy(&mut self, read: &PlanRef, column: &PlanRef, single: bool) {
+        if let Some(once) = self.columns.get(read).copied() {
+            self.hold(column, once, single);
         }
     }
 
-    fn row(&mut self, body: &RowBody) {
+    fn hold(&mut self, column: &PlanRef, once: Once, single: bool) {
+        let single = single && once.single;
+        self.columns.insert(column.clone(), Once { single, ..once });
+    }
+
+    /// `merged`: whether MySQL can merge the body into its reader.
+    fn row(&mut self, body: &RowBody, merged: bool) {
         match &body.scan {
             Scan::Stage(scan) => self.producer(&Producer::Unit(Unit::Row(scan.body.clone()))),
             Scan::Result(scan) => self.producer(&Producer::Unit(Unit::Row(scan.body.clone()))),
@@ -209,25 +240,35 @@ impl Walk {
         for column in &body.columns {
             match column {
                 RowColumn::Carry(column) => {
-                    self.copy(&column.read.terminal, &column.column.terminal);
+                    self.copy(&column.read.terminal, &column.column.terminal, merged);
                 }
                 RowColumn::Value(column) => {
                     self.blocks([&column.value]);
-                    if let Some(late) = self.once(&column.value) {
-                        self.columns.insert(column.column.terminal.clone(), late);
+                    if let Some(once) = self.once(&column.value) {
+                        self.hold(&column.column.terminal, once, merged);
                     }
                 }
                 RowColumn::AggregateValue(column)
                     if DISTINCT_FUNCTIONS.contains(&column.function.as_str()) =>
                 {
-                    let late: Vec<_> = (column.argument.iter().chain(&column.extra_arguments))
-                        .map(|argument| {
+                    let arguments: Vec<_> = (column.argument.iter())
+                        .chain(&column.extra_arguments)
+                        .map(|argument| (argument, self.once(argument)))
+                        .collect();
+                    let is_late = |once: &Option<Once>| once.is_some_and(|once| once.late);
+                    // One that binds a value has to stand twice.
+                    let single = column.repeats.is_empty()
+                        && arguments.iter().any(|(_, once)| is_late(once))
+                        && (arguments.iter()).all(|(_, once)| once.is_some_and(|once| once.single));
+                    let counted: Vec<_> = (arguments.iter())
+                        .map(|(argument, once)| {
                             let null = !node_realization(argument)
                                 .is_some_and(|value| value.nullable_false());
-                            null && self.once(argument) == Some(true)
+                            single || null && is_late(once)
                         })
                         .collect();
-                    if late.contains(&true) {
+                    if counted.contains(&true) {
+                        let late = Late { counted, single };
                         self.found.insert(column.column.terminal.clone(), late);
                     }
                 }
@@ -236,29 +277,37 @@ impl Walk {
         }
     }
 
-    /// Whether the one value of `value` in all rows holds a subquery, a `now()` or a bound value;
-    /// None where it can have more than one.
-    fn once(&self, value: &RowValue) -> Option<bool> {
+    /// What the one value of `value` in all rows is; None where it can have more than one.
+    fn once(&self, value: &RowValue) -> Option<Once> {
+        let (late, single) = (false, true);
+        let known = |late| Some(Once { late, single });
         let any = |values: &[RowValue]| {
-            values
-                .iter()
-                .try_fold(false, |late, value| Some(self.once(value)? || late))
+            values.iter().try_fold(Once { late, single }, |all, value| {
+                let once = self.once(value)?;
+                Some(Once {
+                    late: once.late || all.late,
+                    single: once.single && all.single,
+                })
+            })
         };
         match value {
-            RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => Some(false),
-            RowValue::SQLParameterRead(_) => Some(true),
+            RowValue::SQLNull(_) | RowValue::SQLAnchor(_) | RowValue::SQLUnary(_) => {
+                known(rows::mysql_reads_slot(value))
+            }
+            RowValue::SQLParameterRead(_) => known(true),
             RowValue::SQLStageReference(read) => self.columns.get(&read.column.terminal).copied(),
             RowValue::SQLCapturedReference(read) => {
                 self.columns.get(&read.column.terminal).copied()
             }
-            RowValue::SQLOperation(_) if now(value) => Some(true),
+            RowValue::SQLOperation(_) if now(value) => known(true),
             // MySQL folds the null test of a NOT NULL column.
             RowValue::SQLOperation(test) if test.kind == "null_test" => {
-                Some(any(&test.operands).unwrap_or_default())
+                let single = false;
+                Some(any(&test.operands).unwrap_or(Once { late, single }))
             }
             RowValue::SQLOperation(operation) => any(&operation.operands),
             RowValue::SQLBlockRead(read) => {
-                any(&read.operands)?;
+                let of_operands = any(&read.operands)?;
                 let own: Vec<_> = (std::iter::once(value.clone()))
                     .chain(read.predicate.iter().flat_map(value_nodes))
                     .collect();
@@ -291,8 +340,11 @@ impl Walk {
                         (blocks.iter()).any(|block| Arc::ptr_eq(&block.symbol, scope))
                     })
                 };
-                let row = |node: &RowValue| outside(node) && self.once(node).is_none();
-                (!nodes.iter().any(row)).then_some(true)
+                let around = nodes.iter().filter(|node| outside(node));
+                let around = around.map(|node| Some(self.once(node)?.single));
+                let singles = around.collect::<Option<Vec<_>>>()?;
+                let single = of_operands.single && !singles.contains(&false);
+                Some(Once { late: true, single })
             }
             RowValue::SQLListOperation(_) => None,
         }

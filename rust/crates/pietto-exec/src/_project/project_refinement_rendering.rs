@@ -189,12 +189,14 @@ impl Select {
     }
 
     /// Make this the DISTINCT of its columns, of `rows` where MySQL may miss some of them among the
-    /// keys of an index (`misread_rows`): the first column is then a CASE that always gives it.
-    pub fn make_distinct(&mut self, rows: bool) {
+    /// keys of an index (`misread_rows`): one more column `name` is then a CASE that always gives the
+    /// first, so that no index has them all. The first stays, since a CASE makes a BIGINT of an INT.
+    pub fn make_distinct(&mut self, rows: bool, name: &str) {
         self.distinct = true;
-        if let Some((_, read)) = self.columns.first_mut().filter(|_| rows) {
+        if let Some((_, read)) = self.columns.first().filter(|_| rows) {
             let parts = [conjunction([]), read.clone(), Expr::new("null", Vec::new())];
-            *read = Expr::new("case", parts.map(Arg::Expr).to_vec());
+            let read = Expr::new("case", parts.map(Arg::Expr).to_vec());
+            self.columns.push((name.to_owned(), read));
         }
     }
 }
@@ -1256,6 +1258,7 @@ pub(crate) fn page_writer(artifact: &Artifact, in_order: bool) -> _Writer<'_> {
     w.read_text_sources();
     w.in_order = in_order;
     w.read_page(statement_units(artifact));
+    w.test_days_as(artifact.fields().rendered());
     w
 }
 

@@ -227,9 +227,9 @@ pub fn resolved_set_column_realization(
             if reads.iter().any(|r| rows::_text_domain(r) != profile) {
                 return Err("set text domain");
             }
-            // A set that compares its rows, or whose operands have two collations, writes the
-            // binary one for each.
-            if !union_all
+            // A set that compares its rows by another collation than a binary one, or whose operands
+            // have two, writes the binary one for each.
+            if !union_all && reads.iter().any(|r| rows::own_collation(r))
                 || (reads.iter()).any(|r| rows::text_collation(r) != rows::text_collation(first))
             {
                 for (key, value) in ["encoding", "collation", "padding"].iter().zip(profile) {
@@ -237,6 +237,11 @@ pub fn resolved_set_column_realization(
                         domain.insert((*key).to_owned(), value.clone());
                     }
                 }
+            }
+            // The texts of a walk give way to the collation of the edge key.
+            if kind == SetOperationKind::RecursiveUnion && rows::declared_text("postgres", &domain)
+            {
+                domain.insert("collation".to_owned(), Value::Str("default".into()));
             }
             let mut widest = None;
             let mut unbounded = false;

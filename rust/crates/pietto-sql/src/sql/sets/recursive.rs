@@ -1,9 +1,12 @@
 //! File-local reachability over the two ordinary, typed input projections.
 #![deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
+use pietto_ast::syntax_admission::{EDGE_KEY, recursive_width};
 use pietto_ir::ir::model::{NullabilityIR, RelationIR, RowFieldIR, SetIR, SetKindIR, TypeKindIR};
 
+use crate::sql::mysql_relations::_EVERY_ROW;
 use crate::sql::mysql_render::{mysql_error, quote};
+use crate::sql::relations::walk_text;
 use crate::sql::render::{SqlResultOf, quote_identifier, value_error};
 use crate::sql::sqlite_render;
 
@@ -36,7 +39,7 @@ pub(super) fn render(
         return Err(invalid());
     };
     let fields = &relation.row_schema.fields;
-    let width = pietto_ast::syntax_admission::recursive_width(fields.len()).ok_or_else(invalid)?;
+    let width = recursive_width(fields.len()).ok_or_else(invalid)?;
     if relation.row_schema.is_unknown
         || !relation.name.starts_with('$')
         || set.kind != SetKindIR::RecursiveUnion
@@ -60,6 +63,7 @@ pub(super) fn render(
     let mut output = Vec::new();
     let mut nulls = Vec::new();
     let mut widen = false;
+    let indexed = super::is_indexed(&step.source.target);
     let (vertices, keys) = fields.split_at(width);
     for (i, (vertex, key)) in vertices.iter().zip(keys).enumerate() {
         let kind = vertex.type_ref.canonical_name.as_str();
@@ -75,7 +79,7 @@ pub(super) fn render(
             format!("_{}", i + 1)
         };
         let v = format!("vertex{suffix}");
-        let k = format!("edge_key{suffix}");
+        let k = format!("{EDGE_KEY}{suffix}");
         if !matches!(kind, "Int" | "Text")
             || !check(vertex, &v)
             || !check(key, &k)
@@ -99,7 +103,7 @@ pub(super) fn render(
             (Target::Postgres, false) => format!("CAST({value} AS pg_catalog.int8)"),
             (Target::MySql, false) => format!("CAST({value} AS SIGNED)"),
             (Target::Sqlite, false) => value.to_owned(),
-            (Target::Postgres, true) => format!("CAST({value} AS pg_catalog.text) COLLATE \"C\""),
+            (Target::Postgres, true) => walk_text(value),
             (Target::MySql, true) => {
                 format!("{value}{}", crate::sql::mysql_expressions::BINARY_COLLATE)
             }
@@ -108,14 +112,33 @@ pub(super) fn render(
         initial.push(format!("{} AS {v}", cast(&format!("{seed}.{v}"))));
         next.push(format!("{} AS {v}", cast(&format!("{edge}.{v}"))));
         let read = format!("{walk}.{v}");
-        let read = if text { cast(&read) } else { read };
-        equalities.push(format!("{read} = {edge}.{k}"));
+        let mut none = cast("NULL");
+        match target {
+            Target::Postgres if text => {
+                // The first test finds the edges by an index of their key, whatever its collation.
+                // The second one decides, as a nondeterministic collation has other equal texts.
+                equalities.push(format!("{read} = {edge}.{k}"));
+                equalities.push(format!("{read} COLLATE \"C\" = {edge}.{k}"));
+            }
+            Target::MySql if text && indexed => {
+                // The first test decides. The second one finds the edges by an index of their key,
+                // whatever its collation (`mysql_collations`).
+                equalities.push(format!(
+                    "{} = {}",
+                    cast(&read),
+                    cast(&format!("{edge}.{k}"))
+                ));
+                equalities.push(format!("{edge}.{k} = UNHEX(HEX({read}))"));
+                none = "CAST(NULL AS CHAR CHARACTER SET utf8mb4)".to_owned();
+            }
+            Target::MySql if text => {
+                equalities.push(format!("{} = {edge}.{k}", cast(&read)));
+                none = "CAST(NULL AS CHAR CHARACTER SET utf8mb4)".to_owned();
+            }
+            Target::Sqlite if text => equalities.push(format!("{} = {edge}.{k}", cast(&read))),
+            _ => equalities.push(format!("{read} = {edge}.{k}")),
+        }
         output.push(v);
-        let none = if text && matches!(target, Target::MySql) {
-            "CAST(NULL AS CHAR CHARACTER SET utf8mb4)".to_owned()
-        } else {
-            cast("NULL")
-        };
         nulls.push(format!("{none} AS {k}"));
     }
     let union = super::keyword(set);
@@ -150,18 +173,19 @@ pub(super) fn render(
     }
     // MySQL infers widths from the nonrecursive terms alone. Include the
     // already-bound destination type without adding even one spurious seed.
-    let (prefix, extra, source) = if widen {
-        let name = quoted(&format!("{}$edges", relation.name))?;
+    let extra = if widen {
         let columns = next.join(", ");
-        (
-            format!("{name} AS (\n{edges}\n),\n"),
-            format!(
-                "{union}\nSELECT {columns}{extra_distance}\nFROM {name} AS {edge}\nWHERE FALSE\n"
-            ),
-            name,
+        format!(
+            "{union}\nSELECT {columns}{extra_distance}\nFROM (\n{edges}\n) AS {edge}\nWHERE FALSE\n"
         )
     } else {
-        (String::new(), String::new(), format!("(\n{edges}\n)"))
+        String::new()
+    };
+    // MySQL stores the edges with a key, by which each step finds its own, unless the table has one
+    // (`indexed_walk`). It would read all of them in each step.
+    let stored = match target {
+        Target::MySql if !indexed => _EVERY_ROW,
+        _ => "",
     };
     if let Some(depth) = output.get(2 * width) {
         next.push(format!("{walk}.{depth} + 1 AS {depth}"));
@@ -171,10 +195,10 @@ pub(super) fn render(
     let on = equalities.join(" AND ");
     let output = output.join(", ");
     Ok(format!(
-        "WITH RECURSIVE {prefix}{walk} AS (\n\
+        "WITH RECURSIVE {walk} AS (\n\
          SELECT {initial}\nFROM (\n{seeds}\n) AS {seed}\n\
          {extra}{union}\n\
-         SELECT {next}\nFROM {source} AS {edge}\n\
+         SELECT {next}\nFROM (\n{edges}{stored}\n) AS {edge}\n\
          INNER JOIN {walk} ON {on}\n)\n\
          SELECT {output}{marker}\nFROM {walk}"
     ))

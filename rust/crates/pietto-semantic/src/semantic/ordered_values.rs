@@ -15,6 +15,7 @@ use pietto_ast::ast_nodes::{
     Ast, CallExpr, Definition, Expr, FromClause, Id, NameOrDotted, Script, SourceDef,
 };
 use pietto_diag::errors::{Diagnostic, Severity};
+use pietto_diag::python_words::numbered_rows;
 
 use crate::py::TableDefOrQueryDef;
 use crate::semantic::aggregates::{
@@ -235,20 +236,16 @@ pub fn ordered_value_reported(ast: &Ast, call: Id<CallExpr>, reported: &[Arc<Dia
 /// names what `first` would have proved.
 pub fn ordered_value_join_diagnostic(ast: &Ast, call: Id<CallExpr>) -> Arc<Diagnostic> {
     let name = call_name(ast, call);
-    let order = if name == "last" {
-        "its order reversed"
+    let ends = if name == "last" {
+        "its order reversed, which must end"
     } else {
-        "its order"
+        "its order, which must end"
     };
     _diagnostic(
         ast,
         Expr::CallExpr(call),
         &format!("{name} over JOIN rows is not available yet"),
-        Some(&format!(
-            "select `rn = row_number() window(partition by ... order by ...)` with the group keys \
-             and {order}, which must end in fields that together are unique in each group, then \
-             keep the rows with `rn == 1` in another query that reads this one with `from`"
-        )),
+        Some(&numbered_rows("...", ends)),
         "PIE-S2334",
     )
 }

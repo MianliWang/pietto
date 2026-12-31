@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 
 use indexmap::IndexMap;
 use pietto_ast::ast_nodes::{
-    Ast, AuthoredJoinKind, BlockRelationDef, CapturedFieldExpr, Definition, FieldValue, Id,
+    Ast, AuthoredJoinKind, BlockRelationDef, CapturedFieldExpr, Definition, Expr, FieldValue, Id,
     JoinClause, LetRelationDef, NodeId, NodeKind, RelationBody, Script, SelectFrom, Span,
 };
 use pietto_ast::syntax_admission::explicit_modules_admits;
@@ -316,6 +316,24 @@ pub fn takes_order_and_limit(
     })
 }
 
+/// Whether a JOIN of the block's body reads `let` by an alias, `let o = NAME`: the body keeps its
+/// aliases where another error stops the file.
+fn joined_by_alias(ast: &Ast, block: Id<BlockRelationDef>, r#let: Id<LetRelationDef>) -> bool {
+    let Some(body) = select_body(ast, ast.get(block).body) else {
+        return false;
+    };
+    let mut names = BTreeSet::from([&ast.get(r#let).name]);
+    for alias in &body.naming_declarations {
+        let alias = ast.get(*alias);
+        if let Expr::NameExpr(read) = alias.expression
+            && names.contains(&ast.get(read).name)
+        {
+            names.insert(&alias.name);
+        }
+    }
+    (body.join_clauses.iter()).any(|join| names.contains(&ast.get(*join).target_relation_name))
+}
+
 /// py: `_project/relation_captures.py:261` — FROM a relation (not a table
 /// function), an optional WHERE and an ungrouped, window-free SELECT; when
 /// `ordered` it may end in ORDER BY and LIMIT whose ORDER BY reads no
@@ -485,7 +503,8 @@ pub fn _block_diagnostics(
         let gated = (matches!(r#let.body, RelationBody::ValuesBody(_))
             && !explicit_modules_admits(NodeKind::ValuesBody))
             || (table_function && !explicit_modules_admits(NodeKind::TableFunctionFromClause));
-        let ordered = takes_order_and_limit(ast, block_id, *let_id);
+        let ordered = takes_order_and_limit(ast, block_id, *let_id)
+            || joined_by_alias(ast, block_id, *let_id);
         let callee_frames = frames.saturating_sub(1);
         if !gated && !admitted_capture_body(ast, *let_id, ordered, callee_frames)? {
             let own_query = if plain_capture_body(ast, *let_id, callee_frames)? {

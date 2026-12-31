@@ -19,6 +19,40 @@ def test_unknown_type_reports_p2002_and_records_placeholder(tmp_path: Path) -> N
     ]
 
 
+@pytest.mark.parametrize(
+    ("written", "meant"),
+    [
+        ("INT", "Int"),
+        ("TEXT", "Text"),
+        ("DATE", "Date"),
+        ("TIMESTAMP", "Timestamp"),
+        ("DECIMAL(10, 2)", "Decimal"),
+        ("FLOAT", "Float"),
+        ("BOOL", "Bool"),
+        ("BYTES", "Bytes"),
+        ("JSON", "Json"),
+        ("jsonb", "Json"),
+        ("uuid", "UUID"),
+        # `time` is no built-in type in another case, and near none.
+        ("TIME", None),
+    ],
+)
+def test_an_sql_type_in_any_case_names_the_built_in_type(
+    tmp_path: Path, written: str, meant: str | None
+) -> None:
+    (diagnostic,) = _diagnostics(tmp_path, f"shape S:\n    a: {written}\n")
+
+    hint = None if meant is None else f"did you mean `{meant}`?"
+    name = written.partition("(")[0]
+    assert diagnostic["suggestion"] == hint
+    assert diagnostic["message"] == f"Unknown type: {name}" + (
+        "" if hint is None else f"; {hint}"
+    )
+    if meant is not None:
+        source = f"shape S:\n    a: {written.replace(name, meant)}\n"
+        assert _diagnostics(tmp_path, source) == []
+
+
 def test_unknown_type_diagnostic_uses_type_expression_span(tmp_path: Path) -> None:
     (diagnostic,) = _diagnostics(tmp_path, "type Value = Missing\n")
 

@@ -43,6 +43,7 @@ pub mod server_limits;
 mod sets;
 pub mod sqlite;
 pub mod sqlite_calendar;
+pub mod sqlite_constants;
 mod sqlite_ctes;
 mod sqlite_order;
 pub mod sqlite_parser;

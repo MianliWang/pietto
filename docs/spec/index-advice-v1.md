@@ -2,17 +2,16 @@
 
 ## Status
 
-These opt-in options are alpha on the development branch. They need a
-wheel built from this checkout. Their input, output and cutoffs may change
-within `0.2.x` with release notes. The compiler never inspects a database,
-installs an index or executes a query. The database operator decides
-whether an index is worthwhile after checking an actual plan, cardinalities,
-write overhead and available space.
+These opt-in options are alpha and need Pietto `0.2.10`. Their input,
+output and cutoffs may change within `0.2.x` with release notes. The
+compiler never inspects a database, installs an index or executes a
+query. The database operator decides whether an index is worthwhile after
+checking an actual plan, cardinalities, write overhead and available space.
 
 ## Try the example
 
 Use the [MySQL project](../../examples/index-advice/main.pietto) from the
-repository root. No connection settings are needed.
+[repository root](../../examples/README.md#get-the-files). No connection settings are needed.
 
 ```sh
 pietto emit-sql --project examples/index-advice --module main.pietto \
@@ -106,13 +105,30 @@ project's contract.
   or window. It follows aliases back to the source and respects the
   generated NULL ordering, including a filter that rules out NULL.
   Computed keys, repeated keys and incomplete matches get no partial list.
+  Fields that the whole filter compares with one value by `==` come first,
+  since an index holds the rows of one value in the order of its next keys.
+  The value can be a literal, a constant, a header parameter or a calculation
+  from these. The fields can be Int, Decimal or Date fields, `pg_text` and
+  `pg_varchar` Text, and `my_varchar` Text under `utf8mb4_0900_bin`, each beside
+  a value of its type, or a Decimal beside an Int. The keys leave out a field
+  that the SQL reads in a `CAST` or under another `COLLATE`, such as a `YEAR`
+  beside a parameter, and every other filter. Where many rows have the value,
+  the keys without its field can be [faster](#keys-behind-an-equality-filter),
+  so time the page for a rare value and for a frequent one. MySQL refuses an
+  index of more than 3,072 bytes, four for each character that a column
+  declares, such as one of a `VARCHAR(768)` and an `id`. PostgreSQL refuses an
+  entry of more than 2,704 bytes after compression.
 * `text_lookup` describes a direct MySQL inner equality of two distinct
   base relations on `my_varchar` Text with `utf8mb4`, `NO PAD` and
   `utf8mb4_0900_ai_ci` on both sides. It names the right index and
   includes `left` and `right` physical triples (`namespace`, `relation`,
   `column`) and `collation`. Compare values under the columns' native
   collation when estimating fan-out. A prefix index is insufficient
-  evidence of a full leading key.
+  evidence of a full leading key. The default SQL compares by bytes and
+  cannot look this index up. Only the form that `--statistics` selects can.
+  It needs a left filter, no header parameter, `--literal-policy preserve`
+  and `--rewrite-rules v2`. InnoDB keys hold 3,072 bytes, so MySQL refuses
+  this index on a column longer than `VARCHAR(768)`.
 
 `plan` is `baseline`, `exact_with_lookup` or
 [`asof_full_window`](#choosing-the-asof-window). The text lookup adds a
@@ -126,9 +142,11 @@ operator, operands, scopes, physical bindings and rendered bytes. Existing
 statement safeguards can therefore appear in the new rendering too.
 
 `reason` identifies the decision. For advice alone expect `ordered_limit`,
-`no_statistics`, `no_left_filter` or `unsupported_statement`. A different
-digest or name gives `snapshot_mismatch`. Unusable estimates give
-`no_leading_index`, `small_or_empty`, `broad_filter`, `repeated_keys` or
+`no_statistics`, `no_left_filter` or `unsupported_statement`. At an eligible
+text join a snapshot with another digest, name or shape gives
+`snapshot_mismatch`, and so does an asof snapshot with another digest at an
+asof page. Elsewhere the reason stays that of advice alone. Unusable estimates
+give `no_leading_index`, `small_or_empty`, `broad_filter`, `repeated_keys` or
 `many_candidates`. A winning alternative gives `selective_lookup`. If only
 the alternative exceeds a limit, the compiler keeps the original SQL and
 reports `statement_limit`. The limits cover both the SQL and the complete
@@ -170,8 +188,9 @@ No sample values, SQL text, credentials or storage identifiers are inputs.
 ## Choosing the asof window
 
 For a MySQL project with a short page of [matching orders](../language.md#backward-asof-join),
-the default SQL first groups prices by key to find which orders have a match.
-With few orders and many prices, that extra scan can outweigh the savings.
+the default SQL first reads the prices of each product that has an order, to find which
+orders have a match. With few orders, many prices and no index for this read, it is one
+more scan of all prices, which can outweigh the savings.
 Run `--index-advice` on the original query and use its digest with the
 counts of **all** orders and prices, before the join or limit.
 
@@ -201,24 +220,29 @@ and apply the final limit to result rows. Other matching estimates keep
 `baseline` with reason `asof_page`. Neither plan proposes an index for this join.
 
 On MySQL 8.4.13 without that index, the median of three timed runs for
-`limit 20` fell from 172 ms to 107 ms for five orders and 100,000 prices,
-and from 78 ms to 34 ms for 1,000 orders and 10,000 prices. With a million
-orders and 100,000 prices, grouping first took 0.94 s and the full window
-took 6.51 s.
+`limit 20` fell from 183 ms to 143 ms for ten orders and 100,000 prices,
+and from 71 ms to 63 ms for 1,000 orders and 20,000 prices. With a million
+orders and 100,000 prices, the default SQL took 1.3 s and the full window
+took 7.3 s.
 
-We alternated the statements after one warmup each on 74 synthetic cases
-with zero to a million orders, 1,000 to 100,000 prices, repeated keys,
-missing matches and runs with and without a price index. The full window
-had a lower median in all 32 cases the cutoffs selected. A larger input
-can still benefit. With 100,000 prices and no price index, the full
-window was slightly faster for 20,000 orders and slower for 50,000.
+We alternated the statements after one warmup each on 240 random cases
+with one to 100,000 orders, 1,000 to 300,000 prices, repeated keys,
+missing matches, stale table statistics and runs with and without a price
+index. The cutoffs selected the full window in 101 cases. It had the lower
+median in 99 of them, took 0.81 times as long as the default SQL at the
+middle and at most 1.06 times. With an index the default SQL reads only the
+prices of those products. In the 51 cases within the other cutoffs that had
+one the full window took 0.71 to 0.96 times as long and saved at most 37 ms,
+so `indexed: true` keeps the default. A larger input can still benefit. With
+100,000 prices and no price index, the full window was slightly faster for
+10,000 orders and took twice as long for 100,000.
 Check the plans on your own data if the distribution or indexes change.
 
 ## Choosing the text lookup
 
 Give counts for the entire `where` following one eligible inner join.
-A filter can compare a left Int field with an Int literal using `==`,
-`<`, `<=`, `>` or `>=`, in either order. A snapshot can also cover a
+A filter can compare a left Int field with an Int literal without a sign
+using `==`, `<`, `<=`, `>` or `>=`, in either order. A snapshot can also cover a
 chained integer range such as `1 <= buyers.id <= 300`, or two integer
 field-to-literal comparisons joined by `and`. For these two additional forms,
 advice alone still returns the statement digest with `unsupported_statement` and
@@ -308,6 +332,32 @@ two warmups from 17 executions per cell.
 | PostgreSQL ascending, NULL first | 3.959 ms | 3.831 ms | 0.145 ms |
 | MySQL ascending, NULL last | 5.731 ms | 5.516 ms | 0.879 ms |
 | MySQL descending, NULL first | 6.120 ms | 5.967 ms | 0.835 ms |
+
+### Keys behind an equality filter
+
+For `where tenant == 1` with `order by amount, id` and `limit 20`, load
+300,000 rows with random amounts and change how many of them have the
+tenant. Medians of nine runs on MySQL 8.4.13:
+
+| Rows of the tenant | No index | `(amount, id)` | `(tenant, amount, id)` |
+| --- | ---: | ---: | ---: |
+| 10 | 63.4 ms | 605 ms | 0.19 ms |
+| 0.1 % | 61.4 ms | 34.5 ms | 0.40 ms |
+| 1 % | 62.0 ms | 3.42 ms | 0.70 ms |
+| 10 % | 64.8 ms | 0.49 ms | 6.92 ms |
+| 50 % | 72.7 ms | 0.27 ms | 6.93 ms |
+
+With a text of 150 characters in each row the last two took 0.5 ms with the
+tenant first. So `keys` has the field of the equality first: 7 ms at most
+here, where the ORDER BY alone took up to ten times as long as no index.
+
+Of 146 random pages over 300,000 rows with one or two such equalities, all
+used the proposed index on MySQL without a sort. The median fell from
+6.5 ms to 0.55 ms. On PostgreSQL 18.7, 158 of 160 used it over 200,000 rows,
+16 of these with a short sort, and the median fell from 12.2 ms to 0.25 ms.
+Every page kept its rows.
+
+### Text joins
 
 For the text join, start with 30,000 rows per side, `id` starting at 1,
 and the same unique `k0` through `k29999` labels on each side. Use

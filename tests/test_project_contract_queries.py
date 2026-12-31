@@ -2,6 +2,8 @@
 proposes a relationship for a join whose one side covers a key."""
 
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -661,12 +663,43 @@ def test_other_files_are_refused(tmp_path: Path, queries: str | bytes, message: 
     assert not (tmp_path / "new.pietto").exists()
 
 
+def test_a_carriage_return_in_a_comment_hides_no_column(tmp_path: Path):
+    """PostgreSQL and DuckDB end the comment there. The parser does so for PostgreSQL alone."""
+    query = "SELECT note FROM sale -- all\rWHERE total > 1"
+    read = {"Sale": ["note", "total"]}
+    assert drafted(tmp_path / "a", query)[0] == read
+    run = limited(tmp_path / "b", query, dialect="duckdb")
+    (error,) = run.json["errors"]
+    assert (run.code, error["kind"]) == (2, "draft_input_not_admitted")
+    assert "at line 1: DuckDB ends the comment at a carriage return" in error["message"]
+    query = query.replace("\r", "\r\n")
+    assert drafted(tmp_path / "c", query, dialect="duckdb")[0] == read
+
+
 def test_one_run_reads_a_bounded_number_of_columns(tmp_path: Path):
     ddl = "CREATE TABLE t (" + ", ".join(f"c{n} bigint" for n in range(1500)) + ");"
     run = limited(tmp_path, "SELECT * FROM t x, t y, t z;" * 2500, ddl=ddl)
     (error,) = run.json["errors"]
     assert (run.code, error["kind"]) == (2, "draft_input_not_admitted")
     assert "more than 10000000 output columns" in error["message"], error["message"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux enforces RLIMIT_AS")
+def test_queries_are_read_in_a_limited_address_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The reader asks for a stack of 64 MiB, and the limit counts it whole. A stack that
+    takes nearly all the room leaves its thread no heap, and the process ends."""
+
+    def child(*argv: str | Path) -> cli.Run:
+        done = subprocess.run(
+            [sys.executable, "-c", cli.in_room(75), *argv], capture_output=True
+        )
+        return cli.Run(done.returncode, done.stdout, done.stderr)
+
+    monkeypatch.setattr(cli, "run", child)
+    shapes, _, _ = drafted(tmp_path, f"SELECT total{' + 1' * 1000} FROM sale")
+    assert shapes == {"Sale": ["total"]}
 
 
 def test_queries_need_a_new_module(tmp_path: Path):

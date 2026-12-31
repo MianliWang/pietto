@@ -133,8 +133,8 @@ def test_selections_are_exactly_the_dispatch_extras_and_core_is_unchanged():
         "pandas": "3.1.2",
         "polars": "2.2.0",
         "polars-runtime-32": "2.2.0",
-        "psycopg": "3.3.10",
-        "psycopg-binary": "3.3.10",
+        "psycopg": "3.3.11",
+        "psycopg-binary": "3.3.11",
         "pyarrow": "27.0.0",
         "scipy": "1.18.1",
         "typing-extensions": "4.16.0",
@@ -610,6 +610,20 @@ def test_a_module_not_recorded_by_exactly_its_pin_is_the_version_refusal(
     )
     with pytest.raises(extras.ExecutionError, match="^VERSION_CODE$"):
         extras.pinned_modules(PINS, "VERSION_CODE")
+
+
+def test_a_module_loaded_before_an_upgrade_is_the_version_refusal(monkeypatch):
+    """An upgrade in the running process replaces the installed files, which are
+    then the pinned ones, and leaves the module that the process has loaded."""
+    modules = {name: ModuleType(name) for name in ("pkg_a", "pkg_c.sub.mod")}
+    versions = {"dist-a": "1.0", "dist-b": "2.0", "dist-c": "3.0"}
+    _controlled(monkeypatch, versions, modules)
+    loaded = modules["pkg_c.sub.mod"]
+    monkeypatch.setattr(loaded, "__version__", "2.9", raising=False)
+    with pytest.raises(extras.ExecutionError, match="^VERSION_CODE$"):
+        extras.pinned_modules(PINS, "VERSION_CODE")
+    monkeypatch.setattr(loaded, "__version__", "3.0")
+    assert extras.pinned_modules(PINS, "VERSION_CODE") == list(modules.values())
 
 
 def test_every_distribution_is_checked_before_any_import(monkeypatch):

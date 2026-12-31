@@ -275,6 +275,49 @@ fn test_fmt_project_directory_replacement_preserves_both_sources() {
     }
 }
 
+/// The file is looked at last, so a save in place, or of a new file at its name, while the
+/// directory is checked or right after the content was compared is not overwritten.
+#[cfg(unix)]
+#[test]
+fn a_save_before_the_final_replace_is_kept() {
+    let root = project(&scratch(), &[]);
+    let path = root.join("sub/a.pietto");
+    let edited = root.join("sub/a.edited");
+    for (command, named, before) in [
+        (
+            ["--project", s(&root)].as_slice(),
+            "sub/a.pietto",
+            "directory",
+        ),
+        ([s(&path)].as_slice(), s(&path), "compared"),
+    ] {
+        for renamed in [false, true] {
+            std::fs::write(&path, MESSY).expect("the source");
+            let (saved, edited) = (path.clone(), edited.clone());
+            let args = [&["fmt", "--write"][..], command].concat();
+            let result = run_at(&args, false, move |point, _| {
+                if point == before {
+                    let to = if renamed { &edited } else { &saved };
+                    std::fs::write(to, b"# saved\n")?;
+                    std::fs::rename(to, &saved)?;
+                }
+                Ok(())
+            });
+            let err = format!(
+                "{named}: error: source file changed while it was formatted; \
+                 the source file was not changed\n"
+            );
+            assert_eq!(result.code, 2, "{result:?}");
+            assert_eq!(
+                (result.out.as_str(), result.err.as_str()),
+                ("", err.as_str())
+            );
+            assert_eq!(std::fs::read(&path).expect("the source"), b"# saved\n");
+            assert!(no_temporaries(&root));
+        }
+    }
+}
+
 /// tests/test_cli_format.py::test_fmt_project_final_replace_stays_in_the_opened_directory
 #[cfg(unix)]
 #[test]

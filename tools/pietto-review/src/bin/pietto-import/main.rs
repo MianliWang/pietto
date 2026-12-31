@@ -13,10 +13,12 @@ mod graph;
 mod plan;
 mod stream;
 
-use pietto_import::{R, bind, convert, json as compiler_json, map, review};
+use pietto_import::{R, bind, convert, json as compiler_json, map, parse::unmarked, review};
+use pietto_project_core::_project::query_parameters::MAX_QUERY_PARAMETERS;
 use pietto_review::{input, run};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::Path;
 
 const SQL: usize = 64 * 1024;
@@ -102,6 +104,7 @@ fn converted(
     database: &str,
     parameters: &[String],
 ) -> R<map::Converted> {
+    let sql = unmarked(sql);
     map::convert(sql, sources, query, dialect, database, &[], parameters).map_err(|refused| {
         refused
             .refusals
@@ -241,7 +244,7 @@ fn execute(args: &[String]) -> R<Value> {
             types,
         ] if words.len() == if *cmd == "apply-postgres" { 9 } else { 8 } => {
             let n = types.split(',').count();
-            if n > 256 || !types.split(',').all(|part| part == "int8") {
+            if n as i64 > MAX_QUERY_PARAMETERS || !types.split(',').all(|part| part == "int8") {
                 return Err("sql_parameters");
             }
             (&words[..words.len() - 2], n)
@@ -284,14 +287,12 @@ fn execute(args: &[String]) -> R<Value> {
 }
 
 fn main() {
-    match pietto_review::arguments()
+    let answer = pietto_review::arguments()
         .ok_or("usage")
         .and_then(|args| execute(&args))
-    {
-        Ok(doc) => println!("{doc}"),
-        Err(code) => {
-            eprintln!("{}", json!({"error":code}));
-            std::process::exit(2);
-        }
+        .and_then(|doc| writeln!(std::io::stdout(), "{doc}").map_err(|_| "output_unavailable"));
+    if let Err(code) = answer {
+        let _ = writeln!(std::io::stderr(), "{}", json!({"error":code}));
+        std::process::exit(2);
     }
 }

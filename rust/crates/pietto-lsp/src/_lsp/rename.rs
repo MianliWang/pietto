@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::_editor_completion::{_is_lexer_word, is_identifier};
-use pietto_project::_editor_facts::EditorRole;
+use pietto_project::_editor_facts::{EditorHint, EditorRole};
 use pietto_syntax::parser_api::_MAX_SOURCE_UTF8_BYTES;
 
 type Module = Option<PyStr>;
@@ -142,6 +142,20 @@ fn identifier(table: &_Lines, at: &SourceLocation) -> Option<String> {
     (name.len() == width && is_identifier(&name) && !chars.next().is_some_and(continues)).then_some(name)
 }
 
+/// `hint` with the word `old` of its type as `new`: a nested type names its fields.
+fn reworded(hint: Option<&EditorHint>, old: &str, new: &str) -> Option<EditorHint> {
+    let continues = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut hint = hint?.clone();
+    hint.value_type = hint.value_type.map(|text| {
+        let parts = text.split_inclusive(|c| !continues(c)).map(|part| match part.strip_prefix(old) {
+            Some(rest) if !rest.starts_with(continues) => format!("{new}{rest}"),
+            _ => part.to_owned(),
+        });
+        parts.collect::<String>().into()
+    });
+    Some(hint)
+}
+
 #[derive(Default)]
 struct Changes<'a> {
     bindings: HashSet<&'a SourceLocation>,
@@ -177,7 +191,10 @@ impl Changes<'_> {
             return false;
         };
         let stands = |a: &EditorUse, b: &EditorUse| {
-            if self.shifted(&a.location, delta).as_ref() != Some(&b.location) || a.hint != b.hint {
+            let hint = |word: &EditorUse| reworded(word.hint.as_ref(), old, new);
+            if self.shifted(&a.location, delta).as_ref() != Some(&b.location)
+                || (a.hint != b.hint && hint(a) != hint(b))
+            {
                 return false;
             }
             match (&a.target, &b.target) {

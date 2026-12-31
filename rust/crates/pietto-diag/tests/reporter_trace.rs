@@ -119,6 +119,13 @@ fn with_clause_hint(recorded: &str) -> String {
     )
 }
 
+/// The hint for `count(DISTINCT x)`, for whose capitals 0.2.3 had none.
+const COUNT_DISTINCT: (&str, &str) = (
+    "; expected ')' or ','.\"",
+    "; expected ')' or ','. Write `count_distinct(x)` for COUNT(DISTINCT x), or \
+     `count_distinct(x, y)` for several columns.\"",
+);
+
 /// Replays one trace line; returns (calls, mismatches as text).
 fn replay(line: &str) -> (usize, Vec<String>) {
     let document = loads(&PyStr::from(line), &mut Hooks::default()).expect("json");
@@ -199,13 +206,21 @@ fn replay(line: &str) -> (usize, Vec<String>) {
             {
                 Some(hints::EMPTY_QUERY)
             }
+            p::IDENTIFIER
+                if (offending.token_index)
+                    .and_then(|index| tokens.get(usize::try_from(index - 1).ok()?))
+                    .is_some_and(|before| before.text.as_deref() == Some("DISTINCT")) =>
+            {
+                Some(COUNT_DISTINCT)
+            }
             _ => None,
         };
         let want: Vec<(i64, String)> = items(&call[7])
             .iter()
             .map(|pair| {
                 let pair = items(pair);
-                let mut diagnostic = with_window_hint(&text(&pair[1]).expect("repr"));
+                let recorded = hints::current(&text(&pair[1]).expect("repr"));
+                let mut diagnostic = with_window_hint(&recorded);
                 if let Some((old, new)) = hint {
                     diagnostic = diagnostic.replace(old, new);
                 }
@@ -213,7 +228,8 @@ fn replay(line: &str) -> (usize, Vec<String>) {
             })
             .collect();
         let hinted = got.iter().zip(&want).all(|((at, got), (index, want))| {
-            at == index && (got == want || *got == with_clause_hint(want))
+            let renewed = || hints::renewed(want).as_ref() == Some(got);
+            at == index && (got == want || *got == with_clause_hint(want) || renewed())
         });
         if got.len() != want.len()
             || !hinted

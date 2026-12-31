@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+import _pietto_cli_public as cli_public
 from _pietto_project_package import _TreePackage, _write_package_tree
 import pietto.cli as cli
 
@@ -271,6 +272,75 @@ def test_schema2_failures_keep_stdout_empty_in_text_and_null_relations_in_json(
     assert text.out == ""
     assert text.err == _error_lines(document) + _diagnostic_lines(document)
     assert text.err
+
+
+_JOINED = """shape Order:
+    id: Int
+    amount: Int
+    pk = unique(id)
+
+shape Line:
+    id: Int
+    order_id: Int
+
+source orders: Order = postgres.table("app.orders")
+source lines: Line = postgres.table("app.lines")
+
+table wide:
+    from lines
+    inner join orders on orders.id == lines.order_id
+    select amount = orders.amount
+
+export table wide
+"""
+
+
+@pytest.mark.parametrize("view", [[], ["--lineage"]], ids=["columns", "lineage"])
+@pytest.mark.parametrize(
+    ("other", "main", "code", "places"),
+    [
+        (
+            _JOINED,
+            'from "other.pietto" import table wide\n\n'
+            "query q:\n    from wide\n    select total = sum(amount)\n",
+            "PIE-S2333",
+            [("other.pietto", 15)],
+        ),
+        (
+            "def one(x: Int) -> Int: return x\n",
+            'from "other.pietto" import def one\n',
+            "PIE-S2705",
+            [("other.pietto", 1)],
+        ),
+        (
+            "def one(x: Int) -> Int: return x\n",
+            'from "missing.pietto" import def one\n',
+            "PIE-S2701",
+            [],
+        ),
+    ],
+    ids=["repeated rows", "private", "no module"],
+)
+def test_a_refused_project_has_the_diagnostics_of_check_with_their_other_places(
+    tmp_path: Path,
+    other: str,
+    main: str,
+    code: str,
+    places: list[tuple[str, int]],
+    view: list[str],
+) -> None:
+    """The JOIN that repeats the rows of a sum, and the declaration behind an import."""
+    root = cli_public.project(tmp_path, {"main.pietto": main, "other.pietto": other})
+    project = ["--project", str(root), "--format", "json"]
+    checked = cli_public.run("check", *project)
+    explained = cli_public.run("explain", *view, *project)
+    assert checked.code == explained.code == 1
+    assert explained.json["diagnostics"] == checked.json["diagnostics"]
+    [diagnostic] = explained.json["diagnostics"]
+    related = [place["location"] for place in diagnostic["related_locations"]]
+    assert diagnostic["code"] == code
+    assert [(place["path"], place["line"]) for place in related] == places
+    assert explained.json["relations"] is None
 
 
 @pytest.mark.parametrize(

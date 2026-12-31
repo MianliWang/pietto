@@ -871,18 +871,20 @@ pub fn null_arithmetic_argument_diagnostics(
     found
 }
 
-/// The errors of `reported` at a part of `argument`, a conditional that an aggregate takes: each
-/// says at its place why the argument has no type.
+/// The errors of `reported` at a part of `argument`, a conditional that an aggregate takes, or in
+/// the body of a generator: each says at its place why the argument has no type.
 #[must_use]
 pub fn conditional_part_errors(ast: &Ast, argument: Expr, reported: &[Arc<Diagnostic>]) -> Diags {
-    if !matches!(argument, Expr::ConditionalExpr(_)) {
-        return Vec::new();
-    }
-    let whole = crate::py::span(ast, argument.raw());
-    let own = _span_location(whole);
+    let parts = match argument {
+        Expr::ConditionalExpr(_) => argument,
+        Expr::GeneratorExpr(id) => ast.get(id).body,
+        _ => return Vec::new(),
+    };
+    let parts = crate::py::span(ast, parts.raw());
+    let own = _span_location(crate::py::span(ast, argument.raw()));
     (reported.iter())
         .filter(|error| error.severity == Severity::Error && error.location != own)
-        .filter(|error| crate::semantic::emission_warnings::_holds_span(whole, &error.location))
+        .filter(|error| crate::semantic::emission_warnings::_holds_span(parts, &error.location))
         .cloned()
         .collect()
 }
@@ -1839,9 +1841,12 @@ pub fn _reads_reported_unknown_name(
     let mut pending = vec![expression];
     while let Some(node) = pending.pop() {
         if matches!(node, Expr::NameExpr(_) | Expr::DottedNameExpr(_)) {
-            // Latest first: it was reported while typing this value.
+            // Latest first: it was reported while typing this value. A hint may follow it.
             let reported = _unknown_field_diagnostic(ast, node);
-            if diagnostics.iter().rev().any(|item| *item == reported) {
+            if diagnostics.iter().rev().any(|item| {
+                (item.code == reported.code && item.location == reported.location)
+                    && without_hint(item).as_ref().unwrap_or(&item.message) == &reported.message
+            }) {
                 return true;
             }
         } else {

@@ -305,6 +305,40 @@ fn a_literal_keeps_the_place_it_is_declared_at() {
 }
 
 #[test]
+fn a_member_survives_copy_and_append() {
+    use pietto_ast::ast_nodes::{Ast, DottedNameExpr, NameExpr, Span};
+
+    let span = Span {
+        path: None,
+        line: 1,
+        column: 1,
+        end_line: 1,
+        end_column: 4,
+        occurrence: 0,
+    };
+    let mut ast = Ast::new();
+    let member = ast.push(DottedNameExpr {
+        span: span.clone(),
+        parts: vec!["o".to_owned(), "f".to_owned()],
+    });
+    let name = "f".to_owned();
+    let field = ast.push(NameExpr { span, name });
+    assert_eq!(ast.member(field.raw()), None);
+    ast.note_member(field.raw(), member.raw());
+    let copy = (ast.replace_children(field.raw(), &mut |_, id| id)).expect("copy");
+    let mut merged = ast.clone();
+    let offset = merged.append(ast);
+    for read in [field.raw(), copy] {
+        assert_eq!(merged.member(read), Some(member.raw()));
+        assert_eq!(
+            merged.member(read.rebased(offset)),
+            Some(member.raw().rebased(offset))
+        );
+    }
+    assert_eq!(merged.member(member.raw()), None);
+}
+
+#[test]
 fn append_keeps_each_document() {
     // One project arena holds every module's parse: each rebased root writes
     // the bytes its own arena wrote.

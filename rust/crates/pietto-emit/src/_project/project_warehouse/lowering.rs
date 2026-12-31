@@ -5,8 +5,10 @@ use super::super::project_asof_joins::latest_row;
 use super::super::project_sql_emission_contract::site_block;
 use super::super::project_sql_emission_windows::unsupported_modifier;
 use super::{Arc, Ast, E, HashMap, Kind, Plan, Ref, Select, Tables};
-use pietto_ast::ast_nodes::{AuthoredJoinKind as J, Expr as Syntax, LiteralValue};
-use pietto_ir::ir::model::SymbolNamespace;
+use pietto_ast::ast_nodes::{
+    AuthoredJoinKind as J, CallExpr, Expr as Syntax, Id as AstId, LiteralValue, WindowExpr,
+};
+use pietto_ir::ir::model::{SymbolId, SymbolNamespace};
 use pietto_plan::_project::project_sql_plan::{
     ProjectSQLDefinition as Definition, ProjectSQLPlanRefKind as Tag,
 };
@@ -18,12 +20,15 @@ use pietto_plan::_project::project_sql_plan_joins::ProjectSQLJoinRows as Rows;
 use pietto_plan::_project::project_sql_plan_windows::{
     ProjectSQLWindow, ProjectSQLWindowArgumentRole as Argument,
 };
+use pietto_project_core::_project::project_total_order::ProjectOrderSite;
 use pietto_project_core::_project::window_semantics::WindowDependencyRole as Role;
 use pietto_semantic::py::ValidatedFrameOrValidatedFrameNotApplicable as Frame;
 use pietto_semantic::semantic::aggregates::callee_name;
+use pietto_semantic::semantic::total_order::OrderSite;
 use pietto_semantic::semantic::window_semantics::WindowFrameExclusion;
 use pietto_sql::sql::warehouse::{
-    Expr, Frame as WindowFrame, Input, Join, JoinKind, JoinOn, Order, Result,
+    Expr, Frame as WindowFrame, Input, Join, JoinKind, JoinOn, MEMBERS, Order, Result, TEXT,
+    TEXT_BYTES,
 };
 use std::collections::HashSet;
 
@@ -31,6 +36,9 @@ type Id = Arc<Ref>;
 type Steps = HashMap<Id, (usize, Vec<(String, Kind)>)>;
 const MISSING: &str = "A planned input is missing.";
 const UNSUPPORTED: &str = "This query shape has no exact warehouse lowering.";
+const PARAMETER: &str = "A limit, frame offset or window argument cannot read a query parameter.";
+const EXPANDED: &str =
+    "A project statement expands to at most 65,536 expressions. A `let` counts at each read.";
 
 struct Scope<'a> {
     plan: &'a Plan,
@@ -38,6 +46,8 @@ struct Scope<'a> {
     columns: HashMap<Id, Expr>,
     remaining: &'a mut usize,
     nested: &'a mut HashSet<Id>,
+    /// The windows that take rows that tie.
+    tied: &'a HashSet<AstId<WindowExpr>>,
 }
 
 fn pos(id: &Ref) -> Result<usize> {
@@ -50,8 +60,13 @@ impl Scope<'_> {
     }
 
     fn resolve(&mut self, id: &Id, depth: usize) -> Result<Expr> {
-        if depth >= 64 || *self.remaining == 0 {
-            return Err("Warehouse expression limit exceeded.");
+        if depth >= 64 {
+            return Err(
+                "An expression in a project has at most 64 levels with the path to its columns. Each later join on that path takes two.",
+            );
+        }
+        if *self.remaining == 0 {
+            return Err(EXPANDED);
         }
         *self.remaining -= 1;
         if let Some(value) = self.columns.get(id) {
@@ -177,17 +192,11 @@ impl Scope<'_> {
                             .resolve(&v.value, next)?
                             .between(self.resolve(&v.lower, next)?, self.resolve(&v.upper, next)?);
                     }
-                    E::ProjectSQLScalarCall(v)
-                        if v.callee_symbol.namespace == SymbolNamespace::Callable
-                            && v.callee_symbol.name == "coalesce"
-                            && callee_name(self.ast, v.expression) == "coalesce" =>
-                    {
-                        let [value, fallback] = v.arguments.as_slice() else {
-                            return Err(UNSUPPORTED);
-                        };
-                        return self
-                            .resolve(value, next)?
-                            .fill_int(self.resolve(fallback, next)?);
+                    E::ProjectSQLScalarCall(v) => {
+                        return self.call(&v.callee_symbol, v.expression, &v.arguments, next);
+                    }
+                    E::ProjectSQLAggregateArgumentCall(v) => {
+                        return self.call(&v.callee_symbol, v.expression, &v.arguments, next);
                     }
                     E::ProjectSQLConditional(v) => {
                         return self.resolve(&v.condition, next)?.choose(
@@ -195,7 +204,8 @@ impl Scope<'_> {
                             self.resolve(&v.when_false, next)?,
                         );
                     }
-                    E::ProjectSQLMembership(v) if v.options.len() <= 128 => {
+                    E::ProjectSQLMembership(v) if v.options.len() > 128 => return Err(MEMBERS),
+                    E::ProjectSQLMembership(v) => {
                         let options = v
                             .options
                             .iter()
@@ -257,6 +267,26 @@ impl Scope<'_> {
         self.resolve(read, next)
     }
 
+    fn call(
+        &mut self,
+        symbol: &SymbolId,
+        call: AstId<CallExpr>,
+        arguments: &[Id],
+        next: usize,
+    ) -> Result<Expr> {
+        let [value, fallback] = arguments else {
+            return Err(UNSUPPORTED);
+        };
+        if symbol.namespace != SymbolNamespace::Callable
+            || symbol.name != "coalesce"
+            || callee_name(self.ast, call) != "coalesce"
+        {
+            return Err(UNSUPPORTED);
+        }
+        self.resolve(value, next)?
+            .fill_int(self.resolve(fallback, next)?)
+    }
+
     fn literal(&mut self, literal: &LiteralValue) -> Result<Expr> {
         match literal {
             LiteralValue::Bool(value) => Ok(Expr::boolean(*value)),
@@ -267,11 +297,12 @@ impl Scope<'_> {
                     .parse()
                     .map_err(|_| "Int out of range.")?,
             )),
-            LiteralValue::Str(value) if value.len() <= 16_384 => {
+            LiteralValue::Str(value) if value.len() > TEXT_BYTES => Err(TEXT),
+            LiteralValue::Str(value) => {
                 *self.remaining = self
                     .remaining
                     .checked_sub(value.len() / 16)
-                    .ok_or("Warehouse expression limit exceeded.")?;
+                    .ok_or(EXPANDED)?;
                 Ok(Expr::text(value))
             }
             _ => Err("Expected a Boolean, Int, exact Decimal, Date or short Text literal."),
@@ -288,10 +319,12 @@ impl Scope<'_> {
             })
             .ok_or(MISSING)?;
         if !window.function.namespace.is_empty()
-            || !policy.frame_parameters.is_empty()
             || unsupported_modifier(policy.modifiers.as_deref()).is_some()
         {
             return Err(UNSUPPORTED);
+        }
+        if !policy.frame_parameters.is_empty() {
+            return Err(PARAMETER);
         }
         let frame = match &policy.specification.frame {
             Frame::ValidatedFrame(f) => {
@@ -370,9 +403,11 @@ impl Scope<'_> {
                     Arc::ptr_eq(&v.r#ref, id)
                         && Arc::ptr_eq(&v.window, &window.r#ref)
                         && v.position == position as i64
-                        && v.parameter.is_none()
                 })
                 .ok_or(MISSING)?;
+            if arg.parameter.is_some() {
+                return Err(PARAMETER);
+            }
             if arg.role == Argument::Value {
                 let use_of = value.take().ok_or(UNSUPPORTED)?;
                 if position != 0
@@ -401,7 +436,15 @@ impl Scope<'_> {
         if value.is_some() {
             return Err(MISSING);
         }
-        Expr::window(&window.function.name, arguments, partition, order, frame)
+        let tied = self.tied.contains(&window.authored);
+        Expr::window(
+            &window.function.name,
+            arguments,
+            partition,
+            order,
+            frame,
+            tied,
+        )
     }
 }
 
@@ -424,7 +467,10 @@ impl Scope<'_> {
             .filter(|j| j.definition == def.r#ref)
             .collect();
         joins.sort_by_key(|j| j.position);
-        if joins.len() > 32 || uses.len() != joins.len() + 1 {
+        if joins.len() > 32 {
+            return Err("A query step has at most 32 joins.");
+        }
+        if uses.len() != joins.len() + 1 {
             return Err("Expected a direct chain of joins.");
         }
         let mut inputs = Vec::new();
@@ -533,7 +579,7 @@ impl Scope<'_> {
             }
             let mut on = j.on.as_ref().map(|id| self.read(id)).transpose()?;
             if j.equalities.len() > 32 {
-                return Err("Too many join keys.");
+                return Err("A join has at most 32 relationship keys.");
             }
             for key in &j.equalities {
                 let pair = p
@@ -647,8 +693,11 @@ impl Scope<'_> {
         }
         let mut limit = None;
         for item in p.result_limits.iter().filter(|i| boundary(&i.boundary)) {
-            if limit.is_some() || item.parameter.is_some() {
+            if limit.is_some() {
                 return Err(UNSUPPORTED);
+            }
+            if item.parameter.is_some() {
+                return Err(PARAMETER);
             }
             limit = Some(u64::try_from(item.value.ok_or(MISSING)?).map_err(|_| UNSUPPORTED)?);
         }
@@ -721,11 +770,21 @@ pub(super) fn lower(ast: &Ast, plan: &Plan, tables: &Tables) -> Result<Vec<Selec
         || !plan.set_bodies.is_empty()
         || !plan.collects.is_empty()
         || !plan.unnests.is_empty()
-        || plan.bindings.definitions.len() > 128
-        || plan.expressions.len() > 4096
     {
         return Err(UNSUPPORTED);
     }
+    if plan.bindings.definitions.len() > 128 {
+        return Err("A project statement reads at most 128 sources and query steps.");
+    }
+    if plan.expressions.len() > 4096 {
+        return Err("A project statement has at most 4,096 names, literals and operations.");
+    }
+    let tied = (plan.scope.completed.roots.order_proofs.iter())
+        .filter_map(|proof| match proof.site {
+            ProjectOrderSite::Relation(OrderSite::Window(window)) if proof.tied => Some(window),
+            _ => None,
+        })
+        .collect();
     // Count expanded visits across the entire statement, including repeated
     // reads of a let value and the bytes copied from its text literals.
     let mut remaining = 65_536;
@@ -750,6 +809,7 @@ pub(super) fn lower(ast: &Ast, plan: &Plan, tables: &Tables) -> Result<Vec<Selec
             columns: HashMap::new(),
             remaining: &mut remaining,
             nested: &mut nested,
+            tied: &tied,
         };
         let step = if let Some(body) = plan
             .values_bodies

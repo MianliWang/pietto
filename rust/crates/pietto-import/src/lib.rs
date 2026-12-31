@@ -22,6 +22,7 @@ pub mod refusal;
 pub mod report;
 pub mod reuse;
 pub mod review;
+pub mod tsql;
 
 /// A result, or the one word of a refusal.
 pub type R<T> = Result<T, &'static str>;

@@ -134,7 +134,7 @@ fn a_mysql_set_cte_copies_its_set_and_nullable_operands() {
 }
 
 #[test]
-fn recursive_distances_require_the_increment_and_strict_edge_count_bound() {
+fn recursive_distances_require_the_count_the_increment_and_the_end() {
     let inputs = cases(
         FIXTURE,
         STEM,
@@ -162,7 +162,11 @@ fn recursive_distances_require_the_increment_and_strict_edge_count_bound() {
         let case = build_case(&record);
         let rendered = &case.artifact().rendered;
         let sql = std::str::from_utf8(&rendered.sql).expect("UTF-8");
-        for (original, change) in [("CAST(0 AS ", "CAST(1 AS "), ("COUNT(*)", "SUM(0)  ")] {
+        for (original, change) in [
+            ("(CAST(1 AS ", "(CAST(2 AS "),
+            ("COUNT(*)", "SUM(0)  "),
+            ("CAST(0 AS ", "CAST(1 AS "),
+        ] {
             let corrupted = sql.replacen(original, change, 1);
             assert_bytes_refused(&case, &corrupted, original);
         }

@@ -26,19 +26,6 @@ use pietto_jobs::_project::project_job_sink as private_sink;
 use pietto_jobs::_project::project_job_workspace::Number;
 use pietto_jobs::_project::project_public_jobs::{self as jobs, PendingClose};
 
-/// What `relay_live` raises: a refusal, or the `OverflowError` of `float(sink_busy_seconds)`,
-/// which `_sink_target` computes outside its refusal path.
-#[derive(Debug, Clone)]
-pub enum RelayError {
-    RequestRejected(RequestRejected),
-    Raised(Box<Raised>),
-}
-impl From<RequestRejected> for RelayError {
-    fn from(error: RequestRejected) -> Self {
-        Self::RequestRejected(error)
-    }
-}
-
 /// py: `execution/_relay.py:25`
 #[derive(Debug)]
 pub struct RelayCloseHandle {
@@ -111,12 +98,12 @@ pub fn _sink_target(
     retention: &Value,
     budget_bytes: &Value,
     busy_seconds: &Value,
-) -> Result<SinkTarget, RelayError> {
+) -> Result<SinkTarget, RequestRejected> {
     let missing =
         |detail| RequestRejected::new(failure("PIE-R1001", Some(detail), None, None, None));
     match root {
-        Value::None => return Err(missing("REFERENCE_SINK_ROOT").into()),
-        root if !root.is_path() => return Err(_refuse("REFERENCE_SINK_ROOT").into()),
+        Value::None => return Err(missing("REFERENCE_SINK_ROOT")),
+        root if !root.is_path() => return Err(_refuse("REFERENCE_SINK_ROOT")),
         _ => {}
     }
     for (value, detail, int) in [
@@ -127,24 +114,22 @@ pub fn _sink_target(
         (budget_bytes, "REFERENCE_SINK_BUDGET", true),
     ] {
         match (value, int) {
-            (Value::None, _) => return Err(missing(detail).into()),
+            (Value::None, _) => return Err(missing(detail)),
             (Value::Str(_), false) | (Value::Int(_), true) => {}
-            _ => return Err(_refuse(detail).into()),
+            _ => return Err(_refuse(detail)),
         }
     }
     if !matches!(busy_seconds, Value::Int(_) | Value::Float(_)) {
-        return Err(_refuse("REFERENCE_SINK_BUSY").into());
+        return Err(_refuse("REFERENCE_SINK_BUSY"));
     }
     let path = match root {
         Value::PathLike { fspath, .. } => fspath,
         root => root,
     };
-    let busy = busy_seconds
-        .float()
+    // An int past every float is out of the bound, as infinity is.
+    let busy = (busy_seconds.float())
         .expect("an int or a float")
-        .map_err(|text| {
-            RelayError::Raised(Box::new(Raised::new(("builtins", "OverflowError"), text)))
-        })?;
+        .unwrap_or(f64::INFINITY);
     // The open sink against the caller's expectations: its root and the first refusal, in order.
     let checked = || -> Result<(String, Option<&str>), Box<Raised>> {
         let opened = private_sink::open_sink(
@@ -172,8 +157,8 @@ pub fn _sink_target(
         Ok((opened.root.clone(), refusal))
     };
     match checked() {
-        Err(error) => Err(RequestRejected::new(sink_failure(&error)).into()),
-        Ok((_, Some(detail))) => Err(_refuse(detail).into()),
+        Err(error) => Err(RequestRejected::new(sink_failure(&error))),
+        Ok((_, Some(detail))) => Err(_refuse(detail)),
         Ok((root, None)) => Ok(SinkTarget {
             root,
             identity: expected_identity.text().unwrap_or_default().to_owned(),
@@ -208,7 +193,7 @@ pub fn relay_live(
     values: &Value,
     parameters: &Value,
     supported: &[pietto_project_base::_project::project_compiled_schema::Value],
-) -> Result<std::sync::Arc<crate::execution::_relay::RelayReply>, RelayError> {
+) -> Result<std::sync::Arc<crate::execution::_relay::RelayReply>, RequestRejected> {
     let default;
     let limits = if *limits == Value::None {
         default = Value::Object(crate::py::Instance::ExecutionLimits(std::sync::Arc::new(
@@ -300,7 +285,8 @@ pub fn relay_live(
         ran.map_err(|error| RequestRejected::new(workspace_failure(&Raised::from(&error))))?;
     Ok(Arc::new(RelayReply {
         workspace: ws.identity.clone(),
-        operation: _saved::operation_result(workspace, operation)?,
+        // As in [`_saved::_ran`].
+        operation: _saved::operation_result(workspace, operation).unwrap_or_default(),
         job: Some(job),
         generation: Some(generation),
         admission: Some(state.handle),

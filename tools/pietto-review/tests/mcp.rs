@@ -1221,6 +1221,132 @@ fn model_errors_keep_their_codes_and_a_soft_keyword_remains_a_label() {
 }
 
 #[test]
+fn a_label_can_be_the_name_of_another_granted_member() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/models");
+    for (grants, dimensions, measures, items, column) in [
+        (
+            [
+                ["--dimension", "order_total=customer.nation.n_name"],
+                ["--measure", "amount=order_total"],
+                ["--measure", "n=order_count"],
+            ],
+            json!(["order_total"]),
+            json!(["n", "amount"]),
+            [
+                json!(["order_total = customer.nation.n_name"]),
+                json!(["n = orders.order_count", "amount = orders.order_total"]),
+            ],
+            "o_totalprice",
+        ),
+        (
+            [
+                ["--dimension", "order_month=customer.nation.n_name"],
+                ["--dimension", "month=order_month"],
+                ["--measure", "n=order_count"],
+            ],
+            json!(["month", "order_month"]),
+            json!(["n"]),
+            [
+                json!([
+                    "month = orders.order_month",
+                    "order_month = customer.nation.n_name"
+                ]),
+                json!(["n = orders.order_count"]),
+            ],
+            "o_orderdate",
+        ),
+    ] {
+        let request = json!({
+            "format":"pietto.request.v1","module":"models.pietto","model":"orders",
+            "dimensions":items[0],"measures":items[1]
+        });
+        let (_, expected) = context::compile_request(
+            root.to_str().unwrap(),
+            "postgres",
+            "contract.json",
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        assert!(expected["sql"].as_str().unwrap().contains(column));
+        let selection = json!({"dimensions":dimensions,"measures":measures});
+        let describe = modern(1, "tools/call", json!({"name":"describe"}));
+        let out = exchange(
+            model("postgres").args(grants.concat()).arg("--details"),
+            transcript(&[describe, compile_model(2, selection)]).as_bytes(),
+        );
+        assert_eq!(structured(&out[0])["status"], "CHECKED", "{}", out[0]);
+        assert_eq!(structured(&out[1])["sql"], expected["sql"], "{}", out[1]);
+    }
+}
+
+#[test]
+fn a_refused_request_shows_no_place_in_its_hidden_text() {
+    let condition = json!([{"field":"country","op":"eq","value":5}]);
+    let out = exchange(
+        model("postgres").args([
+            "--dimension",
+            "country=customer.nation.n_name",
+            "--measure",
+            "n=order_count",
+        ]),
+        transcript(&[compile_model(
+            1,
+            json!({"measures":["n"],"where":condition}),
+        )])
+        .as_bytes(),
+    );
+    let report = structured(&out[0]);
+    assert_eq!(report["status"], "BLOCKED");
+    let found = report["diagnostics"].as_array().unwrap();
+    assert_eq!(found[0]["code"], "PIE-S2105");
+    assert!(found.iter().all(|d| d["location"] == json!({})), "{report}");
+}
+
+#[test]
+fn a_result_past_the_capture_limit_is_unknown_and_fewer_fields_are_checked() {
+    let mut cmd = model("postgres");
+    for path in [
+        "lines.l_shipmode",
+        "customer.nation.n_name",
+        "customer.c_mktsegment",
+        "o_orderpriority",
+        "order_month",
+        "o_orderkey",
+        "o_totalprice",
+        "o_orderdate",
+    ] {
+        cmd.args(["--dimension", path]);
+    }
+    for path in [
+        "lines.line_quantity",
+        "lines.revenue",
+        "order_total",
+        "order_share",
+        "avg_order",
+        "order_count",
+        "urgent_total",
+    ] {
+        cmd.args(["--measure", path]);
+    }
+    let describe = |arguments| {
+        modern(
+            1,
+            "tools/call",
+            json!({"name":"describe","arguments":arguments}),
+        )
+    };
+    let calls = [
+        describe(json!({})),
+        describe(json!({"dimensions":["n_name"],"measures":["order_total"]})),
+    ];
+    let out = exchange(&mut cmd, transcript(&calls).as_bytes());
+    let report = structured(&out[0]);
+    assert_eq!(report["status"], "UNKNOWN");
+    assert!(report["hint"].as_str().unwrap().contains("fewer fields"));
+    assert_eq!(structured(&out[1])["status"], "CHECKED");
+}
+
+#[test]
 fn describe_checks_a_subset_even_if_the_full_combination_is_blocked() {
     let inputs = [
         json!({}),

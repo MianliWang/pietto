@@ -51,7 +51,11 @@ impl Refusal {
                 "PIE-M1002",
                 "sql_construct_not_admitted",
                 format!("the importer has no rule for this {construct} on {dialect}"),
-                "write the query without it, or convert the rest and write this part in Pietto",
+                match construct {
+                    "FILTER" => "write the test inside the aggregate, as in COUNT(CASE WHEN qty > 0 THEN 1 END)",
+                    "label before its value" => "write the label behind its value, as in qty AS total",
+                    _ => "write the query without it, or convert the rest and write this part in Pietto",
+                },
             ),
             "sql_star" => (
                 "PIE-M1002",
@@ -95,14 +99,14 @@ impl Refusal {
             "sql_enum" => (
                 "PIE-M1002",
                 "sql_construct_not_admitted",
-                "the importer takes an ENUM of MySQL as a column alone: a value that MySQL computes from one and a set operation sort by letters, and Pietto sorts an enum by its declaration".to_owned(),
-                "leave this part out and write it in Pietto; the ENUM column itself converts as an output, a group and a sort key",
+                "the importer takes an ENUM of MySQL as a column alone: a value that MySQL computes from one, a set operation and a key of WITH ROLLUP sort by letters, and Pietto sorts an enum by its declaration".to_owned(),
+                "leave this part out and write it in Pietto; the ENUM column itself converts as an output, a group and, without WITH ROLLUP, a sort key",
             ),
             "sql_units" => (
                 "PIE-M1004",
                 "sql_type_unrepresentable",
-                "the SQL reads the integer or the text that the file stores for this Decimal, not its value".to_owned(),
-                "write this part in Pietto, whose Decimal fields read the value",
+                "the SQL reads the integer or the text that the file stores for this column, not its value".to_owned(),
+                "write this part in Pietto, whose fields read the value",
             ),
             "sql_binary64" => (
                 "PIE-M1002",
@@ -139,23 +143,26 @@ impl Refusal {
                 "sql_construct_not_admitted",
                 format!("the {construct} is a name that the importer does not carry over"),
                 match dialect {
+                    "tsql" => {
+                        "write the name of a table, a column or a label in brackets, as in [level]. The importer takes ASCII names of at most 63 characters and none in double quotes"
+                    }
                     "duckdb" | "sqlite" => {
                         "use an ASCII name of at most 63 characters that is no keyword, or write AS before the alias of a table"
                     }
                     _ => "use an ASCII name of at most 63 characters that is no keyword",
                 },
             ),
-            "sql_alias_taken" | "sql_cte_taken" => (
+            "sql_alias_taken" => (
                 "PIE-M1002",
                 "sql_construct_not_admitted",
                 format!("another input or the query has the name of this {construct}"),
                 "give each table and CTE a name of its own that no source of the contract has",
             ),
-            "sql_parameter_cte" => (
+            "sql_cte_taken" => (
                 "PIE-M1002",
                 "sql_construct_not_admitted",
-                "the importer has no rule for a parameter beside a WITH".to_owned(),
-                "write the value into the statement, or write the query without WITH",
+                "a CTE of the WITH has this name, and SQLite reads it here, before or within its own query".to_owned(),
+                "for the table, write main. before the name or give the CTE another one; for the CTE, define it before the query that reads it",
             ),
             "sql_output" => (
                 "PIE-M1002",
@@ -211,6 +218,18 @@ impl Refusal {
                 "two sources of the emission contract are this table".to_owned(),
                 "keep one source of the table, or export only the one that reports read",
             ),
+            "tsql_column_case" => (
+                "PIE-M1003",
+                "sql_column_conflict",
+                "multiple columns of one table match this name when case is ignored".to_owned(),
+                "verify the SQL Server collation and use distinct column names in the source and target",
+            ),
+            "tsql_alias" => (
+                "PIE-M1003",
+                "sql_table_missing",
+                "no table of the FROM has this name or alias".to_owned(),
+                "write the name in the same letters as in the FROM. A table with an alias has no other name",
+            ),
             "sql_ambiguous" => (
                 "PIE-M1003",
                 "sql_column_conflict",
@@ -228,6 +247,24 @@ impl Refusal {
                 "sql_construct_not_admitted",
                 "an output has the name of this column, and this place could read either".to_owned(),
                 "give the output another label",
+            ),
+            "sql_total_places" => (
+                "PIE-M1002",
+                "sql_construct_not_admitted",
+                "DuckDB gives these values one type of 38 digits and rounds the one with more decimal places".to_owned(),
+                "cast the longest number first, as in CAST(SUM(amount) AS DECIMAL(18, 2))",
+            ),
+            "sql_word_column" => (
+                "PIE-M1002",
+                "sql_construct_not_admitted",
+                "a column or an output of the query has the name of this constant, and the database can read one for the other".to_owned(),
+                "write 1 = 1 for true and 1 = 0 for false, or the table's name before the column",
+            ),
+            "sql_set_order" => (
+                "PIE-M1002",
+                "sql_construct_not_admitted",
+                "SQLite looks for this name in each query of the set operation, and can find it in another output".to_owned(),
+                "write AS and the name behind the output in the first query, or order by the position of the output",
             ),
             "sql_same_text" => (
                 "PIE-M1002",
@@ -341,7 +378,7 @@ impl Refusal {
             "sql_column_open" => (
                 "PIE-M1003",
                 "sql_column_missing",
-                "a table of this SELECT may have a column of this name that the contract leaves out, and the SQL would read that one".to_owned(),
+                "a table of this SELECT may have a column of this name that the contract leaves out, which changes what the SQL reads".to_owned(),
                 "write the table's name or alias before a column, and an output of GROUP BY by its position, or name a catalog snapshot or a schema dump that lists the table's columns with --from",
             ),
             "sql_column_part" | "sql_value_part" => (
@@ -356,6 +393,12 @@ impl Refusal {
                 } else {
                     "Pietto reads no part of a value here: read a view that gives the part as a column of its own"
                 },
+            ),
+            "sql_nearer" => (
+                "PIE-M1003",
+                "sql_column_missing",
+                format!("this SELECT has a table or an output of this name, and {dialect} reads that one here"),
+                "write the table's name or alias before a column, an output of GROUP BY by its position, or the expression of an output in place of its label",
             ),
             "sql_label" => (
                 "PIE-M1003",
@@ -486,6 +529,14 @@ mod tests {
                 "SELECT qty FROM app.lines WHERE qty >",
                 "1:38-1:38 PIE-M1001 sql_parse_failed SQL text",
             ),
+            (
+                "SELECT qty FROM app.lines;\n-- done\nCOMMIT",
+                "3:1-3:1 PIE-M1002 sql_construct_not_admitted statement",
+            ),
+            (
+                "SELECT qty FROM app.lines SELECT 1",
+                "1:27-1:27 PIE-M1001 sql_parse_failed SQL text",
+            ),
         ] {
             assert_eq!(refused("postgres", sql), [expected], "{sql}");
         }
@@ -501,6 +552,22 @@ mod tests {
                 ["4:7-4:17 PIE-M1002 sql_construct_not_admitted LIMIT"],
                 "{dialect}"
             );
+        }
+    }
+
+    /// The parser keeps no place of these tests of MySQL, or that of the operand alone.
+    #[test]
+    fn a_test_without_a_rule_has_its_name_and_a_place() {
+        let sql = "SELECT qty\nFROM app.lines\nWHERE order_id > 1 AND";
+        for (test, expected) in [
+            ("qty REGEXP '^a'", "3:24-3:39 {} REGEXP"),
+            ("(qty NOT RLIKE '^a' OR qty = 3)", "3:25-3:43 {} RLIKE"),
+            ("MATCH (qty) AGAINST ('a')", "3:24-3:29 {} MATCH"),
+            ("(qty > 2) IS TRUE", "3:25-3:32 {} truth test"),
+            ("(qty > 2) IS NOT UNKNOWN", "3:25-3:32 {} truth test"),
+        ] {
+            let expected = expected.replace("{}", "PIE-M1002 sql_construct_not_admitted");
+            assert_eq!(refused("mysql", &format!("{sql} {test}")), [expected]);
         }
     }
 

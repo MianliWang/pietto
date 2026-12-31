@@ -5,7 +5,8 @@
 Three orders are worth 100, 50 and 50. A report by shipping method
 shows 100 for AIR, 150 for RAIL and 50 without a method. Can you add
 those rows to get the total? Use the same measure in three requests to
-find out. Start in the repository root with the [0.2.10 wheel](../README.md#install).
+find out. Start in the [repository root](../examples/README.md#get-the-files)
+with the [0.2.10 wheel](../README.md#install).
 All commands below compile or inspect local files. You need no database.
 
 ### 1. Find the row that owns the amount (5 minutes)
@@ -41,32 +42,34 @@ for name in ("request.json", "request_by_mode.json", "request_total.json"):
     report = json.loads(result.document)
     if result.status != "VERIFIED":
         raise SystemExit(report)
-    for item in report["measures"]["outputs"]:
-        print(name, item["output"], item["additive"], item["overlap_keys"])
+    for item in report["measures"]["rollups"]:
+        print(name, item["output"], item["rollup"], item["reason"])
 ```
 
-| Request | Output | `additive` | `overlap_keys` |
+| Request | Output | `rollup` | `reason` |
 | --- | --- | --- | --- |
-| By nation | `orders` | `True` | `[]` |
-| By nation | `order_total` | `True` | `[]` |
-| By nation | `line_quantity` | `True` | `[]` |
-| By shipping method | `order_total` | `False` | `['mode']` |
-| By shipping method | `line_quantity` | `True` | `[]` |
-| Total | `order_total` | `True` | `[]` |
+| By nation | `orders` | `sum` | `disjoint` |
+| By nation | `order_total` | `sum` | `disjoint` |
+| By nation | `line_quantity` | `sum` | `disjoint` |
+| By shipping method | `order_total` | `recompute` | `overlap` |
+| By shipping method | `line_quantity` | `sum` | `disjoint` |
+| Total | `order_total` | `sum` | `disjoint` |
 
 In the [sample rows](#check-the-numbers), order 1 has two AIR lines and
 one RAIL line. Its 100 appears once in AIR and once in RAIL. The groups
 overlap for the order amount. Each line still belongs to just one group.
-Check additivity for **each output of this request**.
+Read `rollup` for **each output of this request**. An average or a share
+says `recompute` even where the groups share no row.
 
 ### 3. Ask for the total (5 minutes)
 
 The [third request](../examples/models/request_total.json) omits dimensions.
-Inspect its SQL and `measures.outputs` with the CLI.
+Read its SQL between the lines `sql:` and `end sql`, and `outputs` in the line
+`measures:`. Without `--format text` the report is one long line of JSON.
 
 ```bash
 pietto emit-sql --project examples/models --request examples/models/request_total.json \
-    --dialect postgres --emission-contract contract.json
+    --dialect postgres --emission-contract contract.json --format text
 ```
 
 The compiled query would return **200.00** on the sample rows. Adding
@@ -133,7 +136,8 @@ can match many lines.
 ```bash
 pietto describe --project examples/models --model orders
 pietto emit-sql --project examples/models --module main.pietto \
-    --kind query --name m03 --dialect postgres --emission-contract contract.json
+    --kind query --name m03 --dialect postgres --emission-contract contract.json \
+    --format text
 ```
 
 For all four targets, keep the types, models and queries unchanged. The loop
@@ -328,7 +332,8 @@ integer digits and the exact decimal and date text.
 
 When a semantic layer omits a member, compile the calculation in Pietto
 and publish its rows. These examples use the PostgreSQL binding from
-the repository root. Choose a new output directory for each dbt package.
+the repository root. Choose a new output directory for each dbt package,
+and another `--prefix` for each further one in the same dbt project.
 
 ```sh
 pietto export-dbt --project examples/models --emission-contract contract.json \

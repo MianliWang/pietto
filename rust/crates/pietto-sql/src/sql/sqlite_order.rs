@@ -114,21 +114,27 @@ enum Asks {
     Bool,
 }
 
-/// What `test` compares with a value that reads no input, and that value. SQLite reads a list of one
-/// constant as `=`.
-pub(crate) fn fixed(test: &ExpressionIR) -> Option<(&ExpressionIR, &ExpressionIR)> {
-    let (left, right) = match test {
-        ExpressionIR::ComparisonIR(node) if node.operator == "==" => (&node.left, &node.right),
+/// The two sides of `test`, an equality. SQLite reads a list of one constant as `=`.
+pub(crate) fn sides(test: &ExpressionIR) -> Option<[&ExpressionIR; 2]> {
+    match test {
+        ExpressionIR::ComparisonIR(node) if node.operator == "==" => {
+            Some([&node.left, &node.right])
+        }
         ExpressionIR::CallIR(call) if call.callee == "same_value" => match &call.arguments[..] {
-            [left, right] => (left, right),
-            _ => return None,
+            [left, right] => Some([left, right]),
+            _ => None,
         },
         ExpressionIR::MembershipIR(node) if !node.negated => match &node.options[..] {
-            [option] => (&node.value, option),
-            _ => return None,
+            [option] => Some([&node.value, option]),
+            _ => None,
         },
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+/// What `test` compares with a value that reads no input, and that value.
+pub(crate) fn fixed(test: &ExpressionIR) -> Option<(&ExpressionIR, &ExpressionIR)> {
+    let [left, right] = sides(test)?;
     match (last_input(left).is_some(), last_input(right).is_some()) {
         (true, false) => Some((left, right)),
         (false, true) => Some((right, left)),
@@ -686,16 +692,16 @@ impl<'s, 'a> Order<'s, 'a> {
         }
     }
 
-    /// A page by a table key, with at most one matching row in each lookup. The group
-    /// has one row per joined value. No later column can break a tie, and SQLite can
-    /// stop in index order without sorting all the matches.
+    /// A page by a table key with two lookups: of a table by a key, and of a group, which
+    /// has one row per joined value. By declaration each finds at most one row. SQLite can
+    /// stop in index order and sort only the rows that share the key, not all the matches.
     fn page_by_key(&self, at: usize, file: File<'_>) -> bool {
         let select = &self.plan.selects[at];
         let relation = select.relation;
         let [first, _, ..] = relation.order_by.as_slice() else {
             return false;
         };
-        let Some((last, tables)) = relation.joins.split_last() else {
+        let [table, last] = relation.joins.as_slice() else {
             return false;
         };
         let key = order_value(relation, &first.expression);
@@ -727,9 +733,7 @@ impl<'s, 'a> Order<'s, 'a> {
                     Some((Input::From(_), _))
                 )
             })
-            && tables
-                .iter()
-                .all(|join| lookup(join).is_some_and(|(_, other)| single(other)))
+            && lookup(table).is_some_and(|(_, other)| single(other))
             && lookup(last)
                 .and_then(|(_, other)| self.plan.grouped(at, other))
                 .is_some_and(|group| plain(group.relation))
@@ -777,19 +781,15 @@ pub(crate) enum Lookup {
     Link(Equality),
     /// The page starts by the group key. Test both equalities after the group.
     Page,
-    /// One row per key, so direct fields supply its minimum and maximum.
-    Single(Arc<RelationIR>),
     /// Only row number one of each partition reaches the lookup.
     FirstRow(ExpressionIR),
     /// A LEFT JOIN never reads a value of these single-match groups.
     EmptyGroup,
-    /// Drive the two lookups from the input that supplies both fields.
-    Drive,
     /// Visit the grouped lookup before the other lookup of the same key.
     GroupFirst,
     /// Put the driving key first in a pair of GROUP BY keys.
     KeyFirst,
-    /// Restrict a group to a lookup value determined by a unique key.
+    /// Restrict a group to the lookup values of the rows with one key value.
     Point {
         source: Arc<SymbolId>,
         column: String,
@@ -803,7 +803,6 @@ pub(crate) enum Lookup {
         summary: Arc<SymbolId>,
         key: String,
         value: ExpressionIR,
-        direct: bool,
     },
 }
 

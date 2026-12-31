@@ -11,7 +11,8 @@ or submits the result. No service version has been qualified. The
 Install the [0.2.10 wheel](../../README.md#install).
 In the [example](../../examples/projects/bigquery/sales.pietto)
 the query `grouped` counts sales with known amounts and finds each
-region's largest amount and total. Run from the repository root.
+region's largest amount and total. Run from the
+[repository root](../../examples/README.md#get-the-files).
 
 ```bash
 pietto emit-sql examples/projects/bigquery/sales.pietto --dialect bigquery
@@ -84,6 +85,13 @@ after ASCII case folding on [Trino](https://trino.io/docs/current/language/reser
 and BigQuery. Use lowercase names throughout on
 [Redshift](https://docs.aws.amazon.com/redshift/latest/dg/r_names.html).
 
+[BigQuery](https://docs.cloud.google.com/bigquery/docs/schemas#column_names)
+gives no result column a name that begins with `_TABLE_`, `_FILE_`,
+`_PARTITION`, `_ROW_TIMESTAMP`, `__ROOT__`, `_COLIDENTIFIER`,
+`_CHANGE_SEQUENCE_NUMBER`, `_CHANGE_TYPE` or `_CHANGE_TIMESTAMP`, in any
+case. Pietto refuses such an output. Select a pseudocolumn under another
+name, for example `day = _PARTITIONDATE`.
+
 ### Project binding
 
 Start with the example's `pietto.emission-contract.v1`. Set
@@ -100,8 +108,12 @@ The physical table must provide the declared types, domains, nullability
 and keys. Keep integers and counts in signed 64-bit range, dates in the
 Pietto date range and text in valid UTF-8 without padding or implicit
 normalization. A wider physical number such as `NUMBER(19,0)` still
-needs the `int64` domain. The compiler cannot verify stored values
-or service settings offline.
+needs the `int64` domain. Write `NUMBER(19,0)` also for a Snowflake
+`INTEGER` or `BIGINT` column, whose type is `NUMBER(38,0)`. The compiler
+cannot verify stored values or service settings offline.
+
+A column of another type, such as a timestamp, has no storage kind here.
+Leave it out of the shape.
 
 ## Expressions and queries
 
@@ -131,6 +143,7 @@ or service settings offline.
   the text and Boolean cases use equality comparisons joined by `OR`.
 - Use inner, cross, left, right or full joins. An outer join needs a
   direct equality between the two inputs, alone or under `and`.
+  On Redshift a full join takes nothing but such equalities.
   A self-join keeps separate bindings for the two uses of the table.
   For the last eligible match by date, use a [backward ASOF join](#backward-asof-joins).
 - Group by columns. Use `count()`, `count(field)`, single-argument
@@ -145,10 +158,33 @@ or service settings offline.
   calculate moving totals. Filter window results with `qualify`.
 - A reader of an earlier relation uses a CTE. A statement has at most
   64 steps, 32 joins and 1,024 projections per step, and at most 1,000,000
-  bytes of SQL. Expression and project limits can cause an earlier refusal.
+  bytes of SQL. [Expression limits](#expression-limits) can cause an
+  earlier refusal.
 - A [model request](request-v1.md) can use a direct measure such as
   `count()` with these operations. Its `measures` metadata keeps the
   group keys and each output's additivity and overlap keys.
+
+### Expression limits
+
+Each refusal names the limit that it met.
+
+- In a file, an expression has at most 49 levels. A step expands to at
+  most 4,096 expressions. A `let` counts at each read.
+- In a project, an expression and the path to its columns have at most
+  64 levels together. Each later join on that path takes two, so a column
+  can be read through at most 30 later joins, and through fewer inside
+  another expression.
+- A project statement has at most 4,096 names, literals and operations in
+  all its steps, for example 40 steps of 100 columns. It uses at most 128
+  sources and steps and expands to at most 65,536 expressions.
+
+A service has limits of its own. Trino
+[plans a relation again at each read](https://trino.io/docs/current/sql/select.html#with-clause)
+and by default takes 150 stages. A chain of grouped steps that each read
+the one before twice meets that limit at the seventh step. Store such a
+relation in a table first.
+
+### Text comparison
 
 Pietto compares, groups and orders text by its UTF-8 bytes. Grouping
 also keeps the original column available for projection. The target
@@ -156,8 +192,18 @@ conversions are [Snowflake TO_BINARY](https://docs.snowflake.com/en/sql-referenc
 [GoogleSQL CAST AS BYTES](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/conversion_functions),
 [Trino to_utf8](https://trino.io/docs/current/functions/string.html)
 and [Redshift TO_VARBYTE](https://docs.aws.amazon.com/redshift/latest/dg/r_TO_VARBYTE.html).
-Text literals containing punctuation, backslashes or non-ASCII characters
-use hex encoding of their UTF-8 bytes. NUL and literals over 16 KiB are refused.
+Text literals with characters other than ASCII letters, digits, spaces,
+`-` and `_` use hex encoding of their UTF-8 bytes. NUL and literals over
+16 KiB are refused.
+
+A filter or join on `Text` therefore reads converted bytes, not the plain
+column. The service may then be unable to skip data by the column's
+clustering, sort order or file statistics. BigQuery
+[prunes no blocks](https://docs.cloud.google.com/bigquery/docs/querying-clustered-tables)
+of a table clustered by that column for such a filter. In a local test,
+Trino 484 read every file of a table sorted by the column and gave a join
+on it no dynamic filter. Where cost matters, also filter on the
+partitioning column.
 
 ## Backward ASOF joins
 
@@ -165,6 +211,7 @@ Use one `asof left join` or `asof inner join` to a stored table with one
 to 32 direct equality keys and a pair of `Date` fields. Each key
 must have the same type on both sides. Declare the
 [required unique key](../language.md#backward-asof-join) on the right.
+Put any other join in a separate table or query.
 For example, give `prices` the key `unique(product_id, valid_from)` and write
 
 ```pietto
@@ -182,6 +229,10 @@ the selected date and keys back to the prices. It preserves the
 multiplicity of both inputs, including ties if the stored data breaks
 the declared key. A NULL key or date never matches. A left join keeps
 orders with no applicable price. An inner join discards them.
+
+The statement compares each order with every start date of its key. Its
+time grows with the product of the two. A local Trino 484 took 9 to 14
+seconds for 200,000 orders and 3,650 start dates of one key.
 
 ## Literal graphs
 
@@ -206,6 +257,8 @@ cell, including NULL, and retains repeated paths with `UNION ALL`
 [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/query-syntax#set_operators),
 [Trino](https://trino.io/docs/current/sql/select.html#set-operations),
 [Redshift](https://docs.aws.amazon.com/redshift/latest/dg/r_UNION.html)).
+For Trino, which takes 150 stages by default, the rows after the first are
+one `VALUES` list.
 The four offline targets refuse table-backed recursion and literal
 walks with a Text component.
 
@@ -241,6 +294,14 @@ apply. For example, with a unique `id`, use
 `seq = row_number() window(partition by region order by amount desc, id)`.
 To give equal amounts the same rank, leave `id` out and use
 `place = dense_rank() window(partition by region order by amount desc)`.
+
+Only one window of a query may depend on the order of tied rows, as
+`row_number`, `lag` or a `rows` frame does. Trino can take these rows in
+another order for the next window. If two windows depend on it, end their
+orders with a unique key, or number the rows in an earlier table and order
+by that number. `qualify` can repeat a selected window. `rank`, `dense_rank`
+and default frames give tied rows one value, so any number of them may tie.
+
 Text keys use the same UTF-8 bytes as the final sort. The window order
 does not order the result. Add `order by` to the query when needed.
 
@@ -262,7 +323,8 @@ literal of the field's type. This default applies only when the row is
 absent. A NULL value in an existing row stays NULL.
 [Redshift LAG](https://docs.aws.amazon.com/redshift/latest/dg/r_WF_LAG.html)
 has two arguments, so the SQL checks for a missing row with a second
-window over a non-NULL constant.
+window over a non-NULL constant. So on Redshift the order of a call with
+a default must end with a unique key.
 
 Use `first_value(field)`, `last_value(field)` or `nth_value(field, n)`
 for a value inside a frame. These calls need an order. Navigation keeps
@@ -290,7 +352,8 @@ query neighbors:
     order by id
 ```
 
-Here `id` must resolve ties in each partition. The total for row three
+Declare `sale_key = unique(id)` in the shape of `sales`, so that `id`
+resolves the ties in each partition. The total for row three
 includes row four when it exists. The compiler applies `qualify` after
 the windows and before `distinct`, the final sort and the limit. A
 window used only in the predicate stays out of the result columns.
@@ -299,13 +362,20 @@ The SQL uses an outer `WHERE` for all four targets.
 - Use `rows` with an order and constant offsets from zero to
   2,147,483,647. A whole-partition frame also works without an order
   for aggregates. Frame exclusions other than `no others` are refused.
+  On Snowflake the two offsets may add up to at most 999, as in
+  `rows between 999 preceding and current row`.
 - Without an explicit frame, aggregate and frame navigation windows
   include rows from the start through the current row and its peers.
   With no order every row is a peer. Offset-free `groups` and `range`
   have the same peer boundaries. Whole partitions use `ROWS` when ordered.
-- For a partial peer frame, [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/window-function-calls)
-  needs one numeric order key.
-  [Snowflake](https://docs.snowflake.com/en/sql-reference/functions-window-syntax)
+- [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/window-function-calls)
+  takes any order keys for this default frame, which the SQL leaves
+  unwritten. For another partial peer frame it needs one numeric key.
+  Its `RANGE` frames take NULLs only first in ascending and last in
+  descending order. To put them elsewhere, the SQL orders by a test such as
+  `amount IS NULL` first, or by the negated key where one key is the limit.
+  An aggregate over a `rows` frame gets the same test.
+- [Snowflake](https://docs.snowflake.com/en/sql-reference/functions-window-syntax)
   and [Trino](https://trino.io/docs/current/functions/window.html) use
   explicit `RANGE`. For [Redshift](https://docs.aws.amazon.com/redshift/latest/dg/c_Window_functions.html),
   choose an explicit `rows` frame or the whole partition.

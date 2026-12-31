@@ -16,7 +16,7 @@ RELEASES = {
     "postgres": "18.7",
     "mysql": "8.4.13",
     "duckdb": "2.0.1",
-    "sqlite": "3.53.1",
+    "sqlite": "3.53.2",
 }
 CONNECTORS = {
     "postgres": 'postgres.table("app.{}")',
@@ -707,6 +707,49 @@ check rated:
             representation[part] = representation[part] | stated
         sources.append(entry)
     return write(root, {"main.pietto": text}, contract(target, *sources))
+
+
+# The codes of `labels`, a char(6), whose value has no space at its end, and of `prints`, a varchar(6),
+# whose value has those that were stored.
+CODES = {
+    "labels": ("ab", "ab", "cd ", "ef", "", "x"),
+    "prints": ("ab", "ab ", "cd", "ef ", " "),
+}
+_CHARS = """relationship Printed(l: Labels, p: Prints):
+    l.code == p.code
+
+relationship Labelled(p: Prints, l: Labels):
+    p.code == l.code
+
+check printed:
+    from labels
+    ensure any(Printed(labels, p) for p in prints)
+
+check labelled:
+    from prints
+    ensure any(Labelled(prints, l) for l in labels)
+"""
+
+
+def chars(root: Path, target: str) -> Path:
+    """A project whose checks `printed` and `labelled` compare a char(6) with a varchar(6)."""
+    char, varchar = {
+        "postgres": ("pg_char", "pg_varchar"),
+        "mysql": ("my_char", "my_varchar"),
+    }[target]
+    text, sources = "", []
+    for name, kind, key in (
+        ("labels", char, "    label_key = unique(code)\n"),
+        ("prints", varchar, ""),
+    ):
+        text += f"shape {name.title()}:\n    code: Text\n{key}\n"
+        text += f"source {name}: {name.title()} = {CONNECTORS[target].format(name)}\n\n"
+        most = {"code": {"max_characters": 6}}
+        entry = source(target, "main.pietto", name, {"code": "Text"}, most)
+        storage = {"kind": kind, "length": 6}
+        entry["fields"][0]["representation"]["storage"] = storage
+        sources.append(entry)
+    return write(root, {"main.pietto": text + _CHARS}, contract(target, *sources))
 
 
 RELIED_FIELDS = {

@@ -31,6 +31,15 @@ pub const BINARY_COLLATIONS: [&[&str]; 2] = [
 /// Those of them under which PostgreSQL's `lower` and `upper` change ASCII letters alone.
 pub(super) const ASCII_CASE: &[&str] = &["C", "POSIX", "ucs_basic"];
 
+/// Whether PostgreSQL's `lower` and `upper` of this Text can write up to three characters for one, as
+/// `SS` for `ß`: under a collation of ICU, `pg_unicode_fast` or `default`, which can be either.
+pub(super) fn grows_in_case(family: &str, value: &Realization) -> bool {
+    let origin = value.origins.first().filter(|_| family == "postgres");
+    origin.is_some_and(|name| {
+        name.ends_with("-x-icu") || matches!(&**name, "unicode" | "pg_unicode_fast" | "default")
+    })
+}
+
 /// The collation that PostgreSQL's `lower` and `upper` of this Text have to name: the one of the
 /// column that it comes from, where its own SQL no longer has it.
 pub fn case_collation<'a>(family: &str, value: &'a Realization) -> Option<&'a str> {
@@ -197,7 +206,11 @@ pub fn plain_text(ast: &Ast, family: &str, operation: &SQLOperation, position: u
     let gives = |value: &Arc<Realization>| {
         text_collation(value).is_some() && !(ordered && own_collation(value))
     };
+    // PostgreSQL compares each bound of a `between` with the tested value alone.
+    let beside_constant =
+        operation.kind == "between" && position > 0 && matches!(operands.first(), Some(None));
     operands.get(position).is_some_and(Option::is_none)
+        && !beside_constant
         && operands.iter().any(Option::is_some)
         && operands.iter().flatten().all(gives)
 }

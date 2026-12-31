@@ -224,7 +224,7 @@ def reads_column(node):
     """Whether a value is one column, below any unary plus, which MySQL leaves out."""
     while node["kind"] == "sign" and node["operator"] == "+":
         node = node["operands"][0]
-    return node["kind"] == "reference"
+    return node["kind"] in {"reference", "capture"}
 
 
 RELATION_READS = {"exists", "scalar", "relation_membership"}
@@ -255,6 +255,7 @@ class _Scalars(_State):
         _need(
             allow_seen
             or self.having_context[0] is not None
+            or self.captured_let[0] is not None
             or subject["position"] not in self.seen_expressions
         )
         return subject
@@ -293,12 +294,16 @@ class _Scalars(_State):
         _need(interval["subject"]["kind"] == "literal_site")
         site = interval["subject"]
         _need(
-            self.within(self.cause(original), self.cause(projection))
+            self.source_within(original, projection)
             and self.cause(site) == self.cause(original)
         )
         if site["position"] in self.seen_sites:
             _need(
-                (repeated or self.having_context[0] is not None)
+                (
+                    repeated
+                    or self.having_context[0] is not None
+                    or self.captured_let[0] is not None
+                )
                 and self.seen_sites[site["position"]] == original
             )
         else:
@@ -1488,8 +1493,9 @@ class _Scalars(_State):
         # An `and` beside an `or` stands in a branch of it too.
         if expression is not None and "shared" not in node:
             # A guard's later reads of an operand stand without the guards that
-            # its first read holds.
-            key = encoded([expression, self.in_guard_test, self.guard_repeats])
+            # its first read holds. An ON can name a value that its `let` has too.
+            places = [self.in_guard_test, self.guard_repeats, self.captured_let[0]]
+            key = encoded([expression, *places])
             current = (encoded(block), start, self.cursor)
             previous = self.parsed_occurrences.setdefault(key, current)
             if previous != current:
@@ -2680,11 +2686,17 @@ class _Scalars(_State):
                     self.family == "mysql" and stores_tests(self.sql.decode()),
                     "a membership set requires the MySQL materialization switch",
                 )
-                self.take(
-                    "syntax", "member_set_open", "(SELECT DISTINCT * FROM ", producer
-                )
+                _, opened = self.take("syntax", "member_set_open", subject=producer)
                 _, name = self.take("identifier", "in_reference", subject=producer)
-                self.take("syntax", "member_set_close", ")", producer)
+                _, closed = self.take("syntax", "member_set_close", subject=producer)
+                _need(
+                    (opened, closed)
+                    in {
+                        ("(SELECT DISTINCT * FROM ", ")"),
+                        ("(SELECT * FROM ", " GROUP BY 1 HAVING COUNT(*) > 0)"),
+                    },
+                    "a membership set holds each value once",
+                )
                 source_body = self.row_ctes.get(name)
                 _need(
                     source_body is not None

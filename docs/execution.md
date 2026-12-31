@@ -139,13 +139,14 @@ pinned ADBC driver closure. `duckdb_arrow` runs one limited query in process
 over the Arrow tables that you supply, on DuckDB `2.0.1`, with no connection or
 premise (see [DuckDB Arrow route](#duckdb-arrow-route)). `sqlite_file` runs
 one limited query in process over one SQLite file that you name, read-only,
-on one measured SQLite build (see [SQLite file route](#sqlite-file-route)).
+using the wheel's own SQLite (see [SQLite file route](#sqlite-file-route)).
 For the PostgreSQL
 and MySQL routes the only qualified native profile recorded here is CPython
 3.13.13 on Linux x86-64 with the lock's exact artifacts on the qualified
 integration host; `duckdb_arrow` is qualified on CPython 3.13.13
 (see the support matrix), and `sqlite_file` runs only on Linux x86-64 with
-the measured SQLite build. Execution is not claimed on Windows: no route,
+the [required SQLite build](spec/support-matrix-v1.md#targets-and-accepted-releases).
+Execution is not claimed on Windows: no route,
 saved result, job or extra is qualified there. The `sqlite_file` route
 refuses there (PIE-R2002); the PostgreSQL routes refuse an attempt before it
 connects, after the refused environment variables and the pins, since
@@ -173,7 +174,7 @@ Linux-only (see [Known limitations](#known-limitations)).
 | `mysql_rows` | MySQL 8.4.13; `pyarrow==27.0.0`; the client is built into the wheel (`0.2.3` and earlier connect through `mysql-connector-python==26.10.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | One TCP host, `MySQLAccess`, `MySQLDeploymentPremise`, and caller-supplied CA with certificate and server-identity verification. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above, on MySQL 8.4.12; on MySQL 8.4.13, the receipt [MySQL 8.4.13](spec/support-matrix-v1.md#feature-and-historical-receipts). | Windows native execution; another MySQL release, connector version or provider profile. |
 | `postgres_adbc` | PostgreSQL 18.7; `adbc-driver-postgresql==1.13.0`, whose driver library the ADBC driver manager built into the wheel loads; `pyarrow==27.0.0` (`0.2.3` and earlier also select `adbc-driver-manager==1.13.0`, and the published `0.1.10` selects PyArrow `26.0.0`) | PostgreSQL TCP access, deployment premise, SCRAM profile with the same two TLS profiles as `postgres_rows`, and the selected driver closure. | Linux x86-64, CPython 3.13.13 with 26.0.0; the new pin passed the maintenance runs listed above, on PostgreSQL 18.6; on PostgreSQL 18.7, the receipt [PostgreSQL 18.7](spec/support-matrix-v1.md#feature-and-historical-receipts). | Windows native execution; another ADBC/libpq closure, PostgreSQL release, TLS profile or platform. |
 | `duckdb_arrow` | DuckDB `2.0.1` in process, built into the wheel; `pyarrow==27.0.0` (`0.2.3` selects `duckdb==2.0.1` and the published `0.2.2` `duckdb==2.0.0`) | A query compiled with `--dialect duckdb` and `premise=None`. Supply `DuckDBArrowInput(name, table)` or a tuple with one input per key. Use `access=()` for verified table-free VALUES. | Linux x86-64, CPython 3.13.13 with the locked closure: the in-process native matrices of Phase79 S06 for B1, T06 for B2's first tier and U06 for its second tier, every unit accepted on its first attempt on 2026-11-14 (D79.07), 2026-11-16 (PL.47) and 2026-11-18, on `duckdb` `2.0.0`; preregistration v8's run of that matrix on `2.0.1` (every unit accepted on its first attempt on 2026-11-27), these on CPython 3.13.13 and 3.12.13 with the Python route of `0.2.x`; preregistration v10's run of its public sub-cases on `0.2.4`'s native wheel on CPython 3.13.13 (its one unit accepted on its first attempt on 2026-12-09); and the `arrow-ready` cell of natural CI on CPython 3.13 and 3.14. | Any form beyond the [DuckDB Arrow route](spec/duckdb-arrow-route-v1.md); another DuckDB release, Windows, macOS and platforms other than Linux x86-64 with glibc 2.28 or later. |
-| `sqlite_file` | SQLite `3.53.1` with the measured source id and compile options, in process through the wheel's own SQLite; `pyarrow==27.0.0` | A query compiled with `--dialect sqlite` and `premise=None`. Pass `SQLiteFileInput(path)` even for table-free VALUES. Each source must map to a table, `STRICT` or not, or to a view. | Linux x86-64 under CPython 3.13.13, qualified by the route's native cells ([SQLite project mode](spec/sqlite-project-v1.md#qualification)). | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
+| `sqlite_file` | SQLite `3.53.2` in the wheel with the required source ID and compile options, plus `pyarrow==27.0.0` | A query compiled with `--dialect sqlite` and `premise=None`. Pass `SQLiteFileInput(path)` even for table-free VALUES. Each source must map to a table, `STRICT` or not, or to a view. | See [SQLite qualification](spec/support-matrix-v1.md#execution-routes) on Linux x86-64 under CPython 3.13.13. | Any other SQLite build or platform, which `execute()` refuses; the library's memory safety on a malformed file; any form beyond [SQLite project mode](spec/sqlite-project-v1.md). |
 
 The qualified profile is the integration host with the lock's exact artifacts.
 Installing an extra selects no route, grants no execution, opens no source and
@@ -217,6 +218,8 @@ An environment that keeps the pins of an earlier release, such as `pyarrow
 26.0.0` from `0.1.10`, is refused with `PIE-R2002`;
 upgrading `pietto` alone does not upgrade an extra's packages, so reinstall
 with the extra, for example `pip install -U "pietto[execute-postgres]"`.
+Then restart each process that had loaded PyArrow or the ADBC driver, such as a
+notebook's kernel: it keeps what it has loaded and is refused with `PIE-R2002` too.
 The published 3.3.5/26.0.0 extras were verified on CPython 3.13.13, Linux
 x86-64, with the lock's exact artifacts; the 3.3.8/26.0.1 that `0.1.11` to
 `0.2.2` select passed the maintenance runs listed at the top of this guide,
@@ -390,6 +393,19 @@ str` allocates a caller-held durable-operation identity, and
 the recorded first step. `WorkspaceRef` is an opaque `(root, identity)` value;
 it is not a SQLite connection and cannot be copied or pickled.
 
+The `root` of a workspace or of a [reference sink](#relay-into-a-reference-sink) is an
+absolute path without links, `.`, `..` or a doubled or trailing `/`, on an ext4 file system
+that is mounted read-write.
+The directory above it exists, belongs to you, and nobody else can write to it. Your home
+directory is usually such a one, while a directory that `mkdir` makes under the umask `0002`
+needs `chmod go-w` first. For a create call the root itself is new. Another root is refused
+with `PIE-R1009`, and the text says what is asked.
+
+An operation names one call: take a new one for each. For a call without a `job` the
+workspace compares only the query. So with an operation that another call with this query
+used, such as a `save`, or a relay into another sink or with other values, a call does
+nothing and answers `REPLY_LOST_OR_PARTIAL`.
+
 `inspect_job(workspace, *, job) -> JobObservation` returns one immutable,
 consistent recorded-metadata view. `JobObservation` has `job`, `revision` and
 generations in durable creation order. Each `GenerationObservation` has
@@ -397,7 +413,8 @@ generations in durable creation order. Each `GenerationObservation` has
 `holes`, `observed_end`, every recorded terminal attempt ID in ordered
 `closings`, in `notes` the words of the `Outcome.notes` of those attempts and in
 `row_security` the items of their `Outcome.row_security`, each once. It refuses a concurrent revision change instead of merging
-observations. This is recorded metadata only: it does not read saved rows,
+observations, with `PIE-R1009` (`internal_job_revision`), as beside a running save of the job:
+call it again. This is recorded metadata only: it does not read saved rows,
 open a source, claim a publisher, write state, verify a member, select a
 closing, or grant execution, source, trust, publication, retention, recovery
 or ACK authority. In particular, multiple `closings` remain multiple facts;
@@ -407,15 +424,43 @@ the observation never chooses a successful or publishable one.
 limits=ExecutionLimits(), isolation="stable", values=None, job=None,
 parameters=None) -> SaveReply` makes one ordinary capture. It is not R2. A repeated `operation` is
 looked up before a later claim or generation write and returns the factual
-`REPLY_LOST_OR_PARTIAL` observation; it never infers completion or retries.
+`REPLY_LOST_OR_PARTIAL` observation; it never infers completion or retries. With a `job`, a
+call at the same moment can be refused with `PIE-R1009` (`internal_publisher_busy`) or
+`PIE-R1010` (`internal_operation_conflict`) instead: make it again to get that observation.
 One generation holds at most 256 batches, so `limits.batch_rows` bounds the rows of
 one save, one relay, or one `save_recoverable` with the `recover` calls that continue it:
 65,536 rows with the default of 256, 1,048,576 with the most, 4,096. One batch more
 ends the run `FAILED` with `PIE-R1009` (`saved_batch_limit_exceeded`), after the work of
-the others, so give a large result a larger `batch_rows` from the start.
+the others, so give a large result a larger `batch_rows` from the start. A relay of so many
+rows also needs [more `seconds`](#relay-into-a-reference-sink) than the default 20. A save can
+need more too: for each batch it waits for five flushes of the disk, one after the other. For 256
+batches they take 1.3 seconds where a flush takes 1 ms, and 26 where it takes 20 ms. `save`,
+`save_recoverable` and `relay_live` refuse `limits.seconds` of more than 86,400, one day, with
+`PIE-R1009` (`internal_runtime_unit_bound`). `execute()` takes more.
+
+The bytes of a call have a limit too. Its batches, stored in Arrow's format, may take 64 MiB,
+or half of what `budget_bytes` leaves beyond 4 MiB where that is less: 30 MiB in a workspace of
+64 MiB. A batch past the limit ends the run `FAILED` with `PIE-R1009`
+(`saved_size_limit_exceeded`), after the work of the others, which stays saved and keeps its
+room. After a `save_recoverable`, each `recover` may store as much again while the workspace has
+room for it. Otherwise save the result into a new workspace, and one of more than 64 MiB in
+parts, for example by a [parameter](#parameters) for each range of its key.
+
+A run begins only while `budget_bytes` has room for all that the call may store and 4 MiB more.
+The batches of a failed call count too, and so does the database in which Pietto keeps the
+records of each call. So for large or several results give a budget of all batches, all records
+and at least 72 MiB more. The records take:
+
+- for a `save` of 256 batches about 6 MiB, however many rows it has. They grow with the square of
+  the batches, so a larger `batch_rows` takes less;
+- for a `save_recoverable` with the `recover` calls that continue it some 0.1 KiB more for each
+  row that has an integer key, and more for a longer key. The batches hold the keys too;
+- for a `relay_live` some 0.6 KiB more for each row.
+
 `SaveReply` has `workspace`, `operation`, `job`, `generation`, `admission`,
 `terminal`, `settlement`, `cleanup` and `failure`, which says
-[why the run failed](#why-a-saved-or-relayed-run-failed). A
+[why the run failed](#why-a-saved-or-relayed-run-failed). `operation` is `None` where the
+workspace could not be read again after the run. A
 `FAILED_REMOTE_UNOBSERVED` reply may
 carry a `SaveCloseHandle`; call its `close()` to make one bounded cleanup
 resume/await attempt. It waits up to 60 seconds for the retried cleanup; one that
@@ -430,7 +475,12 @@ register_operation=None, open_operation, expected_pin, accepted_producer,
 accepted_compatibility, values, scope="complete_capture", extent, purpose,
 route, batch_rows, seconds, parameters=None) -> SavedRead`. `SavedRead.next(rows, *, operation)`
 returns `SavedBatch | SavedReadEnd`; only `SavedRead.ack(batch, *, operation)`
-advances its frontier. Close the reader (or use `with`) to release its local
+advances its frontier. `rows` is at most `batch_rows`, and `next` joins the saved batches that
+hold these rows into one of at most 8 MiB. It refuses more with `PIE-R1009`
+(`batch_limit_exceeded`), and the same reader goes on when you ask for fewer rows. In a workspace
+of 8 or 9 MiB the log of a long read can use the budget up (`workspace_budget_limit_exceeded`):
+close the reader and open it again, and it goes on. Close the
+reader (or use `with`) to release its local
 reader and publisher resources. `release_saved_read(workspace, *, job,
 generation, checkpoint, consumer, operation, expected_pin, accepted_producer,
 accepted_compatibility, values, scope="complete_capture", extent, purpose,
@@ -442,6 +492,11 @@ Both R1 calls take `expected_pin`, `accepted_producer` and
 `accepted_compatibility` as fresh caller-held scalar strings; the public API
 does not infer them from a workspace, checkpoint or inspection result.
 
+For these calls and `verified_export`, `extent` is the generation's `frontier`. The scope
+`complete_capture` takes only a generation that holds the whole result and refuses another one with
+`PIE-R1009` (`internal_consumer_scope`). The scope `committed_prefix` also takes the rows that a run
+saved before it failed or its process ended.
+
 `verified_export(workspace, *, job, generation, checkpoint, scope, extent,
 purpose, route, values, expected_pin, accepted_producer,
 accepted_compatibility, seconds, batch_rows, parameters=None) ->
@@ -451,13 +506,19 @@ its `close()` closes its local reader and workspace. It has no caller operation,
 does not acquire a coordinator, and writes no row, delivery, ACK or retention
 fact.
 
+Use a `SavedRead` or a `VerifiedExport` only in the thread that opened it, also for `close()`
+and the end of a `with`. In another thread every call on it raises `PanicException`, which
+`except Exception` does not catch, and it stays open. A web framework that runs the steps of a
+generator in a pool of threads makes such calls.
+
 R2 is live same-source recovery only. `R2SourceInput(namespace, name,
 provider, version, revision, registry_namespace, registry_name, definition,
 token_columns, role, provider_guarantee)` declares one qualified source. R2
 requires an ordinary live `CompiledQuery` from `compile_query`; a loaded bundle
 is refused, and callers cannot manufacture a guard or refinement. Its
-`source_requirements` must be one `R2SourceInput` for every compiled source,
-in the compiled source order, including guarded and refined sources and sources
+`source_requirements` must be one `R2SourceInput`
+([what it names](#recoverable-saves)) for every compiled source,
+in the order of the contract's `sources`, including guarded and refined sources and sources
 read only inside a relation let or through an `exists`, `scalar` or `in`
 read; a partial, reordered or substituted tuple is refused. It is not an option
 on `compile_query`. A source read only inside a let with `capture` lines is a
@@ -534,20 +595,27 @@ purpose, seconds, isolation="stable", values=None, parameters=None) ->
 SaveReply` validates the
 recorded checkpoint and trust inputs, requalifies the sources and continues one
 new R2 attempt. It continues a capture whose last attempt recorded its end. An
-attempt whose process died first, for example by SIGKILL, stays open, that of an
-ordinary `save` too: for that job `recover` and a further `save` or
-`save_recoverable` answer `FAILED` with `PIE-R1009` (`internal_attempt_open`), so
-start a new job in the same workspace. Before any workspace access, `recover` requires a non-empty,
+attempt whose end could not be written stays open, that of an ordinary `save` too:
+its process ended first, for example by SIGKILL or with the reply's `cleanup` not closed, a write
+into the workspace failed (`internal_store_commit_unknown`), the disk had less than some 4 MiB
+free, or another program held the workspace's write lock for more than some 15 seconds
+(`internal_store_busy`). For that job
+`recover` and a further `save` or `save_recoverable` answer `FAILED` with `PIE-R1009`
+(`internal_attempt_open`), so start a new job in the same workspace. The generation of that attempt
+can be neither retired nor published, but its rows can still be read, with
+`scope="committed_prefix"`. The other generations of the
+job can still be retired and published. Before any workspace access, `recover` requires a non-empty,
 printable `purpose` of at most 256 UTF-8 bytes and integer `seconds` from 1 to
-86400. In both calls `source_requirements` is caller-supplied and in
-the compiled source order, with one declaration for every source, including
+86400. In both calls `source_requirements` is caller-supplied and in the
+order of the contract's `sources`, with one declaration for every source, including
 guarded and refined sources. An ordinary `save`, a source-free reader/export,
 and a loaded bundle never acquire this authority. R2 uses the same factual
 operation replay and possible `SaveCloseHandle` rule as ordinary save.
 
 R2 does not send the query's own SQL. It writes pages, statements that find the
-same rows with a key for each row, so that a later page starts after the last
-row it saved. A page keeps every rule that keeps the rows of the query's SQL
+same rows with a key for each row, so that a page starts after the last row of
+the page before. `recover` [begins at the first row again](#recoverable-saves).
+A page keeps every rule that keeps the rows of the query's SQL
 right, such as the CAST of a computed `Decimal` to its type and the optimizer
 hint of a MySQL statement. It leaves out the `+ 0e0` that MySQL SQL writes beside
 some `Float` comparisons, which only `MEMORY` temporary tables need: no route
@@ -626,10 +694,13 @@ complete local publication after accepting a fixed captured generation.
 `PublicationReply` names the workspace, operation, job, generation,
 checkpoint, closing, extent, retention and terminal. Repeating the preparation
 operation reports `REPLY_LOST_OR_PARTIAL`; it does not guess a later visibility
-write. Publication also takes the three fresh caller-held scalar trust inputs
+write. If you have lost the reply, publish once more with a new `operation`: the call
+publishes, or it is refused with `PIE-R1009` (`internal_generation_published`) because
+the first one had published. Publication also takes the three fresh caller-held scalar trust inputs
 `expected_pin`, `accepted_producer` and `accepted_compatibility`; `closing` is
 an explicit caller choice subject to publication validation, never an
-`inspect_job` selection. `retire_generation(workspace, *, job, generation, operation) ->
+`inspect_job` selection. It names an attempt that ended `COMPLETED`: right after such a reply, the
+last one in `closings`. `retire_generation(workspace, *, job, generation, operation) ->
 OperationReply` retires only a caller-owned unpublished generation's implicit
 latest-checkpoint root. It is neither general garbage collection nor a release
 of another retention.
@@ -645,9 +716,12 @@ sink_budget_bytes, sink_busy_seconds=5.0, limits=None,
 isolation="stable", values=None, parameters=None) -> RelayReply` starts one fresh live
 capture/relay to that exact descriptor; earlier saved results are not its
 input. `RelayReply` has the save-like factual fields, `failure` among them, and
-may carry a `RelayCloseHandle`; close it only to settle the retained relay cleanup, with
+may carry a `RelayCloseHandle`: its `close()` tries a row that the sink refused once more and
+[lets the relay go on](#why-a-saved-or-relayed-run-failed), with
 the same bound. A reference sink is not a general callback facility and a relay
 does not promise delivery to arbitrary sink code.
+[Relay into a reference sink](#relay-into-a-reference-sink) has an example, and says what a
+sink holds and how large it must be.
 
 ### Why a saved or relayed run failed
 
@@ -666,32 +740,53 @@ if reply.failure is not None:
 ```
 
 - `failure` is `None` where nothing failed. A run that its `seconds` ended has
-  `PIE-R3001`, unless it is a relay whose sink refused a row (below). A `FAILED_REMOTE_UNOBSERVED` reply whose rows were all read has
+  `PIE-R3001`, unless it is a relay whose sink refused a row (below). Its `terminal` is `STOPPED`
+  or `FAILED`, so test `failure.code`. A `FAILED_REMOTE_UNOBSERVED` reply whose rows were all read has
   the `PIE-R5001` of the cleanup that is not finished.
-- A run that finds no room in the workspace does not begin: the reply comes at once,
-  with `terminal` `REFUSED` and `PIE-R1009`. `workspace_budget_limit_exceeded` means
-  that `budget_bytes` is used up, `workspace_record_limit_exceeded` that the
-  workspace holds as many records of one kind as it can, and `local_disk_limit_exceeded` that
-  the disk is full. Nothing waits for `seconds`.
-- A relay into a sink that is full ends there: `terminal` is `FAILED`, with `PIE-R1002`
-  (`sink_budget_limit_exceeded`). The sink keeps the rows that it took.
+- A run that finds no room in the workspace does not begin, and nothing waits for `seconds`.
+  Where the workspace cannot even record the call, it raises `RequestRejected`; else the
+  reply comes at once, with `terminal` `REFUSED`. Both have `PIE-R1009`.
+  `workspace_budget_limit_exceeded` means that `budget_bytes` leaves no room for
+  [what one call may store](#saved-result-api), `workspace_record_limit_exceeded` that the
+  workspace holds as many records of one kind as it can, such as 1,024 jobs, and
+  `local_disk_limit_exceeded` that the disk has less than some 8 MiB free. A disk without any
+  room stops the calls that only read a workspace too, with the same word.
+- A relay ends where its sink can take no more rows, and the sink keeps the rows that it
+  took. `terminal` is `FAILED`, and the `failure` is that of the first row that is missing. A
+  full sink gives `PIE-R1002` (`sink_budget_limit_exceeded`).
+  `PIE-R1009` has `internal_sink_retention_expired` or `internal_retention_expired` when the
+  sink's retention has ended, `internal_sink_object` when the directory of the sink is gone or
+  closed to the process or its database is deleted or replaced, and `internal_sink_commit_unknown`
+  when the disk did not confirm the commit of a row, which the sink then holds or not.
 - A relay whose sink refuses a row for a cause that can pass replies with
   `terminal` `None`, a `cleanup` handle and the refusal as its `failure`. The cause is
   most often another process that writes into the sink: the relay waits
-  `sink_busy_seconds` for that row, tries no later one, and has `PIE-R1002`
-  (`sink_in_use_conflict`). `close()` of the handle
+  `sink_busy_seconds` for that row, which can last beyond its `seconds`, tries no later one,
+  and has `PIE-R1002` (`sink_in_use_conflict`). A full disk is such a cause too, with
+  `PIE-R1009` (`local_disk_limit_exceeded`). `close()` of the handle
   tries once more and lets the relay go on to its end if the sink takes the row.
   While the sink still refuses it, `close()` is refused with `PIE-R1009`
-  (`internal_runtime_close_unjoined`), and the relay ends when its `seconds` pass.
-  A relay that its `seconds` end while the sink refuses a row keeps that refusal as its
-  `failure`, with `terminal` `STOPPED`.
+  (`internal_runtime_close_unjoined`), until the relay ends when its `seconds` pass.
+  They also pass while the computer sleeps. A relay that its `seconds` end while the sink
+  refuses a row keeps that refusal as its `failure`, and its `terminal` is `STOPPED` or `FAILED`.
+- **A `close()` that returns does not say that the rows were delivered.** It returns without
+  an error when the relay has ended, however it ended: also when its `seconds` have passed, or
+  the source or a later step failed. Make the same call with the same `operation`, and inspect
+  the job. If the answer has the `failure` `None` and `inspect_job()` shows one entry in the
+  `closings` of the reply's `generation`, the sink has every row. Otherwise rows can be
+  missing. A v7 workspace keeps no reason, so there this does not tell.
 - Another step of a run can notice the same cause: `cause` and `phase` can then
   differ from those of `execute()`.
 - A failure of the workspace, or of the reference sink, has the code and word
   that a call on them raises, such as `PIE-R1009`
   (`workspace_budget_limit_exceeded`) for a workspace that fills during the run.
   So a `COMPLETED` reply can have a `failure`: the rows were saved, and a later step of
-  the run could not be recorded.
+  the run could not be recorded. Where the workspace's `store.sqlite` is deleted during the run,
+  or another file takes its name, the run ends at its next step with `PIE-R1009`, mostly
+  `internal_workspace_object`: `FAILED`, or `COMPLETED` if it had saved all rows by then. In its
+  last moments a run does not notice the loss, and the reply is `COMPLETED` without a failure.
+  Its `operation` is then `None`, and `inspect_job` is refused. What it saved is lost. A sink
+  keeps the rows that it took.
 - `recover` compares the source with the saved rows. Where the server describes a
   source differently, or those rows or their number are others, it has `PIE-R1009`
   (`recovery_source_mismatch`): start a new job. A source that no longer fits
@@ -706,8 +801,8 @@ if reply.failure is not None:
   call runs again.
 - That later reply has `None` although the run failed when the workspace has no
   record: the run ended before its attempt began, for example because the
-  workspace had no room or another process held it; the process died first; or
-  the workspace is v7.
+  workspace had no room or another process held it; the process died first; the
+  end of the run could not be written; or the workspace is v7.
 - The record holds no message of a server or driver, no value, address or path.
   A reply shows only codes, the detail words that belong to its code, phases, and
   names that the query itself holds. A record that holds anything else is refused
@@ -730,9 +825,252 @@ if reply.failure is not None:
 | `create_reference_sink()` | no database access | creates and closes a local sink before returning its descriptor | descriptor owns no handle |
 | `relay_live()` | one qualified fresh route attempt | a submission to the named local sink | close a returned relay cleanup handle |
 
+A workspace takes one `save`, `save_recoverable`, `recover`, `relay_live` or
+`retire_generation` at a time, whether they come from one process or several. Another one is
+refused meanwhile with `PIE-R1009` (`internal_runtime_busy`). A refused `save`,
+`save_recoverable` or `relay_live` has used its `operation`: call again with a new one. It has
+also left a job without rows, and a workspace holds at most 1,024 jobs, so wait before you call
+again. A `save` or `save_recoverable` can take that job in place of a new one:
+`job=operation_result(workspace, operation).job`, where `operation` is the refused one. A
+reply with a `cleanup` holds the workspace until `close()` returns, also after its run has
+ended. If the program loses that handle, the workspace stays taken until the process exits.
+A job takes one call at a time too, and an open `SavedRead` holds its job until it is closed
+(`internal_publisher_busy`), or until the process exits if the program drops it without `close()`.
+Runs in different workspaces are independent, and several relays
+can write into one sink: each waits up to `sink_busy_seconds` for its turn.
+
+A child process that is forked while a run goes on or a `SavedRead` is open keeps the workspace
+or the job taken until it exits, also after the run has ended or the reader is closed. A
+`multiprocessing.Pool` on Linux forks by default under CPython 3.13: start it before, or with
+`multiprocessing.get_context("spawn")`.
+
 Workspace and sink locks, coordinators, SQLite connections, native owners,
 credentials, queues and schedulers remain private. No call performs automatic
 retry, general collection, age-based deletion, fallback, or acknowledgement.
+
+### Relay into a reference sink
+
+A relay runs a query and puts each row of its result once into a reference sink, a
+directory with a SQLite database that `create_reference_sink` makes. A sink takes rows for
+`retention_seconds` from then on, and keeps them after that. `relay_live` compares the
+identity, namespace, epoch, retention and budget that you give with those of the sink, so that
+no row goes into another one. This script goes on from the [example](#example), with its
+`query`, `access` and `premise`:
+
+```python
+from pathlib import Path
+
+from pietto.execution import (
+    create_reference_sink,
+    create_workspace,
+    new_operation,
+    relay_live,
+)
+
+home = Path.home().resolve()
+workspace = create_workspace(home / "relayed", budget_bytes=64 * 1024 * 1024)
+sink = create_reference_sink(
+    home / "item-sink",
+    namespace="items",
+    epoch=1,
+    retention_seconds=7 * 86400,
+)
+reply = relay_live(
+    workspace,
+    query,
+    operation=new_operation(),
+    route="postgres_rows",
+    access=access,
+    premise=premise,
+    sink_root=sink.root,
+    expected_sink_identity=sink.identity,
+    sink_namespace=sink.namespace,
+    sink_epoch=sink.epoch,
+    sink_retention=sink.retention,
+    sink_budget_bytes=sink.budget_bytes,
+)
+if reply.terminal != "COMPLETED":
+    raise RuntimeError(reply.failure)
+print(reply.generation)
+```
+
+The create calls make new directories, so a second run of the script needs other names.
+Keep `workspace.identity` and the values of `sink` with your own records: a later process
+opens the workspace with `open_workspace` and relays into the same sink.
+
+No public call reads a sink back, and its files are private to Pietto: a later release may
+keep the rows in another way. Use [`save()`](#saved-result-api) for rows that you want to read
+again.
+
+- A sink holds each row of a relay once, with its typed values, under the `generation` of the
+  relay and the position of the row in the result.
+- **Only the generations of relays that were `COMPLETED` are whole.** The sink does not know
+  whether a relay finished. The rows of a relay that failed, or whose process died, stay in
+  it, and some can be missing in between. A new `operation` delivers the whole result again
+  beside them, under a new `generation`. Keep `reply.generation` of each completed relay. For
+  one that ended in `close()`, [ask the workspace](#why-a-saved-or-relayed-run-failed).
+- Each row is a commit of its own, which waits for the disk. So a relay takes at least as
+  long as your disk needs for so many flushes, one after the other: in the default 20
+  `seconds` at most 20,000 rows where a flush takes 1 ms, and 1,000 where it takes 20 ms.
+  Raise `seconds` for more rows.
+- As the sink keeps them, in JSON, one row may have 8 MiB and one batch 16 MiB. There each
+  byte of `Bytes` takes two characters, and a control character of a `Text` up to six. A
+  relay fails with `PIE-R1009` at a larger row (`internal_sink_effect`) and at a larger batch
+  (`internal_stream_batch_limit`), for which a smaller `batch_rows` helps. `save()` has
+  neither limit.
+- `budget_bytes`, 256 MiB if you give none, bounds all files of the sink. It takes no space
+  before the rows do, so give plenty. A row takes more there than its values, because the sink
+  keeps a description of the columns and the keys of the row with it: some 850 bytes with two
+  short columns, and some 5,000 with ten. Beside the rows some 8 MiB and three times the
+  largest row must be free, for SQLite's log and as a reserve, and more while another process
+  reads the file. So the default takes some 300,000 rows of the first kind and 50,000 of the
+  second, and one relay into a sink of the smallest budget, 8 MiB, only some 200 of the first.
+- The workspace needs room too, as it [records each row](#saved-result-api): its 64 MiB in the
+  example are enough for some 40,000 rows. Past that the relay fails with `PIE-R1009`
+  (`workspace_budget_limit_exceeded`), so give the workspace more for more rows.
+
+### Recoverable saves
+
+`save_recoverable` keeps the rows that it has saved when its run fails, and `recover` goes on with
+them, in this process or a later one. For this the source must still give the same rows. So each
+source of the query is a view that you declare with an `R2SourceInput`: which view it is, which
+version of the data it shows, and which columns tell its rows apart.
+
+This example goes on from the [example](#example). Its table holds one row twice, so the rows first
+get a number, which the view shows; a table with an integer key needs none. `items_v1_source` is the
+registration of the view, one row that says which data it shows:
+
+```sql
+ALTER TABLE fixture.items ADD COLUMN row_id int8 GENERATED ALWAYS AS IDENTITY;
+CREATE VIEW fixture.items_v1 AS SELECT row_id, item_id, item_label FROM fixture.items;
+CREATE TABLE fixture.items_v1_source (provider text, version_tag text, active int4, revision text);
+INSERT INTO fixture.items_v1_source VALUES ('shop', '2026-12', 1, 'r1');
+GRANT SELECT ON fixture.items_v1, fixture.items_v1_source TO pietto_reader;
+```
+
+In `contract.json` give the source the `relation` `{"namespace": "fixture", "name": "items_v1"}`.
+Write the text of the view into a file, exactly as the server gives it:
+
+```sh
+psql -XAtq -d app -c "SET search_path = pg_catalog" \
+  -c "SELECT pg_get_viewdef('fixture.items_v1'::regclass, true)" > items_v1.sql
+```
+
+The script goes on with the `query`, `access` and `premise` of `run_query.py`. Its first call may
+read only three rows, so that it fails and leaves something to do:
+
+```python
+from pathlib import Path
+
+from pietto.execution import (
+    ExecutionLimits,
+    R2SourceInput,
+    create_workspace,
+    export_bundle,
+    inspect_job,
+    new_operation,
+    recover,
+    save_recoverable,
+)
+
+items = R2SourceInput(
+    namespace="fixture",
+    name="items_v1",
+    provider="shop",
+    version="2026-12",
+    revision="r1",
+    registry_namespace="fixture",
+    registry_name="items_v1_source",
+    definition=Path("items_v1.sql").read_text(encoding="utf-8").removesuffix("\n"),
+    token_columns=("row_id",),
+    role=access.user,
+    provider_guarantee="the shop changes no row of 2026-12",
+)
+workspace = create_workspace(
+    Path.home().resolve() / "recoverable", budget_bytes=64 * 1024 * 1024
+)
+reply = save_recoverable(
+    workspace,
+    query,
+    source_requirements=(items,),
+    operation=new_operation(),
+    route="postgres_rows",
+    access=access,
+    premise=premise,
+    limits=ExecutionLimits(batch_rows=1, max_rows=3),
+)
+bundle = export_bundle(query)
+job = inspect_job(workspace, job=reply.job)
+saved = next(item for item in job.generations if item.identity == reply.generation)
+print(reply.terminal, reply.failure.code, saved.frontier)
+
+reply = recover(
+    workspace,
+    job=job.job,
+    generation=saved.identity,
+    checkpoint=saved.checkpoint,
+    query=query,
+    source_requirements=(items,),
+    operation=new_operation(),
+    route=saved.route,
+    access=access,
+    premise=premise,
+    limits=ExecutionLimits(),
+    expected_pin=bundle.pin,
+    accepted_producer=bundle.producer,
+    accepted_compatibility=bundle.compatibility,
+    purpose="finish the failed save",
+    seconds=60,
+    isolation=saved.isolation,
+)
+print(reply.terminal)
+```
+
+It prints `FAILED PIE-R3004 3` and then `COMPLETED`. The generation now has all four rows:
+`inspect_job()` shows its last checkpoint, with which you
+[read it](#saved-workflow-and-observation-boundary). Leave out the test
+`len(generation.closings) != 1` there: this generation has one closing for each of its two attempts.
+
+`source_requirements` is a tuple with one `R2SourceInput` for each source that the query reads, in the
+order of the contract's `sources`. Another number of them is refused with `PIE-R1004`
+(`recovery_source_closure_mismatch`), and another order with `recovery_source_order_mismatch`.
+
+| Field of `R2SourceInput` | What it names | `detail` where it does not fit |
+| --- | --- | --- |
+| `namespace`, `name` | The source, as the `relation` of the contract does. It is a view, on PostgreSQL also a materialized view, which proves no column that is never `None`: declare its fields with `None` or use `verify="trust"`. Put a view over a table. [PostgreSQL views](#postgresql-views) says which views `save_recoverable` takes | `recovery_source_order_mismatch` for another name. For a table those of the next row, on MySQL `PIE-R3003` |
+| `definition` | The text of the view as the server gives it. On PostgreSQL that is `pg_get_viewdef(..., true)` under the `search_path` of the example, on MySQL the column `Create View` of `SHOW CREATE VIEW` in a session whose database is the `database` of the access | `internal_source_domain`, `internal_source_domain_or_token` |
+| `registry_namespace`, `registry_name` | A table or view that holds the registration of this source and no other row. The premise must name its schema too, and the user needs `SELECT` on it. Where [row security](#row-security) holds for it or for a table below it, the source needs the premise `row_security`. Its columns are `provider`, `version_tag`, `active` and `revision`, where `active` is the integer 1. A `failure` about the registration has no `relation` | `internal_source_version_or_retention`, `premise_scope_mismatch`, `source_row_security_not_admitted` |
+| `provider`, `version`, `revision` | Texts of your own, the same as in the registration, which has the `version` in `version_tag` | `internal_source_version_or_retention` |
+| `token_columns` | A tuple of one to sixteen columns of the view which together tell each row from every other, and are never NULL. Their type is `int2`, `int4` or `int8`, on MySQL a signed `SMALLINT`, `INT` or `BIGINT`. The contract need not describe them | `internal_source_tokens` for a list or another number, `internal_source_token_profile_not_delivered` for the type, `internal_source_token_not_injective`, `internal_source_domain_or_token` |
+| `role` | The `user` of the `PostgresAccess`, or the `account` of the `MySQLAccess` | `internal_source_role` |
+| `provider_guarantee` | A text of your own, such as who keeps the rows as they are. Pietto records it and does not check it | |
+
+- **Change the registration before the data.** Set `active` to 0, or give the row a new `revision`:
+  each attempt that begins under the old declaration then ends with `PIE-R2007`
+  (`internal_source_version_or_retention`), and `recover` can go on once the row and the data are as
+  before. A change of the data that no registration shows cannot mix two states either. An attempt
+  reads one snapshot, and `recover` compares each saved row with it: where one differs, it ends with
+  `PIE-R1009` (`recovery_source_mismatch`). What
+  [an attempt does not notice](#what-an-attempt-does-not-notice) still can.
+- **Give `recover` what the save had.** `route` and `isolation` are those of the generation, which
+  `inspect_job()` shows. Another isolation is refused with `PIE-R1009`
+  (`internal_acceptance_isolation`), and another declaration with `internal_extraction_specification`,
+  before a run begins. With another route the run ends `FAILED` (`internal_runtime_route`). The right
+  call still works after each of them.
+- **`recover` reads the whole result again**, from its first row, to compare it, and only then adds
+  rows. So its `max_rows` and `max_bytes` must hold the whole result: with those that ended the save it
+  gets no further. Under the same `seconds` it can get further, since it does not write the saved rows
+  again, but only until reading them takes all of the time: give it more.
+- **Each page runs the query again**, and each attempt first checks the token columns over the whole
+  view. A query that groups 2,000,000 rows to 50,000 took 1 second with `save`, but 30 with
+  `save_recoverable` and 30 more with `recover` (PostgreSQL 18.7, `batch_rows=256`). With
+  `batch_rows=4096` these two took 4 to 5 seconds each. For a query that costs the server much, take
+  the largest `batch_rows`, 4,096, or `save`.
+- `recover` cannot go on after a run whose process was killed, or whose end could not be written:
+  [its attempt stays open](#saved-result-api).
+- **Give the workspace room for one more run.** `recover` is refused with `PIE-R1009`
+  (`workspace_budget_limit_exceeded`) where the saved batches and the records leave less than
+  [a run needs](#saved-result-api): 68 MiB, or half of `budget_bytes` and 2 MiB where that is less.
 
 ### Saved workflow and observation boundary
 
@@ -741,9 +1079,13 @@ The ordinary capture part of a saved workflow is public. It reuses the live
 route; it does not fabricate a saved result when a database is unavailable.
 
 ```python
+from pathlib import Path
+
 from pietto.execution import create_workspace, new_operation, save
 
-workspace = create_workspace("saved-results", budget_bytes=64 * 1024 * 1024)
+workspace = create_workspace(
+    Path.home().resolve() / "saved-results", budget_bytes=64 * 1024 * 1024
+)
 operation = new_operation()
 reply = save(
     workspace,
@@ -878,9 +1220,9 @@ and fresh trust, source, value and deployment inputs.
 - `compile_query(project, *, module, kind, name, dialect, emission_contract,
   literal_policy="preserve", rewrite_rules="v2", constants=None) -> CompiledQuery` takes the
   arguments of `pietto emit-sql --project` and runs the same pipeline;
-  `rewrite_rules="off"` compiles the statement as authored
-  ([rewrite rules](language.md#rewrite-rules), alpha), which the saved-result calls and relay
-  run in any case;
+  `rewrite_rules="off"` turns the default
+  [rewrite rules](language.md#rewrite-rules) (alpha) off, as the saved-result calls and relay
+  do in any case;
   `constants={"cutoff": "2024-02-29"}` is `--set cutoff=2024-02-29`
   ([Constants in projects](language.md#constants-in-projects)). When the project input
   is refused it raises `CompileRejected`: its `emission` is the command's JSON
@@ -935,7 +1277,8 @@ and fresh trust, source, value and deployment inputs.
 - `PostgresDeploymentPremise(schemas, *, verify="catalog")` is your operator's commitment: from before
   source discovery until the last possible remote use, administrative paths keep
   the definitions and security of the relations in these schemas stable (row
-  data may change). `schemas` is a tuple that covers the schema of every source
+  data may change). Some changes [go unnoticed](#what-an-attempt-does-not-notice).
+  `schemas` is a tuple that covers the schema of every source
   of the query and of every relation that a view or a [row security](#row-security)
   policy among them reads, and must include `pg_catalog`, because qualification checks
   built-in definitions there; other `pg_*` schemas and `information_schema` are
@@ -994,10 +1337,10 @@ and fresh trust, source, value and deployment inputs.
 - `execute(query, *, route, access, premise, limits=ExecutionLimits(),
   isolation="stable", values=None, parameters=None, resources=None) ->
   ResultHandle` checks the request before
-  any connection and returns an unopened handle; the driver and the environment
-  are checked when the attempt opens, except MySQL's refused OpenSSL names,
-  which are checked while its bridge is prepared before the private native
-  module imports `ssl`. On `duckdb_arrow` the loaded PyArrow is checked by
+  any connection and returns an unopened handle. The driver is checked when the
+  attempt opens. So are the refused environment variables on `postgres_rows`, while
+  `mysql_rows` and `postgres_adbc` refuse them in `execute()` itself. On
+  `duckdb_arrow` the loaded PyArrow is checked by
   `execute()` itself, before it copies the input, and the driver when the
   attempt opens. `route`, `access` and `premise` have no
   default. There is no parameter that takes SQL text. Each call binds afresh and
@@ -1017,7 +1360,7 @@ and fresh trust, source, value and deployment inputs.
 - `ResultBatch` is one checked batch you own. Export it through the Arrow
   PyCapsule interface, for example `pyarrow.record_batch(batch)`; the imported
   Arrow batch shares its buffers and stays valid after you close the batch or
-  the handle. `num_rows` gives its size.
+  the handle. `pa.schema(batch)` gives its schema and `num_rows` its size.
 - `Outcome` carries `attempt`, `route`, `end`, the layered `source`,
   `transaction`, `delivery` and `cleanup` states, `remote_source_use_end`,
   `rows`, `batches`, `bytes`, `deadline_expired`, `primary`,
@@ -1073,9 +1416,10 @@ cancellation does not claim remote quiescence.
 
 The deadline and `cancel()` hold in every phase of an attempt: while it connects,
 reads the catalogs, waits for a lock, checks premises, runs its statement or reads
-the result. They end it within about two seconds on every route. A server drops a
-cancel that arrives between two statements, so the PostgreSQL routes send it again,
-five times a second for up to three seconds.
+the result. They end it within about two seconds on every route, but for the cases
+below. A server drops a cancel that arrives between two statements, so the PostgreSQL
+routes send it again, five times a second for up to three seconds. `postgres_adbc` also
+sends another one after each that took longer than 2 seconds: such a one can have got lost.
 
 - **A server or network that does not answer, or answers slowly.** `postgres_rows` closes
   its connection 1.5 seconds after the deadline or the cancel, `mysql_rows` both of its
@@ -1084,8 +1428,18 @@ five times a second for up to three seconds.
   attempt ends and waits for the answer to its `COMMIT` or `ROLLBACK`: Pietto sends no
   cancel then, and an answer within that time still counts. Without a deadline or a
   cancel, the end of an attempt has the time that every read has, which on `mysql_rows`
-  is 10 seconds. `postgres_adbc` has no way to do either: its call, and a
-  `cancel()`, wait until the server answers or the connection ends. A server that works
+  is 10 seconds. `postgres_adbc` has no way to do either: its call waits until the server
+  answers the statement or the connection ends, while a `cancel()` returns after at most 2
+  seconds. The driver sends a cancel over a connection of its own, which can stay without an
+  answer too, as where the server takes no new connection. If it still waits when the statement
+  or its connection has ended, the call returns within 12 seconds with the end
+  `FAILED_REMOTE_UNOBSERVED`. The handle is then not closed: each `close()`, and the end of a
+  `with`, waits up to 12 seconds more for the cancel, and finishes once that has its end. A
+  `save` or a relay ends `STOPPED` within some 24 seconds, as does a `recover` whose `seconds`
+  have passed, and its job can take another run. A `recover` with `seconds` left replies with a
+  [`cleanup` handle](#saved-result-api). Until the connection of the cancel or your program
+  ends, the attempt can keep its session on the server, with the transaction and its locks on the
+  sources, also after a `save` or a relay has returned. A server that works
   can be silent too: while PostgreSQL compiles a statement with JIT it holds to neither
   its statement timeout nor a cancel, and ends the statement once it has compiled it.
   The routes [turn JIT off for large statements](#jit-of-postgresql), but some smaller
@@ -1107,6 +1461,21 @@ five times a second for up to three seconds.
   left to cancel. Any other handler changes nothing. It can call `cancel()`; any other use
   of the same handle waits there until the call ends. The other routes, `save` and
   `check()` run a handler once the call has ended.
+- **One large group on `duckdb_arrow`.** DuckDB does not look for a cancel while it
+  finishes a `median`, a `quantile` or a `string_agg` with an `order by` over one group.
+  The attempt ended up to 3 seconds after the deadline or the cancel with 50,000,000 rows
+  in the group, and up to 8 seconds (`median`), 13 (five quantiles) or 26 (`string_agg`)
+  with 200,000,000.
+- **An equality that DuckDB plans without end.** DuckDB looks for a cancel between two steps of
+  its planning, and one step can grow without end. It needs two fields that a JOIN makes equal, a
+  constant for one of them, a further JOIN, and an `==` of the one with a conditional value that
+  reads the other. For example, a table joins `on c.id == orders.customer_id`, keeps
+  `orders.customer_id == 7` and selects both fields, and a query joins it with another table and
+  tests `customer_id == min(max(c_id, 1), 9)`. The attempt then passes its deadline and takes more
+  and more memory, until the system ends the process. Write `>=` and `<=` for the `==`. A value
+  that reads the field it is compared with, as in `customer_id == min(max(customer_id, 1), 9)`,
+  helps too where the test itself holds it, but not where it stands in a `let` or in an earlier
+  relation.
 - **A server that does not answer to a connection.** The call returns and leaves the
   attempt to connect on a thread of its own, which ends after at most 10 seconds
   and closes a connection that comes too late.
@@ -1134,6 +1503,13 @@ failure in phase `transaction`. `postgres_adbc` sends no further command on
 that connection, so `cleanup` is `LOCAL_CLOSED_REMOTE_UNOBSERVED` with no
 cleanup failure; the error keeps its `sqlstate` whether it arrives when the
 statement runs or while its result is read.
+
+A route can refuse a healthy session after `BEGIN`, for example because of a
+setting of the role (`session_context_mismatch`). `postgres_rows` and
+`postgres_adbc` then send `ROLLBACK`: `transaction` is `ROLLBACK_ACK`, with no
+cleanup failure. `mysql_rows` sends none and closes its connections, which ends
+the transaction on the server: `transaction` is `UNKNOWN`, and `cleanup` is
+`FAILED` with one `PIE-R5001` cleanup failure in phase `transaction`.
 
 On `mysql_rows` only SQL NULL in a date or time column gives `None`.
 A result that contains a MySQL zero date in a `DATE`, `DATETIME` or
@@ -1277,6 +1653,7 @@ raises each one:
 | `stack_depth_limit_exceeded` | 1436 | 54001 |
 | `matches_time_limit_exceeded` | 3699 | |
 | `matches_stack_limit_exceeded` | 3698 | |
+| `recursion_depth_limit_exceeded` | 3636 | |
 
 A setting that you raise with `SET GLOBAL`, or with `ALTER ROLE ... SET` on
 PostgreSQL, holds for the sessions that start after it, and each attempt starts
@@ -1290,8 +1667,13 @@ XX000 by which PostgreSQL refuses a list whose text alone passes 1 GB.
 Behind the settings for time stands Pietto's own limit of 10 seconds. On the
 PostgreSQL routes it is the statement timeout, `PIE-R3002`, so a `lock_timeout`
 longer than that changes nothing; the statement that returns
-[lists](#bounded-collect-and-unnest) has the time that is left instead. A statement that
-another session cancels, with `pg_cancel_backend`, has the same SQLSTATE and code.
+[lists](#bounded-collect-and-unnest) has the time that is left instead. Both routes set
+`statement_timeout` themselves, so a shorter one of the role or the database does not hold.
+To bound an account, set its `transaction_timeout`. It also counts the time that your
+program takes for each batch, the last one included. It ends the attempt with `PIE-R3003`,
+or, on `postgres_adbc` once all batches have arrived, with `PIE-R3006`. A program
+bounds its own attempt with `limits.seconds`. A statement that another session cancels,
+with `pg_cancel_backend`, has the SQLSTATE and the code of the statement timeout.
 `mysql_rows` waits at most 10 seconds for each read of a query. If a socket
 timeout arrives when the attempt's own `limits.seconds` has expired, the
 attempt ends with `DEADLINE`. A read that reaches the 10 second limit while
@@ -1327,7 +1709,8 @@ type of a [`Decimal` slot](#values) and the digits that a refused value needs, w
 route does not read a view ([PostgreSQL](#postgresql-views), [MySQL](#mysql-views),
 [SQLite](#sqlite-views)), a type of
 PostgreSQL or, on `mysql_rows`, a [generated column](#mysql-generated-columns). It
-is `None` where the text says no more than its code. `rule` and `rule_kind` name
+is `None` where the words follow from the code and the detail alone, as for most
+details. `rule` and `rule_kind` name
 the data rule of a [`check()`](#data-checks) call that failed. When one source of
 the query is not as its contract states it, cannot be read by the route, or has a
 [premise](#premise-verification) that is not proven or does not hold,
@@ -1985,10 +2368,13 @@ A bundle never vouches for itself. Each entry has its own trust basis:
   process that keeps running can label what it builds afterwards with the
   new identity. How the identity is computed is an
   implementation detail; this implementation takes the digest that the
-  wheel's build recorded while every installed file keeps the bytes that the
-  wheel's `RECORD` lists, and otherwise a digest of the installed files, so
+  wheel's build recorded while the extension, its marker
+  `pietto/_native.marker` and every `.py` file of the package have the bytes
+  that the wheel's `RECORD` lists, and otherwise a digest of these files, so
   a change of any of them, which includes every Pietto release, refuses
-  earlier records.
+  earlier records. The other installed files, such as the license texts, do
+  not count. Where the installed extension is a symbolic link, as uv's
+  `--link-mode symlink` makes it, the files beside its target count.
   Export the bundle again from the project with the new code, or keep the
   environment that built it to run it; there is no migration and no
   compatibility between versions, and no promise that a version's bundle or
@@ -2000,20 +2386,26 @@ A `CompiledQuery` can be executed any number of times, one call after another.
 Each `execute()` binds the query afresh and is a new attempt; the calls share
 only the immutable compiled query. Values, access, role, premise, limits and
 isolation come from that call, and each attempt qualifies the sources and meets
-the server's privilege checks itself. A query needs the SELECT privilege on
-each column it reads (a `scalar` read needs it on the column it reads and an
-`in` read on the column it compares with), and a source it reads only through
-`exists`, directly or inside a let read that way, needs it on the table or on
-at least one of its columns. PostgreSQL shows its catalog to every user, so
-without a column's privilege it refuses the statement during the attempt
-(SQLSTATE `42501`), reported as `PIE-R3003`. MySQL hides a column on which the
-user has no privilege at all, so the attempt reports it as `PIE-R2007`
-`source_column_missing`, and a table with no column that the user may see as
-`source_relation_missing`; where the user has another privilege on the column,
-such as INSERT, MySQL refuses the statement (SQLSTATE `42000`), reported as
-`PIE-R3003` too. A refused call creates nothing and changes nothing, and a
-failed attempt does not affect the next one. Pietto caches no binding, request,
-qualification, accepted bundle or failure.
+the server's privilege checks itself. A refused call creates nothing and changes
+nothing, and a failed attempt does not affect the next one. Pietto caches no
+binding, request, qualification, accepted bundle or failure.
+
+A query needs the SELECT privilege on each column that its SQL names, also in a
+let that it reads only through `exists`. A source that `exists` names directly
+needs it on the table or on at least one of its columns. PostgreSQL shows its
+catalog to every user, so without a column's privilege it refuses the statement
+during the attempt (SQLSTATE `42501`), reported as `PIE-R3003`. MySQL refuses it
+with SQLSTATE `42000`, reported as `PIE-R3003` too.
+
+On MySQL a query also needs a privilege on each table as a whole, because each
+attempt reads the table's definition with `SHOW CREATE TABLE`. SELECT on the table
+is enough for both. [MySQL rows](#mysql-rows) names a narrower grant and the grants
+of the route itself. A user with privileges on columns alone is refused as the
+attempt opens, with the same code and SQLSTATE. A table on which the user has no
+privilege is `PIE-R2007` `source_relation_missing`. A privilege such as SHOW VIEW
+or DELETE on the table shows none of its columns: then a column that the query
+reads and on which the user has no privilege is `source_column_missing`, and a
+table of which the user sees no column is `source_relation_missing`.
 
 The code identity is that of the installed Pietto files at
 the moment of each call, not that of the modules a running process has already
@@ -2030,7 +2422,7 @@ refused by it.
 | The values | Each call binds its own. | Not applicable. |
 | The access, role, password or premise | Each call uses its own; the server authorizes each attempt. | Not applicable. |
 | Database definitions, privileges or rows | Requalified and authorized in each attempt (`PIE-R2007`, `PIE-R3003`). | Not applicable. |
-| An installed Pietto file or its `RECORD`, including any upgrade | `PIE-R1005` for every query compiled or loaded before; it works again when the code is restored. | The old records: `PIE-R1005`. The old bytes relabeled with the new compatibility: `PIE-R1008`. |
+| The installed extension, its marker, a `.py` file of the package or their rows in `RECORD`, including any upgrade | `PIE-R1005` for every query compiled or loaded before; it works again when the code is restored. | The old records: `PIE-R1005`. The old bytes relabeled with the new compatibility: `PIE-R1008`. |
 | The bundle bytes | Nothing for a query already loaded; it keeps what it loaded. | Changed bytes under the old pin: `PIE-R1007`. Under a new pin and the old producer: `PIE-R1008`. |
 | The project's source files or contract | Nothing for a query already compiled: it is a snapshot, and the edits take effect with the next `compile_query`. | A new export has another producer and pin; records of two exports mixed together are refused (`PIE-R1007`, `PIE-R1008`). A change only to comments, to formatting, to modules that the query's module does not import, or to how the contract describes sources the query does not read keeps the producer and pin, so that query's bundle and saved jobs stay valid. |
 
@@ -2286,13 +2678,13 @@ facts: declare the column's own collation in the contract, as
   END)``. One statement per key looks for two equal rows: `SELECT 1 FROM
   "schema"."relation" WHERE ("k1" IS NOT NULL) AND ("k2" IS NOT NULL) GROUP
   BY "k1" COLLATE "C", "k2" HAVING (count(*) > 1) LIMIT 1`, with `COLLATE
-  "C"` on `Text` fields only. On `mysql_rows` it is ``SELECT /*+
+  "C"` on `Text` fields only. On `mysql_rows` it is ```SELECT /*+
   MAX_EXECUTION_TIME(n)
   SET_VAR(optimizer_switch='derived_merge=on,firstmatch=on') */
-  SQL_BIG_RESULT 1 FROM `schema`.`relation` WHERE
+  SQL_BIG_RESULT 1 AS `` FROM `schema`.`relation` WHERE
   (`k1` IS NOT NULL) AND (`k2` IS NOT NULL) GROUP BY `k1` COLLATE
   utf8mb4_0900_bin, CASE WHEN `k2` = 0 THEN 0e0 ELSE `k2` END HAVING
-  (count(*) > 1) LIMIT 1``, with `COLLATE utf8mb4_0900_bin` on `Text` fields
+  (count(*) > 1) LIMIT 1```, with `COLLATE utf8mb4_0900_bin` on `Text` fields
   and the `CASE` on `Float` fields, since MySQL can group `-0.0` apart from
   `0.0` beside a wide key or in a `MEMORY` temporary table. When it finds two,
   one more statement counts such key values for `failure.count`, which is
@@ -2300,11 +2692,13 @@ facts: declare the column's own collation in the contract, as
   rounded up and at most 10,000, so the server ends the statement itself by the
   deadline or after 10 seconds, also when the client has stopped reading;
   `SQL_BIG_RESULT` makes MySQL group by sorting, which on a large relation is
-  much faster than its default temporary table. Equality is Pietto's `==`: a
-  row with a NULL in the key takes no part, `Text` compares by its bytes (`'a'`
-  differs from `'A'` and from `'a '`), and a `Float` `-0.0` equals `0.0`.
-  PostgreSQL also groups `NaN` with `NaN`, so two `NaN` rows are refused,
-  values outside the `finite_float` domain that the source already promises.
+  much faster than its default temporary table. MySQL warns where a key column
+  has the name of an output, so the `1` has the empty name, as no column can.
+  Equality is Pietto's `==`: a row with a NULL in the key takes no part, `Text`
+  compares by its bytes (`'a'` differs from `'A'` and from `'a '`), and a
+  `Float` `-0.0` equals `0.0`. PostgreSQL also groups `NaN` with `NaN`, so two
+  `NaN` rows are refused, values outside the `finite_float` domain that the
+  source already promises.
 - **Order.** The verification is the last step of opening, on the attempt's own
   connection in its READ ONLY transaction, so it and the statement read one
   snapshot of the data. It takes the relations in the compiled query's source
@@ -2499,12 +2893,39 @@ cause=ExecutionError)
   transaction. They refuse a view that may choose its rows (`view_read_twice_not_admitted`) and one that
   calls a function which PostgreSQL does not declare `immutable`, such as `now()` or `date_trunc` over a
   `timestamptz`, or casts by one, as from a text to a date, whose `'today'` is another day tomorrow
-  (`view_call_not_admitted`).
-- **Bounds.** The sources and what their views read may be 128 relations, 64 levels deep, a view's
-  stored query 262,144 values that nest 256 deep, and all catalog rows 8 MiB; past one the attempt
-  ends with `PIE-R3004` `source_resource_limit_exceeded`. Each relation is judged once, however many views
-  read it. A view that joins eight WITH queries of 40 columns each has 72,000 values, and its check took
-  0.2 s on PostgreSQL 18.7. `limits.seconds` and `cancel()` hold for the check too.
+  (`view_call_not_admitted`). `recover` compares the roles too. Where since the save a membership, the
+  name, `SUPERUSER`, `INHERIT` or `BYPASSRLS` has changed of the reader, of the owner of a relation that
+  the query reads, or of a role that one of them belongs to, it ends with `PIE-R1009`
+  `recovery_source_mismatch`, even if the rows are the same: start a new job. An owner that is no
+  superuser gets a membership with each login that it creates.
+- **Bounds.** The sources and what their views and policies read may be 128 relations, such as one table
+  with 127 partitions or inheritance children, each of at most 1,024 columns, a view's stored query
+  262,144 values that nest 256 deep, and all catalog rows 8 MiB. The roles may be 128 in 64 levels of
+  membership: the reader, the owner of each of these relations, and every role that one of them belongs
+  to, directly or through another. Past one of these the attempt ends with `PIE-R3004`
+  `source_resource_limit_exceeded`. The word is `resource_limit_exceeded` where a smaller
+  `limits.max_bytes` ends the check, and on `postgres_adbc` for a relation with more columns. A relation
+  may lie 64 levels below its source; one level more ends the attempt with `PIE-R2007`
+  `view_cycle_found`, although there is no cycle. Each relation is judged once for the same columns,
+  however many sources and views read them, and the levels below it do not count a second time. A view
+  that joins eight WITH queries of 40 columns each has 72,000 values, and its check took 0.2 s on
+  PostgreSQL 18.7. `limits.seconds` and `cancel()` hold for the check too.
+- **An owner in many roles.** PostgreSQL makes a role with `CREATEROLE` that is no superuser, such as
+  the administrator of a hosted server, a member of each role that it creates, and only a superuser can
+  take it out again. With 128 such roles no attempt reads its tables and views any more. Give them to a
+  role that belongs to no other. The old owner, here `dba`, which owns the schema too, can do this:
+
+  ```sql
+  CREATE ROLE app_owner;
+  GRANT app_owner TO dba;                   -- ALTER ... OWNER TO asks for this
+  GRANT CREATE ON SCHEMA app TO app_owner;  -- and for this
+  ALTER TABLE app.orders OWNER TO app_owner;
+  ALTER VIEW app.orders_v OWNER TO app_owner;
+  ```
+
+  By the first grant `dba` keeps the rights of an owner. If the reader belongs to too many roles, let
+  another login read. Each role takes two reads of the catalog: with 126 of them and a server 10 ms away
+  an attempt took 3.8 s on `postgres_rows` and 7.5 s on `postgres_adbc`, and 0.5 s and 0.9 s without them.
 
 ### Row security
 
@@ -2526,14 +2947,16 @@ A query over `app.orders`, of whose ten rows five are `app_reader`'s, gives `app
   connection before the first row and refuses another one (`PIE-R2007`
   `source_row_security_role_mismatch`). A source without the premise is refused where its table, or
   a table below its view, has row security (`source_row_security_not_admitted`), also for a role that no
-  policy binds.
+  policy binds, and beside another source over the same table that has the premise. The premise holds for
+  the source's [registration](#recoverable-saves) too.
 - **`outcome.row_security` says whose rows the attempt saw**, with one `RowSecurity` for each such
-  table: `relation`, `role`, `policies_of` and `active`. A view applies the policies of its owner, and
-  one `WITH (security_invoker = on)` those of the caller: `policies_of` names the role. `active` is
-  False where that role reads past the policies: the owner of the table without `FORCE ROW LEVEL
-  SECURITY`, a role with `BYPASSRLS`, a superuser. A view that tests `current_user` itself needs no
-  premise and is listed too, with `policies_of` None. A saved run keeps the list, and `inspect_job()`
-  shows it.
+  table and each role that reads it: `relation`, `role`, `policies_of` and `active`. A view applies the
+  policies of its owner, and one `WITH (security_invoker = on)` those of the caller: `policies_of` names
+  the role. `active` is False where that role reads past the policies: the owner of the table without
+  `FORCE ROW LEVEL SECURITY`, a role with `BYPASSRLS`, a superuser. A view that tests `current_user`
+  itself needs no premise and is listed too, with `policies_of` None. A saved run keeps the list, and
+  `inspect_job()` shows it. The list is what the check found: a right that a role gets or loses while the
+  attempt runs is [not noticed](#what-an-attempt-does-not-notice).
 - **A policy is judged as a view is.** A policy that holds for the role may compute what a
   [PostgreSQL view](#postgresql-views) may, and read other tables in a subquery, for which PostgreSQL
   asks the same role for `SELECT`; their own row security counts as well. A policy that calls a function
@@ -2550,8 +2973,8 @@ A query over `app.orders`, of whose ten rows five are `app_reader`'s, gives `app
   `schemas` holds `"private"` too. The error of a missing one names the policy and the table
   (`premise_scope_mismatch`).
 - **A policy may not need itself.** Where the policies of a table read the table again, itself or by a
-  view of a role whom a policy with a subquery binds, PostgreSQL ends each query with an infinite
-  recursion, and Pietto refuses it first (`view_cycle_found`).
+  view of a role whom a policy with a subquery binds, in `USING` or in `WITH CHECK`, PostgreSQL ends each
+  query with an infinite recursion, and Pietto refuses it first (`view_cycle_found`).
 - **A role without a policy is refused.** PostgreSQL shows no row at all to a role for which row security
   is active and no permissive policy for `SELECT` holds, which looks like an empty table. The attempt
   ends with `source_row_security_policy_missing`: write a policy for the role, or read the table as a
@@ -2583,6 +3006,9 @@ query big_orders:
     where total > 1000
     select id, name, total
 ```
+
+For a `DECIMAL(12,2)` price and a `BIGINT` quantity MySQL gives `total` the type `decimal(53,2)`, so
+its field is `Decimal(53, 2) | None`. `pietto contract draft --module` writes such a shape.
 
 Before the statement runs, the route reads the text of the view, and that of each view below it, as
 `SHOW CREATE VIEW` prints it. The view may have JOINs, groups, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`,
@@ -2741,6 +3167,9 @@ the target refuses, raises `CompileRejected`; the text of the error starts with 
 kind, the name and the module of the first refused rule. Compile the other rules by
 `module` and `name` then. `CompiledChecks` has `dialect` and `rules`, each rule as
 `(module, name, kind)`. It cannot be pickled or copied, and it has no bundle.
+The time to compile grows faster than the number of rules, because Pietto looks through the whole
+selection for each one: in one measurement 100 checks of one source took 3 seconds, 400 took 15 and 800
+took 60. `module` and `name` select fewer, and each call of `check()` then has a snapshot of its own.
 
 `check(checks, *, route, access, premise, limits=None, samples=0, resources=None)`
 takes `route`, `access`, `premise`, `limits` and `resources` as `execute()` does and
@@ -3008,7 +3437,8 @@ short:
   and cannot be copied or pickled. `isolation` is `"stable"`. For a
   verified query without tables use `access=()`. PyArrow is still required.
 - **Capture.** `execute()` copies the columns that the query reads before it
-  returns, so a later change of your buffers does not reach the query. It
+  returns, so a later change of your buffers does not reach the query. Change
+  none while it runs: it checks the values first and then copies them. It
   refuses, in this order, a column that is missing or has another type than the
   contract's storage (`source_column_missing`, `source_column_type_mismatch`), columns of more than
   1 GiB of PyArrow `nbytes` together over all inputs
@@ -3016,7 +3446,9 @@ short:
   out-of-domain value (`source_null_found` for a null in a field without `| None`,
   whose failure also counts the nulls,
   else `source_value_out_of_range`), all `PIE-R1002` and each with the input and
-  the column in its [fields](#errors). A field that
+  the column in its [fields](#errors). A column that PyArrow's `validate(full=True)` refuses,
+  as in a damaged IPC stream, which PyArrow reads without that check, is
+  `source_value_out_of_range` too. A field that
   the query [does not read](spec/duckdb-arrow-route-v1.md#capture) is neither
   checked nor copied, also when the source's shape declares it, and the number
   of rows has no limit. Until `0.2.8` every declared field was checked and
@@ -3032,8 +3464,11 @@ short:
   | `memory_bytes`, the memory of DuckDB and of the lists that it returns, in whole GiB | 2 GiB | 32 GiB |
   | `threads` | 4 | 16 |
 
-  A query with an `avg`, or a `Float` `sum`, variance or standard deviation,
-  runs on one thread unless you set `threads`, because the last
+  A result with long `Text`, `Json` or `Bytes` values takes
+  [memory beside these](spec/duckdb-arrow-route-v1.md#results-with-long-values). One
+  column of 1 MB values took up to 10 GiB, and four such columns took 31 GiB.
+  A query with an `avg` of an `Int` or a `Float`, or a `Float` `sum`, variance or
+  standard deviation, runs on one thread unless you set `threads`, because the last
   bits of such a value depend on the order in which the rows are added. With
   more than one thread, the order of rows without `order by`, and of rows that
   tie in it, changes from run to run. The rows and their values do not: an order
@@ -3084,16 +3519,16 @@ a `/` by zero with `float_division_by_zero`. An `Int` `/` or `%` by zero
 ## SQLite file route
 
 `sqlite_file` runs one read-only project query over
-one SQLite file that your program names, in process, through the SQLite
-that the wheel carries, the measured `3.53.1` build. The file's content
+one SQLite file that your program names, in process, through SQLite
+`3.53.2` in the wheel. The file's content
 is treated as untrusted. [SQLite project mode](spec/sqlite-project-v1.md#execution)
 states every rule; in short:
 
-- **Install.** `pip install "pietto[arrow]"` adds `pyarrow==27.0.0`; the
-  route needs no database driver. It runs only on Linux x86-64, whose
-  wheel carries the measured build: elsewhere, and with any other SQLite
-  build, `execute()` refuses (`PIE-R2002` `engine_build_mismatch`) before any
-  file opens.
+- **Install.** `pip install "pietto[arrow]==0.2.10"` adds `pyarrow==27.0.0`.
+  The route needs no database driver. It requires Linux x86-64 and the
+  [exact SQLite build](spec/support-matrix-v1.md#targets-and-accepted-releases).
+  With any other platform or build, `execute()` refuses (`PIE-R2002`
+  `engine_build_mismatch`) before any file opens.
 - **Query.** Use typed VALUES, `sqlite.table("name")` sources, tables and
   queries over them, INNER, LEFT, RIGHT, FULL or CROSS JOINs of these, and
   `any(...)` over these, in the forms of
@@ -3107,7 +3542,7 @@ states every rule; in short:
   UUIDs as 16-byte BLOBs in network order and a `Decimal` in the
   [storage that the contract names](spec/sqlite-project-v1.md#decimal-values).
   UUID results use `pa.uuid()` and `Decimal` ones `decimal128`.
-- **The file.** A non-empty regular file of at most 128 MiB with its `-wal`
+- **The file.** A regular file of more than one byte, and of at most 128 MiB with its `-wal`
   file, whose `-wal`, `-journal` and `-shm` files, where present, are
   regular files, the `-shm` file with no other link, opened read-only
   through its percent-encoded `file:` URI with `mode=ro`, in defensive
@@ -3156,16 +3591,23 @@ states every rule; in short:
   past signed 64 bits, `decimal_overflow` for a `Decimal` one,
   `int_division_by_zero` for an `Int` divided by zero, or for a [checked `Float`
   result](spec/sqlite-project-v1.md#checked-float-results) `float_overflow`,
-  `float_underflow` or `float_division_by_zero`, and no SQLite message. A
+  `float_underflow` or `float_division_by_zero`, and no SQLite message. Where
+  a name, a type or a default value in the definition of the table is no UTF-8,
+  `PIE-R3003` has no detail. The same holds for a literal or a comment in the definition of a
+  view, while the name of a table or a column there gives `engine_call_failed:23`. A
   result value that does not fit
   its compiled column is `PIE-R3005` `result_value_mismatch`, with the column's
   label in `failure.field`, in the phase
-  `result`, or `query` for a statement that joins sources, which checks
+  `result`, or `query` for a statement that joins sources, has a set
+  operation, gives subtotals or [walks a table](language.md#vertices-from-tables), which checks
   each row as it reads it. A deadline or `cancel()` interrupts
   the running statement (`PIE-R3001`, `PIE-R3009`) or the wait for a lock
-  that your writer holds.
+  that your writer holds. SQLite looks for both between its instructions, and one
+  call is one instruction: `contains(a, b)` of two fields
+  with hundreds of thousands of characters can run for seconds past the limit.
 - **Effects.** The whole result is read, the transaction committed and the
-  file closed before the first batch; a statement that joins sources reads
+  file closed before the first batch; a statement that joins sources, has a
+  set operation, gives subtotals or walks a table reads
   its result only up to the first batch that crosses `max_rows`,
   `max_bytes` or `batch_bytes`, which delivery then refuses (`PIE-R3004`),
   so an error that a later row would raise may not be seen. Until then the
@@ -3175,10 +3617,13 @@ states every rule; in short:
   leaves them, and rebuilds an existing `-shm` file in place when no other
   connection has the file open; in a directory that cannot be written, a
   WAL file whose `-wal` and `-shm` files are missing cannot be read
-  (`PIE-R2004`). When a sort, a grouping or `count_distinct` outgrows its
+  (`PIE-R2004`). When a sort, a grouping, a `count_distinct` or an index that SQLite
+  makes for a JOIN, an `in` or a `references` [check](#data-checks) outgrows its
   memory, SQLite writes temporary files to its temporary directory, each
-  deleted as it is opened. Pietto writes nothing else; the rows of a
-  [view](#sqlite-views) stand in memory.
+  deleted as it is opened. Where it can write none, the attempt ends with
+  `PIE-R3003` `engine_call_failed:6410`. Pietto writes nothing else. The rows of a
+  [view](#sqlite-views) stand in memory, and so does the result: up to that batch, or
+  for any other statement whole, which can take many times the bytes of the file.
 - **One SQLite per file in a process.** Pietto runs SQLite through its own
   copy, linked into its extension, not through the standard library's
   `sqlite3`. SQLite on Linux and macOS locks a database with POSIX advisory
@@ -3268,8 +3713,13 @@ source big_orders: BigOrder = sqlite.table("big_orders")
   values. SQLite can use additional memory for functions, sorts and temporary tables.
 - **Time.** While reading a view, SQLite checks for the deadline and `cancel()` at intervals
   of 100 instructions. It can finish a row or a long function call before it checks again.
-  For example, `instr` over two long texts can take seconds. Read a view only where you trust
-  its author with your time, memory and temporary disk space.
+  For example, `instr` over two long texts can take seconds. While it compiles a view, SQLite
+  hardly checks. Twelve views of 1,900 columns that each read the one below twice fit
+  into a file of 37 KB, and took nearly two minutes and 7 GB under a limit of one second.
+  Read a view only where you trust
+  its author with your time, memory and temporary disk space. The file alone decides whether a
+  source is a table or a view, and a contract cannot refuse a view. So run a file from
+  somebody else in a process that you can end.
 - **Errors.** A calculation of a view that fails, such as `json_extract` over a text that is no JSON, ends the attempt
   with PIE-R3003, `int_overflow` where a number is past 64 bits, and `failure.relation` is the view.
 - A view proves no key and no value without NULL. The attempt checks those on which the
@@ -3284,9 +3734,34 @@ source big_orders: BigOrder = sqlite.table("big_orders")
 route, cursor API or whole-result materializer.
 
 - **One verified TCP connection profile.** `host` is one hostname or IP address;
-  `/...`, `@...` and comma-separated forms are refused before the connector is
-  imported. The caller supplies `ca_file`; certificate and hostname verification
-  are always enabled, including loopback.
+  `/...`, `@...` and comma-separated forms are refused before any connection.
+  The caller supplies `ca_file`; certificate and hostname verification are
+  always enabled, including loopback. The certificate that MySQL makes for
+  itself names no host, so with the server's own `ca.pem` every attempt fails
+  with `PIE-R2004`. A server certificate that is its own CA (`CA:TRUE`), as
+  `openssl req -x509` makes it by default, is refused too. Issue the server a
+  certificate from a separate CA in `ca_file`, list `host` in its subject
+  alternative name (`DNS:db.example.com`, or `IP:127.0.0.1` for an address), and
+  start the server with it (`--ssl-cert`, `--ssl-key`).
+- **Account and grants.** The account signs in with `caching_sha2_password`,
+  MySQL's default. Grant it:
+  - `SELECT` on `performance_schema.threads` and
+    `performance_schema.events_transactions_current`, where each attempt watches
+    its own transaction. If one of the two is missing, every attempt fails as it
+    opens with `PIE-R3003` and SQLSTATE `42000`.
+  - `SELECT` and `SHOW VIEW` on each view that the query reads, also on one
+    below a view.
+  - `SELECT` on each table that the query or such a view reads. To keep other
+    columns of a table from the reader, grant `REFERENCES` on the table instead,
+    and `SELECT` on the columns that are read. `REFERENCES` shows the definition of
+    the table and no row; an account that may create tables can also use it for a
+    foreign key. Where only views with `SQL SECURITY DEFINER`, MySQL's default,
+    read the table, `REFERENCES` alone is enough.
+
+  The server must record transactions, as it does by default. With
+  `performance_schema=OFF`, or with the consumer `events_transactions_current` or
+  the instrument `transaction` switched off, every attempt fails with `PIE-R3999`
+  `internal_transaction_observation_required`.
 - **Explicit context and premise.** `account` and `roles` are not inferred from
   `user`. Each attempt observes its own data and control sessions, requalifies
   its compiled sources, and treats the schemas declaration as an explicit managed
@@ -3347,6 +3822,9 @@ route, cursor API or whole-result materializer.
   again: a new transaction, all checks of the sources and the premises, and the statement,
   whose temporary tables are then on disk. The session ends with the attempt, so the setting
   reaches no other.
+  - With these tables on disk MySQL would count a value that it computes once for each row. The SQL
+    [keeps a `count_distinct` of such a value right](language.md#mysql-count-of-one-value), but for one
+    that reads a `NOT NULL` column in a test for None. Turn the second run off for that one.
   - The rows are those of the moment of the second run, and `outcome.notes` holds
     `second_run_with_big_tables`. `save` and `relay_live` do the same, and `inspect_job` shows the word
     in the `notes` of the generation.
@@ -3359,7 +3837,7 @@ route, cursor API or whole-result materializer.
     belong to one snapshot, and in [`check()`](#data-checks), where the rule is `UNPROVEN`.
   - `ExecutionLimits(second_run=False)` turns it off: the attempt then fails with
     `temporary_table_memory_limit_exceeded` after its first run.
-- **Views and tables as sources.** Which views the route reads, and how, is in [MySQL views](#mysql-views).
+- <a id="mysql-sources"></a>**Views and tables as sources.** Which views the route reads, and how, is in [MySQL views](#mysql-views).
   Each attempt reads `SHOW CREATE VIEW` for every source that is a view and every view that such a
   view reads. A query must not read a `VIRTUAL` generated column of a table among the sources, nor a
   view one of a table below it; a `STORED` one is admitted, and either kind stops nothing
@@ -3370,6 +3848,10 @@ route, cursor API or whole-result materializer.
   `source_generated_column_not_admitted` for a generated column that is read so or
   `view_call_not_admitted` for a view that calls `rand()`, and `save`
   and `save_recoverable` end with `terminal` `FAILED` and the same `failure`.
+  Nor can a query read a `TINYBLOB`, `MEDIUMBLOB` or `LONGBLOB` column, also where it only
+  compares it or tests it for `None`: the attempt ends with `PIE-R3005`
+  (`result_metadata_mismatch`) before the first row, and `pietto contract check` does not
+  report the column. The SQL of `emit-sql` holds for these types in another client.
   Reading
   `SHOW CREATE VIEW` needs MySQL's `SHOW VIEW` privilege on each such view as
   well as `SELECT`: with `SELECT` alone, MySQL refuses it (error `1142`) and
@@ -3408,7 +3890,7 @@ route, cursor API or whole-result materializer.
   GENERATED ALWAYS AS (credit - debit)` and an index on `balance`, `credit - debit = 0.4e0` finds no row
   (measured on 8.4.13), although neither the statement names `balance` nor MySQL reports anything. So
   the attempt is refused, with `source_generated_column_not_admitted` and the column in the error
-  text, where all of this holds:
+  text, also one on which the account has no privilege, where all of this holds:
   - an index has the column, in whatever place;
   - the statement, or a view that it reads, names each column of the expression;
   - the expression can stand in the SQL as it is, such as `credit - debit`, `abs(amount)`,
@@ -3419,34 +3901,75 @@ route, cursor API or whole-result materializer.
     without an error; a `BINARY` of another length; a type of another kind. Or a `CAST` anywhere in the expression has fewer places
     than its operand, as `CAST(price * rate AS DECIMAL(12,2))` over four places has, or makes a
     `FLOAT` of a number. Or the column is a `TIMESTAMP` over a `DATETIME` or a `DATE`, or the
-    expression has `CAST(created AS DATETIME(6))` of a `TIMESTAMP`: the value is then the one of the
-    time zone in which the row was written.
+    expression has `CAST(created AS DATETIME(6))` of a `TIMESTAMP`, or the `FROM_UNIXTIME(...)` of a
+    view: the value is then the one of the time zone in which the row was written.
+
+  MySQL also looks into a `CAST`, a `COLLATE` or both around the whole expression, and to it `DATE(x)`
+  is a `CAST`. It reads the column of `DATE(x)` in place of `x` too. With an index on
+  `day DATE GENERATED ALWAYS AS (DATE(COALESCE(shipped, ordered)))`, a test for one moment
+  `COALESCE(shipped, ordered)` finds no row, and a group by the moment holds the whole day. The attempt
+  is refused there as well, where `x` can stand in the SQL and the type or the collation does not hold
+  its value:
+  - a `DATE`, `TIME`, `YEAR`, `SIGNED`, `UNSIGNED` or `CHAR` for a value of another kind, and an
+    `UNSIGNED` for an `Int`;
+  - a `DECIMAL` for a `Float`, or a `DOUBLE` for an `Int` or a `Decimal`;
+  - for a text in `utf8mb4_0900_bin`, another collation. A `CHAR` without a `COLLATE` can have one;
+  - for a value that only a view computes, such as `CONVERT_TZ(ordered, '+00:00', '-05:00')`,
+    `CONCAT(first, ' ', last)` or `COALESCE(shipped, ordered)` of two `TIMESTAMP`s, every type and every
+    collation. The path of a JSON document is an exception, as described below.
+
+  A `CAST` of a column alone, such as `DATE(created)`, stops nothing: MySQL puts no column in the place
+  of another.
+
+  The check knows which columns a query names, not what it does with them. So with this index each query
+  that names both `shipped` and `ordered` is refused, also one that only reads them or groups by the day
+  itself. To use the index, compute the day in a view, `SELECT id, DATE(COALESCE(shipped, ordered)) AS
+  day FROM orders`. The list above does not apply to a view that has a column of `x` only within the
+  whole expression of the index, unless the value depends on a session. A `CHAR` without a `COLLATE` has
+  the collation of the session that made the table, or that made the view. A `TIMESTAMP` and
+  `FROM_UNIXTIME(...)` give the time in the zone of the session that wrote the row.
 
   An index over an expression, `KEY ((CAST(price * rate AS DECIMAL(12,2))))`, is read in the same way.
-  Its type is the one of the expression, so only what a `CAST` or a time zone loses counts there; the
-  error text names the index.
+  Its type is the one of the expression, so only what a `CAST`, a `COLLATE` or a time zone loses
+  counts there; the error text names the index.
 
   Give the column, and each `CAST` in its expression, a type that holds the value, such as `DOUBLE` or
-  `DECIMAL(20,4)`, or drop the index; for a time zone only the latter helps. A column over
+  `DECIMAL(20,4)`, or drop the index; for a time zone only the latter helps. In place of an index over
+  `DATE(COALESCE(shipped, ordered))` take one over the moment, `KEY ((COALESCE(shipped, ordered)))`,
+  which serves a range of one day too. To keep an index on a column `day`, write `DATE` twice in its
+  expression, `DATE(DATE(COALESCE(shipped, ordered)))`: MySQL looks into no `CAST` around a second one,
+  and reads the column only where a query names it. This is also the way for a value that only a view
+  computes: the check does not know the type of `CONVERT_TZ(...)` or `LOWER(...)`, and refuses such a view
+  beside an index over the value itself. A column over
   `price * quantity` of `DECIMAL`s without a `CAST`, a path of a JSON document, `lower(email)` or
   `date(created)` in a `DATE` stops nothing: Pietto's SQL has the first only within a `CAST` and never
   has the next two as they stand, and the last holds its value, or, of a `TIMESTAMP`, stands in no SQL
   of Pietto. A product that a view's text computes counts, though, and so does a `TIMESTAMP` that it
   compares. Whether the value of a row fits is otherwise the writer's part: a session without strict
-  mode stores the largest `INT` for a sum beyond it. SQL of `emit-sql` that you run elsewhere has no
-  such check: look for these columns there yourself.
+  mode stores the largest `INT` for a sum beyond it.
+
+  The check admits two kinds of view whose rows can be wrong. One has the `CAST` of the index with other
+  digits, such as `CAST(price * rate AS DECIMAL(12,0))` beside an index on
+  `CAST(price * rate AS DECIMAL(20,6))`: a filter, a group and an order by it go by the digits of the
+  index. Give both the same digits, or write `ROUND(price * rate)` in the view. The other groups or
+  orders by the text of a JSON path beside an index on a `CAST` of that path, and gets the groups of the
+  `CAST`. Write `CONCAT(doc->>'$.price')` there, or group by the `CAST` of the index.
+
+  The check knows arithmetic, comparisons, `CASE`, `abs`, `coalesce`, `nullif` and `trim`. It does not
+  refuse a column or an index over another function that you copied from Pietto's SQL, such as
+  `SUBSTRING(code, CAST(1 AS SIGNED), CAST(3 AS SIGNED))`, nor over an expression with a `COLLATE`
+  inside it. Give such a column the type and the collation of its expression, and put no `CAST` around
+  it. SQL of `emit-sql` that you run elsewhere has no such check: look for these columns there yourself.
 - **Selected dependency and ambient inputs.** Only `pyarrow==27.0.0` is
   accepted: the MySQL client is built into the wheel, so no
   `mysql-connector-python` is checked or imported (`0.2.3` accepted only
   `mysql-connector-python==26.10.0` and its own `mysql.connector.connection`
   file). A missing selected dependency is
   `PIE-R2001`; a wrong, shadowed or unloadable selected file is `PIE-R2002`.
-  `SSLKEYLOGFILE`, `OPENSSL_CONF` and `OPENSSL_MODULES` are refused before the
-  private MySQL module imports `ssl`; their values are never read. Earlier
-  process imports remain outside that boundary.
-- **Connection metadata.** Pietto disables Connector/Python default connection
-  attributes and OpenTelemetry context propagation on both data and control
-  connections. The prepared binary row protocol and its EOF remain the native
+  While `SSLKEYLOGFILE`, `OPENSSL_CONF` or `OPENSSL_MODULES` is set, `execute()`
+  is refused with `PIE-R2003`; their values are never read.
+- **Connection metadata.** Neither the data nor the control connection sends
+  connection attributes. The prepared binary row protocol and its EOF remain the native
   completion evidence; statement close-send is not a server acknowledgement.
 
 ### PostgreSQL ADBC rows
@@ -3471,6 +3994,16 @@ to the pinned driver package, which is found but never imported; Pietto makes
 no broader transitive-libpq or
 platform claim.
 
+The driver's libpq writes the notices and warnings of the server, such as the
+one about another collation version at each login, to the standard error of
+your program. `postgres_rows` writes none.
+
+An attempt opens two connections, one after the other: over the first the driver reads
+the version and the types of the server, and the second is the attempt's own. Beside the
+files that the table of [Effects](#effects) lists for `postgres_rows`, the route reads
+`/proc/self/maps`, the `METADATA` and `RECORD` of `adbc-driver-postgresql` and its driver
+library, whose OpenSSL reads the system `openssl.cnf`.
+
 ### PostgreSQL rows
 
 Pietto uses only what you pass: no environment variable, service file, password
@@ -3482,8 +4015,10 @@ file or certificate supplies a connection setting.
   resolver configuration.
 - **SCRAM-SHA-256 only.** A server that asks for trust, peer, `password`, `md5`,
   GSSAPI or SSPI authentication is refused before the password is sent
-  (`PIE-R2004`). With TLS, Pietto requires channel binding
-  (SCRAM-SHA-256-PLUS), which ties the login to the TLS connection.
+  (`PIE-R2004`), and so is one that opens a session without finishing SCRAM, or that
+  sends a message of more than 30,000 bytes before the login ends. With TLS, Pietto
+  requires channel binding (SCRAM-SHA-256-PLUS), which ties the login to the TLS
+  connection.
 - **TLS encrypts; `ca_file` also verifies the server.** `sslmode="require"`,
   the default and the only mode for other hosts, encrypts the connection.
   Without `ca_file` it does not check the server's certificate: Pietto names no
@@ -3494,16 +4029,22 @@ file or certificate supplies a connection setting.
   verifier. Such an attacker still sees one SCRAM exchange and can try to guess
   a weak password offline, so give the role a long random password, or pass
   `ca_file`. `sslmode="disable"` is accepted only for `127.0.0.1` and `::1`.
-- **Verifying the server with `ca_file`.** With `ca_file`, libpq connects with
-  `sslmode=verify-full` and that file as its only root: the server's
-  certificate must chain to a CA in the file and name `host`. libpq matches
-  `host` against the certificate's subject alternative names of its kind, IP
-  addresses when `host` is an address and DNS names otherwise, and against the
-  common name only when the certificate has no subject alternative name of
-  that kind. If either check fails, the attempt fails with `PIE-R2004` during
+- **Verifying the server with `ca_file`.** With `ca_file`, both routes connect
+  as with `sslmode=verify-full` and that file as the only root: the server's
+  certificate must chain to a CA in the file and name `host`. For
+  `postgres_adbc`, whose client is libpq, the file must hold the root of the
+  chain. `postgres_rows` also takes a file with only an intermediate CA. They
+  match `host` against the certificate's subject alternative names of its kind,
+  IP addresses when `host` is an address and DNS names otherwise.
+  `postgres_rows` reads nothing else. `postgres_adbc` also takes a DNS name
+  that is written as the address, and the common name when the certificate has
+  no subject alternative name of that kind. `postgres_rows` also refuses a
+  server certificate that is marked as a CA, such as a self-signed one that
+  `openssl req -x509` makes and that is its own `ca_file`; `postgres_adbc`
+  takes it. If one of these checks fails, the attempt fails with `PIE-R2004` during
   or right after the TLS handshake, before the startup message, so neither the
   user name nor the password leaves the client; a missing or unreadable file
-  fails the same way. libpq reads the file each time it opens a connection, and a
+  fails the same way. The file is read each time a connection opens, and a
   relative path is relative to the working directory. Pietto reads no default
   or system CA: `ca_file="system"` (libpq's name for the system's trusted
   roots), an empty `ca_file` and a `ca_file` with `sslmode="disable"` are
@@ -3511,17 +4052,13 @@ file or certificate supplies a connection setting.
   and Pietto still names no revocation list, client certificate or key.
 - **Refused environment.** With any `PG*` variable, `SSLKEYLOGFILE`,
   `OPENSSL_CONF` or `OPENSSL_MODULES` set, opening an attempt is refused with
-  `PIE-R2003` before the driver is loaded. Pietto checks the names in
-  `os.environ` only and never reads their values; a variable that C code or
-  `os.putenv()` sets after startup is not in `os.environ` and is not seen.
-  Reading any name of `pietto.execution` but its seven access, input,
-  premise and limit classes, such as `compile_query`, `load_bundle` or
-  `execute`, imports `hashlib`, so CPython's OpenSSL has already read
-  `OPENSSL_CONF` or the system `openssl.cnf` (and may have loaded the
-  modules it names) before any refusal; the refusal keeps libpq's OpenSSL
-  from connecting under them. PyArrow reads `OPENSSL_CONF` and creates the
-  `SSLKEYLOGFILE` file when it is imported, so a program that imports PyArrow
-  earlier has done so before Pietto can refuse the variables. `postgres_rows`
+  `PIE-R2003` before the driver is loaded. Pietto compares the names and never
+  reads the values. It also sees a variable that C code or `os.putenv()` set
+  after startup, which `os.environ` does not show.
+  Other modules of your program can read the variables before Pietto refuses
+  them. CPython's OpenSSL reads `OPENSSL_CONF` at `import hashlib`. PyArrow does so
+  at `import pyarrow.fs`, which `pyarrow.parquet` and `pyarrow.dataset` import too,
+  and creates the file of `SSLKEYLOGFILE` there. `postgres_rows`
   connects with the client built into the wheel: it imports no psycopg, so
   `PSYCOPG_IMPL`, `PSYCOPG_WAIT_FUNC` and an installed or shadowing psycopg,
   psycopg-binary or `psycopg_c` change nothing (`0.2.3` refused
@@ -3535,17 +4072,22 @@ file or certificate supplies a connection setting.
   with `python -I` to keep the working directory and `PYTHONPATH` out of the
   import path. PyArrow must be the installed
   `pyarrow 27.0.0` distribution's own files: a missing package is `PIE-R2001`,
-  and another release or a shadowing copy is `PIE-R2002`, before connecting.
+  and another release or a shadowing copy is `PIE-R2002`, before connecting. So
+  is another release that the process loaded before you installed this one. The same
+  holds for the driver library of `postgres_adbc`, even if you installed the same
+  version again. Pietto finds the library's removed file in `/proc/self/maps`. So it
+  does not notice this in a sandbox without `/proc`, or on a network file system that
+  keeps the removed file under another name.
 - **Code identity.** Each compile, bundle load and attempt identifies the
   installed Pietto code from the installed files and the `RECORD` of the
   `pietto` distribution that owns the extension at that moment; restart a
   running process after they change (see [Repeated calls and
-  invalidation](#repeated-calls-and-invalidation)). Run scripts with
-  `python -I`, so that no `*.dist-info` in the working directory joins the
-  path on which the identity is read: a second `pietto` `*.dist-info`
-  there whose `RECORD` also lists the extension makes the identity that of
-  the installed files instead of the build's, and `load_bundle` refuses the
-  bundles exported before with `PIE-R1005`.
+  invalidation](#repeated-calls-and-invalidation)). Pietto looks for that
+  distribution only beside the installed package, so a `*.dist-info` in the
+  working directory changes nothing. A second `pietto` `*.dist-info` beside
+  the package whose `RECORD` also lists the extension makes the identity that
+  of the installed code instead of the build's, and `load_bundle` refuses
+  the bundles exported before with `PIE-R1005`.
 
 ### JIT of PostgreSQL
 
@@ -3598,7 +4140,7 @@ If you send such queries, turn JIT off for the account of the route:
 
 For `sslmode="require"` the server needs TLS: `ssl = on` and a certificate and
 key in `postgresql.conf` (`ssl_cert_file`, `ssl_key_file`). For clients that
-pass `ca_file`, issue the certificate from a CA in that file and list the
+pass `ca_file`, issue the certificate from a separate CA in that file and list the
 `host` they use in its subject alternative name: `DNS:db.example.com`, or
 `IP:192.0.2.10` for an address. Certificate signatures with ECDSA P-521,
 ECDSA with SHA-512 or ML-DSA, and handshake signatures with ECDSA P-521 or
@@ -3657,14 +4199,15 @@ authentication is `PIE-R2004`.
 
 ## Effects
 
-The following table describes direct execution. The saved-result calls have
+The following table describes direct execution; its rows for an attempt are
+those of `postgres_rows`. The saved-result calls have
 their separate workspace, lock and retention effects in
 [Effects and resource end](#effects-and-resource-end); they are not covered by
 the no-state statement below.
 
 | Call | Database and network | Reads | Threads | Imports |
 | --- | --- | --- | --- | --- |
-| `import pietto.execution` | none | whether `OPENSSL_ia32cap` or `OPENSSL_armcap` is in `os.environ`, before the extension loads (see below); Python modules; reading any name but `PostgresAccess`, `MySQLAccess`, `DuckDBArrowInput`, `SQLiteFileInput`, `PostgresDeploymentPremise`, `MySQLDeploymentPremise` and `ExecutionLimits` first imports its owner and `hashlib`, which lets CPython's OpenSSL read `OPENSSL_CONF` or the system `openssl.cnf` | none | no driver, no PyArrow, no saved-result job module (reading a saved-result name such as `save` or `create_workspace` first imports its owner) |
+| `import pietto.execution` | none | whether `OPENSSL_ia32cap` or `OPENSSL_armcap` is in `os.environ`, before the extension loads (see below); Python modules; reading a name other than an access, input, premise or limit class first imports its owner | none | no driver, no PyArrow, no saved-result job module (reading a saved-result name such as `save` or `create_workspace` first imports its owner) |
 | `compile_query(...)` | none; no schema is read | `pietto.toml`, the selected sources and the contract under the project root; the installed Pietto files and the `pietto` distribution's `RECORD` | none | none |
 | attributes, `repr()` of the value objects, `CompiledQuery`, `QueryBundle` and an unopened handle | none | none | none | none |
 | `export_bundle(...)` | none | none; the bytes are encoded and compiled in memory | none | none |
@@ -3673,7 +4216,7 @@ the no-state statement below.
 | `compile_checks(...)` | as `compile_query(...)` | as `compile_query(...)` | none | none |
 | `check(...)` | as an attempt from `execute(...)` to the last batch; every rule's statements run in place of the one statement, and on `postgres_rows` and `postgres_adbc` beside `SAVEPOINT` and `ROLLBACK TO SAVEPOINT`, all in its READ ONLY transaction | as that attempt | as that attempt | as that attempt |
 | `pa.schema(result)` | none | the `METADATA` and `RECORD` of pyarrow | none | PyArrow 27.0.0 if it was not already imported |
-| entering, or the first `next()` | one TCP connection: TLS with channel binding unless `disable`, verified against `ca_file` when you give one, SCRAM-SHA-256; `BEGIN ... READ ONLY`; [`LOCK TABLE`](#locks) on the sources; a settings read; catalog reads that qualify the sources, between two reads of the session context | environment variable names and the value of `PSYCOPG_IMPL`; with it unset, whether a `psycopg_c` module is loaded or can be found on the import path (it is not imported); the `METADATA` and `RECORD` of psycopg, psycopg-binary and pyarrow; the type of `/dev/null`; with `ca_file`, that file (libpq reads it) | one non-daemon `pietto-deadline-<attempt>` timer | psycopg 3.3.9 and PyArrow 27.0.0 |
+| entering, or the first `next()` | one TCP connection: TLS with channel binding unless `disable`, verified against `ca_file` when you give one, SCRAM-SHA-256; `BEGIN ... READ ONLY`; [`LOCK TABLE`](#locks) on the sources; a settings read; catalog reads that qualify the sources, between two reads of the session context | environment variable names; the `METADATA` and `RECORD` of pyarrow; the type of `/dev/null`; with `ca_file`, that file | one non-daemon `pietto-deadline-<attempt>` timer | PyArrow 27.0.0 |
 | the first `next()` | a read of the session context, the statement timeout (`set_config`), then one prepared statement of at most 10 s; the whole result is read into client memory. A statement whose result has [lists](#bounded-collect-and-unnest) has the time that is left and a second `set_config`, of `client_connection_check_interval`, and its rows are read as you ask for them | none | as above | none |
 | each later `next()` | a read of the session context before the batch is returned; with lists, more rows of the open statement | none | as above | none |
 | the end of the result, or `close()` | a read of the session context, then `COMMIT` at the end, `ROLLBACK` before it; the connection closes. Before the end of a result with lists, `close()` cancels the statement over a second connection and sends `ROLLBACK` | none | the timer is joined (at most 3 s) | none |
@@ -3713,10 +4256,32 @@ session reloaded, replaced or renamed a relation in between; run it again. It do
 `LOCK TABLE` does not reach: a materialized view below a view, and the tables that a
 [row security](#row-security) policy reads. A row
 security policy that was changed or dropped in between, and row security that was switched on or off, end
-the attempt too. That a partition is attached in that moment is not found, nor that a table gets a policy
-more or a role another right, for which PostgreSQL tells nothing. On `mysql_rows` the reads that open the
-attempt hold each table's metadata lock until it ends, and MySQL refuses a snapshot
-that is older than the table.
+the attempt too. That such a table gets a policy more in that moment is not found.
+
+On `mysql_rows` the reads that open the attempt hold each table's metadata lock until it ends, and MySQL
+refuses a snapshot that is older than the table.
+
+#### What an attempt does not notice
+
+On PostgreSQL these changes wait for no attempt, and an attempt does not notice one that comes between its
+check and its last statement. Make none of them while an attempt runs:
+
+- **A role gets or loses a right** by which [row security](#row-security) decides: `BYPASSRLS`,
+  `SUPERUSER` or the membership in another role, of the reader or of the owner of a view. The attempt may
+  then read by the old right or by the new one, and `outcome.row_security` still says the old one. A role
+  that no policy admits any more can get an empty result, where a new attempt is refused
+  (`source_row_security_policy_missing`). `save_recoverable` runs a statement for each page, so a job that
+  completes can hold rows of both.
+- **A schema takes the name of a source's schema.** After `ALTER SCHEMA live RENAME TO old` and
+  `ALTER SCHEMA staging RENAME TO live` the statement reads the table of the new `live`. The attempt has
+  checked nothing of it, no type, no key and no row security, and finds it empty if it was loaded after
+  the attempt began. Exchange the tables instead: `ALTER TABLE ... SET SCHEMA` and
+  `ALTER TABLE ... RENAME` wait until the attempt ends.
+- **A table gets a partition or a child** by `ATTACH PARTITION`, `INHERIT` or `INHERITS`. The statement
+  reads its rows too, and the attempt has not checked it. Where the table has a default partition,
+  `ATTACH PARTITION` waits until the attempt ends.
+- **Two labels of an enum change places** by `ALTER TYPE ... RENAME VALUE`. A filter that names one of
+  them then finds the rows of the other. A label that is gone ends the attempt with an error.
 
 ### Dropped handles
 
@@ -3801,7 +4366,8 @@ or width. MySQL would compute the negation of a negative constant, such as
   SQLite checks that each value is a BLOB. MySQL checks the
   binary character set, type flags and declared width before reading bytes.
   Each MySQL `BLOB` value must fit in 65,535 bytes and each `VARBINARY(n)`
-  value in `n` bytes, also where MySQL returns it as `BLOB`.
+  value in `n` bytes, also where MySQL returns it as `BLOB`. `mysql_rows` does not read a
+  [`TINYBLOB`, `MEDIUMBLOB` or `LONGBLOB`](#mysql-sources) column.
   PostgreSQL `json` and `jsonb`, and MySQL `JSON`, read as Arrow `string`
   with the exact UTF-8 JSON text sent by the database. A database can
   reorder keys and change whitespace when storing JSON. SQL NULL becomes
@@ -3811,6 +4377,16 @@ or width. MySQL would compute the negation of a negative constant, such as
   [storage contracts](project-package.md#emission-contract-values).
 - A query whose single-match requirements need runtime enforcement is blocked
   when compiled (`PIE-B1006`), as with `pietto emit-sql --project`.
+- `compile_query` refuses a query in which a `let`
+  [captures](language.md#relation-blocks-in-projects) a column of a table whose
+  inner JOIN leaves out each row where that column is `None`, if the column
+  comes from a set operation, a recursive walk or a `let` of that table, or from
+  a value computed over a JOIN or over one of these. The code is `PIE-R1004`
+  with `internal_compiled_export_requirement_expression_type`; `emit-sql` takes
+  the query. An example is `customer_id` of a table that reads a `union all` and
+  has `inner join customers on orders.customer_id == customers.id`. Let that
+  table select the column of the other table, here `customers.id`, or a
+  `coalesce` of its own.
 - Only the literals of a `bind-safe` query can take other values (see
   [Values](#values)); a `preserve` query always runs with the literal values of
   its source. Declared parameters (see [Parameters](#parameters)) take the
@@ -3838,7 +4414,9 @@ or width. MySQL would compute the negation of a negative constant, such as
   `inspect_job` refuses it with `PIE-R1009` and `detail`
   `job_code_mismatch`: `save` or `save_recoverable` with that `job`,
   `recover`, `retire_generation`, `open_saved_read`, `release_saved_read`,
-  `publish_saved_generation` and `verified_export`. The old bytes are
+  `publish_saved_generation` and `verified_export`. `recover` compares the records
+  that it is given with the query first, so with those that you kept from the old
+  release it gives `PIE-R1008` (`recovery_trust_mismatch`). The old bytes are
   preserved; use their matching old environment. Pietto supplies no
   migration or rewrite.
   `0.1.11` changed compiled marks from `(7, 1, 7, 1)` to `(8, 1, 8, 1)`

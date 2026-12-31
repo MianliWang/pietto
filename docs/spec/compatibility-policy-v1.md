@@ -163,6 +163,12 @@ fail, and a declared key or a check may choose between two forms that are both
 right, never change a result. Every other rewrite, such as those of `v1`, comes
 only by name. Through `0.2.8` no rewrite was a default.
 
+The [lookups of a SQLite file](../language.md#sqlite-tables-queries-and-relation-lets)
+belong to no rule set, so [no option turns them off](../language.md#forms-that-hold-under-every-value).
+A declared key may choose one of them too, and never changes a result. The short page of a
+SQLite project [leaves out sort columns](sqlite-project-v1.md#sql) behind a key that the
+query relies on anyway, and `sqlite_file` tests that key before the query runs.
+
 ## Correctness and fail-open repairs
 
 From the freeze release `0.2.3`, a later `0.2.x` release may repair a

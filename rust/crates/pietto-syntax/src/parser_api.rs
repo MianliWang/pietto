@@ -22,11 +22,11 @@ use std::sync::Arc;
 
 use pietto_ast::ast_nodes::{Ast, Id, Script};
 use pietto_diag::errors::{
-    Diagnostic, Recognizer, Severity, SourceLocation, StrOrPath, SyntaxErrorReporter, Token,
-    TokenSet, sentence, source_path,
+    Diagnostic, NOT_NULL_HINT, Recognizer, Severity, SourceLocation, StrOrPath,
+    SyntaxErrorReporter, Token, TokenSet, sentence, source_path,
 };
 use pietto_diag::generated::pietto_parser as p;
-use pietto_diag::python_words::brace_way;
+use pietto_diag::python_words::{CAST, brace_way};
 use pyvalue::decimal::PyDecimal;
 
 /// py: `parser_api.py:45`
@@ -311,30 +311,12 @@ fn contained(
     on_parse_stack(parse)
 }
 
-/// py: the parse runs on a fresh thread, so the depth it reaches never depends on the caller's stack;
-/// with no thread, on the caller's own. Every parse in `run` is on its one thread, for a caller with
-/// many small sources.
+/// py: the parse runs on a fresh thread, so the depth it reaches never depends on the caller's stack.
+/// It needs none on a command's stack, which is as large, and every parse in `run` is on its one
+/// thread, for a caller with many small sources. With no room for a thread it runs on the caller's
+/// own stack.
 pub fn on_parse_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
-    thread_local!(static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    if HERE.get() {
-        return run();
-    }
-    let run = std::sync::Mutex::new(Some(run));
-    let once = || run.lock().expect("one run").take().map(|run| run());
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().stack_size(PARSE_STACK_BYTES);
-        let there = || {
-            HERE.set(true);
-            once()
-        };
-        match thread.spawn_scoped(scope, there) {
-            Ok(handle) => handle
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-            Err(_) => once(),
-        }
-        .expect("it ran once")
-    })
+    pyvalue::threading::on_stack(PARSE_STACK_BYTES, run)
 }
 
 /// The parse thread's stack: room for [`crate::parser::MAX_RULE_DEPTH`] and for
@@ -866,7 +848,7 @@ fn modern_spelling_diagnostics(c: &Cst, root: u32) -> Vec<Diag> {
                 let owner_rule = if is_root(c, owner) { u16::MAX } else { c.rule_of(owner) };
                 let at = first.map_or(start, |(k, _)| k);
                 if find("not").is_some() {
-                    found = Some((at, "Write 'T' instead of 'T not null'; a bare type is never None.".into()));
+                    found = Some((at, NOT_NULL_HINT.into()));
                 } else if owner_rule == RULE_typeDefinition {
                     found = Some((at, "Declare 'type Name = T' and write 'Name | None' where a value may be None.".into()));
                 } else if find("nullable").is_some() {
@@ -886,7 +868,7 @@ fn modern_spelling_diagnostics(c: &Cst, root: u32) -> Vec<Diag> {
                 }
             }
             RULE_primaryExpression | RULE_qualifyPrimaryExpression => {
-                found = find("cast").map(|k| (k, "Use 'Float(value)' or 'Decimal(value, precision, scale)'; other conversions remain unsupported.".into()));
+                found = find("cast").map(|k| (k, format!("{CAST}.")));
             }
             RULE_constraintBody | RULE_deriveBody if find("return").is_none() => found = Some((start, "Add 'return' before the body expression.".into())),
             RULE_uniqueDefinition | RULE_indexDefinition | RULE_checkDefinition if find("=").is_none() => {
@@ -1212,6 +1194,8 @@ pub fn finish(
             }
         }
     };
+    // Where the declaration of each error begins that the parser reported; those of the steps follow.
+    let mut parsed = Vec::new();
     if ok {
         let c = Cst {
             nodes: &nodes,
@@ -1231,6 +1215,7 @@ pub fn finish(
         }
         for f in &fails {
             report(&mut reporter, &reported, f);
+            parsed.push(f.declaration);
         }
         steps_of(
             &Cst {
@@ -1247,7 +1232,7 @@ pub fn finish(
         );
     }
     let root = 1u32;
-    let mut errors: Vec<(usize, Diag)> = reporter
+    let errors: Vec<(usize, Diag)> = reporter
         .errors
         .iter()
         .map(|(index, d)| {
@@ -1279,15 +1264,51 @@ pub fn finish(
             .iter()
             .map(|d| start_lines.partition_point(|&l| l <= d.line))
             .collect();
-        errors.sort_by_key(|e| e.0);
+        let mut order: Vec<usize> = (0..errors.len()).collect();
+        order.sort_by_key(|&at| errors[at].0);
         let mut seen: Vec<usize> = Vec::new();
-        for (index, d) in errors {
-            let owner = starts.partition_point(|&s| s <= index);
-            if seen.contains(&owner) || blocked.contains(&owner) {
+        let mut lost = None;
+        for at in order {
+            let (index, place) = &errors[at];
+            let owner = starts.partition_point(|&s| s <= *index);
+            let told = |owner| seen.contains(&owner) || blocked.contains(&owner);
+            if told(owner) {
                 continue;
             }
+            // Behind a line that broke off the parser can still stand in an earlier declaration: in
+            // that of the line, which has no block but goes on behind `source a: R =`, or in one that
+            // the source does not have, which begins inside the line, as at the `table` of
+            // `source a: R == postgres.table("a")`. What it finds there, and then before it begins
+            // the next one, follows from the line.
+            if let Some(&first) = parsed.get(at) {
+                let line = starts.partition_point(|&s| s <= first);
+                let inside = starts.binary_search(&first).is_err();
+                let no_block = matches!(
+                    tokens[first].ty,
+                    SOURCE | FROM | IMPORT | EXPORT | CONSTANT_NAME
+                );
+                if no_block && told(line) || inside && (line != owner || lost == Some(owner)) {
+                    lost = Some(owner);
+                    continue;
+                }
+            }
             seen.push(owner);
-            diagnostics.push(_with_number(d, tokens, src, index));
+            // The parser reads `any(...)` up to a fault, goes back and stops at a valid word before
+            // it on the line. The place stays there, and the text is that of the fault.
+            let mut fault = at;
+            while (1..parsed.len()).contains(&fault)
+                && (tokens.get(errors[fault].0..errors[fault - 1].0)).is_some_and(|words| {
+                    !words.is_empty() && !words.iter().any(|word| is_layout(word.ty))
+                })
+            {
+                fault -= 1;
+            }
+            let (index, text) = &errors[fault];
+            diagnostics.push(Diag {
+                line: place.line,
+                column: place.column,
+                .._with_number(text.clone(), tokens, src, *index)
+            });
         }
     }
     let ordered = source_ordered(diagnostics);

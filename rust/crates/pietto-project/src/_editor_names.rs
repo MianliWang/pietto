@@ -1088,10 +1088,14 @@ impl<'a> EditorNames<'a> {
             Names::Let {
                 introduced,
                 value: written,
+                totalled,
             } => {
                 let title = format!("let {text}");
                 let target = self.introduced(place, introduced, EditorRole::Let, title.clone());
-                (titled(title, value(*written)), target)
+                let own = value(*written);
+                // A total has no value of the key. No other place misses one that the `let` has.
+                let found = if *totalled { here(own) } else { own };
+                (titled(title, found), target)
             }
             Names::Parameter(name) => {
                 let parameter = self.parameter(module, word.at.from, name)?;
@@ -2098,6 +2102,10 @@ impl<'a> EditorNames<'a> {
                 continue;
             };
             for id in &ast.get(*block).let_relations {
+                // A layer of a recursive `let`, which nothing can name.
+                if (ast.get(*id).name).starts_with(pietto_ast::syntax_admission::WALK_PREFIX) {
+                    continue;
+                }
                 let found = Found {
                     node: id.raw(),
                     place: module.place.clone(),

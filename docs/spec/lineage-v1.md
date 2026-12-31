@@ -137,9 +137,11 @@ For the type and nullability of an output, run `pietto explain` without
 the module too. Read `columns[].nullability` in the
 [project relation columns](project-relation-columns-v1.md) or
 `output_schema.fields[].nullability` in a single file's
-[semantic metadata](semantic-metadata-artifact-v1.md). Use project mode for
-JOINs. Single-file lineage can trace a JOIN even when single-file metadata
-cannot describe it.
+[semantic metadata](semantic-metadata-artifact-v1.md). Use project mode for a
+JOIN that a model path makes, [`total(...)`](../language.md#totals-and-shares),
+[subtotals](../language.md#subtotals-and-totals), a set operation or a `values`
+body: single-file lineage traces them, but single-file metadata does not describe
+them.
 
 For example, `net = sum(amount)` and a measure defined as `sum(amount)`
 both read `amount`. Their sums are non-null, even if all the amounts are
@@ -152,7 +154,7 @@ See [a sum over no rows](../language.md#a-sum-over-no-rows).
 | `name` | output column name; `null` for a computed item without an alias (PIE-S2304) |
 | `position` | 0-based select position |
 | `location` | the select item |
-| `values` | the source-field leaves of the value, in read order: one per read (in a set operation, per operand), leaf and transform, however many paths lead from the read to the leaf |
+| `values` | the source-field leaves of the value, in read order: one per read (in a set operation, per operand; at a relationship call, per read of its body), leaf and transform, however many paths lead from the read to the leaf |
 | `rows` | the output's own row roles: `window_partition`, `window_order`, the `order` of an ordered aggregate and the rows of a relation that a `scalar` read or a `collect` reads |
 
 A value is `{leaf, transform, function, hops, location}`. `location` is the
@@ -197,12 +199,17 @@ into a table or query is its last: the path inside another table or query is
 that relation's own (its object in the document, or with `--module`). The hop
 into it names in `output` the output of that relation the path reads, by its
 name there, and the path goes on at that output's `values` or `rows` with the
-same leaf: a reader follows every hop, relation by relation, to the leaf,
-while the document grows with the program. `output` is `null` for a row role
-that the entered relation's own `rows` hold, where the path goes on, and on a
-`let` or `relation_let` hop, whose path goes on in the same list. Where
-several paths lead from one read to one leaf, each of their hops is listed
-once.
+same leaf: a reader follows every hop, relation by relation, to the leaf.
+`output` is `null` for a row role that the entered relation's own `rows` hold,
+where the path goes on, and on a `let` or `relation_let` hop, whose path goes on
+in the same list. Where several paths lead from one read to one leaf, each of
+their hops is listed once.
+
+An output lists every source field behind each of its reads, with the hops to
+it. So the document can be far longer than the program: three tables of 60
+columns, in which each column reads all columns of the table before through a
+`let`, are 7 KB of text and give a document of 84 MB. The readers of one field,
+with [`--uses`](#readers---uses), are a short one.
 
 | `hop` | Enters |
 | --- | --- |
@@ -212,19 +219,22 @@ once.
 | `import` | a table or query of another module of the same package |
 | `package` | a table or query of another package |
 
+The last three compare the module of the relation that has the hop with that of
+the table or query that it enters, also where a path of an imported model leads
+there.
+
 A [recursive `let`](../language.md#recursive-relation-lets) adds one
 `relation_let` hop for the written name. Its generated layers add no
 hop. For a table walk, each vertex component takes values from the
 corresponding seed and destination fields. In `as paths` the first
 vertex of the path comes from the seed, subsequent vertices from the
 destination. The source fields of an edge affect which rows are
-reached. A bounded table walk uses `join` for these comparisons and
-a distinct table walk records them among the `set_branch` inputs.
-In `as distances` over tables, the vertex components are `group` keys
-and `distance` is an `aggregate` of the generated depths. The compiler
-records both ends of each table edge as `distinct` inputs when
-`recursive union distinct as distances` removes parallel edges before
-counting them. The compiler expands literal graphs to literal values.
+reached. A bounded table walk uses `join` for these comparisons. A
+distinct table walk and each table walk with `as distances` record
+them among the `set_branch` inputs. In `as distances` over tables,
+the vertex components are `group` keys and `distance` is an `aggregate`
+of the generated depths. The compiler expands literal graphs to
+literal values.
 
 `location` is where the path leaves the current
 text: the read it passes
@@ -235,20 +245,32 @@ introduces the input (`read: null`).
 A read of a [member or a path](../language.md#reading-members-in-queries) of a model has the
 target `let` with the name that the query writes, such as `order_total` or
 `customer.nation.n_name`. The values are those of the member's expression, whose `location` is in
-the model, without a hop. The JOIN of each path is a `join` role at the path's `on`,
+the model, without a hop. A read in the text of a model has no `id`, so its hop into a table or
+query has `read: null`. The JOIN of each path is a `join` role at the path's `on`,
 and the key that makes a path reach one row is a premise with the proof `measure`.
 
 ### Row roles
 
 A row is `{role, leaf, hops, location}`, `location` where the role is
 authored or, for a role that another table or query carries in, the FROM,
-JOIN, set operand or test that introduces it; a `join` row also has `join_kind`
-(`inner`, `left`, `right`, `full`, `cross`, or `asof_` and the kind),
-`relationship`, `{module, name}` of the relationship whose body holds the
-read, or `null` for a read of the ON predicate itself, and `row_preservation`,
-the input [whose rows the JOIN keeps](#rows-that-an-inner-join-keeps), or
-`null`. Each read of a relationship's body is a row of its own, at the call. A
-`group` row of a query with [subtotals](../language.md#subtotals-and-totals) also has
+JOIN, set operand or test that introduces it. Each read of a relationship's
+body is a row of its own, at the call. A later read of the `let` or output that
+holds the call is one read.
+
+A `join` row also has three members, which describe the JOIN whose match the
+read decides:
+
+- `join_kind`: `inner`, `left`, `right`, `full`, `cross`, or `asof_` and the kind;
+- `relationship`: `{module, name}` of the relationship whose body holds the
+  read, or `null` for a read of the ON predicate itself or of the list of an
+  `unnest`;
+- `row_preservation`: the input
+  [whose rows the JOIN keeps](#rows-that-an-inner-join-keeps), or `null`.
+
+An ON can read an output that has `join` rows of its own. In the rows of the
+JOIN with that ON they have the members of this JOIN.
+
+A `group` row of a query with [subtotals](../language.md#subtotals-and-totals) also has
 `grouping_sets`, whose `key` uses the first spelling in the GROUP BY.
 `groups` lists the sets that group by that key and `totals` the sets that
 leave it out. Each set lists its keys in the same spelling.
@@ -264,12 +286,12 @@ appears once and the `group` row has no `grouping_sets` member.
 
 | `role` | The read decides |
 | --- | --- |
-| `join` | a JOIN's match |
+| `join` | a JOIN's match or, for a JOIN with an `unnest`, what made the list |
 | `filter` | a WHERE |
 | `group` | a GROUP BY key |
 | `having` | a `having` (`satisfying`) test |
 | `qualify` | a QUALIFY test |
-| `distinct` | the rows `select distinct` keeps: every leaf of every output, at the `distinct` keyword |
+| `distinct` | the rows `select distinct` keeps: every leaf of the `values` and `rows` of every output, at the `distinct` keyword. In a set operation but `union all`, which rows are equal: what orders an aggregate of an operand, at the operand |
 | `order` | an ORDER BY key |
 | `limit_order` | an ORDER BY key of a relation that ends in LIMIT |
 | `exists` | an `any(...)` or `exists` test |
@@ -291,16 +313,20 @@ relation that an `any`, `exists` or `in` test reads come in as `exists` or
 into that output's `rows` in their own roles, each at the test, read or
 `collect` (`read: null`). A `group` row keeps its `grouping_sets` there and
 in later reads of that output. Two keys that read the same field each give
-it a row when their `grouping_sets` differ. The outputs' own rows of an
-`except` operand after the first come into the relation's rows in their own
-roles, at the operand. A read of a value, a let or an output in a clause
+it a row when their `grouping_sets` differ. A set operation but `union all` compares the
+rows of its operands, so the outputs' own rows of each operand come into the
+relation's rows at the operand, in their own roles, an `order` as `distinct`. A
+JOIN with an [`unnest`](../language.md#nested-relations-collect-and-unnest) has a `join` row for each
+leaf in the `values` and `rows` of the list, those of its order included, at the
+argument of `unnest`. A read of a value, a let or an output in a clause
 has that clause's role for each leaf it reaches. Rows with the same role
 and role details, leaf and location whose paths start with the same hop,
 whichever output it names, or with no hop, are one row with the hops of
-each. A read that reaches a leaf
-both as a value and through a row of its own (a collected value and the
-order it keeps, a window's value and its order) gives one row, and so do
-outputs of `select distinct` that read one leaf alike.
+each. So a collected value and the order it keeps give one row where they read
+one leaf, and so do a window's value and its order, and outputs of
+`select distinct` that read one leaf alike. A `scalar` read can give two rows of
+one leaf, one for its value and one for a row of the relation that it reads:
+only the hop of the value names the read.
 
 ### Premises
 
@@ -343,8 +369,8 @@ relation that it reads, unnests, those of the keys by which it, or a relation
 that it reads, finds the rows of a measure again, and the keys of its own proofs
 and of those of each table, query and relation let that it reads, also of an
 aggregate there whose output it does not use. A field of an unnested element is an `unknown`
-read, which names no source field, so the fields behind it stand in the premises
-alone. `emit-sql --kind check --name NAME` selects
+read, which names no source field. The fields behind it stand in the premises and in
+the `join` rows of the `unnest`. `emit-sql --kind check --name NAME` selects
 [the rules that a query relies on](../language.md#the-rules-that-a-query-relies-on)
 from the same proofs. In a single file they are the premises without the
 checks. In a project they are those of one statement's SQL, which may leave out
@@ -358,10 +384,14 @@ An INNER JOIN drops each row that has no match. Where a declared check says
 that no row of one side is without a match, the JOIN's rows have
 `row_preservation: {"input": NAME, "checks": [{module, name}, ...]}`: the JOIN
 keeps each row of `input` that reaches it. `input` is an input of the JOIN, by
-its name in the text that holds the JOIN: this relation's, or for a row with a
-hop whose `output` is null the text that the last such hop enters, followed from
-relation to relation. `checks` has every check that says so, in the order
-of the premises. Such a check has the
+its name in the text that holds the JOIN. To find that text, follow the row's
+hops from this relation's own text. Each next hop has its `location` in the text
+that the one before enters. A `let` hop stays in the same text. A `relation_let`
+hop enters the text of that `let`. A hop into a table or query goes on there, at
+the `rows` of the `output` that it names, or at the relation's own `rows` where
+`output` is null. The JOIN is in the text that no hop leaves. Where one row unites
+several paths, each leads to such a JOIN. `checks` has every check that says so,
+in the order of the premises. Such a check has the
 [form](../language.md#data-rules) `from S` and
 `ensure any(R(S, p) for p in P)`, and all of this holds of the JOIN:
 
@@ -410,7 +440,9 @@ names its `output` and `transform`, an output's row its `output` and
 `role`, and a relation row `output: null` and its `role`. `location` is in
 the reader's own text: the read where a value's path starts, where a row
 role is authored, or, for a role an input carries in, the clause that
-introduces the input (for a `scalar` or `in` read, the read).
+introduces the input (for a `scalar` or `in` read, the read). What a member of a
+[model](../language.md#reading-members-in-queries) or the `on` of a path reads is in the
+text of the module that declares the model.
 [`pietto package update`](../project-package.md#what-a-new-version-changes)
 lists the same objects for each field that a new version of a package changes.
 
@@ -432,7 +464,10 @@ another module is written `module/source.field`, a rule `module/rule`, and a
 leaf that the emission contract maps `source.field [namespace.relation.column]`.
 With `--uses`: the line
 `uses source.field`, then one line per reader,
-`[module] kind name[.output] transform-or-role line:column`.
+`[module] kind name[.output] transform-or-role [path:]line:column`. The path is
+there only for a place in another module than the reader's, which is what a
+member or a path of an imported model reads:
+`report.pietto query flags.big computed model.pietto:21:11`.
 A control character in a name, a line break included, is written as an escape
 (`\n`), so that no name starts a line of its own.
 Diagnostics and errors go to stderr, as `check` writes them.
@@ -508,9 +543,9 @@ The same lineage serves three more places, each alpha under its own page.
   answers references of a source field with the readers' locations that
   `--uses` lists.
 - [`export-dbt --lineage`](dbt-export-v1.md#column-lineage) writes each output's
-  `values` and `rows`, without hops and locations, into the model column's
-  `config.meta.pietto.lineage`, and the relation's `premises` into the model's
-  `config.meta.pietto.premises`.
+  `values` and `rows`, without hops, locations and the details of a role, into
+  the model column's `config.meta.pietto.lineage`, and the relation's
+  `premises` into the model's `config.meta.pietto.premises`.
 - [`export-cube --lineage`](cube-export-v1.md#mapping) writes the same into each
   dimension's `meta.pietto.lineage` and the cube's `meta.pietto.premises`.
 

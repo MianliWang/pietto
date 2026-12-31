@@ -209,13 +209,13 @@ fn a_table_fixed_point_keeps_the_edge_key_private() {
 }
 
 #[test]
-fn a_table_distance_counts_distinct_edges_before_recursion() {
+fn a_table_distance_starts_below_the_count_of_the_reached_vertices() {
     let file = SOURCES
         .replace("all limit 3", "distinct as distances")
         .replace(", depth", ", distance");
     let p = parse_source(&file, None);
     let defs = locals(&p);
-    let [seed, distinct, partition, edges, closure, walk] = defs.as_slice() else {
+    let [seeds, edges, reached, total, starts, steps, visits, walk] = defs.as_slice() else {
         panic!("expected the private layers and one public walk")
     };
     let select = |layer: &LetRelationDef| {
@@ -224,33 +224,63 @@ fn a_table_distance_counts_distinct_edges_before_recursion() {
         };
         p.nodes.get(id)
     };
-    assert!(select(distinct).distinct_clause.is_some());
-    let [target, key] = select(distinct).select_items.as_slice() else {
+    let source = |layer: &LetRelationDef| {
+        let pietto_ast::ast_nodes::SelectFrom::FromClause(from) = select(layer).from_clause else {
+            panic!("expected a direct input")
+        };
+        p.nodes.get(from).source_name.clone()
+    };
+    let joined = |layer: &LetRelationDef| -> Vec<String> {
+        let joins = select(layer).join_clauses.iter();
+        joins
+            .map(|&join| p.nodes.get(join).target_relation_name.clone())
+            .collect()
+    };
+    // The first walk gives each reached vertex once, and the second one distances.
+    for (layer, inputs) in [(reached, [seeds, edges]), (visits, [starts, steps])] {
+        let RelationBody::SetOperationBody(id) = layer.body else {
+            panic!("expected a recursive union")
+        };
+        let set = p.nodes.get(id);
+        assert_eq!(set.kind.value(), "recursive_union");
+        assert_eq!(set.quantifier.unwrap().value(), "distinct");
+        for (&operand, input) in set.operands.iter().zip(inputs) {
+            assert_eq!(p.nodes.get(operand).relation_name, input.name);
+        }
+    }
+    assert_eq!([source(seeds), source(edges)], ["seeds", "edges"]);
+    let [target, key] = select(edges).select_items.as_slice() else {
         panic!("expected both edge endpoints")
     };
     let (src, dst) = (&p.nodes.get(*key).span, &p.nodes.get(*target).span);
     assert_eq!((src.column, dst.column), (18, 29));
-    let scope = &distinct.span;
+    let scope = &edges.span;
     assert!((scope.line, scope.column) <= (src.line, src.column));
     assert!((dst.end_line, dst.end_column) <= (scope.end_line, scope.end_column));
-    assert_eq!(select(partition).select_items.len(), 3);
-    let Expr::WindowExpr(count) = p.nodes.get(select(edges).select_items[2]).expression else {
-        panic!("expected a window count")
+    // Only the seeds and the result read the count. A step reads its edges alone.
+    assert_eq!(source(total), reached.name);
+    let Expr::BinaryExpr(less) = p.nodes.get(select(total).select_items[0]).expression else {
+        panic!("expected 1 less the count")
     };
-    let window = p.nodes.get(count);
-    assert_eq!(window.identity.name, "count");
-    assert!(p.nodes.get(window.call).arguments.is_empty());
-    assert_eq!(p.nodes.get(window.spec).partition_by.len(), 1);
-    assert!(p.nodes.get(window.spec).order_by.is_empty());
-    let RelationBody::SetOperationBody(id) = closure.body else {
-        panic!("expected a recursive union")
+    assert_eq!(p.nodes.get(less).operator, "-");
+    let Expr::CallExpr(count) = p.nodes.get(less).right else {
+        panic!("expected a count")
     };
-    let set = p.nodes.get(id);
-    assert_eq!(set.kind.value(), "recursive_union");
-    assert_eq!(set.quantifier.unwrap().value(), "distinct");
-    assert_eq!(p.nodes.get(set.operands[0]).relation_name, seed.name);
-    assert_eq!(p.nodes.get(set.operands[1]).relation_name, edges.name);
+    assert!(p.nodes.get(count).arguments.is_empty());
+    assert_eq!([source(starts), source(steps)], ["seeds", "edges"]);
+    assert_eq!(joined(starts), [total.name.as_str()]);
+    assert!(joined(steps).is_empty());
+    let Expr::LiteralExpr(end) = p.nodes.get(select(steps).select_items[2]).expression else {
+        panic!("expected the end of the steps")
+    };
+    assert!(
+        matches!(&p.nodes.get(end).value, LiteralValue::Int(n) if n.decimal_unlimited() == "0")
+    );
     assert_eq!(walk.name, "walk");
+    assert_eq!(
+        (source(walk), joined(walk)),
+        (visits.name.clone(), vec![total.name.clone()])
+    );
     let projection = select(walk);
     assert!(projection.group_by_clause.is_some());
     assert_eq!(projection.select_items.len(), 2);
@@ -258,6 +288,48 @@ fn a_table_distance_counts_distinct_edges_before_recursion() {
         p.nodes.get(projection.select_items[1]).alias.as_deref(),
         Some("distance")
     );
+}
+
+#[test]
+fn a_table_distance_with_a_limit_ends_its_steps_there() {
+    for limit in [0, 3, 12] {
+        let file = SOURCES
+            .replace("limit 3", &format!("limit {limit} as distances"))
+            .replace(", depth", ", distance");
+        let p = parse_source(&file, None);
+        let defs = locals(&p);
+        let [seeds, edges, visits, walk] = defs.as_slice() else {
+            panic!("expected the private layers and one public walk")
+        };
+        let RelationBody::SetOperationBody(id) = visits.body else {
+            panic!("expected a recursive union")
+        };
+        let set = p.nodes.get(id);
+        assert_eq!(set.kind.value(), "recursive_union");
+        assert_eq!(set.quantifier.unwrap().value(), "distinct");
+        for ((&operand, input), number) in set.operands.iter().zip([seeds, edges]).zip([0, limit]) {
+            assert_eq!(p.nodes.get(operand).relation_name, input.name);
+            let RelationBody::SelectBody(id) = input.body else {
+                panic!("expected a projection")
+            };
+            let input = p.nodes.get(id);
+            assert!(input.join_clauses.is_empty() && input.where_clause.is_none());
+            let Expr::LiteralExpr(id) = p.nodes.get(input.select_items[2]).expression else {
+                panic!("expected a written distance")
+            };
+            assert!(matches!(&p.nodes.get(id).value,
+                LiteralValue::Int(n) if n.decimal_unlimited() == number.to_string()));
+        }
+        assert_eq!(walk.name, "walk");
+        let RelationBody::SelectBody(id) = walk.body else {
+            panic!("expected the least distances")
+        };
+        let least = p.nodes.get(id);
+        assert!(least.group_by_clause.is_some() && least.join_clauses.is_empty());
+        let Expr::CallExpr(_) = p.nodes.get(least.select_items[1]).expression else {
+            panic!("expected a plain minimum")
+        };
+    }
 }
 
 #[test]

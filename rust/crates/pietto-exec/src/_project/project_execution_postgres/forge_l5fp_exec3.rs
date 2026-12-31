@@ -391,11 +391,10 @@ fn test_cancel_wins_before_a_blocked_read_can_publish_eof_completion() {
     assert!(!server.sql().iter().any(|s| s == "COMMIT"));
 }
 
-/// The second fetch of a flat result meets a value no loader reads: the driver's own exception,
-/// primary `(read, its class)`. A list's is `EXECUTION_CARRIER`
-/// (`postgres_scripted::a_list_that_is_not_what_it_counts_is_refused`).
+/// The second fetch of a flat result meets a value no loader reads: the check of the result refuses
+/// it and names its column, primary `(check, ResultError)`.
 #[test]
-fn a_flat_loader_failure_is_the_drivers() {
+fn a_value_that_no_loader_reads_names_its_column() {
     if forge::rerun_clean() {
         return;
     }
@@ -405,13 +404,16 @@ fn a_flat_loader_failure_is_the_drivers() {
     let (_, mut owner) = bound(server.port, one_row_batches(), "");
     owner.__enter__().expect("open");
     owner.__next__().expect("a batch").expect("one row").close();
-    let Err(OwnerError::Driver(error)) = owner.__next__() else {
-        panic!("not the driver's exception")
+    let Err(OwnerError::Raised(error)) = owner.__next__() else {
+        panic!("not the check's refusal")
     };
-    assert!(error.sqlstate.is_none());
+    assert_eq!(
+        (error.class, &*error.message, error.column.as_deref()),
+        ("ResultError", "VALUE_DOMAIN", Some("renamed"))
+    );
     assert_eq!(
         primary(&owner),
-        Some(("read".to_owned(), error.class.to_owned()))
+        Some(("check".to_owned(), error.class.to_owned()))
     );
 }
 
@@ -501,7 +503,7 @@ fn test_primary_failure_claim_blocks_a_late_deadline_during_its_cleanup() {
         barrier.wait();
         signal
     });
-    let Err(OwnerError::Driver(error)) = owner.__next__() else {
+    let Err(OwnerError::Raised(error)) = owner.__next__() else {
         panic!("not the read failure")
     };
     let signal = timer.join().expect("timer");
@@ -510,7 +512,7 @@ fn test_primary_failure_claim_blocks_a_late_deadline_during_its_cleanup() {
     assert!(!owner.control.lock().deadline_expired);
     assert_eq!(
         primary(&owner),
-        Some(("read".to_owned(), error.class.to_owned()))
+        Some(("check".to_owned(), error.class.to_owned()))
     );
     assert_eq!(owner.outcome().transaction, "UNKNOWN");
 }

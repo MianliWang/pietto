@@ -379,6 +379,22 @@ fn first_over_join_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option
     Some(lines.iter().map(|line| line.replace(old, new)).collect())
 }
 
+/// A selected name that is no field has the near name that a read in an expression had already.
+fn near_name_diagnostics(dump: &str, cell: &str, lines: &[&str]) -> Option<Vec<String>> {
+    if dump != "inline/22c448c744526ba6.pietto.ast.json" || cell != "A z" {
+        return None;
+    }
+    let near = "did you mean `n`?";
+    let revised = lines.iter().map(|line| {
+        let parts = line.split_once("Unknown field: k|");
+        match parts.and_then(|(head, tail)| Some((head, tail.strip_suffix("|None")?))) {
+            Some((head, tail)) => format!("{head}Unknown field: k; {near}|{tail}|{near}"),
+            None => (*line).to_owned(),
+        }
+    });
+    Some(revised.collect())
+}
+
 /// A `coalesce` of a Decimal and an Int has a Decimal type, so this script keeps only the
 /// refusal of its derived cycle.
 fn decimal_branch_diagnostics(dump: &str, lines: &[&str]) -> Option<Vec<String>> {
@@ -575,6 +591,7 @@ fn analyzer_matches_the_oracle() {
                 .or_else(|| outer_join_diagnostics(dump, cell, &want))
                 .or_else(|| matched_key_diagnostics(dump, cell))
                 .or_else(|| first_over_join_diagnostics(dump, cell, &want))
+                .or_else(|| near_name_diagnostics(dump, cell, &want))
                 .or_else(|| decimal_branch_diagnostics(dump, &want));
             if let Some(lines) = &revised {
                 want = lines.iter().map(String::as_str).collect();
@@ -589,7 +606,7 @@ fn analyzer_matches_the_oracle() {
                 Err(None) => vec![format!("{cell} !")],
             };
             let mut got: Vec<String> = (without_tie_refusals(cell, got).iter())
-                .map(|line| common::in_old_group_words(line))
+                .map(|line| common::in_old_condition_words(&common::in_old_group_words(line)))
                 .collect();
             got.sort_unstable();
             if got == want

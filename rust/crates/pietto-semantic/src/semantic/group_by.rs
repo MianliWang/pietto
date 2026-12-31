@@ -702,7 +702,7 @@ pub fn project_grouped_schema(
                     &input_schema,
                     let_expansions,
                 );
-                diagnostics.push(unknown_read(ast, &field, &hint, &input_schema));
+                diagnostics.push(unknown_read(ast, definition, &field, &hint, &input_schema));
             }
             if let Some(name) = &output_name {
                 fields.insert(name.clone(), _unknown_row_field(name));
@@ -869,7 +869,7 @@ pub fn _resolve_group_keys(
                 } else {
                     String::new()
                 };
-                diagnostics.push(unknown_read(ast, &key, &hint, input_schema));
+                diagnostics.push(unknown_read(ast, definition, &key, &hint, input_schema));
             }
             continue;
         };
@@ -933,6 +933,7 @@ pub fn _aggregate_output_field(
     reported_errors: Option<&Reported>,
     aggregate_expression: Option<Id<CallExpr>>,
 ) -> (Option<Arc<RowField>>, Vec<Arc<Diagnostic>>, bool) {
+    use crate::py::span;
     use crate::semantic::aggregates::{
         COUNT_VALUE_TYPE, RefusedArgument, accepts_projection_argument,
         aggregate_alias_required_diagnostic, deferred_argument, extremum_refuses_let,
@@ -944,9 +945,16 @@ pub fn _aggregate_output_field(
         wrong_argument_type_diagnostic, wrong_arity_diagnostic,
     };
     use crate::semantic::expressions::_canonical_value_type;
+    use crate::semantic::window_stages::is_window_stage;
 
     let expression = aggregate_expression.map_or(ast.get(item).expression, Expr::CallExpr);
     let single = !input_schema.is_unknown && !input_schema.joined;
+    let name = match definition {
+        DerivedRelation::TableDef(id) => &ast.get(*id).name,
+        DerivedRelation::QueryDef(id) => &ast.get(*id).name,
+    };
+    // What a `having` test reads is an item of the groups' query, at the place of the test.
+    let in_having = is_window_stage(name) && ast.get(item).span == *span(ast, expression.raw());
     let mut diagnostics: Vec<Arc<Diagnostic>> = Vec::new();
 
     if let Some(nested) = nested_semantic_aggregate(ast, expression) {
@@ -1075,6 +1083,7 @@ pub fn _aggregate_output_field(
                     &_canonical_value_type(ast, authored_type, type_expansions, true),
                     let_expansions,
                     Some(input_schema),
+                    in_having,
                 ));
             }
             return refused(diagnostics);
@@ -1131,6 +1140,7 @@ pub fn _aggregate_output_field(
                 &canonical,
                 let_expansions,
                 Some(input_schema),
+                in_having,
             ));
             return refused(diagnostics);
         }
@@ -2488,25 +2498,24 @@ pub fn _unknown_field_diagnostic(ast: &Ast, expression: &Field, hint: &str) -> A
     )
 }
 
-/// [`_unknown_field_diagnostic`] of a read of `input_schema`, whose way ends it where no `hint` does.
+/// [`_unknown_field_diagnostic`] of a read of `input_schema`, the row of `definition`, which its way
+/// or the field that it may mean ends where no `hint` does.
 pub fn unknown_read(
     ast: &Ast,
+    definition: &DerivedRelation,
     expression: &Field,
     hint: &str,
     input_schema: &RowSchema,
 ) -> Arc<Diagnostic> {
-    use crate::semantic::expressions::{row_read_way, with_way};
-
-    let diagnostic = _unknown_field_diagnostic(ast, expression, hint);
-    let parts = match expression {
-        Field::NameExpr(id) => std::slice::from_ref(&ast.get(*id).name),
-        Field::DottedNameExpr(id) => ast.get(*id).parts.as_slice(),
-    };
-    let way = hint
-        .is_empty()
-        .then(|| row_read_way(ast, parts, input_schema))
-        .flatten();
-    with_way(diagnostic, way)
+    if !hint.is_empty() {
+        return _unknown_field_diagnostic(ast, expression, hint);
+    }
+    crate::semantic::expressions::_unknown_field_near_diagnostic(
+        ast,
+        field_expr(expression),
+        input_schema,
+        &_qualifier(ast, definition),
+    )
 }
 
 /// py: `semantic/group_by.py:1823`

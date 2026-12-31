@@ -1,6 +1,5 @@
-# The bundled SQLite 3.53.1 is the Rust implementation's qualified engine
-# identity (owner, 2026-12-02): its compile options equal the qualified
-# build's except COMPILER=, which records the real toolchain. Undo
+# Build bundled SQLite 3.53.2 with the qualified options. SQLite records
+# COMPILER= from the actual toolchain, which must also match. Undo
 # libsqlite3-sys's extra defaults and add the qualified features. One SQLite
 # is linked per binary, so this is a workspace property; a build without it
 # fails closed (WORKSPACE_PROFILE_SQLITE, sqlite_file not qualified).

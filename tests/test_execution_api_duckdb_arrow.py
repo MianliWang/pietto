@@ -22,6 +22,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from fractions import Fraction
 from itertools import permutations, product
 from pathlib import Path
+from struct import pack
 from typing import Any
 from uuid import UUID
 
@@ -44,6 +45,7 @@ from _pietto_execution_duckdb import (
     joined,
     orders,
     projection,
+    restated,
     run,
 )
 from _pietto_sql_duckdb import (
@@ -150,6 +152,10 @@ def test_verified_values_require_empty_access_and_check_pyarrow_on_every_call(
     ) as handle:
         rows = [row for batch in handle for row in pa.record_batch(batch).to_pylist()]
     assert rows == [{"id": 1}, {"id": 1}, {"id": 2}]
+    # An upgrade replaces the files of PyArrow, not what the process has loaded.
+    with monkeypatch.context() as patch:
+        patch.setattr(pa, "__version__", "26.0.1")
+        assert _refusal(query, access=()) == ("PIE-R2002", "pyarrow_version_mismatch")
     # Even with no input table the route delivers PyArrow batches.
     missing = ("PIE-R2001", "ARROW_DEPENDENCY_MISSING")
     monkeypatch.setattr("pietto._extras.pyarrow", lambda: (None, missing))
@@ -222,6 +228,106 @@ def test_typed_values_result_keeps_field_names_and_bag(tmp_path: Path) -> None:
         ]
     )
     assert math.copysign(1, next(r["amount"] for r in rows if r["k"] < 0)) < 0
+
+
+@pytest.mark.parametrize(
+    ("rest", "wanted"),
+    [
+        (
+            "where a >= p\n    select a, b, n = count() window(partition by a)",
+            [("b", 2, 1), ("c", 4, 1)],
+        ),
+        (
+            "where a >= p\n    select a, b, n = sum(b) window(partition by a order by b"
+            " rows between unbounded preceding and unbounded following)",
+            [("b", 2, 2), ("c", 4, 4)],
+        ),
+        (
+            "where a >= p\n    group by a\n"
+            "    select a, n = count(), m = count() window(partition by a)",
+            [("b", 1, 1), ("c", 1, 1)],
+        ),
+        # The parameter in the key, where a lost one counts the rows of "b" apart.
+        (
+            'let k = coalesce(nullif(a, "a"), p)\n'
+            "    select k, b, n = count() window(partition by k)",
+            [("b", 1, 3), ("b", 2, 3), ("b", 3, 3), ("c", 4, 1)],
+        ),
+    ],
+)
+def test_a_window_over_values_reads_the_parameter_of_its_rows(
+    tmp_path: Path, rest: str, wanted: list[tuple[Any, ...]]
+) -> None:
+    """DuckDB 2.0.1 joins the rows of a whole partition with their groups, whose copy of the
+    VALUES has no value for a parameter."""
+    pa = _engine()
+    document = contract()
+    document["sources"] = []
+    rows = "".join(f'            "{a}", {b}\n' for a, b in zip("abac", (1, 2, 3, 4)))
+    root = write(
+        tmp_path / "p",
+        "query q(p: Text):\n    let seed:\n        values(a: Text, b: Int):\n"
+        f"{rows}    from seed\n    {rest}\n",
+        document,
+        header="",
+    )
+    query = checked(
+        execution.compile_query(
+            root,
+            module="main.pietto",
+            kind="query",
+            name="q",
+            dialect="duckdb",
+            emission_contract="contract.json",
+        )
+    )
+    with execution.execute(
+        query,
+        route="duckdb_arrow",
+        access=(),
+        premise=None,
+        parameters={"p": "b"},
+    ) as handle:
+        found = [row for batch in handle for row in pa.record_batch(batch).to_pylist()]
+    assert sorted(tuple(row.values()) for row in found) == wanted
+
+
+@pytest.mark.parametrize(
+    ("test", "wrapped"),
+    [
+        ("amount == min(max(amount, 1), 99)", 2),
+        ("not (amount != min(max(amount, 1), 99) or id < 0)", 2),
+        ("(amount != min(max(amount, 1), 99)) == False", 2),
+        # DuckDB takes these for no equality.
+        ("amount != min(max(amount, 20), 99)", 1),
+        ("(id if amount != min(max(amount, 20), 99) else 0) > 0", 1),
+    ],
+)
+def test_a_field_that_equals_a_conditional_of_itself_is_planned(
+    tmp_path: Path, test: str, wrapped: int
+) -> None:
+    """DuckDB 2.0.1 writes the two sides of a plain equality into each other, which can take it
+    without end. The `coalesce` keeps a None. The equality by which a JOIN finds its rows is
+    still a plain one."""
+    pa = _engine()
+    body = (
+        f"table clean:\n    from orders\n    where {test}\n"
+        "    select id, amount\n"
+        "table result:\n    from clean\n"
+        "    inner join customers on customers.id == max(clean.amount, 2)\n"
+        "    where clean.amount == 10\n"
+        "    select clean.id, same = customers.rate == max(customers.rate, 0.0)\n"
+    )
+    query = joined(tmp_path / "p", body)
+    sql = json.loads(query.emission)["sql"]  # pyright: ignore[reportArgumentType]
+    assert sql.count("coalesce((") == sql.count("), NULL)") == wrapped, sql
+    assert ' ON ("r"."c5" = CASE WHEN ' in sql
+    inputs = _inputs(pa, "orders", "customers")
+    with execution.execute(
+        query, route="duckdb_arrow", access=inputs, premise=None
+    ) as handle:
+        rows = [row for batch in handle for row in pa.record_batch(batch).to_pylist()]
+    assert rows == [{"id": 2, "same": None}]
 
 
 def test_duckdb_like_preserves_case_escapes_and_nulls(tmp_path: Path) -> None:
@@ -724,6 +830,10 @@ BRANCHES = (
     ("0 if m == 0 else (v if n > 1 else 7)", "", (7, 0, 2)),
     ("coalesce(0 if m == 0 else v, 1) + (v if m > 2 else 0)", "", (5, 0, 4)),
     ("0 if m == 0 else 100 / v", "", (20, 0, 50)),
+    # The SQL of each extreme writes the values of the one inside it two or four times.
+    ("max(0, v if m != 0 else 0)", "", (5, 0, 2)),
+    ("max(0, min(v if m != 0 else 0, 4))", "", (4, 0, 2)),
+    ("max(1, min(max(2, min(v if m != 0 else 0, 90)), 4))", "", (4, 2, 2)),
 )
 
 
@@ -762,6 +872,8 @@ def test_a_let_fails_for_no_row_whose_conditional_takes_its_other_branch(
         "r = 0 if m == 0 else v, v",
         "r = v if n > 1 else v + 1",
         "r = 0 if n == 9 else v",
+        "r = max(0, min(v, 4))",
+        "r = max(v, min(v if m != 0 else 0, 4))",
     ),
 )
 def test_a_let_fails_for_a_row_that_some_read_asks_for(
@@ -1727,6 +1839,154 @@ def test_the_capture_refuses_every_forged_table_before_any_session(
     _handle(pa, query, admitted, parameters={"min_amount": 1}).close()
 
 
+_DAMAGED = """
+import json, struct, sys
+from pathlib import Path
+import pyarrow as pa
+from _pietto_execution_duckdb import compiled, joined, orders, restated, run
+from _pietto_sql_duckdb import DATA_FIELDS, DATA_HEADER, contract, source_entry
+from pietto import execution
+
+def ends(name, column, table, header=None):
+    body = f"query result:\\n    from orders\\n    select {column}\\n"
+    root = Path(sys.argv[1]) / name
+    if header is None:
+        query = compiled(root, body)
+    else:
+        query = joined(root, body, header, contract(source_entry(fields=DATA_FIELDS)))
+    try:
+        end = [str(row[column]) for row in run(pa, query, table)[0]]
+    except execution.RequestRejected as error:
+        end = [error.failure.detail, error.failure.field, error.failure.count]
+    print(json.dumps([name, end]), flush=True)
+
+def offsets(*values):
+    return struct.pack(f"<{len(values)}i", *values)
+
+sound = orders(pa)
+ends("sound", "id", restated(pa, sound, 5))
+for rows in (9, 40_000, 900_000):
+    for column in ("id", "note", "ok", "price"):
+        ends(f"{column}_{rows}", column, restated(pa, sound, rows))
+ends("negative", "id", restated(pa, sound, -1))
+ends("count", "n = count()", restated(pa, sound, -1))
+ends("slice_inside", "id", restated(pa, sound, 40_000).slice(3, 2))
+ends("slice_past", "id", restated(pa, sound, 40_000).slice(4, 2))
+note = sound.select(["note"])
+nulls = (struct.pack("<qq", 5, 1), struct.pack("<qq", 5, 2))
+ends("null_count", "note", restated(pa, note, 5, nulls))
+bits = bytearray(b"\\xff")
+kept = [pa.py_buffer(bits), sound["id"].chunk(0).buffers()[1]]
+kept = pa.Array.from_buffers(pa.int64(), 5, kept)
+assert kept.null_count == 0  # PyArrow counts the NULLs once.
+bits[0] = 0b10101
+ends("null_count_0", "id", pa.table({"id": kept}))
+structs = pa.array([{"id": n} for n in range(1, 8)], pa.struct([("id", pa.int64())]))
+ends("head", "id", pa.Table.from_struct_array(structs.slice(0, 5)))
+ends("longer", "id", pa.table(structs.slice(0, 5)))
+data = pa.table({"payload": pa.array([b"QQQQ"] * 4, pa.binary())})
+for past in (4096, 500_000_000):
+    last = (offsets(0, 4, 8, 12, 16), offsets(0, 4, 8, 12, 16 + past))
+    ends(f"bytes_{past}", "payload", restated(pa, data, 4, last), DATA_HEADER)
+middle = (offsets(0, 4, 8, 12, 16), offsets(0, 4, 4096, 12, 16))
+ends("bytes_middle", "payload", restated(pa, data, 4, middle), DATA_HEADER)
+for name, column, kind, buffers, offset in (
+    ("no_buffers", "id", pa.int64(), [None, None], 0),
+    ("no_offsets", "note", pa.string(), [None, pa.py_buffer(b""), pa.py_buffer(b"")], 10**8),
+):
+    empty = pa.Array.from_buffers(kind, 0, buffers, offset=offset)
+    empty.validate(full=True)
+    ends(name, column, pa.table({column: pa.chunked_array([empty, sound[column].chunk(0)])}))
+"""
+
+
+def test_a_column_whose_buffers_do_not_hold_what_it_states_is_refused(
+    tmp_path: Path,
+) -> None:
+    """PyArrow reads a stream without validating it, and the C data interface
+    gives no size of a buffer: a column that states more than its buffers hold
+    gives no byte of other memory and ends no process, whatever its type. A slice
+    of it that lies in the buffers is read, and so are the rows beside a chunk
+    without any, whose buffers may be missing. Refused are also a column that states
+    no NULL and has some, so that no value below them is read, one that is longer
+    than its table, as `pa.table()` of the first rows of a struct array makes it, and
+    a table of -1 rows, of which a count reads no column."""
+    _engine()
+    done = subprocess.run(
+        [sys.executable, "-c", _DAMAGED, tmp_path],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        cwd=Path(__file__).parent,
+    )
+    assert done.returncode == 0, (done.stdout[-300:], done.stderr[-2000:])
+    found = dict(json.loads(line) for line in done.stdout.splitlines())
+    ids, notes = ["1", "2", "3", "4", "5"], ["a", "None", "c", "", "é"]
+    for name, rows in (
+        ("sound", ids),
+        ("head", ids),
+        ("slice_inside", ids[3:]),
+        ("no_buffers", ids),
+        ("no_offsets", notes),
+        ("count", ["source_value_out_of_range", None, None]),
+    ):
+        assert found.pop(name) == rows, name
+    fields = {
+        "negative": "id",
+        "slice_past": "id",
+        "null_count_0": "id",
+        "longer": "id",
+        "null_count": "note",
+    }
+    for name, end in found.items():
+        field = fields.get(name, name.partition("_")[0].replace("bytes", "payload"))
+        assert end == ["source_value_out_of_range", field, None], name
+    assert len(found) == 20
+
+
+def test_a_column_that_is_not_valid_is_refused_in_the_place_of_its_values(
+    tmp_path: Path,
+) -> None:
+    """Behind a later column that is missing or of another type, the bytes of
+    the other columns and a NULL of an earlier one, and before what is wrong with
+    a later one. Its own bytes count as none: only what it states is known."""
+    pa = _engine()
+    body = "query result:\n    from orders\n    select id, amount, note\n"
+    query = compiled(tmp_path / "p", body)
+    sound = orders(pa, ROWS[:1] * 9)
+    damaged = restated(pa, orders(pa).select(["amount"]), 9)["amount"]
+    table = sound.set_column(1, "amount", damaged)
+    others = sound["id"].nbytes + sound["note"].nbytes
+    nulls = pa.array([None] * 9, pa.int64())
+    large = sound["note"].cast(pa.large_string())
+    long = pa.array(["x" * 101] * 9)
+    for changed, most, detail, field in (
+        (table.drop_columns(["note"]), None, "source_column_missing", "note"),
+        (
+            table.set_column(2, "note", large),
+            None,
+            "source_column_type_mismatch",
+            "note",
+        ),
+        (table, others - 1, "capture_limit_exceeded", None),
+        (table, others, "source_value_out_of_range", "amount"),
+        (table.set_column(0, "id", nulls), None, "source_null_found", "id"),
+        (
+            table.set_column(2, "note", long),
+            None,
+            "source_value_out_of_range",
+            "amount",
+        ),
+    ):
+        resources = execution.DuckDBArrowResources(input_bytes=most)
+        with pytest.raises(execution.RequestRejected) as refused:
+            _handle(pa, query, changed, resources=resources)
+        failure = refused.value.failure
+        assert (failure.code, failure.detail) == ("PIE-R1002", detail)
+        assert failure.field == field
+    assert "table.validate(full=True)" in str(refused.value)
+
+
 def test_a_refused_column_is_named_and_runs_once_its_advice_is_followed(
     filtered_query: execution.CompiledQuery,
 ) -> None:
@@ -1801,14 +2061,15 @@ from pietto import execution
 
 def run(table):
     access = execution.DuckDBArrowInput("orders", table)
-    with execution.execute(query, route="duckdb_arrow", access=access, premise=None) as result:
+    more = execution.DuckDBArrowResources(input_bytes=4 << 30)
+    with execution.execute(query, route="duckdb_arrow", access=access, premise=None, resources=more) as result:
         return sum(pa.record_batch(batch).num_rows for batch in result)
 
 body = "query result:\\n    from orders\\n    select id, note, ok\\n    order by note, id\\n"
 query = compiled(Path(sys.argv[1]) / "p", body)
-rows, copies, width, room = map(int, sys.argv[2:])
+rows, copies, width, room = map(int, sys.argv[2:6])
 small = orders(pa)
-notes = ("x" * width if n % 7 else None for n in range(rows))
+notes = (sys.argv[6] * width if n % 7 else None for n in range(rows))
 large = orders(pa, tuple((n, 5, note, n % 2 == 0, 1.5) for n, note in enumerate(notes)))
 large = pa.concat_tables([large] * copies)
 print(run(small))
@@ -1825,7 +2086,7 @@ print(run(small))
 """
 
 
-def _without_room(tmp_path: Path, *numbers: int) -> str:
+def _without_room(tmp_path: Path, *numbers: int, letter: str = "x") -> str:
     """What a result over a table of `rows` times `copies` rows, with notes of `width` letters,
     ends with where the process may map `room` KiB more; the process goes on as before."""
     _engine()
@@ -1836,6 +2097,7 @@ def _without_room(tmp_path: Path, *numbers: int) -> str:
             _WITHOUT_ROOM,
             tmp_path,
             *map(str, numbers),
+            letter,
         ],
         capture_output=True,
         text=True,
@@ -1849,10 +2111,16 @@ def _without_room(tmp_path: Path, *numbers: int) -> str:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS bounds a Linux process")
+@pytest.mark.parametrize(
+    ("copies", "letter", "room"),
+    ((10, "x", 64 << 10), (64, "\N{MUSICAL SYMBOL G CLEF}", 1 << 20)),
+    ids=("short", "past_2_gib"),
+)
 def test_a_capture_that_finds_no_memory_for_its_copy_is_a_typed_failure(
-    tmp_path: Path,
+    tmp_path: Path, copies: int, letter: str, room: int
 ) -> None:
-    end = _without_room(tmp_path, 100_000, 10, 100, 64 << 10)
+    """Also of a column with more than 2 GiB of text, whose copy has 64-bit offsets."""
+    end = _without_room(tmp_path, 100_000, copies, 100, room, letter=letter)
     assert end == "RequestRejected PIE-R1999 capture_copy_failed"
 
 
@@ -1971,6 +2239,280 @@ def test_outer_and_cross_join_bags_with_unmatched_and_empty_inputs(
         assert bag(rows) == bag(expected)
 
 
+# The first test leaves out each order without a note and each customer whom no order names. Only
+# these have an amount or an id of 0, by which the others would divide.
+KEPT = (
+    "customers.name == orders.note and 100 / orders.amount > 8"
+    " and 100 / customers.id > 8"
+)
+KEPT_BY = {
+    **{
+        kind: f"    {kind} join customers on {KEPT}\n"
+        "    select id = orders.id, name = customers.name\n"
+        for kind in ("inner", "left", "right", "full")
+    },
+    "where": f"    cross join customers\n    where {KEPT}\n"
+    "    select id = orders.id, name = customers.name\n",
+    "any": f"    where any({KEPT} for customers in customers)\n    select id\n",
+    "not any": f"    where not any({KEPT} for customers in customers)\n    select id\n",
+    "let": "    select id, names = collect own\n",
+}
+OWN = (
+    "    let own:\n        capture orders\n        from customers\n"
+    f"        where {KEPT}\n        select name\n        order by name\n"
+)
+
+
+def _kept(kind: str, left: Any, right: Any) -> list[dict[str, Any]]:
+    """The rows of `KEPT_BY`, by one test after the other."""
+    found = {
+        order[0]: [
+            customer[1]
+            for customer in right
+            if customer[1] == order[2]
+            and 100 // order[1] > 8
+            and 100 // customer[0] > 8
+        ]
+        for order in left
+    }
+    if kind == "let":
+        return [{"id": k, "names": [{"name": n} for n in v]} for k, v in found.items()]
+    if "any" in kind:
+        return [{"id": k} for k, v in found.items() if bool(v) == (kind == "any")]
+    rows = [{"id": k, "name": n} for k, v in found.items() for n in v]
+    if kind in ("left", "full"):
+        rows += [{"id": k, "name": None} for k, v in found.items() if not v]
+    if kind in ("right", "full"):
+        named = {row["name"] for row in rows}
+        rows += [{"id": None, "name": c[1]} for c in right if c[1] not in named]
+    return rows
+
+
+@pytest.mark.parametrize("kind", KEPT_BY)
+def test_a_test_that_can_fail_runs_for_no_row_that_an_earlier_one_leaves_out(
+    tmp_path: Path, kind: str
+) -> None:
+    pa = _engine()
+    head = OWN if kind == "let" else ""
+    query = joined(
+        tmp_path / "p", f"query result:\n{head}    from orders\n{KEPT_BY[kind]}"
+    )
+    right = tuple((k, f"n{k}", None) for k in range(13))
+    notes = (None, "nobody", *(f"n{k}" for k in range(2, 13)))
+    left = tuple(
+        (i, 0 if i % 13 < 2 else 1 + i % 20, notes[i % 13], True, 0.0)
+        for i in range(5000)
+    )
+
+    def delivered(rows: tuple[tuple[Any, ...], ...]) -> list[dict[str, Any]]:
+        inputs = _inputs(
+            pa,
+            "orders",
+            "customers",
+            orders=orders(pa, rows),
+            customers=customers(pa, right),
+        )
+        handle = execution.execute(
+            query, route="duckdb_arrow", access=inputs, premise=None
+        )
+        with handle as result:
+            return [
+                row for batch in result for row in pa.record_batch(batch).to_pylist()
+            ]
+
+    assert bag(delivered(left)) == bag(_kept(kind, left, right))
+    # An order that names a customer is divided by.
+    with pytest.raises(execution.AttemptFailed) as failed:
+        delivered((*left, (5000, 0, "n5", True, 0.0)))
+    assert (failed.value.code, failed.value.detail) == (
+        "PIE-R3003",
+        "int_division_by_zero",
+    )
+
+
+@pytest.mark.parametrize(
+    "clauses",
+    (
+        '    where note == "a" and 100 / amount > 8\n    select id\n',
+        "    where len(note) * 3 < 5 and 100 / amount > 8\n    select id\n",
+        '    where any(o.id == orders.id and o.note == "a" and 100 / orders.amount > 8'
+        " for o in orders)\n    select id\n",
+        # DuckDB computes what a relation is looked up by before it asks a CASE.
+        "    where len(note) * 3 < 5 and any(o.id == 10 / orders.amount for o in orders)\n"
+        "    select id\n",
+        "    select id, note, amount\n    qualify"
+        ' row_number() window(order by id) > 0 and note == "a" and 100 / amount > 8\n',
+        "    group by note\n    select id = min(id), note, amount = sum(amount)\n"
+        '    having note == "a" and 100 / amount > 8\n',
+        "    group by ok\n    select ok, id = sum(o.id for o in group"
+        ' if o.note == "a" and 100 / o.amount > 8)\n',
+    ),
+)
+def test_a_none_in_an_earlier_test_leaves_its_row_out_of_a_later_one(
+    tmp_path: Path, clauses: str
+) -> None:
+    pa = _engine()
+    query = compiled(tmp_path / "p", f"query result:\n    from orders\n{clauses}")
+    rows = ((1, 0, None, True, 0.0), (2, 5, "a", True, 0.0), (3, 0, "bb", True, 0.0))
+    found, _ = run(pa, query, orders(pa, rows))
+    assert [row["id"] for row in found] == [2]
+    failing = (*rows[:1], (2, 0, "a", True, 0.0))
+    assert _failed(_handle(pa, query, orders(pa, failing))).code == "PIE-R3003"
+
+
+@pytest.mark.parametrize(
+    ("clauses", "found"),
+    (
+        ("where ok and id in (1, 100 / amount)\n    select id", [1, 2]),
+        ("where id < 0 or id in (1, 100 / amount)\n    select id", [1, 2]),
+        ("where id in (1, 100 / amount) or 9 / id > 9\n    select id", [1, 2]),
+        ("where ok and id not in (1, 100 / amount)\n    select id", [3]),
+        (
+            "group by ok\n    select ok, id = sum(o.id for o in group"
+            " if o.ok and o.id in (1, 100 / o.amount))",
+            [3],
+        ),
+        ("select id = id if ok and id in (1, 100 / amount) else 0", [1, 2, 0]),
+    ),
+)
+def test_a_list_behind_a_test_computes_no_option_after_one_that_equals_its_value(
+    tmp_path: Path, clauses: str, found: list[int]
+) -> None:
+    """DuckDB computes all options of an `IN` in a CASE."""
+    pa = _engine()
+    body = f"query result:\n    from orders\n    {clauses}\n"
+    query = compiled(tmp_path / "p", body)
+    rows = ((1, 0, "", True, 0.0), (2, 50, "", True, 0.0), (3, 7, "", True, 0.0))
+    assert [row["id"] for row in run(pa, query, orders(pa, rows))[0]] == found
+    failing = orders(pa, (*rows, (4, 0, "", True, 0.0)))
+    assert _failed(_handle(pa, query, failing)).code == "PIE-R3003"
+
+
+def test_a_pattern_that_an_earlier_test_leaves_out_keeps_no_value_from_its_row(
+    tmp_path: Path,
+) -> None:
+    """DuckDB fails on a `like` that ends in a lone `!` also inside a TRY."""
+    pa = _engine()
+    body = (
+        "query result:\n    from orders\n    let share = 100 / amount\n"
+        "    where amount * 2 < 20 and note like note and share > 3\n    select id\n"
+    )
+    query = compiled(tmp_path / "p", body)
+    rows = ((1, 5, "a", True, 0.0), (2, 25, "b!", True, 0.0))
+    assert [row["id"] for row in run(pa, query, orders(pa, rows))[0]] == [1]
+    failing = (*rows, (3, 5, "!", True, 0.0))
+    assert _failed(_handle(pa, query, orders(pa, failing))).code == "PIE-R3003"
+
+
+# Tests of each kind of operation that a value of a row can fail. All rows but the first have such values
+# and are left out by the test before it.
+FAILING_TESTS = {
+    False: (
+        "o.amount + 1 > 0",
+        "o.amount * o.amount > 0",
+        "-o.amount < 0",
+        "abs(o.amount) > 0",
+        "10 / (o.amount + o.id) > 0",
+        "o.price * o.price > 0.0",
+        "Decimal(o.amount, 4, 0) > 0",
+        'matches("a", o.note)',
+        '"a" like o.note',
+    ),
+    True: (
+        "o.cost + o.big > 0",
+        "o.big + 1 > 0",
+        "o.big * o.big > 0",
+        "o.big / 3 > 0",
+        "round(o.cost, 30) > 0",
+        "Decimal(o.big, 38, 12) > 0",
+        "Decimal(o.cost, 4, 2) > 0",
+        "add_months(o.day, 1) > o.day",
+        "add_months(o.at, 1) > o.at",
+        'date_trunc("week", o.day) <= o.day',
+        "o.at + days(1) > o.at",
+        "o.day + days(1) > o.day",
+        "days(o.id) > hours(1)",
+        "days(1) / (o.id - 9) != hours(1)",
+    ),
+}
+
+
+@pytest.mark.parametrize("typed", FAILING_TESTS)
+@pytest.mark.parametrize("place", ("left join o on", "cross join o\n    where"))
+def test_no_kind_of_test_fails_for_a_row_that_an_earlier_one_leaves_out(
+    tmp_path: Path, typed: bool, place: str
+) -> None:
+    pa = _engine()
+    most, great = Decimal("9" * 10 + ".99"), Decimal("9" * 28 + "." + "9" * 10)
+    if typed:
+        table = events(
+            pa,
+            (
+                (1, date(2024, 1, 31), datetime(2024, 1, 31), Decimal(1), Decimal(1)),
+                (9, date(9999, 12, 31), datetime(9999, 12, 31), most, great),
+                (9, date(1000, 1, 1), datetime(1000, 1, 1), most, great),
+                (2**62, None, datetime(2024, 1, 1), most, great),
+            ),
+        )
+    else:
+        table = orders(
+            pa,
+            (
+                (1, 3, "a", True, 1.5),
+                (2, 2**63 - 1, "(", False, 1e300),
+                (3, -(2**63), "!", False, 1e300),
+                (4, -4, "(", False, 0.0),
+            ),
+        )
+    kept = "o.cost == 1" if typed else "o.ok"
+    alone = [{"id": None}] * 3 if place.startswith("left") else []
+    for n, test in enumerate(FAILING_TESTS[typed]):
+        body = (
+            "query result:\n    from orders\n    let o = orders\n"
+            f"    {place} o.id == orders.id and {kept} and {test}\n"
+            "    select id = o.id\n"
+        )
+        query = compiled(tmp_path / str(n), body, typed=typed)
+        rows, _ = run(pa, query, table)
+        assert bag(rows) == bag([{"id": 1}, *alone]), test
+
+
+def test_a_join_with_a_computed_test_compares_no_pair_of_rows(tmp_path: Path) -> None:
+    """40,000,000,000 pairs would take minutes, and the default limits allow 20 seconds."""
+    pa = _engine()
+    body = (
+        "query pairs:\n    from orders\n"
+        "    left join customers on customers.id == orders.amount and customers.id * 2 > 5\n"
+        "    select id = orders.id, customer = customers.id\n\n"
+        "query result:\n    from pairs\n    select n = count()"
+        ", found = count(1 if customer is not None else None)\n"
+    )
+    query = joined(tmp_path / "p", body)
+    count = 200_000
+    ids = pa.array(range(count), pa.int64())
+    left = orders(
+        pa,
+        (),
+        id=ids,
+        amount=ids,
+        note=pa.nulls(count, pa.string()),
+        ok=pa.array([True] * count),
+        price=pa.array([0.0] * count),
+    )
+    right = pa.table(
+        {
+            "id": ids,
+            "name": pa.array(["n"] * count),
+            "rate": pa.nulls(count, pa.float64()),
+        }
+    )
+    inputs = _inputs(pa, "orders", "customers", orders=left, customers=right)
+    handle = execution.execute(query, route="duckdb_arrow", access=inputs, premise=None)
+    with handle as result:
+        rows = [row for batch in result for row in pa.record_batch(batch).to_pylist()]
+    assert rows == [{"n": count, "found": count - 3}]
+
+
 def test_right_join_extends_every_prior_read_after_left_join(tmp_path: Path) -> None:
     pa = _engine()
     body = """table result:
@@ -1994,6 +2536,130 @@ def test_right_join_extends_every_prior_read_after_left_join(tmp_path: Path) -> 
         (10, None, None, None),
         (15, None, None, None),
     ]
+
+
+# Orders 1 and 5 have a buyer of their id, and order 5 has no customer. Each query asks for the
+# rows without a customer. A second test reads the customer beside another relation or in the `on`
+# of a later JOIN, or DuckDB makes such a test of those of two reads of one query.
+WITH_BUYERS = (
+    "    from orders\n    left join customers on customers.id == orders.amount\n"
+    "    inner join buyers on buyers.id == orders.id"
+)
+FOUND = "    select id = orders.id, buyer = buyers.name\n"
+PAIRS = (
+    f"query pairs:\n{WITH_BUYERS}\n    select id = orders.id, buyer = buyers.name"
+    ", customer = customers.id, high = customers.rate, low = buyers.rate"
+    ", amount = orders.amount\n\n"
+)
+ALONE = (
+    "query alone:\n    from orders\n    left join customers on customers.id == orders.amount\n"
+    "    where customers.id is None\n    select id = orders.id, rate = customers.rate\n\n"
+)
+WITHOUT_CUSTOMER = {
+    "a call in the on": f"query result:\n{WITH_BUYERS}"
+    ' and (substr(customers.name, 1, 1) == "x" or buyers.rate < 1.0)\n'
+    f"    where customers.id is None\n{FOUND}",
+    "two relations on one side": f"query result:\n{WITH_BUYERS} and same_value("
+    "customers.rate, (None if buyers.rate < 1.0 else orders.price))\n"
+    f"    where customers.id is None\n{FOUND}",
+    "both in the on": f"query result:\n{WITH_BUYERS}"
+    f" and (customers.rate > 1.0 or buyers.rate < 1.0) and customers.id is None\n{FOUND}",
+    "both in the where": f"query result:\n{WITH_BUYERS}\n    where customers.id is None"
+    f" and (customers.rate > 1.0 or buyers.rate < 1.0)\n{FOUND}",
+    "names": f"query result:\n{WITH_BUYERS}\n    let alone = customers.id is None\n"
+    "    let cheap = customers.rate > 1.0 or buyers.rate < 1.0\n"
+    f"    where alone and cheap\n{FOUND}",
+    "a later query": f"{PAIRS}query result:\n    from pairs\n"
+    "    where customer is None and (high > 1.0 or low < 1.0)\n    select id, buyer\n",
+    "two reads of a query": f"{PAIRS}query dear:\n    from pairs\n"
+    "    where customer is None and amount > 5\n    select id\n\n"
+    "query result:\n    from pairs\n    where customer is None and low < 1.0 and id > 1"
+    " and id in dear\n    select id, buyer\n",
+    "an any": f"query result:\n{WITH_BUYERS}\n    where customers.id is None"
+    " and any(o.id == orders.id and buyers.rate < 1.0 and orders.id > 1 for o in orders)"
+    f"\n{FOUND}",
+    # What an `any(...)` says of the outer row alone can also be a part of a test or follow from two.
+    "a part of a test of an any": f"query result:\n{WITH_BUYERS}\n    where customers.id is None"
+    " and (orders.amount > 5 or buyers.rate < 1.0) and any(1 < orders.id <= o.id for o in orders)"
+    f"\n{FOUND}",
+    "two tests of a field of an any": f"query result:\n{WITH_BUYERS}\n    where customers.id is None"
+    " and orders.ok and any(o.id == buyers.id and o.id > 1 and o.price <= buyers.rate for o in orders)"
+    f"\n{FOUND}",
+    "a test in the query of an any": "query late:\n    from orders\n    where id > 1\n"
+    f"    select id, amount\n\nquery result:\n{WITH_BUYERS}\n    where customers.id is None and"
+    " buyers.rate is not None and any(o.id == orders.id and o.amount <= orders.amount for o in late)"
+    f"\n{FOUND}",
+    "a test above an any": f"query alone:\n{WITH_BUYERS}\n    where customers.id is None"
+    " and orders.ok and any(o.id == orders.id for o in orders)\n"
+    "    select id = orders.id, buyer = buyers.name, amount = orders.amount, rate = buyers.rate\n\n"
+    "query result:\n    from alone\n    where amount > 5 and rate < 1.0\n    select id, buyer\n",
+    "an any before a join": f"query alone:\n{WITH_BUYERS}\n    where customers.id is None\n"
+    "    select id = orders.id, buyer = buyers.name, rate = buyers.rate\n\n"
+    "query result:\n    from alone\n"
+    "    where any(o.id == alone.id and alone.rate < 1.0 and alone.id > 1 for o in orders)\n"
+    "    left join orders on orders.id == alone.id\n    select alone.id, alone.buyer\n",
+    "a test above a list": "query all_orders:\n    from orders\n    select id\n\nquery alone:\n"
+    "    let own:\n        capture orders\n        from all_orders\n"
+    "        where all_orders.id == orders.id and orders.amount > 5\n"
+    f"        select id\n        order by id\n{WITH_BUYERS}\n    where customers.id is None\n"
+    "    select id = orders.id, buyer = buyers.name, rate = buyers.rate, own = collect own\n\n"
+    "query counted:\n    from alone\n    where id > 1 and rate < 1.0\n"
+    "    select id, buyer, found = len(alone.own)\n\n"
+    "query result:\n    from counted\n    where found == 1\n    select id, buyer\n",
+    # An `any(...)` and a list are JOINs too.
+    "an any over them": f"{ALONE}query result:\n    from buyers\n    where any("
+    "a.id == buyers.id and (a.rate > 1.0 or buyers.rate < 1.0) for a in alone)\n"
+    "    select id, buyer = name\n",
+    "a list of them": f"{ALONE}query listed:\n    let own:\n        capture buyers\n"
+    "        from alone\n        where alone.id == buyers.id and (alone.rate > 1.0 or"
+    " buyers.rate < 1.0)\n        select id\n        order by id\n    from buyers\n"
+    "    select id, buyer = name, own = collect own\n\n"
+    "query counted:\n    from listed\n    select id, buyer, found = len(listed.own)\n\n"
+    "query result:\n    from counted\n    where found == 1\n    select id, buyer\n",
+    "a right join": "query result:\n    from customers\n"
+    "    right join orders on customers.id == orders.amount\n"
+    "    inner join buyers on buyers.id == orders.id"
+    f" and buyers.rate in (customers.rate, 0.5)\n    where customers.id is None\n{FOUND}",
+    "the on of a later left join": "query result:\n    from orders\n"
+    "    left join customers on customers.id == orders.amount\n"
+    "    left join buyers on buyers.id == orders.id"
+    " and coalesce(customers.rate, 1.0) > 0.5\n    let same = orders\n"
+    f"    inner join same on same.id == buyers.id\n    where customers.id is None\n{FOUND}",
+    "a parameter": f"query result(key: Int | None):\n{WITH_BUYERS}"
+    " and (customers.rate > 1.0 or buyers.rate < 1.0)\n"
+    f"    where same_value(customers.id, key)\n{FOUND}",
+    # DuckDB knows these values to be None before it reads a row.
+    "a sum with a parameter": f"query result(key: Int | None):\n{WITH_BUYERS}\n"
+    "    where same_value(customers.id, orders.id + key)"
+    f" and (customers.rate > 1.0 or buyers.rate < 1.0)\n{FOUND}",
+    "a value that a parameter chooses": f"query result(key: Int | None):\n{WITH_BUYERS}\n"
+    "    where same_value(customers.id, (None if key is None else orders.amount))"
+    f" and buyers.id * 1 > 0\n{FOUND}",
+    "an equality that a parameter chooses": f"query result(key: Int | None):\n{WITH_BUYERS}\n"
+    "    where (customers.id == (None if key is None else orders.id)"
+    " or (customers.id is None and (None if key is None else orders.id) is None))"
+    f" and buyers.id * 1 > 0\n{FOUND}",
+    "a parameter that chooses": f"query result(key: Int | None):\n{WITH_BUYERS}"
+    " and (customers.rate > 1.0 or buyers.rate < 1.0)\n"
+    f"    where key is not None or customers.id is None\n{FOUND}",
+}
+
+
+@pytest.mark.parametrize("case", WITHOUT_CUSTOMER)
+def test_rows_without_a_partner_beside_a_test_of_two_relations(
+    tmp_path: Path, case: str
+) -> None:
+    """DuckDB 2.0.1 makes an anti JOIN of `IS NULL`, and there ends in an internal error."""
+    pa = _engine()
+    query = joined(tmp_path / "p", WITHOUT_CUSTOMER[case])
+    handle = execution.execute(
+        query,
+        route="duckdb_arrow",
+        access=_inputs(pa, "orders", "customers"),
+        premise=None,
+        parameters={"key": None} if query.parameters else None,
+    )
+    assert _rows(handle) == [{"id": 5, "buyer": "a"}]
 
 
 def _staged(body: str, fields: str) -> str:
@@ -3339,6 +4005,27 @@ def test_a_count_outside_its_place_is_refused_before_the_engine(
             ), (name, value)
 
 
+def test_a_count_of_an_order_key_is_refused_outside_its_place(tmp_path: Path) -> None:
+    """DuckDB's `substr` counts a start below 0 from the end of the text."""
+    pa = _engine()
+    body = (
+        "query result(start: Int):\n    from orders\n    select id\n"
+        "    order by substr(note, start, 1), id\n"
+    )
+    query = compiled(tmp_path / "p", body)
+    data = tuple((k, 1, text, False, 0.0) for k, text in enumerate(("ab", "ba")))
+    rows = [
+        run(pa, query, orders(pa, data), parameters={"start": k})[0] for k in (1, 2)
+    ]
+    assert rows == [[{"id": 0}, {"id": 1}], [{"id": 1}, {"id": 0}]]
+    access = execution.DuckDBArrowInput("orders", orders(pa, data))
+    for start in (-1, 0, 2**31):
+        assert _refusal(query, access=access, parameters={"start": start}) == (
+            "PIE-R1006",
+            "parameter_value_mismatch:0:Int",
+        ), start
+
+
 WINDOW_VALUES = {
     "Int": (-5, 5, None),
     "Text": ("aé", ""),
@@ -3888,6 +4575,9 @@ def test_the_extension_rebuilds_a_batch_only_from_a_live_pyarrow_batch(
         def __arrow_c_array__(self, requested_schema: Any = None) -> Any:
             return self.pair
 
+        def validate(self, *, full: bool = False) -> None:
+            assert full
+
     only = "_result_batch takes a pyarrow.RecordBatch"
     for other in (Producer(data.__arrow_c_array__()), data.to_struct_array(), None):
         with pytest.raises(TypeError, match=only):
@@ -3931,6 +4621,53 @@ def test_the_extension_rebuilds_a_batch_only_from_a_live_pyarrow_batch(
     ctypes.c_int64.from_address(child + 8).value = -1
     kept = pa.record_batch(rebuild(Producer(unknown), False))
     assert kept.column(0).buffers()[0] is not None
+
+
+def test_the_extension_rebuilds_a_batch_only_if_pyarrow_finds_it_valid() -> None:
+    """No route checks the values of a batch that is rebuilt, so PyArrow does, also
+    those below a list or a dictionary. It admits an array without rows whose offsets
+    buffer is empty: one that states an offset is refused, and of another no byte
+    behind the buffer is read."""
+    from pietto import _native
+
+    pa = _pyarrow()
+    pair = pa.struct([("a", pa.int64()), ("b", pa.string())])
+    lists = pa.array([[{"a": 1, "b": "word"}], [{"a": 2, "b": "two"}]], pa.list_(pair))
+    words = pa.array(["one", "two", "one", "two"]).dictionary_encode()
+    text = (pack("<3i", 0, 4, 7), pack("<3i", 0, 4, 4096))
+    index = (pack("<4i", 0, 1, 0, 1), pack("<4i", 0, 4096, 0, 1))
+    for column, rows, changes in (
+        (pa.array([1, 2, 3]), 9, ()),
+        (lists, 2, (text,)),
+        (words, 4, (index,)),
+    ):
+        table = pa.table({"a": column})
+        (sound,) = restated(pa, table, len(column)).to_batches()
+        again = pa.record_batch(_native._result_batch(sound, False))
+        assert again.to_pylist() == table.to_pylist()
+        (damaged,) = restated(pa, table, rows, *changes).to_batches()
+        with pytest.raises(pa.ArrowInvalid):
+            _native._result_batch(damaged, False)
+    empty = [None, pa.py_buffer(b""), pa.py_buffer(b"")]
+    alone = pa.Array.from_buffers(pa.string(), 0, empty, offset=10**8)
+    below = pa.ListArray.from_arrays(pa.array([0, 0], pa.int32()), alone)
+    for column in (alone, below):
+        batch = pa.record_batch([column], names=["a"])
+        batch.validate(full=True)
+        with pytest.raises(ValueError, match="an offset and no rows"):
+            _native._result_batch(batch, False)
+    # A list without rows needs no offset: the bytes behind its empty buffer are none.
+    behind = pa.py_buffer(b"\x7f" * 16).slice(8, 0)
+    ints = pa.array([], pa.int64())
+    kind = pa.list_(pa.int64())
+    for bitmap in (None, pa.py_buffer(b"\xff")):
+        empty = pa.Array.from_buffers(kind, 0, [bitmap, behind], children=[ints])
+        above = pa.ListArray.from_arrays(pa.array([0, 0], pa.int32()), empty)
+        for column in (empty, above):
+            batch = pa.record_batch([column], names=["a"])
+            batch.validate(full=True)
+            again = pa.record_batch(_native._result_batch(batch, False))
+            assert again.to_pylist() == batch.to_pylist()
 
 
 def test_a_column_the_query_does_not_read_is_never_looked_up(
@@ -3986,6 +4723,31 @@ def test_a_field_the_query_does_not_read_is_neither_checked_nor_captured(
         "    from walk\n    select n = count()\n",
     )
     assert _refusal(walk, access=access) == ("PIE-R1002", "source_column_missing")
+
+
+@pytest.mark.parametrize("distances", ["", " as distances"])
+def test_a_walk_reads_its_edges_from_the_input_once(
+    tmp_path: Path, distances: str
+) -> None:
+    """A chain takes a round for each of its 30,000 edges. With a scan of the Arrow data in
+    each round, the walk with distances passed the deadline of 20 seconds."""
+    pa = _engine()
+    query = joined(
+        tmp_path / "p",
+        f"query result:\n    let walk:\n        recursive union distinct{distances}:\n"
+        "            anchor customers.id\n            step orders.id, orders.amount\n"
+        "    from walk\n    select n = count()\n",
+    )
+    chain = orders(pa, tuple((n, n + 1, None, None, 0.0) for n in range(30_000)))
+    access = _inputs(
+        pa,
+        "orders",
+        "customers",
+        orders=chain,
+        customers=customers(pa, ((0, "", 0.0),)),
+    )
+    handle = execution.execute(query, route="duckdb_arrow", access=access, premise=None)
+    assert _rows(handle) == [{"n": 30_001}]
 
 
 @pytest.mark.parametrize("value", ["scalar top.a", "id in top", "exists top"])
@@ -6712,6 +7474,35 @@ def test_uuid_network_bytes_and_nullable_parameter_round_trip(tmp_path: Path) ->
             access=execution.DuckDBArrowInput("orders", bad),
             parameters={"chosen": target},
         ) == ("PIE-R1002", "source_column_type_mismatch")
+
+
+def test_a_batch_gives_its_schema_before_its_rows(tmp_path: Path) -> None:
+    """`pyarrow.schema(batch)` is the schema of its handle, the extension type of a
+    UUID included. The duckdb package asks an object for its schema first and then
+    reads its rows. A closed batch gives neither."""
+    pa = _engine()
+    document = contract(source_entry(fields=UUID_FIELDS))
+    query = joined(tmp_path / "p", UUID_BODY, UUID_HEADER, document)
+    key = UUID("804321ab-cdef-1278-abcd-12345678ffff")
+    keys = pa.array([key.bytes, None], pa.binary(16))
+    others = pa.array([key.bytes] * 2, pa.binary(16))
+    table = pa.table({"id": [1, 2], "uid": keys, "other": others})
+    handle = _handle(pa, query, table, parameters={"chosen": None})
+    with handle as result:
+        (batch,) = result
+    schema = pa.schema(batch)
+    assert schema.equals(pa.schema(handle), check_metadata=True)
+    assert schema.equals(pa.record_batch(batch).schema, check_metadata=True)
+    assert schema.field("other") == pa.field("other", pa.uuid(), nullable=False)
+    duckdb = pytest.importorskip("duckdb", reason="it reads the batch")
+    assert duckdb.from_arrow(batch).project("id, uid, other").fetchall() == [
+        (1, key, key),
+        (2, None, key),
+    ]
+    batch.close()
+    with pytest.raises(execution.HandleMisuse) as refused:
+        pa.schema(batch)
+    assert refused.value.code == "PIE-R4002"
 
 
 def test_binary_and_json_survive_capture_read_and_null_checks(tmp_path: Path) -> None:

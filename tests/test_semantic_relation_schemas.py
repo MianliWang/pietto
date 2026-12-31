@@ -86,7 +86,7 @@ def test_unknown_selected_field_reports_p2102_and_unknown_schema() -> None:
 @pytest.mark.parametrize(
     ("selected", "name", "column"),
     (
-        ("total = emial", "emial", 17),
+        ("total = emial", "emial; did you mean `email`?", 17),
         ("first = email\n        second = first", "first", 18),
     ),
 )

@@ -246,11 +246,17 @@ fn explain_needs_a_written_clause_for_every_join() {
     let script = Arc::new(dec_ScriptIR(get(&record, "explain")));
     let mut written = std::collections::BTreeSet::new();
     let mut locations = Vec::new();
+    let mut targets = std::collections::BTreeSet::new();
     for definition in &script.definitions {
         if let pietto_ir::ir::model::DefinitionIR::RelationIR(relation) = definition
             && !relation.joins.is_empty()
         {
             locations.push((relation.span.line, relation.span.column));
+            targets.extend(relation.joins.iter().filter_map(|join| {
+                let mut inputs = relation.inputs.iter();
+                let input = inputs.find(|input| input.ordinal == join.target_input)?;
+                Some(input.target.name.clone())
+            }));
             written.extend(
                 relation
                     .joins
@@ -269,6 +275,11 @@ fn explain_needs_a_written_clause_for_every_join() {
         locations
     );
     assert!(join_explain_diagnostics(&script, &Default::default(), &written).is_empty());
+    // The compiler joins a walk with its private relations. A JOIN with another one is refused.
+    let mut private = targets;
+    assert!(join_explain_diagnostics(&script, &private, &Default::default()).is_empty());
+    assert!(private.pop_first().is_some());
+    assert!(!join_explain_diagnostics(&script, &private, &Default::default()).is_empty());
 }
 
 /// py: `test_facts_that_do_not_describe_the_join_clauses_fail_at_the_first_join`, over the

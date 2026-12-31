@@ -14,8 +14,8 @@
 //!
 //! A scope also holds the call's shared results (owner 2026-12-12, X1 A; PL.161), which Python
 //! does not have: [`shared`] computes a result at most once for the same exact argument objects
-//! inside one top-level call, every item of its batch reuses it, and it ends with the call; an
-//! attempt boundary starts without results.
+//! inside one top-level call, every item of its batch reuses it, and it ends with the call, or
+//! with [`apart`]; an attempt boundary starts without results.
 //!
 //! [`Proven`] is the one mark that outlives a call: an immutable value holds it itself, so it is
 //! about that value alone and ends with it (the roadmap's policy: a verification result is reused
@@ -23,7 +23,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -107,6 +107,19 @@ pub fn item<R>(function: impl FnOnce() -> R) -> R {
     function()
 }
 
+/// Runs `function` in the caller's scope and drops the shared results that it adds, for objects that
+/// end with it, as the changed program of one batch item.
+pub fn apart<R>(function: impl FnOnce() -> R) -> R {
+    let results = SCOPE.with(|scope| scope.borrow().as_ref().map(|s| Rc::clone(&s.results)));
+    let before: Option<HashSet<_>> =
+        (results.as_ref()).map(|results| results.borrow().keys().cloned().collect());
+    let found = function();
+    if let (Some(results), Some(before)) = (results, before) {
+        (results.borrow_mut()).retain(|key, _| before.contains(key));
+    }
+    found
+}
+
 fn identity(subject: &Subject) -> usize {
     Arc::as_ptr(subject).cast::<()>() as usize
 }
@@ -184,7 +197,8 @@ impl Proven {
 /// computed at most once inside one top-level call, its batch items included, and dropped with the
 /// call; an attempt boundary starts without results, and without a scope the result is this
 /// caller's alone. A failed computation records nothing. The result keeps its subjects alive until
-/// the call ends, so they must be objects the whole call shares, never one item's own.
+/// the call ends, so they must be objects the whole call shares. What is one item's own belongs in
+/// [`apart`].
 pub fn shared<T: 'static, E>(
     check: Check,
     subjects: &[Subject],
@@ -369,6 +383,35 @@ mod tests {
             (Arc::strong_count(&result), Arc::strong_count(&subject)),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn a_result_apart_ends_with_its_function() {
+        let runs = Cell::new(0);
+        let [shared_by_all, own]: [Subject; 2] = [Arc::new(1u8), Arc::new(2u8)];
+        let share = |subject: &Subject| {
+            let compute = || {
+                runs.set(runs.get() + 1);
+                Ok::<_, ()>(runs.get())
+            };
+            *shared("r", std::slice::from_ref(subject), compute).unwrap()
+        };
+        entry(|| {
+            assert_eq!(share(&shared_by_all), 1);
+            for call in 0..2 {
+                item(|| {
+                    apart(|| {
+                        assert_eq!(share(&shared_by_all), 1);
+                        assert_eq!((share(&own), share(&own)), (2 + call, 2 + call));
+                    });
+                });
+                assert_eq!(Arc::strong_count(&own), 1);
+            }
+            assert_eq!(share(&shared_by_all), 1);
+        });
+        // Without a scope each result is its caller's alone.
+        apart(|| assert_eq!((share(&own), share(&own)), (4, 5)));
+        assert!(!in_scope());
     }
 
     #[test]

@@ -376,37 +376,42 @@ fn proving_key(
     path: &PathFact,
     keys: &[CatalogKey],
 ) -> Option<CatalogKey> {
-    let proven = |rows: &Arc<RowFacts>| {
-        let to = (to.0, rows);
+    let proven = |own: &Arc<RowFacts>, other: &Arc<RowFacts>| {
+        let (from, to) = ((from.0, own), (to.0, other));
         (path_proofs(from, to, &path.equal, &path.computed, &path.fixed).one).is_some()
     };
-    if !proven(to.1) {
+    if !proven(from.1, to.1) {
         return None;
     }
-    let alone = |key: &&CatalogKey| {
-        let rule = RowRule::key(key.fields.clone(), !key.strict, Vec::new());
-        proven(&Arc::new(RowFacts {
-            rules: vec![rule],
-            ..(**to.1).clone()
-        }))
-    };
-    keys.iter().find(alone).cloned().or_else(|| {
-        // Several rules prove it together: the fields of `to` that the condition fills are a key.
-        let filled = (path.equal.iter().chain(&path.computed.shifted))
-            .flat_map(|(left, right)| [left, right])
-            .chain(path.computed.filled.iter().map(|(field, _)| field))
-            .chain(path.fixed.iter().map(|(field, _)| field));
-        let mut fields: Vec<String> = Vec::new();
-        for field in filled.filter_map(|name| name.strip_prefix(to.0)?.strip_prefix('.')) {
-            if !fields.iter().any(|known| known == field) {
-                fields.push(field.to_owned());
-            }
+    // The fields of `to` that the condition fills.
+    let filled = (path.equal.iter().chain(&path.computed.shifted))
+        .flat_map(|(left, right)| [left, right])
+        .chain(path.computed.filled.iter().map(|(field, _)| field))
+        .chain(path.fixed.iter().map(|(field, _)| field));
+    let mut fields: Vec<String> = Vec::new();
+    for field in filled.filter_map(|name| name.strip_prefix(to.0)?.strip_prefix('.')) {
+        if !fields.iter().any(|known| known == field) {
+            fields.push(field.to_owned());
         }
-        Some(CatalogKey {
-            name: None,
-            fields,
-            strict: false,
-        })
+    }
+    // It says nothing of another field, unless it fills a conditional copy of it.
+    let named =
+        |field: &String| fields.contains(field) || to.1.if_present.values().any(|of| of == field);
+    // Each key alone. A proof starts from the whole row of `from`, so that its rules add nothing.
+    let (mut own, mut other) = (Arc::clone(from.1), Arc::clone(to.1));
+    Arc::make_mut(&mut own).rules.clear();
+    for key in keys.iter().filter(|key| key.fields.iter().all(named)) {
+        let rule = RowRule::key(key.fields.clone(), !key.strict, Vec::new());
+        Arc::make_mut(&mut other).rules = vec![rule];
+        if proven(&own, &other) {
+            return Some(key.clone());
+        }
+    }
+    // Several rules prove it together: these fields are a key.
+    Some(CatalogKey {
+        name: None,
+        fields,
+        strict: false,
     })
 }
 
