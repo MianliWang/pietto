@@ -31,7 +31,7 @@ ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # The recorded compiled descriptions of the fixtures (`recorded_payload`).
 pietto-project-base = { path = "../pietto-project-base", features = ["forge-records"] }
 # The recorded forge inputs (tests/fixtures/forge_l5fp_plan1/*.gz); flate2 1.1.11 is in Cargo.lock.
-flate2 = "=1.1.11"
+flate2 = "=1.2.0"
 pietto-project = { path = "../pietto-project" }
 # Forge ports (lane l5fp-plan1): the helpers Python's tests replace (`forge-hooks`, test-only).
 pietto-emit = { path = "../pietto-emit", features = ["forge-hooks"] }

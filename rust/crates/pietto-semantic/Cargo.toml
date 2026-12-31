@@ -27,7 +27,7 @@ pyvalue = { path = "../pyvalue" }
 sha2 = { version = "=0.11.3", default-features = false }
 
 [dev-dependencies]
-flate2 = "=1.1.11"
+flate2 = "=1.2.0"
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 pietto-project = { path = "../pietto-project" }
 pietto-project-core = { path = "../pietto-project-core" }

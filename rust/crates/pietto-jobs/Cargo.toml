@@ -23,7 +23,7 @@ indexmap = "=2.15.0"
 # SQLite 3.53.2, the bundled build QUALIFIED_SQLITE names (options set in rust/.cargo/config.toml)
 rusqlite = { version = "=0.40.0", default-features = false, features = ["bundled", "limits"] }
 libsqlite3-sys = { version = "=0.38.2", default-features = false, features = ["bundled"] }
-rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std", "time"] }
+rustix = { version = "=1.1.7", default-features = false, features = ["fs", "process", "std", "time"] }
 pyvalue = { path = "../pyvalue" }
 pietto-project-base = { path = "../pietto-project-base" }
 pietto-plan = { path = "../pietto-plan" }
@@ -40,8 +40,8 @@ pietto-ast = { path = "../pietto-ast" }
 pietto-emit = { path = "../pietto-emit" }
 # Arrow (lead ruling R-W9-27): delivery's `_payloads` reads a checked batch.
 arrow-array = { version = "=60.2.0", default-features = false }
-arrow-schema = { version = "=60.2.0", default-features = false }
-arrow-buffer = { version = "=60.2.0", default-features = false }
+arrow-schema = { version = "=60.3.0", default-features = false }
+arrow-buffer = { version = "=60.3.0", default-features = false }
 # replay's `_rebatch`: `concat_batches` (already in the lock).
 arrow-select = { version = "=60.2.0", default-features = false }
 
