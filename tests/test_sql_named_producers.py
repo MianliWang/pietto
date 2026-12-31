@@ -582,7 +582,8 @@ def test_a_chain_of_sixty_steps_takes_mysql_about_as_long_as_postgresql(
         _, document = probe.compile_case(tmp_path / target, program, item["contract"])
         spent[target] = time.process_time() - begun
     assert json.loads(document)["status"] == status
-    assert spent["mysql"] < 6 * spent["postgres"]
+    # Windows counts this clock in steps of 1/64 s, and the emission takes a few of them.
+    assert spent["mysql"] < 6 * max(1 / 16, spent["postgres"])
 
 
 # Each table reads the one before twice, and its value two columns of these reads.
@@ -618,7 +619,8 @@ def test_a_chain_that_doubles_its_tables_is_refused_before_it_is_walked(
         spent[target] = time.process_time() - begun
         limit = "relation_copy_limit_exceeded" if mode == "project" else "1024 times"
         assert (limit in refusal) == (target == "mysql"), refusal[:900]
-    assert spent["mysql"] < 6 * spent["postgres"]
+    # Windows counts this clock in steps of 1/64 s, and the emission takes a few of them.
+    assert spent["mysql"] < 6 * max(1 / 16, spent["postgres"])
 
 
 @pytest.mark.parametrize(
