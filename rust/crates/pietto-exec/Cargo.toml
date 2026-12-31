@@ -39,7 +39,7 @@ pietto-ir = { path = "../pietto-ir" }
 # Arrow (lead ruling R-W9-27): the versions pietto-results pins.
 arrow-array = { version = "=60.2.0", default-features = false }
 arrow-data = { version = "=60.2.0", default-features = false }
-arrow-schema = { version = "=60.2.0", default-features = false }
+arrow-schema = { version = "=60.3.0", default-features = false }
 
 [dev-dependencies]
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }

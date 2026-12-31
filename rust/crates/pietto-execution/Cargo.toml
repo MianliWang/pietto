@@ -24,7 +24,7 @@ forge-hooks = ["pietto-emit/forge-hooks"]
 # Arrow (lead ruling R-W9-27): the duckdb_arrow capture over the caller's tables; default features off.
 arrow-array = { version = "=60.2.0", default-features = false }
 arrow-data = { version = "=60.2.0", default-features = false }
-arrow-schema = { version = "=60.2.0", default-features = false }
+arrow-schema = { version = "=60.3.0", default-features = false }
 indexmap = "=2.15.0"
 pietto-drivers = { path = "../pietto-drivers", default-features = false, features = ["sqlite"] }
 pietto-diag = { path = "../pietto-diag" }
@@ -40,7 +40,7 @@ pietto-semantic = { path = "../pietto-semantic" }
 pietto-sql = { path = "../pietto-sql" }
 pyvalue = { path = "../pyvalue" }
 rusqlite = { version = "=0.40.0", default-features = false }
-rustix = { version = "=1.1.6", default-features = false, features = ["std"] }
+rustix = { version = "=1.1.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
@@ -59,7 +59,7 @@ pietto-compiled = { path = "../pietto-compiled", features = ["forge-hooks"] }
 pietto-jobs = { path = "../pietto-jobs", features = ["forge-seam"] }
 sha2 = { version = "=0.11.3", default-features = false }
 # tests/forge_l5fp_plan1.rs reads pietto-compiled's recorded replay fixture (gzip); in Cargo.lock.
-flate2 = "=1.1.11"
+flate2 = "=1.2.0"
 # tests/forge_l5fp_plan1.rs: the compiled-semantics helpers and emission laws Python's tests
 # replace (`forge-hooks`, test-only).
 pietto-emit = { path = "../pietto-emit", features = ["forge-hooks"] }

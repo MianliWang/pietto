@@ -54,7 +54,7 @@ pietto-fetch = { path = "../pietto-fetch" }
 pietto-results = { path = "../pietto-results" }
 pietto-drivers = { path = "../pietto-drivers", default-features = false }
 arrow-array = { version = "=60.2.0", default-features = false, features = ["ffi"] }
-arrow-schema = { version = "=60.2.0", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "=60.3.0", default-features = false, features = ["ffi"] }
 
 [build-dependencies]
 # build.rs: the code identity's digest (pyvalue's sha256) over the manifests' dependency closure.
