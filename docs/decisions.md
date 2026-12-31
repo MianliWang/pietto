@@ -9791,9 +9791,14 @@ the file hashes.
   license texts in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md#wheels-and-dependencies),
   and 0.2.11 replaces the code. This is an exception to PL.120 (11) for
   these two directories and this release only.
+- The owner decided on 2026-12-31 that the metadata of the 0.2.10 wheels says
+  so too: `License-Expression` is `MIT AND LGPL-3.0-only AND GPL-2.0-only WITH
+  Universal-FOSS-exception-1.0`. PyPI and license scanners read this field, and
+  a published file cannot be changed. `LICENSE` stays the MIT text for
+  Pietto's own code (D69.04).
 - Write the replacement from the public protocol documents of PostgreSQL
   and MySQL, without reading either source. Then remove both rows, their
-  license texts and this exception.
+  license texts and this exception, and set `license` back to `MIT`.
 
 ## Declared keys in the SQL of a SQLite file, 2026-12-30
 

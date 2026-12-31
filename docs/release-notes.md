@@ -2463,6 +2463,16 @@ Connector/Python (GPL-2.0-only with the permissions of its license file).
 0.2.10 keeps the code of both, with repairs to the PostgreSQL client, and
 0.2.11 is to replace it.
 
+So the license field of the wheels, which PyPI shows and license scanners read, is
+no longer `MIT` alone:
+
+```text
+License-Expression: MIT AND LGPL-3.0-only AND GPL-2.0-only WITH Universal-FOSS-exception-1.0
+```
+
+The wheels hold nothing new by this: 0.2.4 to 0.2.9 had the same two clients.
+Pietto's own code stays under the [MIT License](../LICENSE).
+
 ### Memory limits, worker processes and the end of an editor session
 
 - Compiling a table or query that only selects source fields no longer keeps

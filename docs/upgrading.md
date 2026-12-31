@@ -544,6 +544,11 @@ say how to find such a query.
   as it was before. The list could leave out
   [tables that a member of a model leads to](release-notes.md#upgrading-from-029),
   and a project that checks could be `not compared`.
+- If a tool of yours admits packages by their license field, expect
+  `MIT AND LGPL-3.0-only AND GPL-2.0-only WITH Universal-FOSS-exception-1.0` in
+  place of `MIT`. It names
+  [two database clients](release-notes.md#origins-and-license-texts-in-the-wheels)
+  that the wheels have held since 0.2.4.
 
 ## Moving from 0.2.8 to 0.2.9
 

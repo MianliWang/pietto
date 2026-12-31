@@ -3,7 +3,8 @@ name = "pietto"
 version = "0.2.10"
 description = "A gradual, semantic SQL authoring DSL"
 readme = "README.md"
-license = "MIT"
+# The two database clients of the wheels keep other licenses until they are replaced.
+license = "MIT AND LGPL-3.0-only AND GPL-2.0-only WITH Universal-FOSS-exception-1.0"
 license-files = [
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",

@@ -433,9 +433,12 @@ def test_prior_scripts_and_all_compiler_packaging_boundaries_are_unchanged() -> 
         assert not (REPO_ROOT / path).exists()
 
 
-def test_project_declares_mit_and_the_reviewed_license_files() -> None:
+def test_project_declares_its_licenses_and_the_reviewed_license_files() -> None:
     contract = smoke._project_contract()
-    assert (contract.license, contract.license_files) == ("MIT", LICENSE_FILES)
+    licenses = (
+        "MIT AND LGPL-3.0-only AND GPL-2.0-only WITH Universal-FOSS-exception-1.0"
+    )
+    assert (contract.license, contract.license_files) == (licenses, LICENSE_FILES)
 
 
 def test_each_license_text_has_its_recorded_digest() -> None:

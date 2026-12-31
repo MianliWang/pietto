@@ -115,7 +115,11 @@ that drop customers or double-count credit.
 
 ## License
 
-Pietto's code uses the [MIT License](https://github.com/MianliWang/pietto/blob/v0.2.10/LICENSE).
+Pietto's own code uses the [MIT License](https://github.com/MianliWang/pietto/blob/v0.2.10/LICENSE).
+The wheels also hold two database clients that follow psycopg
+(LGPL-3.0-only) and MySQL Connector/Python (GPL-2.0-only with the Universal
+FOSS Exception), so their `license` field names these too. 0.2.11 is to
+replace both clients.
 Third-party material in the wheels and the source archive is listed
 in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/v0.2.10/THIRD_PARTY_NOTICES.md),
 with the original license texts in

@@ -131,7 +131,7 @@ def metadata_bytes() -> bytes:
             b"Name: pietto\n",
             f"Version: {contract.version}\n".encode("utf-8"),
             f"Keywords: {','.join(contract.keywords)}\n".encode("utf-8"),
-            b"License-Expression: MIT\n",
+            f"License-Expression: {contract.license}\n".encode("utf-8"),
             license_metadata,
             classifier_metadata,
             b"Requires-Python: >=3.13\n",

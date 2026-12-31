@@ -1,7 +1,9 @@
 # Third-party notices
 
-Pietto is licensed under the MIT License; see [LICENSE](LICENSE). Some material
-in Pietto's distributions comes from, or is derived from, third-party projects.
+Pietto's own code is licensed under the MIT License; see [LICENSE](LICENSE). Some
+material in Pietto's distributions comes from, or is derived from, third-party
+projects. Two of them, psycopg and MySQL Connector/Python, have licenses that the
+`License-Expression` of the wheels names beside MIT.
 This file lists that material for each distribution channel. The original
 license texts are in [LICENSES/](LICENSES/), and
 [LICENSES/SOURCES.md](LICENSES/SOURCES.md) records the upstream commit, archive
