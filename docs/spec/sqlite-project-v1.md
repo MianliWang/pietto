@@ -2980,7 +2980,7 @@ function `char`, which the fixed statement of a `domain` rule calls.
 
 ## Qualification
 
-On 2026-12-30 the integration host ran the [SQLite 3.53.2 cases](support-matrix-v1.md#receipts)
+On 2026-12-31 the integration host ran the [SQLite 3.53.2 cases](support-matrix-v1.md#receipts)
 on Linux x86-64 under CPython 3.13.13. Both the shared library for SQL tests and
 the development wheel built by the release recipe passed the full identity checks.
 The result applies to those tests and that environment.

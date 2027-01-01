@@ -135,7 +135,7 @@ execution API refuses these dialects.
 
 ## Incremental parsing
 
-The published 0.2.9 wheel reuses local syntax in schema 2 projects.
+Pietto 0.2.9 reuses local syntax in schema 2 projects.
 Pietto 0.2.10 adds the package, analysis and plan reuse described below.
 
 `ProjectSession(project)` is an optional, in-memory project path. Pass the

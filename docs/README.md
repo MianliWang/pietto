@@ -42,10 +42,10 @@ integers while its sum exceeds the result type.
 - **Installed package.** Use `pietto --version`. Match it to the
   [release notes](release-notes.md) and [upgrade guide](upgrading.md).
   The [support matrix](spec/support-matrix-v1.md) distinguishes a published
-  file from a tested combination. The [0.2.9 record](releases/0.2.9.md)
+  file from a tested combination. The [0.2.10 record](releases/0.2.10.md)
   lists the four published wheels, their checksums and the checks they passed.
-- **0.2.10 candidate.** [Status](status.md) distinguishes this candidate
-  from the published package. Start with the [upgrade checklist](upgrading.md#moving-from-029-to-0210).
+- **Current checkout.** [Status](status.md) identifies the last publication.
+  [Pending notes](release-notes.d/) describe changes between releases.
   The Linux [review workspace](../tools/pietto-review/README.md) and
   [review skill](../skills/pietto-review/SKILL.md) are source-only.
 - **Contracts.** Use the [reference index](spec/README.md) and

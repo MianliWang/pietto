@@ -2,7 +2,7 @@
 
 Start with the [documentation guide](README.md). See the [0.2.10 release
 notes](release-notes.md) and [upgrade checklist](upgrading.md#moving-from-029-to-0210).
-The [0.2.9 publication record](releases/0.2.9.md) lists the published files,
+The [0.2.10 publication record](releases/0.2.10.md) lists the published files,
 checksums and verification results.
 
 Live `main` and its natural exact-head CI determine publication status.
@@ -10,9 +10,8 @@ See the [support matrix](spec/support-matrix-v1.md) for current coverage.
 
 | Item | State |
 | --- | --- |
-| Repository package and CLI | `0.2.10` public alpha candidate. Publication of the four native wheels is pending. |
-| Latest published package | `0.2.9` public alpha. The same four wheels are available on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.9) and [PyPI](https://pypi.org/project/pietto/0.2.9/). |
-| VS Code extension | [Extension `0.5.0` at `e8fc0b5`](https://github.com/MianliWang/pietto-vscode-extension/commit/e8fc0b53edf386dffe37087a49ac68ebf96ababa) supports model navigation and request previews with Pietto `0.2.9`. Index advice and the [optional editor features](editor-lsp.md#optional-editor-features) need a newer compiler. See [editor setup](editor-lsp.md#the-pietto-extension-for-vs-code) and the [tested versions](spec/support-matrix-v1.md#features-by-target). |
+| Repository package and CLI | `0.2.10` public alpha. The same four wheels are available on [GitHub](https://github.com/MianliWang/pietto/releases/tag/v0.2.10) and [PyPI](https://pypi.org/project/pietto/0.2.10/). |
+| VS Code extension | [Extension `0.5.0` at `e8fc0b5`](https://github.com/MianliWang/pietto-vscode-extension/commit/e8fc0b53edf386dffe37087a49ac68ebf96ababa) supports model navigation and request previews with Pietto `0.2.9`. Index advice and the [optional editor features](editor-lsp.md#optional-editor-features) need Pietto `0.2.10`. See [editor setup](editor-lsp.md#the-pietto-extension-for-vs-code) and the [tested versions](spec/support-matrix-v1.md#features-by-target). |
 
 ## Recent milestones
 
@@ -23,7 +22,7 @@ the conditions for further work.
 | Work | Scope and evidence |
 | --- | --- |
 | Phases 84–87 | `COMPLETED / PUBLISHED` on `main`. See the audits for [package fetch and exports](phases/phase-84/completion-audit.md), [shared dependencies](phases/phase-85/completion-audit.md), [sparse COO](phases/phase-86/completion-audit.md) and [declared-key verification](phases/phase-87/completion-audit.md). |
-| Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. Version 0.2.9 enables [v2 rewrites](language.md#rewrite-rules) by default on PostgreSQL and MySQL. The 0.2.10 candidate adds [offline index advice and statistics-based MySQL choices](spec/index-advice-v1.md). Join ordering remains open. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
+| Phase88 | [88A](phases/phase-88/completion-audit.md) is `COMPLETED / PUBLISHED` with opt-in PostgreSQL rewrites. Version 0.2.9 enables [v2 rewrites](language.md#rewrite-rules) by default on PostgreSQL and MySQL. Version 0.2.10 adds [offline index advice and statistics-based MySQL choices](spec/index-advice-v1.md). Join ordering remains open. The owner closed the automatic flattening proposal (88F). Use explicit `unnest` and JOIN. |
 | Phase89 | [Design and measurements](phases/phase-89/route.md) are on `main`. Each physical strategy needs a separate Gate 1 addendum. |
 | Phase90 | The [native implementation](phases/phase-90/completion-audit.md) became the sole compiler in `0.2.4`. |
 | Phases 91 and 93 | [Batch emission](phases/phase-91/completion-audit.md) reduces copying and repeated parsing. [Optional local reuse](../tools/pietto-review/CACHE.md) is separate from installed commands. [Two rewrite laws](phases/phase-93/completion-audit.md) have independent proofs under stated premises. |
@@ -33,9 +32,9 @@ the conditions for further work.
 | Phases 98–99 | [Local read-only MCP](../tools/pietto-review/MCP.md) and the [review skill](../skills/pietto-review/SKILL.md) support project checking, query capabilities, SQL compilation and selection of authorized model fields with per-request additivity. The skill also works with the CLI alone. |
 | Phase100 | [Local human approval](phases/phase-100/completion-audit.md) of individual plain SQL conversions. New directories only. |
 
-## Additions in the 0.2.10 candidate
+## Additions in `0.2.10`
 
-The candidate also repairs queries that
+This version also repairs queries that
 [could give wrong rows](upgrading.md#find-the-queries-that-could-give-wrong-rows)
 in 0.2.9 and closes [security faults](upgrading.md#act-on-the-security-repairs)
 of earlier releases.
@@ -45,7 +44,7 @@ server, still require a separate Linux build.
 
 | Work | Scope and limits |
 | --- | --- |
-| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile bounded expressions, selected window frames and filters, keyed date ASOF joins and explicit project parameters. [Separate smoke tests](spec/support-matrix-v1.md#offline-warehouse-compilation) ran SQL from an earlier candidate on BigQuery, Snowflake and local Trino. All four targets remain compile-only. No live service has been qualified. |
+| Read-only SQL | [Snowflake, BigQuery, Trino and Redshift](spec/warehouse-sql-v1.md) compile bounded expressions, selected window frames and filters, keyed date ASOF joins and explicit project parameters. [Separate smoke tests](spec/support-matrix-v1.md#offline-warehouse-compilation) ran SQL from an earlier development build on BigQuery, Snowflake and local Trino. All four targets remain compile-only. No live service has been qualified. |
 | Model requests | [MCP](../tools/pietto-review/MCP.md#filter-sort-and-page-a-model) supports structured filters, grouping, sorting, limits and cursors over authorized fields. A model can report the inputs of a ratio and why a total needs to be recomputed. SQL stays hidden by default. |
 | Explain and lineage | Single-file `explain` covers explicit joins and mixed ordinary and recursive lets. The [MCP server](../tools/pietto-review/MCP.md) can trace an output column when the launcher enables query details. |
 | Recursive queries | [Graph walks](language.md#recursive-relation-lets) accept integer and text keys with up to four components. [Paths and distances](language.md#paths-and-distances) distinguish a walk bounded at 0–12 steps from complete shortest distances over literal or table edges. Engine recursion limits still apply. |

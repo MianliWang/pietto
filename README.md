@@ -12,15 +12,14 @@
 Write typed queries with Python-style indentation. Pietto checks names,
 types and joins that can inflate totals, then emits SQL for PostgreSQL,
 MySQL, DuckDB or SQLite. Pietto also compiles
-[read-only warehouse SQL](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/spec/warehouse-sql-v1.md)
+[read-only warehouse SQL](https://github.com/MianliWang/pietto/blob/main/docs/spec/warehouse-sql-v1.md)
 for Snowflake, BigQuery, Trino and Redshift offline. No live warehouse
 service has been verified.
 
 ## Install
 
-**Version 0.2.10, public alpha.** When [PyPI](https://pypi.org/project/pietto/)
-lists the wheel for your platform, install it in a standard CPython
-3.13 or 3.14 virtual environment.
+**Version 0.2.10, public alpha.** Install the [PyPI](https://pypi.org/project/pietto/)
+wheel in a standard CPython 3.13 or 3.14 virtual environment.
 
 ```bash
 python -m pip install "pietto==0.2.10"
@@ -34,8 +33,8 @@ This release has no PyPI source distribution.
 Without the pin, pip may select 0.2.3 on unsupported systems, including
 CPython 3.12 and free-threaded builds such as 3.14t. Windows support covers
 compilation on 3.13 only. The arm64 wheels are unverified.
-Check [platform support](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/spec/support-matrix-v1.md#interpreters-and-platforms)
-and [upgrade steps](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/upgrading.md).
+Check [platform support](https://github.com/MianliWang/pietto/blob/main/docs/spec/support-matrix-v1.md#interpreters-and-platforms)
+and [upgrade steps](https://github.com/MianliWang/pietto/blob/main/docs/upgrading.md).
 
 ## Quick start
 
@@ -75,7 +74,7 @@ pietto emit-sql shop.pietto --dialect postgres
 For MySQL, write `mysql.table(...)` in both sources and pass
 `--dialect mysql`. For SQLite, name each table alone, as in
 `sqlite.table("customers")`, and pass `--dialect sqlite`. DuckDB needs a
-[project](https://github.com/MianliWang/pietto/blob/v0.2.10/examples/README.md#duckdb).
+[project](https://github.com/MianliWang/pietto/blob/main/examples/README.md#duckdb).
 
 The `left join` keeps customers without orders. `count(orders.id)` skips
 NULLs. With no amounts to sum, the total is 0.
@@ -85,44 +84,44 @@ NULLs. With no amounts to sum, the total is 0.
 | 1 | 1200, 800 | 2 | 2000 |
 | 2 | None | 0 | 0 |
 
-[Try two mistakes](https://github.com/MianliWang/pietto/blob/v0.2.10/examples/README.md#which-customers-should-stay)
+[Try two mistakes](https://github.com/MianliWang/pietto/blob/main/examples/README.md#which-customers-should-stay)
 that drop customers or double-count credit.
 
 ## Next steps
 
-- [Try models in 15 minutes](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/models.md#try-models-in-15-minutes).
+- [Try models in 15 minutes](https://github.com/MianliWang/pietto/blob/main/docs/models.md#try-models-in-15-minutes).
   See why orders worth 200 can add up to 300 across shipping methods.
   Compare three requests offline, then compile the correct total.
-- [Run examples](https://github.com/MianliWang/pietto/tree/v0.2.10/examples) for all four targets,
+- [Run examples](https://github.com/MianliWang/pietto/tree/main/examples) for all four targets,
   including finite recursion and `emit-change` for reviewing DDL and DML.
   Pietto never applies those changes.
-- [Browse the guides](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/README.md)
+- [Browse the guides](https://github.com/MianliWang/pietto/blob/main/docs/README.md)
   for project contracts, dialect differences and Python execution. For Arrow,
   pandas and NumPy together, install
   `pietto[arrow,interop-pandas,interop-numpy]==0.2.10`.
-  See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/interop.md#installing)
+  See [all five analysis libraries](https://github.com/MianliWang/pietto/blob/main/docs/interop.md#installing)
   for the combined installation.
-- [Release notes](https://github.com/MianliWang/pietto/blob/v0.2.10/docs/release-notes.md)
+- [Release notes](https://github.com/MianliWang/pietto/blob/main/docs/release-notes.md)
   cover incremental compilation, fixed reports, graph walks and offline
   warehouse SQL. Recheck parameter slots for recursive queries before
   supplying values.
-- [Review tools and MCP server](https://github.com/MianliWang/pietto/tree/v0.2.10/tools/pietto-review)
+- [Review tools and MCP server](https://github.com/MianliWang/pietto/tree/main/tools/pietto-review)
   are Linux experiments built separately from source. The installed
   `pietto import` command can convert supported SQL without those tools.
-- [Migrate a SQL Server report](https://github.com/MianliWang/pietto/blob/v0.2.10/examples/import/tsql/README.md)
+- [Migrate a SQL Server report](https://github.com/MianliWang/pietto/blob/main/examples/import/tsql/README.md)
   walks through a T-SQL inventory, read-only conversion and a duplicate
   row that changes the total. The example works offline.
 
 ## License
 
-Pietto's own code uses the [MIT License](https://github.com/MianliWang/pietto/blob/v0.2.10/LICENSE).
+Pietto's own code uses the [MIT License](https://github.com/MianliWang/pietto/blob/main/LICENSE).
 The wheels also hold two database clients that follow psycopg
 (LGPL-3.0-only) and MySQL Connector/Python (GPL-2.0-only with the Universal
 FOSS Exception), so their `license` field names these too. 0.2.11 is to
 replace both clients.
 Third-party material in the wheels and the source archive is listed
-in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/v0.2.10/THIRD_PARTY_NOTICES.md),
+in [THIRD_PARTY_NOTICES.md](https://github.com/MianliWang/pietto/blob/main/THIRD_PARTY_NOTICES.md),
 with the original license texts in
-[LICENSES/](https://github.com/MianliWang/pietto/tree/v0.2.10/LICENSES).
+[LICENSES/](https://github.com/MianliWang/pietto/tree/main/LICENSES).
 The Pietto logo artwork in `docs/assets/brand/` is © Mianli Wang, all rights
 reserved, and is not covered by the MIT License that applies to the code.

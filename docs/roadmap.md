@@ -171,8 +171,9 @@ package-compilation work package PC and its package-root completion PC2
 carries the repairs that the external review of `0.2.5` asked for
 (PL.161 (8)), on 2026-12-13 (PL.162). The [0.2.7 release](release-notes.md#reviewing-changes-and-migrating-reports--027)
 followed on 2026-12-16, [0.2.8](release-notes.md#reliable-mysql-answers-and-wider-sql-coverage--028)
-on 2026-12-24 and [0.2.9](releases/0.2.9.md) on 2026-12-28. The extension
-follows its own version line.
+on 2026-12-24, [0.2.9](releases/0.2.9.md) on 2026-12-28 and
+[0.2.10](releases/0.2.10.md) on 2026-12-31. The extension follows its own
+version line.
 
 `0.2.0` requires PostgreSQL and MySQL within the MySQL cadence below, one
 local analysis path (the limited DuckDB path of Phase79, not a complete third

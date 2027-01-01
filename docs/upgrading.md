@@ -23,13 +23,19 @@ The [release notes](release-notes.md) and
 ## Moving from 0.2.9 to 0.2.10
 
 Keep the original environment for [bundles and saved jobs](#bundles-saved-jobs-and-processes).
-Test the candidate in a fresh environment. After [publication](status.md),
-pin `pietto==0.2.10` with the [extras](execution.md#install) you use.
+Test the new version in a fresh environment. Pin `pietto==0.2.10` with the
+[extras](execution.md#install) you use.
 Restart clients, check `pietto --version` and compile again from source.
 Restart notebooks and services too. A process that loaded another PyArrow or
 ADBC driver before the upgrade is refused with `PIE-R2002`.
 
 ### Act on the security repairs
+
+Each fault has an advisory on GitHub:
+[the catalog query](https://github.com/MianliWang/pietto/security/advisories/GHSA-5m3f-pc4c-c5cg),
+[damaged Arrow tables](https://github.com/MianliWang/pietto/security/advisories/GHSA-jc24-4prm-92fj)
+and [servers without a login](https://github.com/MianliWang/pietto/security/advisories/GHSA-gr78-fmpv-qmf4).
+They say who is affected and how to protect an older version.
 
 - **Print the catalog query for a contract again before you run it.** The text
   that `pietto contract snapshot-query` printed in 0.2.8 and 0.2.9 could run

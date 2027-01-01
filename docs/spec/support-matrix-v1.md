@@ -2,17 +2,15 @@
 
 ## Status
 
-**Pietto 0.2.10 is a public alpha candidate.** Publication of the four
-native wheels is pending. The planned destinations are the
-[GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.10)
+**Pietto 0.2.10 is a public alpha.** The four native wheels are available
+on the [GitHub pre-release](https://github.com/MianliWang/pietto/releases/tag/v0.2.10)
 with its [checksums](https://github.com/MianliWang/pietto/releases/download/v0.2.10/SHA256SUMS)
-and [PyPI](https://pypi.org/project/pietto/0.2.10/).
+and on [PyPI](https://pypi.org/project/pietto/0.2.10/).
+The [publication record](../releases/0.2.10.md) lists the verified files.
 See [changes in 0.2.10](#changes-in-0210) and the
 [upgrade checklist](../upgrading.md#moving-from-029-to-0210).
 
-The [0.2.9 publication record](../releases/0.2.9.md) lists the last
-verified files. After publication, pin `pietto==0.2.10` and check
-`pietto --version`. Without the pin, a
+Pin `pietto==0.2.10` and check `pietto --version`. Without the pin, a
 machine that cannot use a native wheel may install the older pure Python
 release `0.2.3`.
 
@@ -114,6 +112,7 @@ Compiler and CLI coverage includes `check`, `emit-sql`, `fmt` and `explain`
 for files and projects, `migrate` for files, `migrate --since` for files and with `--list` for projects, `pietto.compiler` and the
 diagnostic protocol of `lsp`. For additions in `0.2.7` through `0.2.9` use the scope and
 tests under [Features by target](#features-by-target) and [Receipts](#receipts).
+For those in `0.2.10` see [Changes in 0.2.10](#changes-in-0210).
 Platform-specific restrictions below also apply. An unlisted combination
 is unverified.
 
@@ -211,7 +210,7 @@ When an existing extra's pin may move is the compatibility policy's.
 
 ## Changes in 0.2.10
 
-These changes are in the candidate. The [standalone review tools](#standalone-review-tools)
+The published wheels contain these changes. The [standalone review tools](#standalone-review-tools)
 require their own Linux build. The development checks below do not
 extend the [platform qualifications](#interpreters-and-platforms).
 
@@ -301,7 +300,7 @@ expected rows, including duplicates, without comparing final row order.
 On local Trino 484, 143 queries returned the expected rows and three
 failed with the expected numeric overflow. No query ran on Redshift.
 On 2026-12-30 local Trino 484 also ran 2,191 random statements from a
-build of this candidate. All returned the rows of an independent
+development build of 0.2.10. All returned the rows of an independent
 calculation. One of them ran into the time limit until
 `enable_dynamic_filtering` was `false`.
 

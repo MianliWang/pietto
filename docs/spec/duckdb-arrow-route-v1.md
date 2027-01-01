@@ -36,7 +36,7 @@ contract stay ([execution](../execution.md)).
 The [support matrix](support-matrix-v1.md#receipts) records the DuckDB
 v10 run on the native wheel on 9 December 2026. The receipt covers
 its own cases and identifies two differences from the Python implementation.
-It predates the additions in 0.2.7 through 0.2.9. See the [SQL tests](../../tests/test_sql_duckdb_emission.py)
+It predates the additions in 0.2.7 through 0.2.10. See the [SQL tests](../../tests/test_sql_duckdb_emission.py)
 and [execution tests](../../tests/test_execution_api_duckdb_arrow.py) for
 current examples. The Arrow readiness checks on 3.13 and 3.14 cover a
 subset of queries. Passing them does not qualify a new platform.

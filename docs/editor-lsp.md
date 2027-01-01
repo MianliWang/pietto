@@ -247,8 +247,7 @@ not.
 ## Optional editor features
 
 These alpha features need the Pietto `0.2.10` server and a client that
-asks for them during initialization. Check the
-advertised capabilities when two builds have the same version number.
+asks for them during initialization.
 
 - **Signature help.** Type `round(` or `quantile(` to see the parameter
   list. A comma advances the active parameter of that call, up to a last
@@ -445,7 +444,7 @@ and the compiler have separate versions. In extension
 use **Pietto: Select Python Interpreter** in a trusted workspace. Hover over
 the Pietto status item to check which server features are available.
 
-With the published Pietto `0.2.9` wheel, use **Pietto: Select Explicit
+With Pietto `0.2.9` or later, use **Pietto: Select Explicit
 Project Root** to select the folder containing `pietto.toml`. Open
 **Pietto Models** to browse the saved catalog. Save pending edits before
 clicking a model or member to open its declaration. A refresh invalidates

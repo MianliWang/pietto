@@ -9837,3 +9837,20 @@ the file hashes.
   order with `nulls first` keeps the window.
 - **The short page of a SQLite project** stays. It relies only on keys that the
   query relies on itself, and `sqlite_file` tests them before the query runs.
+
+## Publication of 0.2.10, 2026-12-31
+
+The owner approved the push, the license field of the wheels and the three
+security advisories on 2026-12-31. In a second answer on that day the owner
+approved the publication of `040f61b085` on GitHub and PyPI without a further
+question, once every CI job was green and both local rebuilds equaled the
+Linux wheel of CI byte for byte. Both conditions held before the upload. The
+approval covers 0.2.10 alone.
+
+The advisories appeared right after the release, one for each fault. No
+earlier release was yanked from PyPI. A yank hides a release only from
+installations without an exact pin. An exact pin would still install it,
+with a warning.
+
+The [publication record](releases/0.2.10.md) identifies the files, tag and
+commit, the checks, the failures before them and the channel readback.

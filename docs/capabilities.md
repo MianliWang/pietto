@@ -1,6 +1,6 @@
 # Capabilities by mode and target
 
-This guide describes the **Pietto 0.2.10 candidate**. For Pietto 0.2.9,
+This guide describes **Pietto 0.2.10**. For Pietto 0.2.9,
 use the [guide at that release](https://github.com/MianliWang/pietto/blob/v0.2.9/docs/capabilities.md).
 For the builds, interpreters and execution routes covered by tests, use the
 [support matrix](spec/support-matrix-v1.md). The [language reference](language.md)
