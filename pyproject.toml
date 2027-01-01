@@ -108,7 +108,7 @@ interop-polars = [
     "polars==2.2.0",
 ]
 interop-numpy = [
-    "numpy==2.5.5",
+    "numpy==2.6.0",
 ]
 interop-scipy = [
     "scipy==1.18.1",
@@ -120,7 +120,7 @@ analytics = [
     "pyarrow==27.0.0",
     "pandas==3.1.2",
     "polars==2.2.0",
-    "numpy==2.5.5",
+    "numpy==2.6.0",
     "scipy==1.18.1",
     "matplotlib==3.11.2",
 ]
